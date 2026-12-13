@@ -133,6 +133,8 @@ public sealed partial class TuiApp
         ConsoleCancelEventHandler cancelHandler = (_, e) =>
         {
             e.Cancel = true;
+            if (session.IsSuspendedForForegroundChild)
+                return;
             exitRequested = true;
             loopCts.Cancel();
         };

@@ -1,0 +1,767 @@
+using System.Text;
+
+namespace WorkCtlNext.TerminalEngine;
+
+public readonly record struct TerminalCell(char Char, uint ForegroundRgb, uint BackgroundRgb, bool Bold);
+
+/// <summary>
+/// Thread-safe VT100/ANSI screen buffer with scrollback ring, SGR 16/256/TrueColor support,
+/// cursor movement, erase sequences, OSC title parsing, and clean resize.
+/// </summary>
+public sealed class VtTerminalBuffer
+{
+    public const uint DefaultFg = 0xE6EDF3;
+    public const uint DefaultBg = 0x0D1117;
+    private const int MaxScrollbackLines = 2000;
+
+    private static readonly uint[] Ansi16Palette =
+    [
+        0x161B22, 0xF85149, 0x3FB950, 0xD29922, 0x58A6FF, 0xBC8CFF, 0x39C5CF, 0xB1BAC4,
+        0x6E7681, 0xFF7B72, 0x56D364, 0xE3B341, 0x79C0FF, 0xD2A8FF, 0x56D4DD, 0xF0F6FC
+    ];
+
+    private readonly object _lock = new();
+    private readonly List<TerminalCell[]> _scrollback = [];
+    private TerminalCell[,] _grid;
+    private TerminalCell[,]? _savedMainGrid;
+    private int _cols;
+    private int _rows;
+    private int _scrollTop;
+    private int _scrollBottom;
+    private int _cursorX;
+    private int _cursorY;
+    private int _savedCursorX;
+    private int _savedCursorY;
+    private int _savedMainCursorX;
+    private int _savedMainCursorY;
+    private uint _currentFg = DefaultFg;
+    private uint _currentBg = DefaultBg;
+    private bool _currentBold;
+    private bool _currentReverse;
+    private bool _cursorVisible = true;
+    private bool _isAlternateScreen;
+    private string _windowTitle = "WorkCtl Terminal";
+    private string? _currentWorkingDirectory;
+
+    private enum ParseState { Normal, Escape, Charset, Csi, Osc, OscEsc }
+    private ParseState _state = ParseState.Normal;
+    private readonly StringBuilder _paramBuf = new();
+    private readonly StringBuilder _oscBuf = new();
+
+    public VtTerminalBuffer(int cols = 120, int rows = 32)
+    {
+        _cols = Math.Max(1, cols);
+        _rows = Math.Max(1, rows);
+        _scrollTop = 0;
+        _scrollBottom = _rows - 1;
+        _grid = new TerminalCell[_rows, _cols];
+        ClearGrid();
+    }
+
+    public int Columns { get { lock (_lock) return _cols; } }
+    public int Rows { get { lock (_lock) return _rows; } }
+    public int ScrollbackCount { get { lock (_lock) return _isAlternateScreen ? 0 : _scrollback.Count; } }
+    public string WindowTitle { get { lock (_lock) return _windowTitle; } }
+    public string? CurrentWorkingDirectory { get { lock (_lock) return _currentWorkingDirectory; } }
+    public bool CursorVisible { get { lock (_lock) return _cursorVisible; } }
+    public bool IsAlternateScreen { get { lock (_lock) return _isAlternateScreen; } }
+
+    public void Resize(int newCols, int newRows)
+    {
+        lock (_lock)
+        {
+            newCols = Math.Max(1, newCols);
+            newRows = Math.Max(1, newRows);
+            if (newCols == _cols && newRows == _rows)
+                return;
+
+            _grid = ResizeGrid(_grid, _rows, _cols, newRows, newCols);
+            if (_savedMainGrid is not null)
+                _savedMainGrid = ResizeGrid(_savedMainGrid, _rows, _cols, newRows, newCols);
+
+            _cols = newCols;
+            _rows = newRows;
+            _scrollTop = 0;
+            _scrollBottom = _rows - 1;
+            _cursorX = Math.Clamp(_cursorX, 0, _cols - 1);
+            _cursorY = Math.Clamp(_cursorY, 0, _rows - 1);
+            _savedCursorX = Math.Clamp(_savedCursorX, 0, _cols - 1);
+            _savedCursorY = Math.Clamp(_savedCursorY, 0, _rows - 1);
+        }
+    }
+
+    private static TerminalCell[,] ResizeGrid(TerminalCell[,] oldGrid, int oldRows, int oldCols, int newRows, int newCols)
+    {
+        var next = new TerminalCell[newRows, newCols];
+        var blank = new TerminalCell(' ', DefaultFg, DefaultBg, false);
+        for (int r = 0; r < newRows; r++)
+            for (int c = 0; c < newCols; c++)
+                next[r, c] = blank;
+
+        int copyRows = Math.Min(oldRows, newRows);
+        int copyCols = Math.Min(oldCols, newCols);
+        for (int r = 0; r < copyRows; r++)
+            for (int c = 0; c < copyCols; c++)
+                next[r, c] = oldGrid[r, c];
+        return next;
+    }
+
+    public void Feed(string text)
+    {
+        if (string.IsNullOrEmpty(text))
+            return;
+
+        lock (_lock)
+        {
+            foreach (char ch in text)
+            {
+                ProcessChar(ch);
+            }
+        }
+    }
+
+    public (TerminalCell[,] Visible, int CursorX, int CursorY, bool CursorVisible, int ScrollbackCount) Snapshot(int scrollOffsetFromBottom = 0)
+    {
+        lock (_lock)
+        {
+            int effectiveScrollback = _isAlternateScreen ? 0 : _scrollback.Count;
+            int offset = Math.Clamp(scrollOffsetFromBottom, 0, effectiveScrollback);
+            var outGrid = new TerminalCell[_rows, _cols];
+            var blank = new TerminalCell(' ', DefaultFg, DefaultBg, false);
+
+            int totalLines = effectiveScrollback + _rows;
+            int startLine = Math.Max(0, totalLines - _rows - offset);
+
+            for (int r = 0; r < _rows; r++)
+            {
+                int lineIdx = startLine + r;
+                if (!_isAlternateScreen && lineIdx < _scrollback.Count)
+                {
+                    TerminalCell[] sbLine = _scrollback[lineIdx];
+                    for (int c = 0; c < _cols; c++)
+                        outGrid[r, c] = c < sbLine.Length ? sbLine[c] : blank;
+                }
+                else
+                {
+                    int gridRow = lineIdx - effectiveScrollback;
+                    if (gridRow >= 0 && gridRow < _rows)
+                    {
+                        for (int c = 0; c < _cols; c++)
+                            outGrid[r, c] = _grid[gridRow, c];
+                    }
+                    else
+                    {
+                        for (int c = 0; c < _cols; c++)
+                            outGrid[r, c] = blank;
+                    }
+                }
+            }
+
+            return (outGrid, _cursorX, offset == 0 ? _cursorY : -1, _cursorVisible && offset == 0, effectiveScrollback);
+        }
+    }
+
+    public string GetSelectionText(int startRow, int startCol, int endRow, int endCol, int scrollOffsetFromBottom = 0)
+    {
+        var (visible, _, _, _, _) = Snapshot(scrollOffsetFromBottom);
+        int rows = visible.GetLength(0);
+        int cols = visible.GetLength(1);
+        if (rows == 0 || cols == 0) return string.Empty;
+
+        startRow = Math.Clamp(startRow, 0, rows - 1);
+        endRow = Math.Clamp(endRow, 0, rows - 1);
+        startCol = Math.Clamp(startCol, 0, cols - 1);
+        endCol = Math.Clamp(endCol, 0, cols - 1);
+
+        if (startRow > endRow || (startRow == endRow && startCol > endCol))
+        {
+            (startRow, endRow) = (endRow, startRow);
+            (startCol, endCol) = (endCol, startCol);
+        }
+
+        var sb = new StringBuilder();
+        for (int r = startRow; r <= endRow; r++)
+        {
+            int c0 = r == startRow ? startCol : 0;
+            int c1 = r == endRow ? endCol : cols - 1;
+            var line = new char[c1 - c0 + 1];
+            for (int c = c0; c <= c1; c++)
+                line[c - c0] = visible[r, c].Char;
+            string s = new string(line).TrimEnd();
+            if (r < endRow) sb.AppendLine(s);
+            else sb.Append(s);
+        }
+        return sb.ToString();
+    }
+
+    /// <summary>
+    /// Searches scrollback and visible buffer (bottom-up) for query, returning matching scroll offset or -1.
+    /// </summary>
+    public int FindMatchScrollOffset(string query, int skipMatches = 0)
+    {
+        if (string.IsNullOrEmpty(query)) return -1;
+        lock (_lock)
+        {
+            int effectiveScrollback = _isAlternateScreen ? 0 : _scrollback.Count;
+            int totalLines = effectiveScrollback + _rows;
+            int found = 0;
+
+            for (int lineIdx = totalLines - 1; lineIdx >= 0; lineIdx--)
+            {
+                string lineText;
+                if (!_isAlternateScreen && lineIdx < _scrollback.Count)
+                {
+                    TerminalCell[] row = _scrollback[lineIdx];
+                    var arr = new char[row.Length];
+                    for (int i = 0; i < row.Length; i++) arr[i] = row[i].Char;
+                    lineText = new string(arr);
+                }
+                else
+                {
+                    int gr = lineIdx - effectiveScrollback;
+                    var arr = new char[_cols];
+                    for (int c = 0; c < _cols; c++) arr[c] = _grid[gr, c].Char;
+                    lineText = new string(arr);
+                }
+
+                if (lineText.Contains(query, StringComparison.OrdinalIgnoreCase))
+                {
+                    if (found == skipMatches)
+                    {
+                        int distFromBottom = (totalLines - 1) - lineIdx;
+                        return Math.Clamp(distFromBottom - (_rows / 2), 0, effectiveScrollback);
+                    }
+                    found++;
+                }
+            }
+            return -1;
+        }
+    }
+
+    public string GetPlainText(int scrollOffsetFromBottom = 0)
+    {
+        var (visible, _, _, _, _) = Snapshot(scrollOffsetFromBottom);
+        int rows = visible.GetLength(0);
+        int cols = visible.GetLength(1);
+        var sb = new StringBuilder();
+        for (int r = 0; r < rows; r++)
+        {
+            var rowChars = new char[cols];
+            for (int c = 0; c < cols; c++)
+                rowChars[c] = visible[r, c].Char;
+            sb.AppendLine(new string(rowChars).TrimEnd());
+        }
+        return sb.ToString();
+    }
+
+    public string GetAllTextWithScrollback()
+    {
+        lock (_lock)
+        {
+            var sb = new StringBuilder();
+            foreach (TerminalCell[] line in _scrollback)
+            {
+                var arr = new char[line.Length];
+                for (int i = 0; i < line.Length; i++) arr[i] = line[i].Char;
+                sb.AppendLine(new string(arr).TrimEnd());
+            }
+            for (int r = 0; r < _rows; r++)
+            {
+                var arr = new char[_cols];
+                for (int c = 0; c < _cols; c++) arr[c] = _grid[r, c].Char;
+                sb.AppendLine(new string(arr).TrimEnd());
+            }
+            return sb.ToString();
+        }
+    }
+
+    private void ProcessChar(char ch)
+    {
+        switch (_state)
+        {
+            case ParseState.Normal:
+                if (ch == '\u001b') { _state = ParseState.Escape; return; }
+                if (ch == '\r') { _cursorX = 0; return; }
+                if (ch == '\n') { NewLine(); return; }
+                if (ch == '\b') { if (_cursorX > 0) _cursorX--; return; }
+                if (ch == '\t')
+                {
+                    int nextTab = ((_cursorX / 8) + 1) * 8;
+                    _cursorX = Math.Min(_cols - 1, nextTab);
+                    return;
+                }
+                if (ch == '\a') return;
+                if (ch >= ' ')
+                {
+                    PutChar(ch);
+                }
+                return;
+
+            case ParseState.Escape:
+                if (ch == '[') { _paramBuf.Clear(); _state = ParseState.Csi; }
+                else if (ch == ']') { _oscBuf.Clear(); _state = ParseState.Osc; }
+                else if (ch is '(' or ')' or '*' or '+') { _state = ParseState.Charset; }
+                else if (ch == '7') { _savedCursorX = _cursorX; _savedCursorY = _cursorY; _state = ParseState.Normal; }
+                else if (ch == '8') { _cursorX = Math.Clamp(_savedCursorX, 0, _cols - 1); _cursorY = Math.Clamp(_savedCursorY, 0, _rows - 1); _state = ParseState.Normal; }
+                else if (ch == 'D') { NewLine(); _state = ParseState.Normal; }
+                else if (ch == 'E') { _cursorX = 0; NewLine(); _state = ParseState.Normal; }
+                else if (ch == 'M') { ReverseIndex(); _state = ParseState.Normal; }
+                else if (ch == 'c') { ResetTerminal(); _state = ParseState.Normal; }
+                else { _state = ParseState.Normal; }
+                return;
+
+            case ParseState.Charset:
+                // Consume charset designator byte (e.g., 'B', '0') cleanly without printing it.
+                _state = ParseState.Normal;
+                return;
+
+            case ParseState.Csi:
+                if (ch >= 0x40 && ch <= 0x7E)
+                {
+                    HandleCsi(ch, _paramBuf.ToString());
+                    _state = ParseState.Normal;
+                }
+                else
+                {
+                    if (_paramBuf.Length < 64)
+                        _paramBuf.Append(ch);
+                }
+                return;
+
+            case ParseState.Osc:
+                if (ch == '\a')
+                {
+                    HandleOsc(_oscBuf.ToString());
+                    _state = ParseState.Normal;
+                }
+                else if (ch == '\u001b')
+                {
+                    _state = ParseState.OscEsc;
+                }
+                else if (_oscBuf.Length < 256)
+                {
+                    _oscBuf.Append(ch);
+                }
+                return;
+
+            case ParseState.OscEsc:
+                if (ch == '\\')
+                    HandleOsc(_oscBuf.ToString());
+                _state = ParseState.Normal;
+                return;
+        }
+    }
+
+    private void PutChar(char ch)
+    {
+        if (_cursorX >= _cols)
+        {
+            _cursorX = 0;
+            NewLine();
+        }
+        uint fg = _currentReverse ? _currentBg : _currentFg;
+        uint bg = _currentReverse ? _currentFg : _currentBg;
+        _grid[_cursorY, _cursorX] = new TerminalCell(ch, fg, bg, _currentBold);
+        _cursorX++;
+    }
+
+    private void NewLine()
+    {
+        if (_cursorY == _scrollBottom)
+        {
+            ScrollRegionUp(_scrollTop, _scrollBottom, 1);
+        }
+        else if (_cursorY + 1 < _rows)
+        {
+            _cursorY++;
+        }
+    }
+
+    private void ReverseIndex()
+    {
+        if (_cursorY == _scrollTop)
+        {
+            ScrollRegionDown(_scrollTop, _scrollBottom, 1);
+        }
+        else if (_cursorY > 0)
+        {
+            _cursorY--;
+        }
+    }
+
+    private void ScrollRegionUp(int top, int bottom, int count)
+    {
+        top = Math.Clamp(top, 0, _rows - 1);
+        bottom = Math.Clamp(bottom, top, _rows - 1);
+        count = Math.Clamp(count, 1, bottom - top + 1);
+
+        bool pushScrollback = !_isAlternateScreen && top == 0 && bottom == _rows - 1;
+        for (int n = 0; n < count; n++)
+        {
+            if (pushScrollback)
+            {
+                var topRow = new TerminalCell[_cols];
+                for (int c = 0; c < _cols; c++)
+                    topRow[c] = _grid[0, c];
+                _scrollback.Add(topRow);
+                if (_scrollback.Count > MaxScrollbackLines)
+                    _scrollback.RemoveAt(0);
+            }
+
+            for (int r = top + 1; r <= bottom; r++)
+                for (int c = 0; c < _cols; c++)
+                    _grid[r - 1, c] = _grid[r, c];
+
+            var blank = new TerminalCell(' ', DefaultFg, DefaultBg, false);
+            for (int c = 0; c < _cols; c++)
+                _grid[bottom, c] = blank;
+        }
+    }
+
+    private void ScrollRegionDown(int top, int bottom, int count)
+    {
+        top = Math.Clamp(top, 0, _rows - 1);
+        bottom = Math.Clamp(bottom, top, _rows - 1);
+        count = Math.Clamp(count, 1, bottom - top + 1);
+
+        var blank = new TerminalCell(' ', DefaultFg, DefaultBg, false);
+        for (int n = 0; n < count; n++)
+        {
+            for (int r = bottom; r > top; r--)
+                for (int c = 0; c < _cols; c++)
+                    _grid[r, c] = _grid[r - 1, c];
+
+            for (int c = 0; c < _cols; c++)
+                _grid[top, c] = blank;
+        }
+    }
+
+    private void EnterAlternateScreen()
+    {
+        if (_isAlternateScreen) return;
+        _savedMainGrid = _grid;
+        _savedMainCursorX = _cursorX;
+        _savedMainCursorY = _cursorY;
+        _grid = new TerminalCell[_rows, _cols];
+        _isAlternateScreen = true;
+        _scrollTop = 0;
+        _scrollBottom = _rows - 1;
+        _cursorX = 0;
+        _cursorY = 0;
+        ClearGrid();
+    }
+
+    private void ExitAlternateScreen()
+    {
+        if (!_isAlternateScreen) return;
+        if (_savedMainGrid is not null &&
+            _savedMainGrid.GetLength(0) == _rows &&
+            _savedMainGrid.GetLength(1) == _cols)
+        {
+            _grid = _savedMainGrid;
+        }
+        else
+        {
+            _grid = new TerminalCell[_rows, _cols];
+            ClearGrid();
+        }
+        _savedMainGrid = null;
+        _isAlternateScreen = false;
+        _scrollTop = 0;
+        _scrollBottom = _rows - 1;
+        _cursorX = Math.Clamp(_savedMainCursorX, 0, _cols - 1);
+        _cursorY = Math.Clamp(_savedMainCursorY, 0, _rows - 1);
+    }
+
+    private void ResetTerminal()
+    {
+        _isAlternateScreen = false;
+        _savedMainGrid = null;
+        _scrollTop = 0;
+        _scrollBottom = _rows - 1;
+        _cursorX = 0;
+        _cursorY = 0;
+        _cursorVisible = true;
+        ResetAttributes();
+        ClearGrid();
+    }
+
+    private void HandleOsc(string payload)
+    {
+        int semi = payload.IndexOf(';');
+        if (semi <= 0) return;
+
+        if (payload.StartsWith("0;", StringComparison.Ordinal) || payload.StartsWith("2;", StringComparison.Ordinal))
+        {
+            string title = payload[(semi + 1)..].Trim();
+            if (!string.IsNullOrEmpty(title))
+                _windowTitle = title;
+        }
+        else if (payload.StartsWith("9;9;", StringComparison.Ordinal))
+        {
+            // ConPTY / Windows Terminal OSC 9;9;<cwd> working directory notification
+            string cwd = payload[4..].Trim().Trim('"');
+            if (!string.IsNullOrEmpty(cwd))
+                _currentWorkingDirectory = cwd;
+        }
+        else if (payload.StartsWith("7;", StringComparison.Ordinal))
+        {
+            string uriText = payload[2..].Trim();
+            if (Uri.TryCreate(uriText, UriKind.Absolute, out Uri? uri) && uri.IsFile)
+            {
+                string localPath = uri.LocalPath;
+                if (!string.IsNullOrEmpty(localPath))
+                    _currentWorkingDirectory = localPath;
+            }
+        }
+    }
+
+    private void HandleCsi(char finalChar, string rawParams)
+    {
+        bool isPrivate = rawParams.StartsWith('?');
+        string clean = isPrivate ? rawParams[1..] : rawParams;
+        bool hasIntermediate = false;
+        foreach (char ch in clean)
+        {
+            if (ch >= 0x20 && ch <= 0x2F)
+            {
+                hasIntermediate = true;
+                break;
+            }
+        }
+
+        // Ignore unsupported intermediate CSI queries/sequences (e.g., DECRQM CSI ? Ps $ p, DECSCUSR CSI Ps SP q)
+        // without mutating alternate-screen, cursor visibility, or grid state.
+        if (hasIntermediate)
+            return;
+
+        int[] nums = ParseParams(clean);
+        int p0 = nums.Length > 0 ? nums[0] : 0;
+        int p1 = nums.Length > 1 ? nums[1] : 0;
+
+        if (isPrivate)
+        {
+            if (finalChar is 'h' or 'l')
+            {
+                bool enable = finalChar == 'h';
+                foreach (int mode in nums)
+                {
+                    if (mode == 25)
+                        _cursorVisible = enable;
+                    else if (mode is 1049 or 1047 or 47)
+                    {
+                        if (enable) EnterAlternateScreen();
+                        else ExitAlternateScreen();
+                    }
+                }
+            }
+            return;
+        }
+
+        switch (finalChar)
+        {
+            case 'A': _cursorY = Math.Max(_scrollTop, _cursorY - Math.Max(1, p0)); break;
+            case 'B': _cursorY = Math.Min(_scrollBottom, _cursorY + Math.Max(1, p0)); break;
+            case 'C': _cursorX = Math.Min(_cols - 1, _cursorX + Math.Max(1, p0)); break;
+            case 'D': _cursorX = Math.Max(0, _cursorX - Math.Max(1, p0)); break;
+            case 'E': _cursorY = Math.Min(_rows - 1, _cursorY + Math.Max(1, p0)); _cursorX = 0; break;
+            case 'F': _cursorY = Math.Max(0, _cursorY - Math.Max(1, p0)); _cursorX = 0; break;
+            case 'G': _cursorX = Math.Clamp(Math.Max(1, p0) - 1, 0, _cols - 1); break;
+            case 'd': _cursorY = Math.Clamp(Math.Max(1, p0) - 1, 0, _rows - 1); break;
+            case 'H':
+            case 'f':
+                _cursorY = Math.Clamp(Math.Max(1, p0) - 1, 0, _rows - 1);
+                _cursorX = Math.Clamp(Math.Max(1, p1) - 1, 0, _cols - 1);
+                break;
+            case 'J':
+                if (p0 == 2) ClearGrid();
+                else if (p0 == 3)
+                {
+                    ClearGrid();
+                    if (!_isAlternateScreen) _scrollback.Clear();
+                }
+                else if (p0 == 0) ClearFromCursorToEnd();
+                else if (p0 == 1) ClearFromStartToCursor();
+                break;
+            case 'K':
+                if (p0 == 0) ClearLineRange(_cursorY, _cursorX, _cols);
+                else if (p0 == 1) ClearLineRange(_cursorY, 0, _cursorX + 1);
+                else if (p0 == 2) ClearLineRange(_cursorY, 0, _cols);
+                break;
+            case 'L': // Insert Lines (IL)
+                if (_cursorY >= _scrollTop && _cursorY <= _scrollBottom)
+                    ScrollRegionDown(_cursorY, _scrollBottom, Math.Max(1, p0));
+                break;
+            case 'M': // Delete Lines (DL)
+                if (_cursorY >= _scrollTop && _cursorY <= _scrollBottom)
+                    ScrollRegionUp(_cursorY, _scrollBottom, Math.Max(1, p0));
+                break;
+            case '@': // Insert Blank Characters (ICH)
+                InsertChars(Math.Max(1, p0));
+                break;
+            case 'P': // Delete Characters (DCH)
+                DeleteChars(Math.Max(1, p0));
+                break;
+            case 'X': // Erase Characters (ECH)
+                ClearLineRange(_cursorY, _cursorX, _cursorX + Math.Max(1, p0));
+                break;
+            case 'S': // Scroll Up (SU)
+                ScrollRegionUp(_scrollTop, _scrollBottom, Math.Max(1, p0));
+                break;
+            case 'T': // Scroll Down (SD)
+                ScrollRegionDown(_scrollTop, _scrollBottom, Math.Max(1, p0));
+                break;
+            case 'r': // DECSTBM Set Scrolling Region
+                int top = Math.Clamp((p0 > 0 ? p0 : 1) - 1, 0, _rows - 1);
+                int bottom = Math.Clamp((p1 > 0 ? p1 : _rows) - 1, 0, _rows - 1);
+                if (top < bottom)
+                {
+                    _scrollTop = top;
+                    _scrollBottom = bottom;
+                    _cursorX = 0;
+                    _cursorY = 0;
+                }
+                break;
+            case 's':
+                _savedCursorX = _cursorX;
+                _savedCursorY = _cursorY;
+                break;
+            case 'u':
+                _cursorX = Math.Clamp(_savedCursorX, 0, _cols - 1);
+                _cursorY = Math.Clamp(_savedCursorY, 0, _rows - 1);
+                break;
+            case 'm':
+                ApplySgr(nums);
+                break;
+        }
+    }
+
+    private void InsertChars(int count)
+    {
+        if (_cursorX >= _cols || _cursorY < 0 || _cursorY >= _rows) return;
+        int col = Math.Max(0, _cursorX);
+        int n = Math.Clamp(count, 1, _cols - col);
+        var blank = new TerminalCell(' ', DefaultFg, DefaultBg, false);
+        for (int c = _cols - 1; c >= col + n; c--)
+            _grid[_cursorY, c] = _grid[_cursorY, c - n];
+        for (int c = col; c < col + n && c < _cols; c++)
+            _grid[_cursorY, c] = blank;
+    }
+
+    private void DeleteChars(int count)
+    {
+        if (_cursorX >= _cols || _cursorY < 0 || _cursorY >= _rows) return;
+        int col = Math.Max(0, _cursorX);
+        int n = Math.Clamp(count, 1, _cols - col);
+        var blank = new TerminalCell(' ', DefaultFg, DefaultBg, false);
+        for (int c = col; c < _cols - n; c++)
+            _grid[_cursorY, c] = _grid[_cursorY, c + n];
+        for (int c = _cols - n; c < _cols; c++)
+            _grid[_cursorY, c] = blank;
+    }
+
+    private void ClearFromStartToCursor()
+    {
+        for (int r = 0; r < _cursorY; r++)
+            ClearLineRange(r, 0, _cols);
+        ClearLineRange(_cursorY, 0, _cursorX + 1);
+    }
+
+    private void ApplySgr(int[] nums)
+    {
+        if (nums.Length == 0)
+        {
+            ResetAttributes();
+            return;
+        }
+
+        for (int i = 0; i < nums.Length; i++)
+        {
+            int code = nums[i];
+            if (code == 0) ResetAttributes();
+            else if (code == 1) _currentBold = true;
+            else if (code == 7) _currentReverse = true;
+            else if (code == 22) _currentBold = false;
+            else if (code == 27) _currentReverse = false;
+            else if (code >= 30 && code <= 37) _currentFg = Ansi16Palette[code - 30];
+            else if (code == 39) _currentFg = DefaultFg;
+            else if (code >= 40 && code <= 47) _currentBg = Ansi16Palette[code - 40];
+            else if (code == 49) _currentBg = DefaultBg;
+            else if (code >= 90 && code <= 97) _currentFg = Ansi16Palette[code - 90 + 8];
+            else if (code >= 100 && code <= 107) _currentBg = Ansi16Palette[code - 100 + 8];
+            else if ((code == 38 || code == 48) && i + 2 < nums.Length && nums[i + 1] == 5)
+            {
+                uint rgb = Ansi256ToRgb(nums[i + 2]);
+                if (code == 38) _currentFg = rgb; else _currentBg = rgb;
+                i += 2;
+            }
+            else if ((code == 38 || code == 48) && i + 4 < nums.Length && nums[i + 1] == 2)
+            {
+                uint rgb = ((uint)Math.Clamp(nums[i + 2], 0, 255) << 16)
+                         | ((uint)Math.Clamp(nums[i + 3], 0, 255) << 8)
+                         | (uint)Math.Clamp(nums[i + 4], 0, 255);
+                if (code == 38) _currentFg = rgb; else _currentBg = rgb;
+                i += 4;
+            }
+        }
+    }
+
+    private void ResetAttributes()
+    {
+        _currentFg = DefaultFg;
+        _currentBg = DefaultBg;
+        _currentBold = false;
+        _currentReverse = false;
+    }
+
+    private static uint Ansi256ToRgb(int n)
+    {
+        if (n < 0) return DefaultFg;
+        if (n < 16) return Ansi16Palette[n];
+        if (n < 232)
+        {
+            int idx = n - 16;
+            int r = (idx / 36) * 51;
+            int g = ((idx / 6) % 6) * 51;
+            int b = (idx % 6) * 51;
+            return ((uint)r << 16) | ((uint)g << 8) | (uint)b;
+        }
+        int gray = Math.Clamp((n - 232) * 10 + 8, 0, 255);
+        return ((uint)gray << 16) | ((uint)gray << 8) | (uint)gray;
+    }
+
+    private static int[] ParseParams(string s)
+    {
+        if (string.IsNullOrEmpty(s)) return [];
+        string[] parts = s.Split(';');
+        var res = new int[parts.Length];
+        for (int i = 0; i < parts.Length; i++)
+            int.TryParse(parts[i], out res[i]);
+        return res;
+    }
+
+    private void ClearGrid()
+    {
+        var blank = new TerminalCell(' ', DefaultFg, DefaultBg, false);
+        for (int r = 0; r < _rows; r++)
+            for (int c = 0; c < _cols; c++)
+                _grid[r, c] = blank;
+    }
+
+    private void ClearFromCursorToEnd()
+    {
+        ClearLineRange(_cursorY, _cursorX, _cols);
+        for (int r = _cursorY + 1; r < _rows; r++)
+            ClearLineRange(r, 0, _cols);
+    }
+
+    private void ClearLineRange(int row, int startCol, int endCol)
+    {
+        if (row < 0 || row >= _rows) return;
+        var blank = new TerminalCell(' ', DefaultFg, DefaultBg, false);
+        int s = Math.Clamp(startCol, 0, _cols);
+        int e = Math.Clamp(endCol, 0, _cols);
+        for (int c = s; c < e; c++)
+            _grid[row, c] = blank;
+    }
+}

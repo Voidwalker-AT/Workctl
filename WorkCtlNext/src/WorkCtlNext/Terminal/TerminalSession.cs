@@ -269,8 +269,10 @@ public sealed class TerminalSession : IDisposable
     private bool _entered;
     private bool _disposed;
     private volatile bool _cancelRequested;
+    private volatile bool _suspendedForForegroundChild;
 
     public bool CancelRequested => _cancelRequested;
+    public bool IsSuspendedForForegroundChild => _suspendedForForegroundChild;
     public int Width => _backend.WindowWidth;
     public int Height => _backend.WindowHeight;
     public TerminalRestorationReport LastReport { get; private set; }
@@ -311,6 +313,7 @@ public sealed class TerminalSession : IDisposable
     public void SuspendForForegroundChild()
     {
         if (!_entered || _disposed) return;
+        _suspendedForForegroundChild = true;
         _backend.Write(ExitAltScreenSeq);
         _backend.Flush();
         _backend.SetCursorVisible(_cursorCaptured ? _savedCursorVisible : true);
@@ -321,6 +324,7 @@ public sealed class TerminalSession : IDisposable
 
     public void ResumeAfterForegroundChild()
     {
+        _suspendedForForegroundChild = false;
         if (!_entered || _disposed) return;
         _backend.TryEnableVirtualTerminalProcessing();
         _backend.TryEnableUtf8();
@@ -334,6 +338,8 @@ public sealed class TerminalSession : IDisposable
     private void OnCancelKeyPress(object? sender, ConsoleCancelEventArgs e)
     {
         e.Cancel = true;
+        if (_suspendedForForegroundChild)
+            return;
         _cancelRequested = true;
     }
 

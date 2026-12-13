@@ -11,7 +11,8 @@ public sealed record SubprocessResult(
     bool TimedOut,
     bool Cancelled,
     bool StartFailed,
-    string? StartError = null);
+    string? StartError = null,
+    bool OutputTruncated = false);
 
 public interface IProcessRunner
 {
@@ -104,12 +105,14 @@ public sealed class ProcessRunner : IProcessRunner
             TryKillProcessTree(process);
         }
 
-        string stdout = await SafeReadTaskAsync(stdoutTask).ConfigureAwait(false);
-        string stderr = await SafeReadTaskAsync(stderrTask).ConfigureAwait(false);
+        (string stdout, string stderr, bool outputTruncated) = await DrainOutputsBoundedAsync(
+            stdoutTask,
+            stderrTask,
+            timedOut || cancelled).ConfigureAwait(false);
         int exitCode = timedOut || cancelled ? -1 : SafeExitCode(process);
         sw.Stop();
 
-        return new SubprocessResult(exitCode, stdout, stderr, sw.ElapsedMilliseconds, timedOut, cancelled, false);
+        return new SubprocessResult(exitCode, stdout, stderr, sw.ElapsedMilliseconds, timedOut, cancelled, false, null, outputTruncated);
     }
 
     public static string? FindExecutableOnPath(string commandName, IEnumerable<string>? fallbackFullPaths = null)
@@ -169,16 +172,38 @@ public sealed class ProcessRunner : IProcessRunner
         }
     }
 
-    private static async Task<string> SafeReadTaskAsync(Task<string> task)
+    private static async Task<(string Stdout, string Stderr, bool Truncated)> DrainOutputsBoundedAsync(
+        Task<string> stdoutTask,
+        Task<string> stderrTask,
+        bool aborted)
     {
-        try
+        TimeSpan sharedDeadline = aborted ? TimeSpan.FromMilliseconds(500) : TimeSpan.FromSeconds(5);
+        bool truncated = false;
+
+        if (!stdoutTask.IsCompleted || !stderrTask.IsCompleted)
         {
-            return await task.WaitAsync(TimeSpan.FromMilliseconds(500)).ConfigureAwait(false);
+            try
+            {
+                await Task.WhenAll(stdoutTask, stderrTask).WaitAsync(sharedDeadline).ConfigureAwait(false);
+            }
+            catch
+            {
+                truncated = true;
+            }
         }
-        catch
+
+        string stdout = stdoutTask.IsCompletedSuccessfully ? stdoutTask.Result : string.Empty;
+        string stderr = stderrTask.IsCompletedSuccessfully ? stderrTask.Result : string.Empty;
+
+        if (!stdoutTask.IsCompletedSuccessfully || !stderrTask.IsCompletedSuccessfully)
         {
-            return string.Empty;
+            truncated = true;
+            // Observe any late exceptions so they never surface as unobserved task exceptions.
+            _ = stdoutTask.ContinueWith(static t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);
+            _ = stderrTask.ContinueWith(static t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);
         }
+
+        return (stdout, stderr, truncated);
     }
 
     private static int SafeExitCode(Process process)

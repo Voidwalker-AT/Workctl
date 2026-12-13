@@ -67,6 +67,8 @@ public sealed class CapabilityDispatcher
     public ProcessTerminationService ProcessTermination { get; }
     public WsctlProvider Wsctl { get; }
     public UlvoProvider Ulvo { get; }
+    public UtavoProvider Utavo { get; }
+    public PackageProvider Packages { get; }
     public GitProvider Git { get; }
     public FileSystemService FileSystem { get; }
     public CapabilityRegistry Registry { get; }
@@ -90,6 +92,8 @@ public sealed class CapabilityDispatcher
         ProcessTermination = new ProcessTerminationService(Telemetry);
         Wsctl = new WsctlProvider(runner, config);
         Ulvo = new UlvoProvider(runner, config);
+        Utavo = new UtavoProvider(runner);
+        Packages = new PackageProvider(runner, config);
         Git = gitProvider ?? new GitProvider(config, runner);
         FileSystem = fileSystem ?? new FileSystemService(config);
         Suggestions = suggestionRanker ?? new DeterministicSuggestionRanker();
@@ -321,6 +325,39 @@ public sealed class CapabilityDispatcher
             formats,
             "resolve --path <target> --json",
             ExecuteFsResolveAsync));
+
+        reg.Register(new RegisteredCapability(
+            "packages.list",
+            "List Installed Packages (WinGet & Scoop)",
+            "Inspect installed Scoop and WinGet packages with strict provider identity.",
+            "packages",
+            RiskClassification.ReadOnly,
+            [],
+            formats,
+            "packages [--query <text>] [--limit <n>] --json",
+            ExecutePackagesListAsync));
+
+        reg.Register(new RegisteredCapability(
+            "utavo.status",
+            "Inspect UTAVO Status",
+            "Inspect installed UTAVO version and runtime environment metadata.",
+            "utavo",
+            RiskClassification.ReadOnly,
+            [],
+            formats,
+            "utavo --json",
+            ExecuteUtavoStatusAsync));
+
+        reg.Register(new RegisteredCapability(
+            "workctl.guide",
+            "Search Unified Command Guide",
+            "Search verified workstation commands across WorkCtl, ULVO, UTAVO, WSCTL, WinGet, Scoop, PowerShell, CMD, Git, rg, and fd.",
+            "core",
+            RiskClassification.ReadOnly,
+            [],
+            formats,
+            "guide [--query <text>] [--category <provider>] [--limit <n>] --json",
+            ExecuteGuideAsync));
 
         if (PolicyMode == DispatcherPolicyMode.InteractivePhase2)
         {
@@ -934,7 +971,10 @@ public sealed class CapabilityDispatcher
         {
             ("wsctl", [Config.WsctlScriptPath]),
             ("ulvo", [Config.UlvoExecutable]),
+            ("utavo", [UtavoProvider.ResolveUtavoExecutable() ?? string.Empty]),
             ("pwsh", [Config.PwshExecutable]),
+            ("winget", [PackageProvider.ResolveWingetExecutable() ?? string.Empty]),
+            ("scoop", [PackageProvider.ResolveScoopScript() ?? string.Empty]),
             ("git", []),
             ("dotnet", []),
             ("python", []),
@@ -953,6 +993,43 @@ public sealed class CapabilityDispatcher
             result.Add(new ToolAvailability(name, path is not null, path));
         }
         return result;
+    }
+
+    private async Task<object?> ExecutePackagesListAsync(CapabilityInvocationRequest req, CancellationToken ct)
+    {
+        int limit = req.Limit ?? 100;
+        return await Packages.ListInstalledAsync(req.Query, limit, ct).ConfigureAwait(false);
+    }
+
+    private async Task<object?> ExecuteUtavoStatusAsync(CapabilityInvocationRequest req, CancellationToken ct)
+    {
+        UtavoStatusResult res = await Utavo.GetStatusAsync(ct).ConfigureAwait(false);
+        if (res.Status == ProviderStatus.Unavailable)
+        {
+            throw new DispatchFailureException(4, new ErrorDetail("UTAVO_UNAVAILABLE", res.ErrorMessage ?? "UTAVO is unavailable.", "utavo"));
+        }
+        if (res.Status == ProviderStatus.Timeout)
+        {
+            throw new DispatchFailureException(5, new ErrorDetail("UTAVO_TIMEOUT", res.ErrorMessage ?? "UTAVO timed out.", "utavo", Retryable: true));
+        }
+        if (res.Status == ProviderStatus.Error)
+        {
+            throw new DispatchFailureException(1, new ErrorDetail("UTAVO_ERROR", res.ErrorMessage ?? "UTAVO returned an error.", "utavo"));
+        }
+        return res;
+    }
+
+    private static Task<object?> ExecuteGuideAsync(CapabilityInvocationRequest req, CancellationToken ct)
+    {
+        IReadOnlyList<GuideEntry> entries = GuideCatalog.Search(req.Query, req.Category, req.Limit ?? 50);
+        return Task.FromResult<object?>(new
+        {
+            query = req.Query,
+            provider = req.Category,
+            returned = entries.Count,
+            total = GuideCatalog.All.Count,
+            entries
+        });
     }
 
     private static DispatchOutcome MakeError(int exitCode, string capId, DateTimeOffset now, long durationMs, ErrorDetail err)

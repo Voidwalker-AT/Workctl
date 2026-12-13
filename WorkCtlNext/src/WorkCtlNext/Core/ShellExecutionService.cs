@@ -103,12 +103,17 @@ public static class ShellCommandRouter
             return new(ShellExecutionKind.PowerShellCaptured, raw, tail, ResolvePwsh(config), tail, "PWSH", "Native PowerShell command (raw syntax preserved)");
         }
 
-        // 4. Explicit CMD captured command ('cmd <cmd>', 'cmd.exe <cmd>')
+        // 4. Explicit CMD captured command ('cmd <cmd>', 'cmd.exe <cmd>', 'cmd /c <cmd>')
         if (firstVerb is "cmd" or "cmd.exe")
         {
             if (string.IsNullOrWhiteSpace(tail))
                 return new(ShellExecutionKind.InteractiveForeground, raw, trimmed, "cmd.exe", string.Empty, "TTY", "Bare interactive CMD launches foreground TTY");
-            return new(ShellExecutionKind.CmdCaptured, raw, tail, "cmd.exe", tail, "CMD", "Native CMD command (raw syntax preserved)");
+
+            string effectiveCmd = StripLeadingCmdSwitches(tail, out bool forceInteractive);
+            if (forceInteractive || string.IsNullOrWhiteSpace(effectiveCmd))
+                return new(ShellExecutionKind.InteractiveForeground, raw, trimmed, "cmd.exe", tail, "TTY", "Interactive CMD session launches foreground TTY");
+
+            return new(ShellExecutionKind.CmdCaptured, raw, effectiveCmd, "cmd.exe", effectiveCmd, "CMD", "Native CMD command (raw syntax preserved)");
         }
 
         // 5. WorkCtl built-in command match (kept in native parser for safety, so unsafe 'ls | ...' stays rejected)
@@ -164,7 +169,34 @@ public static class ShellCommandRouter
     }
 
     private static string ResolvePwsh(WorkctlPathsConfig config)
-        => !string.IsNullOrWhiteSpace(config.PwshExecutable) ? config.PwshExecutable : "pwsh.exe";
+        => !string.IsNullOrWhiteSpace(config.PwshExecutable) ? config.PwshExecutable : "powershell.exe";
+
+    private static string StripLeadingCmdSwitches(string tail, out bool forceInteractive)
+    {
+        forceInteractive = false;
+        string remaining = tail.TrimStart();
+        while (remaining.Length >= 2 && remaining[0] == '/')
+        {
+            SplitFirstToken(remaining, out string token, out string rest);
+            string sw = token.ToLowerInvariant();
+            if (sw == "/k")
+            {
+                forceInteractive = true;
+                return string.Empty;
+            }
+            if (sw == "/c")
+            {
+                return rest;
+            }
+            if (sw is "/d" or "/q" or "/a" or "/u" or "/s" or "/e:on" or "/e:off" or "/f:on" or "/f:off" or "/v:on" or "/v:off")
+            {
+                remaining = rest;
+                continue;
+            }
+            break;
+        }
+        return remaining;
+    }
 
     private static string ResolveExecutableForHandoff(string exe, WorkctlPathsConfig config, out string finalArgs, string rawArgs)
     {
@@ -210,7 +242,7 @@ public static class ShellExecutionService
         }
         else
         {
-            exe = !string.IsNullOrWhiteSpace(config.PwshExecutable) ? config.PwshExecutable : "pwsh.exe";
+            exe = !string.IsNullOrWhiteSpace(config.PwshExecutable) ? config.PwshExecutable : "powershell.exe";
             args = ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", classification.EffectiveCommand];
         }
 

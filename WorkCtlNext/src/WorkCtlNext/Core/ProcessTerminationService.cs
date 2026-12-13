@@ -148,7 +148,29 @@ public sealed class ProcessTerminationService
 
         try
         {
-            using Process proc = Process.GetProcessById(expectedIdentity.Pid);
+            ProcessIdentityToken verifiedId = recheck.ExpectedIdentity;
+            using Process proc = Process.GetProcessById(verifiedId.Pid);
+            if (OperatingSystem.IsWindows())
+            {
+                bool refAdded = false;
+                try
+                {
+                    proc.SafeHandle.DangerousAddRef(ref refAdded);
+                    if (!Win32ProcessInterop.TryVerifyProcessHandleIdentity(
+                        proc.SafeHandle.DangerousGetHandle(),
+                        verifiedId,
+                        out string verifyCode,
+                        out string verifyMsg))
+                    {
+                        return new ProcessTerminationResult(false, verifiedId.Pid, verifiedId.Name, "graceful", verifyMsg, verifyCode);
+                    }
+                }
+                finally
+                {
+                    if (refAdded)
+                        proc.SafeHandle.DangerousRelease();
+                }
+            }
             if (!proc.CloseMainWindow())
             {
                 return new ProcessTerminationResult(false, expectedIdentity.Pid, expectedIdentity.Name, "graceful",

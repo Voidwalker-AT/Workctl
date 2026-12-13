@@ -326,11 +326,73 @@ internal static class Win32ProcessInterop
         return result;
     }
 
+    public static bool TryVerifyProcessHandleIdentity(
+        nint hProc,
+        ProcessIdentityToken expectedIdentity,
+        out string errorCode,
+        out string errorMessage)
+    {
+        errorCode = string.Empty;
+        errorMessage = string.Empty;
+
+        if (expectedIdentity.CreationTimeUtcTicks <= 0)
+        {
+            errorCode = "IDENTITY_UNVERIFIED";
+            errorMessage = $"PID {expectedIdentity.Pid} has no verified creation timestamp; refusing termination (fail-closed).";
+            return false;
+        }
+
+        long liveCreated = 0;
+        if (GetProcessTimes(hProc, out Win32SystemInterop.FILETIME created, out _, out _, out _))
+            liveCreated = FileTimeToUtcTicks(created);
+
+        if (liveCreated <= 0)
+        {
+            errorCode = "IDENTITY_UNVERIFIED";
+            errorMessage = $"Unable to read live creation timestamp for PID {expectedIdentity.Pid}; refusing termination (fail-closed).";
+            return false;
+        }
+
+        if (liveCreated != expectedIdentity.CreationTimeUtcTicks)
+        {
+            errorCode = "PID_REUSED";
+            errorMessage = $"PID {expectedIdentity.Pid} creation timestamp changed ({expectedIdentity.CreationTimeUtcTicks} -> {liveCreated}); aborted due to PID reuse.";
+            return false;
+        }
+
+        if (!string.IsNullOrWhiteSpace(expectedIdentity.ExecutablePath))
+        {
+            var buf = new char[2048];
+            int len = buf.Length;
+            if (!QueryFullProcessImageNameW(hProc, 0, buf, ref len) || len <= 0)
+            {
+                errorCode = "IDENTITY_UNVERIFIED";
+                errorMessage = $"Unable to verify executable path for PID {expectedIdentity.Pid}; refusing termination (fail-closed).";
+                return false;
+            }
+
+            string liveExe = new(buf, 0, len);
+            if (!string.Equals(liveExe, expectedIdentity.ExecutablePath, StringComparison.OrdinalIgnoreCase))
+            {
+                errorCode = "PID_REUSED";
+                errorMessage = $"PID {expectedIdentity.Pid} executable path changed; aborted due to PID reuse.";
+                return false;
+            }
+        }
+
+        return true;
+    }
+
     public static ProcessTerminationResult TerminateVerifiedPid(
         ProcessIdentityToken expectedIdentity)
     {
         if (!OperatingSystem.IsWindows() || expectedIdentity.Pid <= 4)
             return new ProcessTerminationResult(false, expectedIdentity.Pid, expectedIdentity.Name, "force", "Refused protected/kernel PID.", "PROTECTED_PROCESS");
+
+        if (expectedIdentity.CreationTimeUtcTicks <= 0)
+            return new ProcessTerminationResult(false, expectedIdentity.Pid, expectedIdentity.Name, "force",
+                $"PID {expectedIdentity.Pid} has no verified creation timestamp; refusing termination (fail-closed).",
+                "IDENTITY_UNVERIFIED");
 
         nint hProc = OpenProcess(ProcessTerminate | ProcessQueryLimitedInformation, false, expectedIdentity.Pid);
         if (hProc == nint.Zero)
@@ -346,31 +408,9 @@ internal static class Win32ProcessInterop
         try
         {
             // Revalidate creation time + executable on THIS handle immediately prior to TerminateProcess (prevents TOCTOU PID reuse!)
-            long liveCreated = 0;
-            if (GetProcessTimes(hProc, out Win32SystemInterop.FILETIME created, out _, out _, out _))
-                liveCreated = FileTimeToUtcTicks(created);
-
-            if (expectedIdentity.CreationTimeUtcTicks != 0 && liveCreated != 0 && liveCreated != expectedIdentity.CreationTimeUtcTicks)
+            if (!TryVerifyProcessHandleIdentity(hProc, expectedIdentity, out string verifyCode, out string verifyMsg))
             {
-                return new ProcessTerminationResult(false, expectedIdentity.Pid, expectedIdentity.Name, "force",
-                    $"PID {expectedIdentity.Pid} creation timestamp changed ({expectedIdentity.CreationTimeUtcTicks} -> {liveCreated}); aborted due to PID reuse.",
-                    "PID_REUSED");
-            }
-
-            if (!string.IsNullOrWhiteSpace(expectedIdentity.ExecutablePath))
-            {
-                var buf = new char[1024];
-                int len = buf.Length;
-                if (QueryFullProcessImageNameW(hProc, 0, buf, ref len) && len > 0)
-                {
-                    string liveExe = new(buf, 0, len);
-                    if (!string.Equals(liveExe, expectedIdentity.ExecutablePath, StringComparison.OrdinalIgnoreCase))
-                    {
-                        return new ProcessTerminationResult(false, expectedIdentity.Pid, expectedIdentity.Name, "force",
-                            $"PID {expectedIdentity.Pid} executable path changed; aborted due to PID reuse.",
-                            "PID_REUSED");
-                    }
-                }
+                return new ProcessTerminationResult(false, expectedIdentity.Pid, expectedIdentity.Name, "force", verifyMsg, verifyCode);
             }
 
             if (!TerminateProcess(hProc, 1))

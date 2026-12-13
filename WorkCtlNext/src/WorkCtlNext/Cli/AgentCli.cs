@@ -67,6 +67,9 @@ public sealed class AgentCli
             "storage" => "windows.storage",
             "network" => "windows.network",
             "git" => "git.status",
+            "packages" or "pkg" => "packages.list",
+            "utavo" => "utavo.status",
+            "guide" => "workctl.guide",
             "rm" or "delete" or "del" => "fs.delete",
             "mv" or "move" => "fs.move",
             "cp" or "copy" => "fs.copy",
@@ -236,6 +239,11 @@ public sealed class AgentCli
                         pid = posPid;
                         break;
                     }
+                    if (!arg.StartsWith('-') && capabilityId is "workctl.guide" or "packages.list" && query is null)
+                    {
+                        query = arg;
+                        break;
+                    }
                     error = $"Unknown option '{arg}' for '{capabilityId}'.";
                     return false;
             }
@@ -271,6 +279,9 @@ public sealed class AgentCli
         "  workctl-next storage --json",
         "  workctl-next network --json",
         "  workctl-next git [--path <dir>] --json",
+        "  workctl-next packages [--query <text>] [--limit <n>] --json",
+        "  workctl-next utavo --json",
+        "  workctl-next guide [--query <text>] [--category <provider>] [--limit <n>] --json",
         "",
         "Flags: --json (default on CLI commands), --pretty, --verbose (stderr diagnostics)",
         "Exit codes: 0=ok, 1=error, 2=usage/policy, 3=not_found/ambiguous, 4=provider_unavailable, 5=timeout/cancelled"

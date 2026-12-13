@@ -122,6 +122,48 @@ public sealed class ProtectedPathPolicy
         if (rawPath.StartsWith(@"\\.\", StringComparison.Ordinal))
             return new ProtectionAssessment(norm, FsProtectionTier.Blocked, "Windows device namespace paths are blocked.", false);
 
+        ProtectionAssessment lexical = AssessNormalized(norm, operation, registeredProjectPaths);
+
+        // Resolve reparse points (junctions / symlinks) so protected paths & ULVO vaults cannot be bypassed via links.
+        // For Delete and MoveOrRename, resolve ancestor links only so unlinking/renaming a non-protected reparse leaf remains safe.
+        bool resolveLeaf = operation is not (FsOperationKind.Delete or FsOperationKind.MoveOrRename);
+        (string? resolvedTarget, string? resolveError) = TryResolveRealPath(norm, resolveLeaf);
+        if (resolveError is not null)
+        {
+            return new ProtectionAssessment(norm, FsProtectionTier.Blocked, resolveError, lexical.IsUlvoVault);
+        }
+
+        if (!string.IsNullOrWhiteSpace(resolvedTarget) && !EqualsNormalized(resolvedTarget, norm))
+        {
+            if (resolvedTarget.StartsWith(@"\\.\", StringComparison.Ordinal) ||
+                resolvedTarget.StartsWith(@"\\?\", StringComparison.Ordinal))
+            {
+                return new ProtectionAssessment(norm, FsProtectionTier.Blocked, "Link resolves to Windows device namespace path.", lexical.IsUlvoVault);
+            }
+
+            ProtectionAssessment resolved = AssessNormalized(resolvedTarget, operation, registeredProjectPaths);
+            bool anyUlvo = lexical.IsUlvoVault || resolved.IsUlvoVault;
+            if (resolved.Tier > lexical.Tier)
+            {
+                string reason = string.IsNullOrWhiteSpace(resolved.Reason)
+                    ? $"Resolves through link to protected target '{resolvedTarget}'."
+                    : $"{resolved.Reason} (resolved via link to '{resolvedTarget}').";
+                return new ProtectionAssessment(norm, resolved.Tier, reason, anyUlvo);
+            }
+            if (anyUlvo && !lexical.IsUlvoVault)
+            {
+                return lexical with { IsUlvoVault = true };
+            }
+        }
+
+        return lexical;
+    }
+
+    private ProtectionAssessment AssessNormalized(
+        string norm,
+        FsOperationKind operation,
+        IReadOnlyCollection<string>? registeredProjectPaths)
+    {
         // Always detect ULVO vault/store directories regardless of Read vs Write so callers see badge,
         // and block ANY write/copy-source from ULVO vault.
         bool isUlvo = IsUlvoVaultPath(norm);
@@ -316,5 +358,118 @@ public sealed class ProtectedPathPolicy
             string.Equals(p, "$Recycle.Bin", StringComparison.OrdinalIgnoreCase) ||
             string.Equals(p, "System Volume Information", StringComparison.OrdinalIgnoreCase) ||
             string.Equals(p, "Recovery", StringComparison.OrdinalIgnoreCase));
+    }
+
+    private static (string? ResolvedPath, string? FailClosedError) TryResolveRealPath(string normalizedPath, bool resolveLeaf)
+    {
+        const int maxHops = 8;
+        try
+        {
+            string currentPath = normalizedPath;
+            bool anyResolved = false;
+            int hops = 0;
+
+            while (true)
+            {
+                string? root = Path.GetPathRoot(currentPath);
+                if (string.IsNullOrWhiteSpace(root) || currentPath.Length <= root.Length)
+                    return (anyResolved ? PathNormalizer.NormalizeForCompare(currentPath) : null, null);
+
+                string remainder = currentPath[root.Length..];
+                string[] segments = remainder.Split([Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar], StringSplitOptions.RemoveEmptyEntries);
+                if (segments.Length == 0)
+                    return (anyResolved ? PathNormalizer.NormalizeForCompare(currentPath) : null, null);
+
+                int resolveCount = resolveLeaf ? segments.Length : segments.Length - 1;
+                string prefix = root;
+                bool restarted = false;
+
+                for (int i = 0; i < segments.Length; i++)
+                {
+                    prefix = Path.Combine(prefix, segments[i]);
+                    if (i >= resolveCount)
+                        continue;
+
+                    string longPrefix = PathNormalizer.EnsureLongPathPrefix(prefix);
+                    FileAttributes attrs;
+                    try
+                    {
+                        if (!Directory.Exists(longPrefix) && !File.Exists(longPrefix))
+                        {
+                            // Dangling file/dir symlinks may report Exists == false; probe GetAttributes directly!
+                            attrs = File.GetAttributes(longPrefix);
+                        }
+                        else
+                        {
+                            attrs = File.GetAttributes(longPrefix);
+                        }
+                    }
+                    catch (FileNotFoundException)
+                    {
+                        break;
+                    }
+                    catch (DirectoryNotFoundException)
+                    {
+                        break;
+                    }
+                    catch (Exception ex)
+                    {
+                        return (null, $"Unable to inspect path segment '{prefix}' (fail-closed): {ex.Message}");
+                    }
+
+                    if (!attrs.HasFlag(FileAttributes.ReparsePoint))
+                        continue;
+
+                    bool isDir = attrs.HasFlag(FileAttributes.Directory);
+                    FileSystemInfo? stepTarget;
+                    try
+                    {
+                        // returnFinalTarget: false reads the reparse buffer directly so dangling symlinks resolve!
+                        stepTarget = isDir
+                            ? Directory.ResolveLinkTarget(longPrefix, returnFinalTarget: false)
+                            : File.ResolveLinkTarget(longPrefix, returnFinalTarget: false);
+                    }
+                    catch (Exception ex)
+                    {
+                        return (null, $"Reparse point '{prefix}' could not be resolved safely (fail-closed): {ex.Message}");
+                    }
+
+                    // null means a non-symlink/junction reparse tag (e.g. cloud placeholder) — not a path redirection.
+                    if (stepTarget is null || string.IsNullOrWhiteSpace(stepTarget.FullName))
+                        continue;
+
+                    if (hops >= maxHops)
+                        return (null, $"Reparse-point chain exceeded maximum hop limit ({maxHops}); blocked (fail-closed).");
+
+                    string rawTarget = stepTarget.FullName;
+                    if (rawTarget.StartsWith(@"\\.\", StringComparison.Ordinal) ||
+                        rawTarget.StartsWith(@"\\?\", StringComparison.Ordinal))
+                    {
+                        return (rawTarget, null);
+                    }
+
+                    string resolvedPrefix = PathNormalizer.NormalizeForCompare(rawTarget);
+                    if (string.IsNullOrWhiteSpace(resolvedPrefix))
+                        return (null, $"Reparse point '{prefix}' resolved to an invalid target (fail-closed).");
+
+                    string rebuilt = resolvedPrefix;
+                    for (int j = i + 1; j < segments.Length; j++)
+                        rebuilt = Path.Combine(rebuilt, segments[j]);
+
+                    currentPath = PathNormalizer.NormalizeForCompare(rebuilt);
+                    anyResolved = true;
+                    hops++;
+                    restarted = true;
+                    break;
+                }
+
+                if (!restarted)
+                    return (anyResolved ? PathNormalizer.NormalizeForCompare(currentPath) : null, null);
+            }
+        }
+        catch (Exception ex)
+        {
+            return (null, $"Path link resolution failed (fail-closed): {ex.Message}");
+        }
     }
 }

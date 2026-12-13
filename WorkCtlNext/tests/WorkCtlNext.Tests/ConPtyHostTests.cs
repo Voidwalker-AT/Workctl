@@ -375,8 +375,12 @@ Write-Output ""PWSH_PROBE|childExit=$childExit|sameMode=$($before -eq $after)|be
 
         try
         {
+            string pwshExe = WorkCtlNext.Core.WorkctlPathsConfig.FromEnvironment().PwshExecutable;
+            if (string.IsNullOrWhiteSpace(pwshExe))
+                pwshExe = "powershell.exe";
+
             using var conpty = new ConPtyRunner(
-                $"pwsh.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File \"{scriptPath}\"",
+                $"\"{pwshExe}\" -NoLogo -NoProfile -ExecutionPolicy Bypass -File \"{scriptPath}\"",
                 tempWorkDir,
                 100,
                 28);
