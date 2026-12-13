@@ -43,20 +43,136 @@ public sealed class WorkCtlSettingsStore
     public string BackupFilePath => SettingsFilePath + ".bak";
     private readonly string _mutexName;
 
+    public const string SettingsPathEnvVar = "WORKCTL_SETTINGS_PATH";
+
+    /// <summary>
+    /// Parses --settings-path &lt;path&gt; or --settings-path=&lt;path&gt; from CLI arguments without mutating process environment.
+    /// </summary>
+    public static bool TryParseSettingsPathArg(IReadOnlyList<string> args, out string? settingsPath, out string? error)
+    {
+        settingsPath = null;
+        error = null;
+        for (int i = 0; i < args.Count; i++)
+        {
+            string arg = args[i];
+            if (arg.Equals("--settings-path", StringComparison.OrdinalIgnoreCase))
+            {
+                if (i + 1 >= args.Count || string.IsNullOrWhiteSpace(args[i + 1]) || args[i + 1].StartsWith("--", StringComparison.Ordinal))
+                {
+                    error = "--settings-path requires a non-empty .json file path.";
+                    return false;
+                }
+                settingsPath = args[++i];
+            }
+            else if (arg.StartsWith("--settings-path=", StringComparison.OrdinalIgnoreCase))
+            {
+                string val = arg["--settings-path=".Length..];
+                if (string.IsNullOrWhiteSpace(val))
+                {
+                    error = "--settings-path= requires a non-empty .json file path.";
+                    return false;
+                }
+                settingsPath = val;
+            }
+        }
+        return true;
+    }
+
+    /// <summary>
+    /// Validates a candidate settings file path. Rejects UNC/network paths, Windows device namespace paths,
+    /// malformed paths, existing directories, and non-.json targets.
+    /// </summary>
+    public static bool TryValidateSettingsFilePath(string? candidate, out string fullPath, out string? error)
+    {
+        fullPath = string.Empty;
+        error = null;
+        if (string.IsNullOrWhiteSpace(candidate))
+        {
+            error = "Settings file path cannot be empty.";
+            return false;
+        }
+
+        string trimmed = candidate.Trim().Trim('"');
+        if (string.IsNullOrWhiteSpace(trimmed))
+        {
+            error = "Settings file path cannot be empty.";
+            return false;
+        }
+
+        // Reject Windows device namespace paths (\\?\, \\.\, //?/, //./) and UNC network paths (\\server\share, //server/share)
+        if (trimmed.StartsWith(@"\\", StringComparison.Ordinal) || trimmed.StartsWith("//", StringComparison.Ordinal))
+        {
+            error = "UNC network paths and Windows device namespace paths are not permitted for WorkCtl settings.";
+            return false;
+        }
+
+        // Reject NUL/control chars or invalid path chars
+        if (trimmed.IndexOfAny(Path.GetInvalidPathChars()) >= 0 || trimmed.Any(char.IsControl))
+        {
+            error = "Settings file path contains invalid characters.";
+            return false;
+        }
+
+        string resolved;
+        try
+        {
+            resolved = Path.GetFullPath(trimmed);
+        }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
+        {
+            error = $"Malformed settings file path: {ex.Message}";
+            return false;
+        }
+
+        if (resolved.StartsWith(@"\\", StringComparison.Ordinal) || resolved.StartsWith("//", StringComparison.Ordinal))
+        {
+            error = "Resolved settings path cannot target a UNC network share or device namespace.";
+            return false;
+        }
+
+        if (Directory.Exists(resolved) || trimmed.EndsWith('\\') || trimmed.EndsWith('/'))
+        {
+            error = "Settings file path must target a .json file, not a directory.";
+            return false;
+        }
+
+        if (!string.Equals(Path.GetExtension(resolved), ".json", StringComparison.OrdinalIgnoreCase))
+        {
+            error = "Settings file path must have a .json extension.";
+            return false;
+        }
+
+        fullPath = resolved;
+        return true;
+    }
+
     public WorkCtlSettingsStore(string? explicitSettingsFilePath = null)
     {
-        if (!string.IsNullOrWhiteSpace(explicitSettingsFilePath))
+        if (explicitSettingsFilePath is not null)
         {
-            SettingsFilePath = Path.GetFullPath(explicitSettingsFilePath);
+            if (!TryValidateSettingsFilePath(explicitSettingsFilePath, out string validatedPath, out string? error))
+                throw new ArgumentException(error ?? "Invalid settings file path.", nameof(explicitSettingsFilePath));
+            SettingsFilePath = validatedPath;
             SettingsDirectory = Path.GetDirectoryName(SettingsFilePath) ?? Environment.CurrentDirectory;
         }
         else
         {
-            string localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
-            if (string.IsNullOrWhiteSpace(localAppData))
-                localAppData = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
-            SettingsDirectory = Path.Combine(localAppData, "WorkCtl");
-            SettingsFilePath = Path.Combine(SettingsDirectory, "settings.json");
+            string? envOverride = Environment.GetEnvironmentVariable(SettingsPathEnvVar);
+            if (!string.IsNullOrWhiteSpace(envOverride))
+            {
+                if (!TryValidateSettingsFilePath(envOverride, out string validatedEnvPath, out string? envError))
+                    throw new ArgumentException(envError ?? "Invalid WORKCTL_SETTINGS_PATH.", SettingsPathEnvVar);
+                SettingsFilePath = validatedEnvPath;
+                SettingsDirectory = Path.GetDirectoryName(SettingsFilePath) ?? Environment.CurrentDirectory;
+            }
+            else
+            {
+                string localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+                if (string.IsNullOrWhiteSpace(localAppData))
+                    localAppData = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+                SettingsDirectory = Path.Combine(localAppData, "WorkCtl");
+                SettingsFilePath = Path.Combine(SettingsDirectory, "settings.json");
+            }
         }
 
         byte[] hash = SHA256.HashData(Encoding.UTF8.GetBytes(SettingsFilePath.ToLowerInvariant()));

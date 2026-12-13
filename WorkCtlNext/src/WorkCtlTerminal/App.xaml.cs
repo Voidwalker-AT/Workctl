@@ -1,3 +1,4 @@
+using System.IO;
 using System.Windows;
 using WorkCtlNext.TerminalEngine;
 
@@ -11,6 +12,25 @@ public partial class App : Application
 
         TerminalShellProfile profile = TerminalShellProfile.PowerShell;
         string? initialCwd = null;
+
+        if (!WorkCtlNext.Core.WorkCtlSettingsStore.TryParseSettingsPathArg(e.Args, out string? rawSettingsPath, out string? argError))
+        {
+            MessageBox.Show(argError ?? "Invalid --settings-path argument.", "WorkCtl Startup Error", MessageBoxButton.OK, MessageBoxImage.Error);
+            Shutdown(2);
+            return;
+        }
+
+        string? validatedSettingsPath = null;
+        if (!string.IsNullOrWhiteSpace(rawSettingsPath))
+        {
+            if (!WorkCtlNext.Core.WorkCtlSettingsStore.TryValidateSettingsFilePath(rawSettingsPath, out string resolved, out string? pathError))
+            {
+                MessageBox.Show(pathError ?? "Invalid settings file path.", "WorkCtl Startup Error", MessageBoxButton.OK, MessageBoxImage.Error);
+                Shutdown(2);
+                return;
+            }
+            validatedSettingsPath = resolved;
+        }
 
         for (int i = 0; i < e.Args.Length; i++)
         {
@@ -27,9 +47,14 @@ public partial class App : Application
             {
                 initialCwd = e.Args[++i];
             }
+            else if (arg.Equals("--settings-path", StringComparison.OrdinalIgnoreCase) && i + 1 < e.Args.Length)
+            {
+                // Already parsed and validated via WorkCtlSettingsStore.TryParseSettingsPathArg without mutating process env
+                i++;
+            }
         }
 
-        var win = new MainWindow(profile, initialCwd);
+        var win = new MainWindow(profile, initialCwd, validatedSettingsPath);
         MainWindow = win;
         win.Show();
     }

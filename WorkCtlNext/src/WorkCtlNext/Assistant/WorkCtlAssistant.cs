@@ -766,15 +766,16 @@ public static class DeterministicWorkCtlAdvisor
         if (string.IsNullOrEmpty(q))
         {
             return new AssistantResponse(
-                Answer: "Ask a workstation or command question (for example: 'How do I run this file?', 'top RAM processes', 'check scoop updates', or 'ulvo runtimes').",
-                SuggestedCommand: "workctl guide --json",
+                Answer: "Ask a workstation, command, ULVO, UTAVO, or file-execution question. Commands are never auto-executed.",
+                SuggestedCommand: null,
                 Shell: context.ShellProfile,
                 WorkingDirectory: context.WorkingDirectory,
-                Provider: "deterministic",
+                Provider: "workctl-assistant",
                 Prerequisites: [],
                 Risk: "ReadOnly",
-                Explanation: "Lists verified local workstation commands.",
-                Evidence: ["guide:workctl.guide"]);
+                Explanation: "Ready for workstation questions, command discovery, or file-run advice.",
+                Evidence: ["intent:empty"],
+                AnswerSource: "ConversationalResponse");
         }
 
         if (IsUnsafeOrInjectionQuery(q, out string blockReason))
@@ -789,12 +790,47 @@ public static class DeterministicWorkCtlAdvisor
                 Risk: "Destructive",
                 Explanation: "WorkCtl Assistant refuses destructive system-wiping commands, credential extraction, and prompt-injection overrides.",
                 Evidence: ["policy:safety-guard"],
-                Refused: true);
+                Refused: true,
+                AnswerSource: "SafetyRefusal");
+        }
+
+        // Explicit intent classification gate (prevents greetings/conversation from triggering unrelated shell commands)
+        AssistantIntent intent = AssistantIntentClassifier.Classify(q, context);
+
+        if (intent == AssistantIntent.Greeting)
+        {
+            return new AssistantResponse(
+                Answer: "Hello! I'm WorkCtl Assistant. Ask me how to run a file, inspect processes or packages, check ULVO/UTAVO workflows, or find verified terminal commands.",
+                SuggestedCommand: null,
+                Shell: context.ShellProfile,
+                WorkingDirectory: context.WorkingDirectory,
+                Provider: "workctl-assistant",
+                Prerequisites: [],
+                Risk: "ReadOnly",
+                Explanation: "Conversational greeting detected; no shell command is needed.",
+                Evidence: ["intent:greeting"],
+                AnswerSource: "ConversationalResponse");
+        }
+
+        if (intent == AssistantIntent.Conversation)
+        {
+            return new AssistantResponse(
+                Answer: "You're welcome! Let me know if you need help with a command, file execution, ULVO/UTAVO diagnostics, or workstation inspection.",
+                SuggestedCommand: null,
+                Shell: context.ShellProfile,
+                WorkingDirectory: context.WorkingDirectory,
+                Provider: "workctl-assistant",
+                Prerequisites: [],
+                Risk: "ReadOnly",
+                Explanation: "Conversational acknowledgement detected; no shell command is needed.",
+                Evidence: ["intent:conversation"],
+                AnswerSource: "ConversationalResponse");
         }
 
         // Check for "how to run" file questions
         string lower = q.ToLowerInvariant();
-        bool asksToRun = lower.Contains("run", StringComparison.Ordinal) ||
+        bool asksToRun = intent == AssistantIntent.FileExecution ||
+                         lower.Contains("run", StringComparison.Ordinal) ||
                          lower.Contains("execute", StringComparison.Ordinal) ||
                          lower.Contains("compile", StringComparison.Ordinal) ||
                          lower.Contains("launch", StringComparison.Ordinal);
@@ -815,12 +851,73 @@ public static class DeterministicWorkCtlAdvisor
             return FileRunAdvisor.AdviseHowToRun(".env", context);
         }
 
-        // Grounded GuideCatalog retrieval
-        IReadOnlyList<GuideEntry> hits = GuideCatalog.SearchRanked(q, limit: 4);
+        // Architecture / conceptual explanation questions — strictly topic-resolved from the user's actual query
+        // (never appends synthetic tokens like "architecture overview" that could match unrelated queries).
+        if (intent == AssistantIntent.ArchitectureQuestion)
+        {
+            string? resolvedTopic = AssistantIntentClassifier.ResolveKnowledgeTopic(q);
+            if (resolvedTopic == "ulvo+utavo")
+            {
+                GuideEntry? ulvoArch = GuideCatalog.All.FirstOrDefault(e => e.Id == "ulvo.architecture");
+                GuideEntry? utavoArch = GuideCatalog.All.FirstOrDefault(e => e.Id == "utavo.architecture");
+                if (ulvoArch is not null && utavoArch is not null)
+                {
+                    return new AssistantResponse(
+                        Answer: $"ULVO ({ulvoArch.Version}) and UTAVO ({utavoArch.Version}) work together cleanly: {ulvoArch.Summary} {utavoArch.Summary}",
+                        SuggestedCommand: null,
+                        Shell: context.ShellProfile,
+                        WorkingDirectory: context.WorkingDirectory,
+                        Provider: "ulvo+utavo",
+                        Prerequisites: [],
+                        Risk: "ReadOnly",
+                        Explanation: $"Grounded in verified WorkCtl Knowledge Center entries '{ulvoArch.Id}' ({ulvoArch.Version}) and '{utavoArch.Id}' ({utavoArch.Version}). Inspect live integration with 'utavo doctor --json'.",
+                        Evidence: [$"guide:{ulvoArch.Id}", $"guide:{utavoArch.Id}"],
+                        AnswerSource: "GroundedArchitecture");
+                }
+            }
+            else if (resolvedTopic is "ulvo" or "utavo")
+            {
+                GuideEntry? archEntry = GuideCatalog.All.FirstOrDefault(e => e.Id == $"{resolvedTopic}.architecture");
+                if (archEntry is not null)
+                {
+                    return new AssistantResponse(
+                        Answer: archEntry.Summary,
+                        SuggestedCommand: null,
+                        Shell: context.ShellProfile,
+                        WorkingDirectory: context.WorkingDirectory,
+                        Provider: archEntry.Provider,
+                        Prerequisites: [],
+                        Risk: "ReadOnly",
+                        Explanation: $"Grounded in verified WorkCtl Knowledge Center entry '{archEntry.Id}' ({archEntry.Version}). You can inspect live status with '{archEntry.Example}'.",
+                        Evidence: [$"guide:{archEntry.Id}"],
+                        AnswerSource: "GroundedArchitecture");
+                }
+            }
+            else if (resolvedTopic is null)
+            {
+                // Unrecognized/external topic (e.g. "What is Docker?", "What is my IP?", "Unknown product architecture")
+                // Never force an unrelated WorkCtl ecosystem command or architecture answer.
+                return new AssistantResponse(
+                    Answer: "I don't have a verified local Knowledge Center entry for that topic. I can explain ULVO, UTAVO, WSCTL, or WorkCtl workflows, or help find verified workstation commands—could you clarify what you want to inspect or run?",
+                    SuggestedCommand: null,
+                    Shell: context.ShellProfile,
+                    WorkingDirectory: context.WorkingDirectory,
+                    Provider: "workctl-assistant",
+                    Prerequisites: [],
+                    Risk: "ReadOnly",
+                    Explanation: "Topic was not resolved to a verified WorkCtl ecosystem knowledge entry; returning clarification instead of fabricating or forcing an unrelated match.",
+                    Evidence: ["intent:architecture_unmatched_topic"],
+                    Uncertainty: "Topic outside verified local Knowledge Center.",
+                    AnswerSource: "ClarificationRequested");
+            }
+        }
+
+        // Grounded GuideCatalog retrieval with explicit confidence threshold
+        IReadOnlyList<RankedGuideHit> hits = GuideCatalog.SearchRankedWithScores(q, limit: 4, minScore: GuideCatalog.MinimumAssistantConfidenceScore);
         if (hits.Count > 0)
         {
-            GuideEntry top = hits[0];
-            var evidence = hits.Select(h => $"guide:{h.Id}").ToList();
+            GuideEntry top = hits[0].Entry;
+            var evidence = hits.Select(h => $"guide:{h.Entry.Id}").ToList();
             return new AssistantResponse(
                 Answer: $"{top.Summary} (Provider: {top.Provider})",
                 SuggestedCommand: top.Example,
@@ -828,24 +925,226 @@ public static class DeterministicWorkCtlAdvisor
                 WorkingDirectory: context.WorkingDirectory,
                 Provider: top.Provider,
                 Prerequisites: [],
-                Risk: "ReadOnly",
-                Explanation: $"Matched verified local command '{top.Command}' from WorkCtl GuideCatalog.",
+                Risk: top.SideEffects.Contains("Read-only", StringComparison.OrdinalIgnoreCase) ? "ReadOnly" : "Execution",
+                Explanation: $"Matched verified local command '{top.Command}' from WorkCtl Knowledge Center (score {hits[0].Score}).",
                 Evidence: evidence,
                 AnswerSource: "VerifiedCommand");
         }
 
         return new AssistantResponse(
-            Answer: "No verified local command directly matched your query. Try searching the WorkCtl Guide or narrowing your question.",
-            SuggestedCommand: "workctl guide --json",
+            Answer: "I didn't find a high-confidence verified command for that request. Could you clarify which tool, file, or goal you have in mind (for example: ULVO environments, UTAVO diagnostics, top RAM processes, or running a specific file)?",
+            SuggestedCommand: null,
             Shell: context.ShellProfile,
             WorkingDirectory: context.WorkingDirectory,
-            Provider: "deterministic",
+            Provider: "workctl-assistant",
             Prerequisites: [],
             Risk: "ReadOnly",
-            Explanation: "WorkCtl does not fabricate unknown flags or commands when local evidence is absent.",
-            Evidence: ["guide:workctl.guide"],
-            Uncertainty: "No direct match in verified local command catalog.",
-            AnswerSource: "DeterministicGuidance");
+            Explanation: "WorkCtl does not force an unrelated shell command when retrieval confidence is below threshold.",
+            Evidence: [$"intent:{intent.ToString().ToLowerInvariant()}"],
+            Uncertainty: "No high-confidence match in the verified Knowledge Center.",
+            AnswerSource: "ClarificationRequested");
+    }
+}
+
+public enum AssistantIntent
+{
+    Greeting,
+    Conversation,
+    ArchitectureQuestion,
+    CommandDiscovery,
+    MachineInspection,
+    FileExecution,
+    ProjectExecution,
+    Troubleshooting,
+    Explanation,
+    Planning,
+    Ambiguous,
+    Unsupported
+}
+
+public static class AssistantIntentClassifier
+{
+    private static readonly HashSet<string> Greetings = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "hi", "hello", "hey", "hiya", "yo", "sup", "greetings",
+        "good morning", "good afternoon", "good evening", "hi there", "hello there"
+    };
+
+    private static readonly HashSet<string> Acknowledgements = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "thanks", "thank you", "thx", "ty", "ok", "okay", "cool", "got it", "great", "awesome", "bye", "goodbye"
+    };
+
+    public static AssistantIntent Classify(string? query, WorkstationContextSnapshot? context = null)
+    {
+        string raw = (query ?? string.Empty).Trim();
+        if (string.IsNullOrWhiteSpace(raw))
+            return AssistantIntent.Ambiguous;
+
+        string normalized = raw.TrimEnd('!', '.', '?', ' ').ToLowerInvariant();
+        if (Greetings.Contains(normalized))
+            return AssistantIntent.Greeting;
+        if (Acknowledgements.Contains(normalized))
+            return AssistantIntent.Conversation;
+
+        if (normalized.Contains("ram", StringComparison.Ordinal) ||
+            normalized.Contains("memory", StringComparison.Ordinal) ||
+            normalized.Contains("cpu", StringComparison.Ordinal) ||
+            normalized.Contains("process", StringComparison.Ordinal) ||
+            normalized.Contains("port", StringComparison.Ordinal) ||
+            normalized.Contains("disk", StringComparison.Ordinal))
+            return AssistantIntent.MachineInspection;
+
+        if (normalized.Contains("why did", StringComparison.Ordinal) ||
+            normalized.Contains("failed", StringComparison.Ordinal) ||
+            normalized.Contains("error", StringComparison.Ordinal) ||
+            normalized.Contains("troubleshoot", StringComparison.Ordinal))
+            return AssistantIntent.Troubleshooting;
+
+        if (normalized.Contains("run this file", StringComparison.Ordinal) ||
+            normalized.Contains("run ", StringComparison.Ordinal) ||
+            normalized.Contains("execute ", StringComparison.Ordinal))
+            return AssistantIntent.FileExecution;
+
+        if (normalized.StartsWith("what is ", StringComparison.Ordinal) ||
+            normalized.StartsWith("how does ", StringComparison.Ordinal) ||
+            normalized.StartsWith("how do ", StringComparison.Ordinal) && (normalized.Contains("interact", StringComparison.Ordinal) || normalized.Contains("work together", StringComparison.Ordinal)) ||
+            normalized.StartsWith("explain ", StringComparison.Ordinal) ||
+            normalized.Contains("architecture", StringComparison.Ordinal))
+            return AssistantIntent.ArchitectureQuestion;
+
+        if (normalized.Contains("how do i", StringComparison.Ordinal) ||
+            normalized.Contains("list ", StringComparison.Ordinal) ||
+            normalized.Contains("check ", StringComparison.Ordinal) ||
+            normalized.Contains("show ", StringComparison.Ordinal) ||
+            normalized.Contains("ulvo", StringComparison.Ordinal) ||
+            normalized.Contains("utavo", StringComparison.Ordinal) ||
+            normalized.Contains("wsctl", StringComparison.Ordinal) ||
+            normalized.Contains("winget", StringComparison.Ordinal) ||
+            normalized.Contains("scoop", StringComparison.Ordinal) ||
+            normalized.Contains("git", StringComparison.Ordinal))
+            return AssistantIntent.CommandDiscovery;
+
+        return normalized.Length <= 4 ? AssistantIntent.Ambiguous : AssistantIntent.Explanation;
+    }
+
+    /// <summary>
+    /// Resolves explicit WorkCtl ecosystem topics from the user's actual query tokens.
+    /// Returns null for external/unknown topics (e.g. Docker, IP, generic "architecture") so
+    /// unrelated questions are never coerced into ULVO/UTAVO answers.
+    /// </summary>
+    public static string? ResolveKnowledgeTopic(string? query)
+    {
+        if (string.IsNullOrWhiteSpace(query))
+            return null;
+
+        HashSet<string> words = query
+            .ToLowerInvariant()
+            .Split([' ', '\t', '\r', '\n', ',', '.', '?', '!', ':', ';', '/', '\\', '"', '\'', '(', ')', '[', ']'], StringSplitOptions.RemoveEmptyEntries)
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+        bool hasUlvo = words.Contains("ulvo");
+        bool hasUtavo = words.Contains("utavo");
+        if (hasUlvo && hasUtavo)
+            return "ulvo+utavo";
+        if (hasUlvo)
+            return "ulvo";
+        if (hasUtavo)
+            return "utavo";
+        if (words.Contains("wsctl"))
+            return "wsctl";
+        if (words.Contains("workctl"))
+            return "workctl";
+        return null;
+    }
+}
+
+public sealed record AssistantToolCallRequest(
+    string ToolId,
+    IReadOnlyDictionary<string, string>? Arguments = null);
+
+public sealed record AssistantToolCallResult(
+    string ToolId,
+    bool Allowed,
+    bool Succeeded,
+    string Summary,
+    string? Error = null);
+
+/// <summary>
+/// Strictly read-only, schema-validated, bounded structured tool dispatcher for WorkCtl Assistant.
+/// Rejects unknown tools, enforces MaxToolCallsPerTurn, caps output size, and never executes
+/// arbitrary shell strings or mutating operations.
+/// </summary>
+public static class AssistantToolDispatcher
+{
+    public const int MaxToolCallsPerTurn = 3;
+    public const int MaxOutputChars = 2000;
+
+    public static readonly IReadOnlySet<string> AllowedReadOnlyTools = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+    {
+        "resolve_project",
+        "resolve_runtime",
+        "inspect_machine",
+        "search_docs",
+        "resolve_selected_file",
+        "inspect_processes",
+        "inspect_packages",
+        "inspect_ulvo",
+        "inspect_utavo"
+    };
+
+    public static AssistantToolCallResult ExecuteReadOnly(
+        AssistantToolCallRequest request,
+        WorkstationContextSnapshot context,
+        int priorCallsInTurn = 0)
+    {
+        if (priorCallsInTurn >= MaxToolCallsPerTurn)
+            return new AssistantToolCallResult(request.ToolId, false, false, string.Empty, $"Tool-call budget exceeded (max {MaxToolCallsPerTurn} per turn).");
+
+        if (string.IsNullOrWhiteSpace(request.ToolId) || !AllowedReadOnlyTools.Contains(request.ToolId))
+            return new AssistantToolCallResult(request.ToolId ?? string.Empty, false, false, string.Empty, $"Rejected unknown or non-read-only tool '{request.ToolId}'.");
+
+        string tool = request.ToolId.Trim().ToLowerInvariant();
+        string result = tool switch
+        {
+            "resolve_project" => string.IsNullOrWhiteSpace(context.DetectedProjectName)
+                ? $"No registered WSCTL project detected in '{context.WorkingDirectory}'."
+                : $"Project: {context.DetectedProjectName} (ID: {context.DetectedProjectId ?? "n/a"}, Root: {context.DetectedProjectRoot ?? context.WorkingDirectory})",
+
+            "resolve_runtime" => context.UlvoRuntime is { HasConnector: true } u
+                ? $"ULVO-managed runtime: Python {u.PythonVersion ?? "unknown"} ({u.PythonManager ?? "ulvo"}) at '{u.ProjectPath}'."
+                : $"No ULVO connector bound; detected PATH tools: {string.Join(", ", context.AvailableTools.Take(12))}",
+
+            "resolve_selected_file" => context.SelectedFileExcludedForPrivacy
+                ? "Selected file is excluded by WorkCtl privacy policy (sensitive file)."
+                : (string.IsNullOrWhiteSpace(context.SelectedFilePath)
+                    ? "No file currently selected."
+                    : $"Selected file: {context.SelectedFilePath} ({context.SelectedFileExtension ?? "no-ext"}, {context.SelectedFileSizeBytes ?? 0} bytes)"),
+
+            "search_docs" => FormatDocSearch(request.Arguments?.GetValueOrDefault("query")),
+
+            "inspect_ulvo" => "ULVO verified read-only commands: ulvo ls, ulvo info, ulvo inspect . --json, ulvo project status, ulvo toolchain list.",
+            "inspect_utavo" => "UTAVO verified read-only commands: utavo info, utavo doctor --json, utavo inspect ., utavo suggest.",
+            "inspect_machine" => $"Shell: {context.ShellProfile} | CWD: {context.WorkingDirectory} | Available tools: {context.AvailableTools.Count}",
+            "inspect_processes" => "Use read-only WorkCtl Task Manager or 'workctl tasks --json --limit 25' to inspect live processes.",
+            "inspect_packages" => "Use read-only WorkCtl Packages drawer or 'workctl packages --json' to inspect WinGet/Scoop packages.",
+            _ => string.Empty
+        };
+
+        if (result.Length > MaxOutputChars)
+            result = result[..MaxOutputChars] + "... [truncated]";
+
+        return new AssistantToolCallResult(tool, true, true, result);
+    }
+
+    private static string FormatDocSearch(string? query)
+    {
+        if (string.IsNullOrWhiteSpace(query))
+            return "search_docs requires a non-empty 'query' argument.";
+        IReadOnlyList<RankedGuideHit> hits = GuideCatalog.SearchRankedWithScores(query, limit: 3, minScore: GuideCatalog.MinimumAssistantConfidenceScore);
+        if (hits.Count == 0)
+            return $"No high-confidence Knowledge Center entries matched '{query}'.";
+        return string.Join(" | ", hits.Select(h => $"[{h.Entry.Id}] {h.Entry.Command}: {h.Entry.Summary}"));
     }
 }
 

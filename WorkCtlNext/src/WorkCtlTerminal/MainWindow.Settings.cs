@@ -35,7 +35,7 @@ public partial class MainWindow
 
     private string? _capturingShortcutActionId;
 
-    private readonly WorkCtlSettingsStore _settingsStore = new();
+    private readonly WorkCtlSettingsStore _settingsStore;
     private readonly AsyncRequestGate _settingsGate = new();
     private WorkCtlSettings _effectiveSettings = WorkCtlSettings.CreateDefaults();
     private WorkCtlSettings? _settingsDraft;
