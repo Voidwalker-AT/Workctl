@@ -98,6 +98,7 @@ public partial class MainWindow : Window
         Loaded += (_, _) =>
         {
             InitializeSettingsOnStartup();
+            UpdateAdaptiveOverlayLayout();
             string? launchCwd = _initialCwd ?? ResolveDefaultStartingDirectory();
             TerminalShellProfile launchProfile = initialProfile == TerminalShellProfile.PowerShell
                 ? _effectiveSettings.Startup.ResolveShellProfile()
@@ -107,8 +108,12 @@ public partial class MainWindow : Window
             TerminalCanvas.Focus();
         };
 
+        SizeChanged += (_, _) => UpdateAdaptiveOverlayLayout();
+        Deactivated += (_, _) => CancelShortcutCaptureIfActive();
+
         Closed += (_, _) =>
         {
+            CancelShortcutCaptureIfActive();
             _windowClosed = true;
             _renderTimer.Stop();
             _drawerGate.Dispose();
@@ -369,10 +374,78 @@ public partial class MainWindow : Window
         return true;
     }
 
+    private ShortcutScope GetActiveShortcutScope()
+    {
+        if (ShortcutRefOverlay.Visibility == Visibility.Visible) return ShortcutScope.Modal;
+        if (SettingsOverlay.Visibility == Visibility.Visible) return ShortcutScope.Settings;
+        if (AssistantOverlay.Visibility == Visibility.Visible) return ShortcutScope.Assistant;
+        if (ModuleOverlay.Visibility == Visibility.Visible)
+        {
+            return _activeModule switch
+            {
+                "files" => ShortcutScope.Files,
+                "tasks" => ShortcutScope.Tasks,
+                "packages" => ShortcutScope.Packages,
+                "projects" => ShortcutScope.Development,
+                _ => ShortcutScope.Modal
+            };
+        }
+        return ShortcutScope.Terminal;
+    }
+
+    private void SelectTabByIndex(int zeroBasedIndex)
+    {
+        if (zeroBasedIndex >= 0 && zeroBasedIndex < _tabs.Count)
+            ActivateTab(_tabs[zeroBasedIndex]);
+    }
+
+    private void CycleTab(int delta)
+    {
+        if (_tabs.Count <= 1 || _activeTab is null) return;
+        int cur = _tabs.IndexOf(_activeTab);
+        int next = (cur + delta + _tabs.Count) % _tabs.Count;
+        ActivateTab(_tabs[next]);
+    }
+
     private void OnWindowPreviewKeyDown(object sender, KeyEventArgs e)
     {
+        // 1. Dedicated Shortcut Capture Mode (never forwards keys to shell or executes actions)
+        if (_capturingShortcutActionId is not null && SettingsOverlay.Visibility == Visibility.Visible && _settingsDraft is not null)
+        {
+            Key capKey = e.Key == Key.System ? e.SystemKey : e.Key;
+            if (capKey is Key.LeftCtrl or Key.RightCtrl or Key.LeftShift or Key.RightShift or Key.LeftAlt or Key.RightAlt)
+                return;
+
+            e.Handled = true;
+            if (capKey == Key.Escape)
+            {
+                _capturingShortcutActionId = null;
+                RenderSettingsPage("shortcuts", SettingsSearchBox.Text);
+                return;
+            }
+
+            var capParts = new List<string>(4);
+            if ((Keyboard.Modifiers & ModifierKeys.Control) != 0) capParts.Add("Ctrl");
+            if ((Keyboard.Modifiers & ModifierKeys.Alt) != 0) capParts.Add("Alt");
+            if ((Keyboard.Modifiers & ModifierKeys.Shift) != 0) capParts.Add("Shift");
+            capParts.Add(ShortcutRegistry.NormalizeKeyToken(capKey.ToString()));
+            string capturedChord = ShortcutRegistry.NormalizeChord(string.Join("+", capParts));
+
+            _settingsDraft.Shortcuts[_capturingShortcutActionId] = capturedChord;
+            _capturingShortcutActionId = null;
+            MarkSettingsDirty();
+            RenderSettingsPage("shortcuts", SettingsSearchBox.Text);
+            return;
+        }
+
         if (e.Key == Key.Escape)
         {
+            if (ShortcutRefOverlay.Visibility == Visibility.Visible)
+            {
+                CloseShortcutReference();
+                e.Handled = true;
+                return;
+            }
             if (SettingsOverlay.Visibility == Visibility.Visible)
             {
                 CancelAndCloseSettings();
@@ -406,14 +479,15 @@ public partial class MainWindow : Window
             return;
         }
 
+        Key key = e.Key == Key.System ? e.SystemKey : e.Key;
+        if (key is Key.LeftCtrl or Key.RightCtrl or Key.LeftShift or Key.RightShift or Key.LeftAlt or Key.RightAlt)
+            return;
+
         bool ctrl = (Keyboard.Modifiers & ModifierKeys.Control) != 0;
         bool alt = (Keyboard.Modifiers & ModifierKeys.Alt) != 0;
         bool shift = (Keyboard.Modifiers & ModifierKeys.Shift) != 0;
-        if (!ctrl && !alt)
-            return;
-
-        Key key = e.Key == Key.System ? e.SystemKey : e.Key;
-        if (key is Key.LeftCtrl or Key.RightCtrl or Key.LeftShift or Key.RightShift or Key.LeftAlt or Key.RightAlt)
+        bool isFn = key is >= Key.F1 and <= Key.F12;
+        if (!ctrl && !alt && !isFn)
             return;
 
         var parts = new List<string>(4);
@@ -423,7 +497,11 @@ public partial class MainWindow : Window
         parts.Add(ShortcutRegistry.NormalizeKeyToken(key.ToString()));
         string chord = ShortcutRegistry.NormalizeChord(string.Join("+", parts));
 
-        string? actionId = ShortcutRegistry.ResolveActionForChord(_effectiveSettings.Shortcuts, chord);
+        ShortcutScope activeScope = GetActiveShortcutScope();
+        bool isTextFocused = Keyboard.FocusedElement is System.Windows.Controls.Primitives.TextBoxBase
+            or PasswordBox
+            or ComboBox { IsEditable: true };
+        string? actionId = ShortcutRegistry.ResolveActionForChord(_effectiveSettings.Shortcuts, chord, activeScope, isTextFocused);
         if (actionId is null)
             return;
 
@@ -431,6 +509,15 @@ public partial class MainWindow : Window
         {
             case "open.settings": ToggleSettingsOverlay(); e.Handled = true; return;
             case "open.palette": ToggleCommandPalette(); e.Handled = true; return;
+            case "open.tools": OpenToolsMenu(); e.Handled = true; return;
+            case "open.shortcut_reference": ToggleShortcutReference(); e.Handled = true; return;
+            case "terminal.focus":
+                CloseOverlay();
+                CloseAssistantOverlay();
+                CloseShortcutReference();
+                TerminalCanvas.Focus();
+                e.Handled = true;
+                return;
             case "open.assistant": ToggleAssistantOverlay(); e.Handled = true; return;
             case "open.tasks": ToggleTasksOverlay(); e.Handled = true; return;
             case "open.projects": ToggleProjectsOverlay(); e.Handled = true; return;
@@ -438,16 +525,49 @@ public partial class MainWindow : Window
             case "open.packages": TogglePackagesOverlay(); e.Handled = true; return;
             case "open.guide": ToggleGuideOverlay(); e.Handled = true; return;
             case "terminal.new_tab": OpenNewTab(_effectiveSettings.Startup.ResolveShellProfile(), ResolveDefaultStartingDirectory()); e.Handled = true; return;
+            case "terminal.profile_picker": OpenProfilePickerMenu(); e.Handled = true; return;
             case "terminal.close_tab":
                 if (_activeTab is not null) CloseTab(_activeTab);
                 e.Handled = true;
                 return;
+            case "terminal.next_tab": CycleTab(1); e.Handled = true; return;
+            case "terminal.prev_tab": CycleTab(-1); e.Handled = true; return;
+            case "terminal.tab_1": SelectTabByIndex(0); e.Handled = true; return;
+            case "terminal.tab_2": SelectTabByIndex(1); e.Handled = true; return;
+            case "terminal.tab_3": SelectTabByIndex(2); e.Handled = true; return;
+            case "terminal.tab_4": SelectTabByIndex(3); e.Handled = true; return;
             case "terminal.find": OpenSearchBar(); e.Handled = true; return;
             case "terminal.copy": TerminalCanvas.CopySelectionOrVisibleToClipboard(); e.Handled = true; return;
             case "terminal.paste": TerminalCanvas.PasteFromClipboard(); e.Handled = true; return;
             case "terminal.zoom_in": TerminalCanvas.AdjustFontSize(1.0); e.Handled = true; return;
             case "terminal.zoom_out": TerminalCanvas.AdjustFontSize(-1.0); e.Handled = true; return;
             case "terminal.zoom_reset": TerminalCanvas.ResetFontSize(); e.Handled = true; return;
+
+            // Contextual Module Actions (never bypass confirmation or safety guards)
+            case "files.search":
+            case "tasks.search":
+            case "packages.search":
+            case "dev.search":
+                OverlayFilterBox.Focus();
+                OverlayFilterBox.SelectAll();
+                e.Handled = true;
+                return;
+            case "files.parent":
+                DirectoryInfo? parent = Directory.GetParent(_currentFileBrowserDir);
+                if (parent is not null) LoadFilesDirectory(parent.FullName);
+                e.Handled = true;
+                return;
+            case "files.refresh": LoadFilesDirectory(_currentFileBrowserDir); e.Handled = true; return;
+            case "tasks.refresh": RefreshTasksList(); e.Handled = true; return;
+            case "tasks.sort_mem": _taskSortMode = "mem"; RefreshTasksList(); e.Handled = true; return;
+            case "tasks.sort_cpu": _taskSortMode = "cpu"; RefreshTasksList(); e.Handled = true; return;
+            case "tasks.sort_pid": _taskSortMode = "pid"; RefreshTasksList(); e.Handled = true; return;
+            case "tasks.sort_name": _taskSortMode = "name"; RefreshTasksList(); e.Handled = true; return;
+            case "packages.refresh": LoadPackages(forceRefresh: true); e.Handled = true; return;
+            case "dev.refresh": CloseOverlay(); ToggleProjectsOverlay(); e.Handled = true; return;
+            case "assistant.submit": _ = ExecuteAssistantQueryAsync(AssistantInput.Text); e.Handled = true; return;
+            case "settings.search": SettingsSearchBox.Focus(); SettingsSearchBox.SelectAll(); e.Handled = true; return;
+            case "settings.save": SaveSettingsDraft(closeAfterSave: false); e.Handled = true; return;
         }
     }
 
@@ -1295,6 +1415,9 @@ public partial class MainWindow : Window
         {
             // APPLICATION
             new($"[APPLICATION]  Open Settings ({Chord("open.settings")})", (Action)(() => ToggleSettingsOverlay())),
+            new($"[APPLICATION]  Keyboard Shortcut Quick Reference ({Chord("open.shortcut_reference")})", (Action)ToggleShortcutReference),
+            new($"[APPLICATION]  Open Tools Menu ({Chord("open.tools")})", (Action)OpenToolsMenu),
+            new($"[APPLICATION]  Open Shell Profile Picker ({Chord("terminal.profile_picker")})", (Action)OpenProfilePickerMenu),
 
             // TERMINAL
             new($"[TERMINAL]     New Default Shell Tab ({Chord("terminal.new_tab")})", (Action)(() => OpenNewTab(_effectiveSettings.Startup.ResolveShellProfile(), ResolveDefaultStartingDirectory()))),

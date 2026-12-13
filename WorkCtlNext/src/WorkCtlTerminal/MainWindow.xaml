@@ -16,25 +16,19 @@
             <RowDefinition Height="24"/>
         </Grid.RowDefinitions>
 
-        <!-- Monochrome Top Bar: Shell Tabs + Grouped Module Controls -->
+        <!-- Simplified Terminal-First Monochrome Toolbar -->
         <Border Grid.Row="0" Background="{StaticResource SurfaceSecondaryBrush}" BorderBrush="{StaticResource BorderSubtleBrush}" BorderThickness="0,0,0,1" Padding="8,0">
             <DockPanel LastChildFill="True">
                 <StackPanel Orientation="Horizontal" DockPanel.Dock="Left" VerticalAlignment="Center">
                     <TextBlock Text="WORKCTL" FontWeight="SemiBold" Foreground="{StaticResource TextPrimaryBrush}" VerticalAlignment="Center" Margin="2,0,10,0" FontSize="12" FontFamily="Cascadia Mono, Consolas"/>
-                    <Button Content="+ PS" ToolTip="New PowerShell 7 Tab (Ctrl+Shift+N)" Click="OnNewPowerShellTab" Margin="0,5,4,5" Padding="8,2" Background="{StaticResource SurfaceElevatedBrush}" Foreground="{StaticResource TextPrimaryBrush}" BorderBrush="{StaticResource BorderSubtleBrush}" FontSize="11"/>
-                    <Button Content="+ WinPS" ToolTip="New Windows PowerShell 5.1 Tab" Click="OnNewWinPsTab" Margin="0,5,4,5" Padding="8,2" Background="{StaticResource SurfaceElevatedBrush}" Foreground="{StaticResource TextPrimaryBrush}" BorderBrush="{StaticResource BorderSubtleBrush}" FontSize="11"/>
-                    <Button Content="+ CMD" ToolTip="New CMD Tab" Click="OnNewCmdTab" Margin="0,5,10,5" Padding="8,2" Background="{StaticResource SurfaceElevatedBrush}" Foreground="{StaticResource TextPrimaryBrush}" BorderBrush="{StaticResource BorderSubtleBrush}" FontSize="11"/>
+                    <Button x:Name="BtnNewDefaultTab" Content="+" ToolTip="New Default Shell Tab (Ctrl+Shift+N)" Click="OnNewDefaultTab" Margin="0,5,0,5" Padding="9,2" Background="{StaticResource SurfaceElevatedBrush}" Foreground="{StaticResource TextPrimaryBrush}" BorderBrush="{StaticResource BorderSubtleBrush}" FontSize="12" FontWeight="SemiBold"/>
+                    <Button x:Name="BtnProfilePicker" Content="▾" ToolTip="Shell Profile Picker (Ctrl+Shift+O)" Click="OnOpenProfilePicker" Margin="0,5,8,5" Padding="6,2" Background="{StaticResource SurfaceElevatedBrush}" Foreground="{StaticResource TextSecondaryBrush}" BorderBrush="{StaticResource BorderSubtleBrush}" FontSize="11"/>
                 </StackPanel>
 
                 <StackPanel x:Name="TopModuleButtonsPanel" Orientation="Horizontal" DockPanel.Dock="Right" VerticalAlignment="Center">
-                    <Button x:Name="BtnTopTasks" Content="Tasks" ToolTip="Machine · Task Manager Drawer" Click="OnToggleTasks" Margin="2,5" Padding="8,2" Background="{StaticResource SurfaceElevatedBrush}" Foreground="{StaticResource TextPrimaryBrush}" BorderBrush="{StaticResource BorderSubtleBrush}" FontSize="11"/>
-                    <Button x:Name="BtnTopFiles" Content="Files" ToolTip="Filesystem · Explorer Drawer" Click="OnToggleFiles" Margin="2,5" Padding="8,2" Background="{StaticResource SurfaceElevatedBrush}" Foreground="{StaticResource AccentFilesBrush}" BorderBrush="{StaticResource BorderSubtleBrush}" FontSize="11"/>
-                    <Button x:Name="BtnTopDev" Content="Dev" ToolTip="Development · WSCTL, ULVO &amp; UTAVO" Click="OnToggleProjects" Margin="2,5" Padding="8,2" Background="{StaticResource SurfaceElevatedBrush}" Foreground="{StaticResource AccentDevelopmentBrush}" BorderBrush="{StaticResource BorderSubtleBrush}" FontSize="11"/>
-                    <Button x:Name="BtnTopPackages" Content="Packages" ToolTip="Packages · WinGet &amp; Scoop" Click="OnTogglePackages" Margin="2,5" Padding="8,2" Background="{StaticResource SurfaceElevatedBrush}" Foreground="{StaticResource AccentPackagesBrush}" BorderBrush="{StaticResource BorderSubtleBrush}" FontSize="11"/>
-                    <Button x:Name="BtnTopGuide" Content="Guide" ToolTip="Reference · Unified Command Guide" Click="OnToggleGuide" Margin="2,5" Padding="8,2" Background="{StaticResource SurfaceElevatedBrush}" Foreground="{StaticResource TextPrimaryBrush}" BorderBrush="{StaticResource BorderSubtleBrush}" FontSize="11"/>
-                    <Button x:Name="BtnTopAi" Content="AI" ToolTip="Intelligence · Local Grounded Assistant" Click="OnToggleAssistant" Margin="2,5" Padding="9,2" Background="{StaticResource SurfaceSelectionBrush}" Foreground="{StaticResource AccentAiBrush}" BorderBrush="{StaticResource AccentAiBrush}" FontWeight="SemiBold" FontSize="11"/>
-                    <Button x:Name="BtnTopPalette" Content="Palette" ToolTip="Grouped Command Palette" Click="OnTogglePalette" Margin="2,5" Padding="8,2" Background="{StaticResource SurfaceElevatedBrush}" Foreground="{StaticResource TextSecondaryBrush}" BorderBrush="{StaticResource BorderSubtleBrush}" FontSize="11"/>
-                    <Button x:Name="BtnTopSettings" Content="⚙ Settings" ToolTip="Open Settings (Ctrl+,)" Click="OnToggleSettings" Margin="4,5,2,5" Padding="8,2" Background="{StaticResource SurfaceElevatedBrush}" Foreground="{StaticResource TextPrimaryBrush}" BorderBrush="{StaticResource BorderSubtleBrush}" FontSize="11"/>
+                    <Button x:Name="BtnToolsMenu" Content="Tools ▾" ToolTip="Workstation Tools &amp; Modules (Ctrl+Shift+M)" Click="OnOpenToolsMenu" Margin="2,5" Padding="9,2" Background="{StaticResource SurfaceElevatedBrush}" Foreground="{StaticResource TextPrimaryBrush}" BorderBrush="{StaticResource BorderSubtleBrush}" FontSize="11"/>
+                    <Button x:Name="BtnShortcutsRef" Content="?" ToolTip="Keyboard Shortcut Quick Reference (Ctrl+Shift+/)" Click="OnToggleShortcutReference" Margin="2,5" Padding="8,2" Background="{StaticResource SurfaceElevatedBrush}" Foreground="{StaticResource TextSecondaryBrush}" BorderBrush="{StaticResource BorderSubtleBrush}" FontSize="11" FontWeight="SemiBold"/>
+                    <Button x:Name="BtnTopSettings" Content="⚙" ToolTip="Open Settings (Ctrl+,)" Click="OnToggleSettings" Margin="2,5,2,5" Padding="9,2" Background="{StaticResource SurfaceElevatedBrush}" Foreground="{StaticResource TextPrimaryBrush}" BorderBrush="{StaticResource BorderSubtleBrush}" FontSize="12"/>
                 </StackPanel>
 
                 <!-- Dynamic Active Shell Tabs -->
@@ -146,6 +140,30 @@
                         </StackPanel>
                     </ScrollViewer>
                 </DockPanel>
+            </DockPanel>
+        </Border>
+
+        <!-- Dedicated Searchable Keyboard Shortcut Quick Reference Overlay (Ctrl+Shift+/) -->
+        <Border x:Name="ShortcutRefOverlay" Grid.Row="2" Visibility="Collapsed" Background="#F50E0E0E" BorderBrush="{StaticResource BorderSubtleBrush}" BorderThickness="1" Margin="32,20" MaxWidth="820">
+            <DockPanel Margin="16">
+                <DockPanel DockPanel.Dock="Top" Margin="0,0,0,8">
+                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                        <Border Background="{StaticResource SurfaceSelectionBrush}" BorderBrush="{StaticResource BorderSubtleBrush}" BorderThickness="1" CornerRadius="2" Padding="5,1" Margin="0,0,8,0">
+                            <TextBlock Text="SHORTCUTS" FontFamily="Cascadia Mono, Consolas" FontSize="10" FontWeight="SemiBold" Foreground="{StaticResource TextPrimaryBrush}"/>
+                        </Border>
+                        <TextBlock Text="Keyboard Shortcut Quick Reference" FontWeight="SemiBold" FontSize="15" Foreground="{StaticResource TextPrimaryBrush}" VerticalAlignment="Center"/>
+                    </StackPanel>
+                    <StackPanel Orientation="Horizontal" DockPanel.Dock="Right">
+                        <Button Content="Edit Keyboard Shortcuts →" Click="OnShortcutRefOpenEditor" Padding="10,3" Margin="0,0,6,0" Background="{StaticResource SurfaceElevatedBrush}" Foreground="{StaticResource AccentAiBrush}" BorderBrush="{StaticResource BorderSubtleBrush}" FontSize="11"/>
+                        <Button Content="Close (Esc)" Click="OnCloseShortcutReference" Padding="10,3" Background="{StaticResource SurfaceElevatedBrush}" Foreground="{StaticResource TextPrimaryBrush}" BorderBrush="{StaticResource BorderSubtleBrush}" FontSize="11"/>
+                    </StackPanel>
+                </DockPanel>
+
+                <TextBlock x:Name="TxtShortcutRefSubtitle" DockPanel.Dock="Top" Text="Generated live from ShortcutRegistry — shows your effective bindings and active context." Foreground="{StaticResource TextSecondaryBrush}" FontSize="11" Margin="0,0,0,8"/>
+
+                <TextBox x:Name="ShortcutRefSearchBox" DockPanel.Dock="Top" Background="{StaticResource SurfaceBgBrush}" Foreground="{StaticResource TextPrimaryBrush}" BorderBrush="{StaticResource BorderSubtleBrush}" CaretBrush="{StaticResource TextPrimaryBrush}" Padding="7,5" FontFamily="Cascadia Mono, Consolas" FontSize="12" Margin="0,0,0,10" TextChanged="OnShortcutRefSearchChanged"/>
+
+                <ListBox x:Name="ShortcutRefList" Background="{StaticResource SurfaceBgBrush}" Foreground="{StaticResource TextPrimaryBrush}" BorderBrush="{StaticResource BorderSubtleBrush}" FontFamily="Cascadia Mono, Consolas" FontSize="12"/>
             </DockPanel>
         </Border>
 

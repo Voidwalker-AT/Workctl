@@ -15,23 +15,25 @@ namespace WorkCtlTerminal;
 
 public partial class MainWindow
 {
-    private sealed record SettingsCategoryItem(string Id, string Title, string AccentBrushKey);
+    private sealed record SettingsCategoryItem(string Id, string Group, string Title, string AccentBrushKey);
 
     private static readonly SettingsCategoryItem[] AllSettingsCategories =
     [
-        new("startup", "Startup & Profiles", "AccentNeutralBrush"),
-        new("appearance", "Appearance & Accessibility", "AccentNeutralBrush"),
-        new("terminal", "Terminal I/O", "AccentNeutralBrush"),
-        new("shortcuts", "Shortcuts", "AccentNeutralBrush"),
-        new("modules", "Workstation Modules", "AccentFilesBrush"),
-        new("integrations", "Integrations", "AccentDevelopmentBrush"),
-        new("assistant", "AI Assistant", "AccentAiBrush"),
-        new("learning", "Learning & Completion", "AccentAiBrush"),
-        new("performance", "Performance", "AccentPackagesBrush"),
-        new("security", "Security & Privacy", "AccentWarningBrush"),
-        new("agent", "Agent Interface", "AccentDevelopmentBrush"),
-        new("diagnostics", "Diagnostics & About", "AccentNeutralBrush")
+        new("startup", "STARTUP & PROFILES", "Startup & Profiles", "AccentNeutralBrush"),
+        new("appearance", "APPEARANCE", "Appearance & Accessibility", "AccentNeutralBrush"),
+        new("terminal", "TERMINAL & KEYS", "Terminal I/O", "AccentNeutralBrush"),
+        new("shortcuts", "TERMINAL & KEYS", "Keyboard Shortcuts", "AccentNeutralBrush"),
+        new("modules", "TOOLS", "Workstation Modules", "AccentFilesBrush"),
+        new("integrations", "TOOLS", "Integrations", "AccentDevelopmentBrush"),
+        new("assistant", "ASSISTANT & PRIVACY", "AI Assistant", "AccentAiBrush"),
+        new("learning", "ASSISTANT & PRIVACY", "Learning & Completion", "AccentAiBrush"),
+        new("security", "ASSISTANT & PRIVACY", "Security & Privacy", "AccentWarningBrush"),
+        new("performance", "ADVANCED", "Performance", "AccentPackagesBrush"),
+        new("agent", "ADVANCED", "Agent Interface", "AccentDevelopmentBrush"),
+        new("diagnostics", "ADVANCED", "Diagnostics & About", "AccentNeutralBrush")
     ];
+
+    private string? _capturingShortcutActionId;
 
     private readonly WorkCtlSettingsStore _settingsStore = new();
     private readonly AsyncRequestGate _settingsGate = new();
@@ -129,25 +131,180 @@ public partial class MainWindow
 
     private void ApplyModuleVisibilitySettings(ModulesSettings m)
     {
-        var vis = new HashSet<string>(m.VisibleCategories, StringComparer.OrdinalIgnoreCase);
-        BtnTopTasks.Visibility = vis.Contains("Machine") ? Visibility.Visible : Visibility.Collapsed;
-        BtnTopFiles.Visibility = vis.Contains("Filesystem") ? Visibility.Visible : Visibility.Collapsed;
-        BtnTopDev.Visibility = vis.Contains("Development") ? Visibility.Visible : Visibility.Collapsed;
-        BtnTopPackages.Visibility = vis.Contains("Packages") ? Visibility.Visible : Visibility.Collapsed;
-        BtnTopAi.Visibility = vis.Contains("Intelligence") ? Visibility.Visible : Visibility.Collapsed;
-        BtnTopGuide.Visibility = vis.Contains("Reference") ? Visibility.Visible : Visibility.Collapsed;
+        // Visibility is enforced dynamically in the compact Tools menu and Command Palette
+        // without destroying backends or crowding the terminal-first toolbar.
+        _ = m;
     }
 
     private void UpdateTopBarTooltips(IReadOnlyDictionary<string, string> shortcuts)
     {
-        BtnTopTasks.ToolTip = $"Machine · Task Manager ({ShortcutRegistry.GetChord(shortcuts, "open.tasks")})";
-        BtnTopFiles.ToolTip = $"Filesystem · Explorer ({ShortcutRegistry.GetChord(shortcuts, "open.files")})";
-        BtnTopDev.ToolTip = $"Development · WSCTL, ULVO & UTAVO ({ShortcutRegistry.GetChord(shortcuts, "open.projects")})";
-        BtnTopPackages.ToolTip = $"Packages · WinGet & Scoop ({ShortcutRegistry.GetChord(shortcuts, "open.packages")})";
-        BtnTopGuide.ToolTip = $"Reference · Unified Command Guide ({ShortcutRegistry.GetChord(shortcuts, "open.guide")})";
-        BtnTopAi.ToolTip = $"Intelligence · Local Grounded Assistant ({ShortcutRegistry.GetChord(shortcuts, "open.assistant")})";
-        BtnTopPalette.ToolTip = $"Grouped Command Palette ({ShortcutRegistry.GetChord(shortcuts, "open.palette")})";
+        BtnNewDefaultTab.ToolTip = $"New Default Shell Tab ({ShortcutRegistry.GetChord(shortcuts, "terminal.new_tab")})";
+        BtnProfilePicker.ToolTip = $"Shell Profile Picker ({ShortcutRegistry.GetChord(shortcuts, "terminal.profile_picker")})";
+        BtnToolsMenu.ToolTip = $"Workstation Tools & Modules ({ShortcutRegistry.GetChord(shortcuts, "open.tools")})";
+        BtnShortcutsRef.ToolTip = $"Keyboard Shortcut Quick Reference ({ShortcutRegistry.GetChord(shortcuts, "open.shortcut_reference")})";
         BtnTopSettings.ToolTip = $"Open Settings ({ShortcutRegistry.GetChord(shortcuts, "open.settings")})";
+    }
+
+    private void UpdateAdaptiveOverlayLayout()
+    {
+        double w = ActualWidth;
+        bool narrow = w > 0 && w < 960;
+
+        void ApplyToDrawer(Border drawer)
+        {
+            if (narrow)
+            {
+                drawer.HorizontalAlignment = HorizontalAlignment.Stretch;
+                drawer.Width = double.NaN;
+                drawer.BorderThickness = new Thickness(0);
+            }
+            else
+            {
+                drawer.HorizontalAlignment = HorizontalAlignment.Right;
+                drawer.Width = Math.Clamp(w * 0.44, 420, 620);
+                drawer.BorderThickness = new Thickness(1, 0, 0, 0);
+            }
+        }
+
+        ApplyToDrawer(ModuleOverlay);
+        ApplyToDrawer(AssistantOverlay);
+    }
+
+    private void OnNewDefaultTab(object sender, RoutedEventArgs e)
+        => OpenNewTab(_effectiveSettings.Startup.ResolveShellProfile(), ResolveDefaultStartingDirectory());
+
+    private void OnOpenProfilePicker(object sender, RoutedEventArgs e) => OpenProfilePickerMenu();
+
+    private void OpenProfilePickerMenu()
+    {
+        var menu = new ContextMenu
+        {
+            Background = SemanticBrush("SurfaceSecondaryBrush"),
+            Foreground = SemanticBrush("TextPrimaryBrush"),
+            BorderBrush = SemanticBrush("BorderSubtleBrush")
+        };
+
+        void AddProfile(string label, TerminalShellProfile profile)
+        {
+            string exe = ResolveShellExecutableForDisplay(profile);
+            bool found = File.Exists(exe) || exe.Equals("cmd.exe", StringComparison.OrdinalIgnoreCase);
+            var mi = new MenuItem
+            {
+                Header = $"{label}  ({(found ? Path.GetFileName(exe) : "fallback")})",
+                Foreground = SemanticBrush("TextPrimaryBrush"),
+                Background = SemanticBrush("SurfaceSecondaryBrush")
+            };
+            mi.Click += (_, _) => OpenNewTab(profile, ResolveDefaultStartingDirectory());
+            menu.Items.Add(mi);
+        }
+
+        AddProfile("PowerShell 7 (Recommended)", TerminalShellProfile.PowerShell);
+        AddProfile("Windows PowerShell 5.1", TerminalShellProfile.WindowsPowerShell);
+        AddProfile("Command Prompt (CMD)", TerminalShellProfile.Cmd);
+
+        menu.PlacementTarget = BtnProfilePicker;
+        menu.IsOpen = true;
+    }
+
+    private void OnOpenToolsMenu(object sender, RoutedEventArgs e) => OpenToolsMenu();
+
+    private void OpenToolsMenu()
+    {
+        var vis = new HashSet<string>(_effectiveSettings.Modules.VisibleCategories, StringComparer.OrdinalIgnoreCase);
+        IReadOnlyDictionary<string, string> sc = _effectiveSettings.Shortcuts;
+        string Chord(string id) => ShortcutRegistry.GetChord(sc, id);
+
+        var menu = new ContextMenu
+        {
+            Background = SemanticBrush("SurfaceSecondaryBrush"),
+            Foreground = SemanticBrush("TextPrimaryBrush"),
+            BorderBrush = SemanticBrush("BorderSubtleBrush")
+        };
+
+        void AddTool(string category, string label, string actionId, Action onClick)
+        {
+            var mi = new MenuItem
+            {
+                Header = $"[{category}]  {label}",
+                InputGestureText = Chord(actionId),
+                Foreground = SemanticBrush("TextPrimaryBrush"),
+                Background = SemanticBrush("SurfaceSecondaryBrush")
+            };
+            mi.Click += (_, _) => onClick();
+            menu.Items.Add(mi);
+        }
+
+        if (vis.Contains("Machine")) AddTool("Machine", "Task Manager", "open.tasks", ToggleTasksOverlay);
+        if (vis.Contains("Filesystem")) AddTool("Files", "Files Explorer", "open.files", ToggleFilesOverlay);
+        if (vis.Contains("Development")) AddTool("Development", "Projects & Runtimes (WSCTL / ULVO / UTAVO)", "open.projects", ToggleProjectsOverlay);
+        if (vis.Contains("Packages")) AddTool("Packages", "Packages (WinGet & Scoop)", "open.packages", TogglePackagesOverlay);
+        if (vis.Contains("Intelligence")) AddTool("Intelligence", "Local AI Assistant", "open.assistant", () => ToggleAssistantOverlay());
+        if (vis.Contains("Reference")) AddTool("Reference", "Unified Command Guide", "open.guide", ToggleGuideOverlay);
+        menu.Items.Add(new Separator());
+        AddTool("Navigation", "Command Palette", "open.palette", ToggleCommandPalette);
+        AddTool("Navigation", "Keyboard Shortcut Reference", "open.shortcut_reference", ToggleShortcutReference);
+
+        menu.PlacementTarget = BtnToolsMenu;
+        menu.IsOpen = true;
+    }
+
+    private void OnToggleShortcutReference(object sender, RoutedEventArgs e) => ToggleShortcutReference();
+
+    private void OnCloseShortcutReference(object sender, RoutedEventArgs e) => CloseShortcutReference();
+
+    private void OnShortcutRefOpenEditor(object sender, RoutedEventArgs e)
+    {
+        CloseShortcutReference();
+        ToggleSettingsOverlay("shortcuts");
+    }
+
+    private void OnShortcutRefSearchChanged(object sender, TextChangedEventArgs e)
+    {
+        if (ShortcutRefOverlay.Visibility == Visibility.Visible)
+            PopulateShortcutReference(ShortcutRefSearchBox.Text);
+    }
+
+    private void ToggleShortcutReference()
+    {
+        if (ShortcutRefOverlay.Visibility == Visibility.Visible)
+        {
+            CloseShortcutReference();
+            return;
+        }
+        ShortcutRefSearchBox.Text = string.Empty;
+        PopulateShortcutReference(null);
+        ShortcutRefOverlay.Visibility = Visibility.Visible;
+        ShortcutRefSearchBox.Focus();
+    }
+
+    private void CloseShortcutReference()
+    {
+        ShortcutRefOverlay.Visibility = Visibility.Collapsed;
+        TerminalCanvas.Focus();
+    }
+
+    private void PopulateShortcutReference(string? filter)
+    {
+        ShortcutRefList.Items.Clear();
+        ShortcutScope activeScope = GetActiveShortcutScope();
+        TxtShortcutRefSubtitle.Text = $"Active Context: {activeScope} · Showing your effective bindings from ShortcutRegistry (Esc to close).";
+
+        string q = (filter ?? string.Empty).Trim();
+        foreach (ShortcutActionDescriptor act in ShortcutRegistry.Actions)
+        {
+            string chord = ShortcutRegistry.GetChord(_effectiveSettings.Shortcuts, act.ActionId);
+            string chordDisplay = string.IsNullOrEmpty(chord) ? "(Unbound)" : chord;
+            string line = $"[{act.Category,-12} · {act.Scope,-11}]  {chordDisplay,-16}  {act.Label,-30}  {act.Description}";
+            if (string.IsNullOrEmpty(q) || line.Contains(q, StringComparison.OrdinalIgnoreCase))
+                ShortcutRefList.Items.Add(line);
+        }
+
+        if (string.IsNullOrEmpty(q) || "shell ctrl+c tab psreadline".Contains(q, StringComparison.OrdinalIgnoreCase))
+        {
+            ShortcutRefList.Items.Add("─── Protected Native Shell Shortcuts (Never Intercepted) ───");
+            foreach ((string chord, string owner, string reason) in ShortcutRegistry.ShellOwnedShortcuts)
+                ShortcutRefList.Items.Add($"[Shell Owned]              {chord,-16}  {owner,-30}  {reason}");
+        }
     }
 
     private void OnToggleSettings(object sender, RoutedEventArgs e) => ToggleSettingsOverlay();
@@ -188,6 +345,7 @@ public partial class MainWindow
                 return;
         }
 
+        _capturingShortcutActionId = null;
         _settingsGate.CancelCurrent();
         _settingsDraft = null;
         _settingsDirty = false;
@@ -196,6 +354,15 @@ public partial class MainWindow
         SettingsOverlay.Visibility = Visibility.Collapsed;
         TerminalCanvas.Focus();
         StatusText.Text = "Settings closed — active shell session preserved.";
+    }
+
+    private void CancelShortcutCaptureIfActive()
+    {
+        if (_capturingShortcutActionId is null)
+            return;
+        _capturingShortcutActionId = null;
+        if (SettingsOverlay.Visibility == Visibility.Visible && _settingsDraft is not null)
+            RenderSettingsPage("shortcuts", SettingsSearchBox.Text);
     }
 
     private void MarkSettingsDirty(bool previewAppearance = false)
@@ -226,7 +393,7 @@ public partial class MainWindow
         for (int i = 0; i < _visibleSettingsCategories.Count; i++)
         {
             SettingsCategoryItem cat = _visibleSettingsCategories[i];
-            SettingsCategoryList.Items.Add(cat.Title);
+            SettingsCategoryList.Items.Add($"{cat.Group}  ·  {cat.Title}");
             if (cat.Id.Equals(_activeSettingsCategoryId, StringComparison.OrdinalIgnoreCase))
                 selectIdx = i;
         }
@@ -617,7 +784,23 @@ public partial class MainWindow
 
     private void RenderShortcutsPage(WorkCtlSettings d, string? searchQuery)
     {
-        MakeSectionHeader("Keyboard Shortcuts", "One shared registry used by MainWindow, Command Palette, Guide, and Settings. Shell-owned chords (Ctrl+C, Tab, Enter, typing) are protected.");
+        MakeSectionHeader("Keyboard Shortcuts", "One shared registry across MainWindow, Tools menu, Palette, Quick Reference, and Settings. Click Capture to press a key chord (Esc cancels). AltGr, OS-reserved, and native shell chords are protected.");
+
+        var topActions = new WrapPanel { Margin = new Thickness(0, 0, 0, 8) };
+        topActions.Children.Add(MakeDrawerButton("Open Quick Reference (Ctrl+Shift+/)", (_, _) => { CancelAndCloseSettings(); ToggleShortcutReference(); }));
+        topActions.Children.Add(MakeDrawerButton("Restore All Shortcut Defaults", (_, _) =>
+        {
+            d.Shortcuts = ShortcutRegistry.CreateDefaultBindings();
+            _capturingShortcutActionId = null;
+            MarkSettingsDirty();
+            RenderSettingsPage("shortcuts", searchQuery);
+        }));
+        SettingsContentHost.Children.Add(topActions);
+
+        if (_capturingShortcutActionId is not null)
+        {
+            SettingsContentHost.Children.Add(MakeHelpText($"● CAPTURING SHORTCUT FOR '{_capturingShortcutActionId}' — press your desired key chord now (Esc to cancel; keys will not be sent to the shell).", "AccentWarningBrush"));
+        }
 
         IReadOnlyList<ShortcutConflict> conflicts = ShortcutRegistry.ValidateBindings(d.Shortcuts);
         if (conflicts.Count > 0)
@@ -630,36 +813,54 @@ public partial class MainWindow
                 !act.Label.Contains(searchQuery, StringComparison.OrdinalIgnoreCase) &&
                 !current.Contains(searchQuery, StringComparison.OrdinalIgnoreCase) &&
                 !act.Category.Contains(searchQuery, StringComparison.OrdinalIgnoreCase) &&
+                !act.Scope.ToString().Contains(searchQuery, StringComparison.OrdinalIgnoreCase) &&
                 !"shortcut hotkey keybinding".Contains(searchQuery, StringComparison.OrdinalIgnoreCase))
             {
                 continue;
             }
 
-            var row = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 0, 0, 6) };
+            bool isCapturing = string.Equals(_capturingShortcutActionId, act.ActionId, StringComparison.OrdinalIgnoreCase);
+            var row = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 0, 0, 5) };
             row.Children.Add(new TextBlock
             {
-                Text = $"[{act.Category,-12}] {act.Label,-26}",
+                Text = $"[{act.Scope,-11}] {act.Label,-28}",
                 FontFamily = new FontFamily("Cascadia Mono, Consolas"),
                 FontSize = 11,
                 Foreground = SemanticBrush("TextPrimaryBrush"),
                 Width = 310,
                 VerticalAlignment = VerticalAlignment.Center
             });
-            row.Children.Add(MakeTextBox(current, 150, v =>
+            row.Children.Add(MakeTextBox(string.IsNullOrEmpty(current) ? "" : current, 130, v =>
             {
                 d.Shortcuts[act.ActionId] = ShortcutRegistry.NormalizeChord(v);
                 MarkSettingsDirty();
             }));
+            row.Children.Add(MakeDrawerButton(isCapturing ? "Listening..." : "Capture", (_, _) =>
+            {
+                _capturingShortcutActionId = isCapturing ? null : act.ActionId;
+                RenderSettingsPage("shortcuts", searchQuery);
+            }));
+            if (act.AllowEmpty)
+            {
+                row.Children.Add(MakeDrawerButton("Clear", (_, _) =>
+                {
+                    d.Shortcuts[act.ActionId] = string.Empty;
+                    _capturingShortcutActionId = null;
+                    MarkSettingsDirty();
+                    RenderSettingsPage("shortcuts", searchQuery);
+                }));
+            }
             row.Children.Add(MakeDrawerButton("Reset", (_, _) =>
             {
                 d.Shortcuts[act.ActionId] = act.DefaultChord;
+                _capturingShortcutActionId = null;
                 MarkSettingsDirty();
                 RenderSettingsPage("shortcuts", searchQuery);
             }));
             SettingsContentHost.Children.Add(row);
         }
 
-        SettingsContentHost.Children.Add(MakeHelpText("Protected Shell-Owned Shortcuts (never intercepted): Ctrl+C (SIGINT), Tab / Shift+Tab (completion), Ctrl+R (history), Enter, normal typing."));
+        SettingsContentHost.Children.Add(MakeHelpText("Protected Shell & AltGr Rules: Ctrl+C, Tab, Ctrl+R, Enter, normal typing, OS-reserved chords (Ctrl+Shift+Esc), and Ctrl+Alt+<printable> (AltGr) are never stolen."));
     }
 
     private void RenderModulesPage(WorkCtlSettings d)
