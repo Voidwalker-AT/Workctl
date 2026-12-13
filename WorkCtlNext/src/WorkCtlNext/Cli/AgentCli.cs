@@ -71,6 +71,7 @@ public sealed class AgentCli
             "utavo" => "utavo.status",
             "guide" => "workctl.guide",
             "assist-context" or "assist" => "workctl.assist.context",
+            "workspace-context" or "ws-context" => "workspace.context",
             "rm" or "delete" or "del" => "fs.delete",
             "mv" or "move" => "fs.move",
             "cp" or "copy" => "fs.copy",

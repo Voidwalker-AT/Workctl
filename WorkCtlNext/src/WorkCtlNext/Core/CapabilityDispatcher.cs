@@ -206,6 +206,17 @@ public sealed class CapabilityDispatcher
             "suggest --query <text> --json",
             ExecuteSuggestAsync));
 
+        reg.Register(new RegisteredCapability(
+            "workspace.context",
+            "Workspace Knowledge Context",
+            "Compact read-only workspace knowledge lookup reusing the shared persistent index (project identity, repo, runtime, docs, audit evidence, ambiguity, freshness).",
+            "core",
+            RiskClassification.ReadOnly,
+            [],
+            formats,
+            "workspace-context [--path <path>] [--query <text>] [--limit <n>] --json",
+            ExecuteWorkspaceContextAsync));
+
         // Phase 2 / 2.1 read-only machine, task-manager, Git, app, and filesystem inspection capabilities
         reg.Register(new RegisteredCapability(
             "windows.processes",
@@ -1136,6 +1147,158 @@ public sealed class CapabilityDispatcher
             queryAdvice,
             guides
         };
+    }
+
+    private Task<object?> ExecuteWorkspaceContextAsync(CapabilityInvocationRequest req, CancellationToken cancellationToken)
+    {
+        if (req.Limit.HasValue && (req.Limit.Value <= 0 || req.Limit.Value > WorkspaceIntelligenceSettings.MaxAllowedResultLimit))
+        {
+            throw new DispatchFailureException(
+                2,
+                new ErrorDetail(
+                    "INVALID_ARGUMENTS",
+                    $"--limit must be between 1 and {WorkspaceIntelligenceSettings.MaxAllowedResultLimit} (got {req.Limit.Value}).",
+                    "core"));
+        }
+
+        string? settingsPathOverride = Environment.GetEnvironmentVariable(WorkCtlSettingsStore.SettingsPathEnvVar);
+        WorkspaceIntelligenceSettings? wsSettings = null;
+        if (!string.IsNullOrWhiteSpace(settingsPathOverride) && File.Exists(settingsPathOverride))
+        {
+            wsSettings = new WorkCtlSettingsStore(settingsPathOverride).Load().Settings.Workspace;
+        }
+        else
+        {
+            var defaultStore = new WorkCtlSettingsStore();
+            if (File.Exists(defaultStore.SettingsFilePath))
+                wsSettings = defaultStore.Load().Settings.Workspace;
+        }
+
+        string fallbackRoot = !string.IsNullOrWhiteSpace(Config.WorkspaceRoot) && Directory.Exists(Config.WorkspaceRoot)
+            ? Config.WorkspaceRoot
+            : Environment.CurrentDirectory;
+
+        if (wsSettings is null)
+        {
+            wsSettings = new WorkspaceIntelligenceSettings { ManagedRoots = [fallbackRoot] };
+        }
+        else if (wsSettings.ManagedRoots is null || wsSettings.ManagedRoots.Count == 0)
+        {
+            wsSettings.ManagedRoots = [fallbackRoot];
+        }
+
+        string? explicitIndexPath = Environment.GetEnvironmentVariable("WORKCTL_WORKSPACE_INDEX_PATH");
+        var indexStore = new WorkCtlNext.Workspace.WorkspaceKnowledgeIndexStore(
+            string.IsNullOrWhiteSpace(explicitIndexPath) ? null : explicitIndexPath);
+        var service = new WorkCtlNext.Workspace.WorkspaceKnowledgeService(indexStore);
+
+        string targetPath = !string.IsNullOrWhiteSpace(req.TargetPath)
+            ? req.TargetPath
+            : (!string.IsNullOrWhiteSpace(req.WorkingDirectory) ? req.WorkingDirectory : Environment.CurrentDirectory);
+
+        string? wsJson = File.Exists(Path.Combine(fallbackRoot, "workspace.json"))
+            ? Path.Combine(fallbackRoot, "workspace.json")
+            : null;
+
+        WorkCtlNext.Workspace.WorkspaceSnapshotResult snapRes = service.GetOrReconcileSnapshot(
+            wsSettings,
+            fallbackWorkspaceRoot: fallbackRoot,
+            wsctlWorkspaceJsonPath: wsJson,
+            targetPathForLiveCheck: targetPath,
+            allowStale: false,
+            forceRefresh: false,
+            cancellationToken: cancellationToken);
+
+        WorkCtlNext.Workspace.WorkspaceIndexSnapshot snap = snapRes.Snapshot;
+        WorkCtlNext.Workspace.WorkspaceContextResolution resolved = WorkCtlNext.Workspace.WorkspaceContextResolver.ResolvePath(snap, targetPath);
+
+        int effectiveMax = Math.Clamp(wsSettings.MaxResultLimit, 1, WorkspaceIntelligenceSettings.MaxAllowedResultLimit);
+        int limit = req.Limit ?? Math.Min(10, effectiveMax);
+
+        IReadOnlyList<WorkCtlNext.Workspace.WorkspaceSearchHit> allHits = !string.IsNullOrWhiteSpace(req.Query)
+            ? WorkCtlNext.Workspace.WorkspaceContextResolver.Search(snap, req.Query, scopeProjectId: resolved.Project?.ProjectId, limit: WorkspaceIntelligenceSettings.MaxAllowedResultLimit)
+            : [];
+
+        IReadOnlyList<WorkCtlNext.Workspace.WorkspaceKnowledgeRecord> allRuntimes = resolved.RuntimeBindings
+            ?? (resolved.RuntimeBinding is not null ? [resolved.RuntimeBinding] : []);
+        IReadOnlyList<WorkCtlNext.Workspace.WorkspaceKnowledgeRecord> allCandidates = resolved.IsAmbiguous
+            ? resolved.CandidateProjects
+            : [];
+
+        var declaredActions = resolved.DeclaredActions.Take(limit).Select(a => new { name = a.DisplayName, summary = a.Summary }).ToList();
+        var relevantDocs = resolved.RelevantDocs.Take(limit).Select(d => new { name = d.DisplayName, path = d.Path, summary = d.Summary }).ToList();
+        var auditEvidence = resolved.VerificationRecords.Take(limit).Select(v => new { name = v.DisplayName, path = v.Path, summary = v.Summary }).ToList();
+        var searchHits = allHits.Take(limit).Select(h => new { id = h.Record.StableId, type = h.Record.EntityType.ToString(), name = h.Record.DisplayName, path = h.Record.Path, layer = h.RetrievalLayer, score = h.Score }).ToList();
+        var runtimeBindings = allRuntimes.Take(limit).Select(r => new { provider = r.Provider, name = r.DisplayName, summary = r.Summary, source = r.Source, freshness = r.Freshness.ToString() }).ToList();
+        var ambiguousCandidates = allCandidates.Take(limit).Select(c => new { id = c.ProjectId, stableId = c.StableId, name = c.DisplayName, path = c.Path }).ToList();
+
+        bool truncated =
+            resolved.DeclaredActions.Count > limit ||
+            resolved.RelevantDocs.Count > limit ||
+            resolved.VerificationRecords.Count > limit ||
+            allHits.Count > limit ||
+            allRuntimes.Count > limit ||
+            allCandidates.Count > limit;
+
+        object payload = new
+        {
+            schemaVersion = snap.SchemaVersion,
+            generation = snap.Generation,
+            indexSource = snapRes.Source,
+            wasReusedFromDisk = snapRes.WasReusedFromDisk,
+            indexReadMs = snapRes.IndexReadMs,
+            discoveryMs = snapRes.DiscoveryMs,
+            indexState = snap.State.ToString(),
+            freshness = resolved.Freshness.ToString(),
+            lastReconciledUtc = snap.LastReconciledUtc,
+            workspaceRoot = resolved.WorkspaceRoot,
+            unavailableRoots = snapRes.UnavailableRoots,
+            project = resolved.Project is null ? null : new
+            {
+                id = resolved.Project.ProjectId,
+                stableId = resolved.Project.StableId,
+                name = resolved.Project.DisplayName,
+                path = resolved.Project.Path,
+                registrationStatus = resolved.RegistrationStatus.ToString(),
+                provider = resolved.Project.Provider
+            },
+            isAmbiguous = resolved.IsAmbiguous,
+            ambiguityReason = resolved.AmbiguityReason,
+            ambiguousCandidates,
+            repository = resolved.Repository is null ? null : new
+            {
+                branch = resolved.Repository.SourceRevision,
+                path = resolved.Repository.Path,
+                isWorktree = resolved.Repository.EntityType == WorkCtlNext.Workspace.WorkspaceEntityType.Worktree
+            },
+            runtimeBinding = resolved.RuntimeBinding is null ? null : new
+            {
+                provider = resolved.RuntimeBinding.Provider,
+                summary = resolved.RuntimeBinding.Summary,
+                source = resolved.RuntimeBinding.Source,
+                freshness = resolved.RuntimeBinding.Freshness.ToString()
+            },
+            runtimeBindings,
+            declaredActions,
+            relevantDocs,
+            auditEvidence,
+            searchHits,
+            counts = new
+            {
+                limitApplied = limit,
+                truncated,
+                totalDeclaredActions = resolved.DeclaredActions.Count,
+                totalRelevantDocs = resolved.RelevantDocs.Count,
+                totalAuditEvidence = resolved.VerificationRecords.Count,
+                totalSearchHits = allHits.Count,
+                totalRuntimeBindings = allRuntimes.Count,
+                totalAmbiguousCandidates = allCandidates.Count
+            },
+            warnings = snapRes.Warnings,
+            provenanceNote = resolved.ProvenanceNote
+        };
+
+        return Task.FromResult<object?>(payload);
     }
 
     private static DispatchOutcome MakeError(int exitCode, string capId, DateTimeOffset now, long durationMs, ErrorDetail err)

@@ -410,6 +410,7 @@ public sealed class WorkCtlSettingsStore
         settings.Learning ??= new LearningSettings();
         settings.Performance ??= new PerformanceSettings();
         settings.Agent ??= new AgentSettings();
+        settings.Workspace ??= new WorkspaceIntelligenceSettings();
 
         settings.Shortcuts ??= ShortcutRegistry.CreateDefaultBindings();
         foreach (ShortcutActionDescriptor action in ShortcutRegistry.Actions)

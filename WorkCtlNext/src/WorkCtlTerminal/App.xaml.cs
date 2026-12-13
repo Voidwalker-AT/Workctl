@@ -31,6 +31,17 @@ public partial class App : Application
             }
             validatedSettingsPath = resolved;
         }
+        else
+        {
+            string? envSettingsPath = Environment.GetEnvironmentVariable(WorkCtlNext.Core.WorkCtlSettingsStore.SettingsPathEnvVar);
+            if (!string.IsNullOrWhiteSpace(envSettingsPath) &&
+                !WorkCtlNext.Core.WorkCtlSettingsStore.TryValidateSettingsFilePath(envSettingsPath, out _, out string? envPathError))
+            {
+                MessageBox.Show(envPathError ?? "Invalid WORKCTL_SETTINGS_PATH environment variable.", "WorkCtl Startup Error", MessageBoxButton.OK, MessageBoxImage.Error);
+                Shutdown(2);
+                return;
+            }
+        }
 
         for (int i = 0; i < e.Args.Length; i++)
         {

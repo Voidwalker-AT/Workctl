@@ -30,6 +30,7 @@ public sealed class WorkCtlSettings
     public LearningSettings Learning { get; set; } = new();
     public PerformanceSettings Performance { get; set; } = new();
     public AgentSettings Agent { get; set; } = new();
+    public WorkspaceIntelligenceSettings Workspace { get; set; } = new();
 
     [JsonExtensionData]
     public Dictionary<string, JsonElement>? UnknownFields { get; set; }
@@ -259,6 +260,22 @@ public static class WorkCtlSettingsValidator
         if (settings.Agent.DefaultResultLimit is < 5 or > 500)
             errors.Add(new("Agent.DefaultResultLimit", "Agent result limit must be between 5 and 500."));
 
+        if (settings.Workspace is not null)
+        {
+            if (settings.Workspace.MaxIndexedFileSizeKb is < WorkspaceIntelligenceSettings.MinIndexedFileSizeKb or > WorkspaceIntelligenceSettings.MaxAllowedIndexedFileSizeKb)
+                errors.Add(new("Workspace.MaxIndexedFileSizeKb", $"Workspace max indexed file size must be between {WorkspaceIntelligenceSettings.MinIndexedFileSizeKb} and {WorkspaceIntelligenceSettings.MaxAllowedIndexedFileSizeKb} KB."));
+            if (settings.Workspace.WatcherDebounceMs is < WorkspaceIntelligenceSettings.MinWatcherDebounceMs or > WorkspaceIntelligenceSettings.MaxWatcherDebounceMs)
+                errors.Add(new("Workspace.WatcherDebounceMs", $"Workspace watcher debounce must be between {WorkspaceIntelligenceSettings.MinWatcherDebounceMs} and {WorkspaceIntelligenceSettings.MaxWatcherDebounceMs} ms."));
+            if (settings.Workspace.StaleThresholdSeconds is < WorkspaceIntelligenceSettings.MinStaleThresholdSeconds or > WorkspaceIntelligenceSettings.MaxStaleThresholdSeconds)
+                errors.Add(new("Workspace.StaleThresholdSeconds", $"Workspace stale threshold must be between {WorkspaceIntelligenceSettings.MinStaleThresholdSeconds} and {WorkspaceIntelligenceSettings.MaxStaleThresholdSeconds} seconds."));
+            if (settings.Workspace.MaxResultLimit is < 1 or > WorkspaceIntelligenceSettings.MaxAllowedResultLimit)
+                errors.Add(new("Workspace.MaxResultLimit", $"Workspace max result limit must be between 1 and {WorkspaceIntelligenceSettings.MaxAllowedResultLimit}."));
+            if (settings.Workspace.MaxPendingWatcherEvents is < WorkspaceIntelligenceSettings.MinPendingWatcherEvents or > WorkspaceIntelligenceSettings.MaxAllowedPendingWatcherEvents)
+                errors.Add(new("Workspace.MaxPendingWatcherEvents", $"Workspace watcher queue capacity must be between {WorkspaceIntelligenceSettings.MinPendingWatcherEvents} and {WorkspaceIntelligenceSettings.MaxAllowedPendingWatcherEvents}."));
+            if (!WorkspaceIntelligenceSettings.ValidContentPolicies.Contains(settings.Workspace.ContentIndexingPolicy))
+                errors.Add(new("Workspace.ContentIndexingPolicy", $"Invalid Workspace content indexing policy '{settings.Workspace.ContentIndexingPolicy}'."));
+        }
+
         IReadOnlyList<ShortcutConflict> shortcutConflicts = ShortcutRegistry.ValidateBindings(settings.Shortcuts);
         foreach (ShortcutConflict conflict in shortcutConflicts)
             errors.Add(new($"Shortcuts.{conflict.ActionId}", conflict.Reason));
@@ -333,6 +350,7 @@ public static class SettingsSearchCatalog
         new("performance", "Performance", "Resource Budgets & Live Metrics", "Inspect app memory, active tabs, cache status, and reduced background activity.", "performance memory cpu lag slow cache scrollback background", SettingApplyTiming.Immediate),
         new("security", "Security & Privacy", "Non-Configurable Safety Invariants", "Review protected processes, protected paths, prompt readiness, and privacy boundaries.", "security privacy policy invariants safety protected path process", SettingApplyTiming.Immediate),
         new("agent", "Agent Interface", "Structured Agent CLI", "Inspect read-only JSON capabilities, compact/detailed defaults, and copy agent instructions.", "agent cli json compact detailed schema mcp", SettingApplyTiming.FutureRequests),
+        new("workspace", "Workspace Intelligence", "Managed Roots, Index & Privacy", "Configure managed workspace roots, automatic incremental updates, exclusions, file-size limits, and rebuild/clear derived index.", "workspace index roots watcher rag exclusions privacy rebuild clear", SettingApplyTiming.Immediate),
         new("diagnostics", "Diagnostics & About", "Diagnostics, Import/Export & About", "Open settings.json, copy redacted diagnostics, import/export validated settings, and About.", "diagnostics about version commit export import reset backup", SettingApplyTiming.Immediate)
     ];
 
@@ -347,5 +365,107 @@ public static class SettingsSearchCatalog
             string haystack = $"{e.CategoryTitle} {e.Title} {e.Description} {e.Keywords}";
             return terms.All(t => haystack.Contains(t, StringComparison.OrdinalIgnoreCase));
         }).ToList();
+    }
+}
+
+public sealed class WorkspaceIntelligenceSettings
+{
+    public const int MinIndexedFileSizeKb = 4;
+    public const int MaxAllowedIndexedFileSizeKb = 4096;
+    public const int MinWatcherDebounceMs = 25;
+    public const int MaxWatcherDebounceMs = 5000;
+    public const int MinStaleThresholdSeconds = 10;
+    public const int MaxStaleThresholdSeconds = 3600;
+    public const int MaxAllowedResultLimit = 50;
+    public const int MinPendingWatcherEvents = 32;
+    public const int MaxAllowedPendingWatcherEvents = 2048;
+
+    public static readonly IReadOnlySet<string> ValidContentPolicies = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+    {
+        "MetadataOnly",
+        "ApprovedDocsAndManifests"
+    };
+
+    public bool IndexingEnabled { get; set; } = true;
+    public bool AutoUpdateOnFileChanges { get; set; } = true;
+    public bool BackgroundRefreshEnabled { get; set; } = true;
+    public List<string> ManagedRoots { get; set; } = [@"E:\Workspace"];
+    public List<string> ExcludedDirectories { get; set; } =
+    [
+        ".git", "node_modules", ".venv", "venv", "bin", "obj", "target", "dist", "build", ".cache", "TempBuild", "Backups"
+    ];
+    public string ContentIndexingPolicy { get; set; } = "ApprovedDocsAndManifests";
+    public int MaxIndexedFileSizeKb { get; set; } = 256;
+    public int WatcherDebounceMs { get; set; } = 150;
+    public int StaleThresholdSeconds { get; set; } = 300;
+    public int MaxResultLimit { get; set; } = 25;
+    public int MaxPendingWatcherEvents { get; set; } = 512;
+
+    [JsonExtensionData]
+    public Dictionary<string, JsonElement>? UnknownFields { get; set; }
+
+    public void NormalizeInPlace(List<string>? warnings = null)
+    {
+        int clampedSize = Math.Clamp(MaxIndexedFileSizeKb, MinIndexedFileSizeKb, MaxAllowedIndexedFileSizeKb);
+        if (clampedSize != MaxIndexedFileSizeKb)
+        {
+            warnings?.Add($"Clamped Workspace.MaxIndexedFileSizeKb from {MaxIndexedFileSizeKb} to {clampedSize}.");
+            MaxIndexedFileSizeKb = clampedSize;
+        }
+
+        int clampedDebounce = Math.Clamp(WatcherDebounceMs, MinWatcherDebounceMs, MaxWatcherDebounceMs);
+        if (clampedDebounce != WatcherDebounceMs)
+        {
+            warnings?.Add($"Clamped Workspace.WatcherDebounceMs from {WatcherDebounceMs} to {clampedDebounce}.");
+            WatcherDebounceMs = clampedDebounce;
+        }
+
+        int clampedStale = Math.Clamp(StaleThresholdSeconds, MinStaleThresholdSeconds, MaxStaleThresholdSeconds);
+        if (clampedStale != StaleThresholdSeconds)
+        {
+            warnings?.Add($"Clamped Workspace.StaleThresholdSeconds from {StaleThresholdSeconds} to {clampedStale}.");
+            StaleThresholdSeconds = clampedStale;
+        }
+
+        int clampedLimit = Math.Clamp(MaxResultLimit, 1, MaxAllowedResultLimit);
+        if (clampedLimit != MaxResultLimit)
+        {
+            warnings?.Add($"Clamped Workspace.MaxResultLimit from {MaxResultLimit} to {clampedLimit}.");
+            MaxResultLimit = clampedLimit;
+        }
+
+        int clampedQueue = Math.Clamp(MaxPendingWatcherEvents, MinPendingWatcherEvents, MaxAllowedPendingWatcherEvents);
+        if (clampedQueue != MaxPendingWatcherEvents)
+        {
+            warnings?.Add($"Clamped Workspace.MaxPendingWatcherEvents from {MaxPendingWatcherEvents} to {clampedQueue}.");
+            MaxPendingWatcherEvents = clampedQueue;
+        }
+
+        if (string.IsNullOrWhiteSpace(ContentIndexingPolicy) || !ValidContentPolicies.Contains(ContentIndexingPolicy))
+        {
+            warnings?.Add($"Reset invalid Workspace.ContentIndexingPolicy '{ContentIndexingPolicy}' to 'ApprovedDocsAndManifests'.");
+            ContentIndexingPolicy = "ApprovedDocsAndManifests";
+        }
+
+        ManagedRoots = (ManagedRoots ?? [])
+            .Where(r => !string.IsNullOrWhiteSpace(r))
+            .Select(r => r.Trim())
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+        ExcludedDirectories = (ExcludedDirectories ?? [])
+            .Where(d => !string.IsNullOrWhiteSpace(d))
+            .Select(d => d.Trim())
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+    }
+
+    public string ComputeFingerprint()
+    {
+        string roots = string.Join("|", (ManagedRoots ?? []).OrderBy(r => r, StringComparer.OrdinalIgnoreCase));
+        string excl = string.Join("|", (ExcludedDirectories ?? []).OrderBy(d => d, StringComparer.OrdinalIgnoreCase));
+        string payload = $"{IndexingEnabled}|{ContentIndexingPolicy}|{MaxIndexedFileSizeKb}|{roots}||{excl}";
+        byte[] hash = System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(payload));
+        return Convert.ToHexString(hash)[..16].ToLowerInvariant();
     }
 }

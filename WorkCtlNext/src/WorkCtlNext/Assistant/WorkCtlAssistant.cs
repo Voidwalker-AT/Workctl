@@ -6,6 +6,7 @@ using System.Text.RegularExpressions;
 using WorkCtlNext.Core;
 using WorkCtlNext.Providers;
 using WorkCtlNext.TerminalEngine;
+using WorkCtlNext.Workspace;
 
 namespace WorkCtlNext.Assistant;
 
@@ -760,7 +761,7 @@ public static class DeterministicWorkCtlAdvisor
         return false;
     }
 
-    public static AssistantResponse Answer(string query, WorkstationContextSnapshot context)
+    public static AssistantResponse Answer(string query, WorkstationContextSnapshot context, WorkspaceIndexSnapshot? workspaceIndex = null)
     {
         string q = (query ?? string.Empty).Trim();
         if (string.IsNullOrEmpty(q))
@@ -849,6 +850,12 @@ public static class DeterministicWorkCtlAdvisor
         if (asksToRun && context.SelectedFileExcludedForPrivacy)
         {
             return FileRunAdvisor.AdviseHowToRun(".env", context);
+        }
+
+        // Grounded Workspace Intelligence lookup when a live/cached WorkspaceIndexSnapshot is provided
+        if (workspaceIndex is not null && TryAnswerFromWorkspaceIndex(q, context, workspaceIndex, out AssistantResponse? wsResp) && wsResp is not null)
+        {
+            return wsResp;
         }
 
         // Architecture / conceptual explanation questions — strictly topic-resolved from the user's actual query
@@ -943,6 +950,204 @@ public static class DeterministicWorkCtlAdvisor
             Evidence: [$"intent:{intent.ToString().ToLowerInvariant()}"],
             Uncertainty: "No high-confidence match in the verified Knowledge Center.",
             AnswerSource: "ClarificationRequested");
+    }
+
+    private static bool TryAnswerFromWorkspaceIndex(
+        string query,
+        WorkstationContextSnapshot context,
+        WorkspaceIndexSnapshot index,
+        out AssistantResponse? response)
+    {
+        response = null;
+        string lower = query.ToLowerInvariant();
+        string freshnessTag = $"index:{index.State} (reconciled {index.LastReconciledUtc:yyyy-MM-dd HH:mm}Z)";
+
+        if (lower.Contains("where is this project", StringComparison.Ordinal) ||
+            lower.Contains("which project", StringComparison.Ordinal))
+        {
+            WorkspaceContextResolution res = WorkspaceContextResolver.ResolvePath(index, context.WorkingDirectory);
+            if (res.IsAmbiguous && res.Project is null)
+            {
+                string candidates = string.Join(", ", res.CandidateProjects.Take(5).Select(p => $"{p.DisplayName} [{p.ProjectId}] ({p.Path})"));
+                response = new AssistantResponse(
+                    Answer: $"Project ownership is ambiguous for '{context.WorkingDirectory}': {res.AmbiguityReason} Candidates: {candidates}. Specify an exact project ID or path to disambiguate.",
+                    SuggestedCommand: null,
+                    Shell: context.ShellProfile,
+                    WorkingDirectory: context.WorkingDirectory,
+                    Provider: "workctl",
+                    Prerequisites: [],
+                    Risk: "ReadOnly",
+                    Explanation: res.ProvenanceNote,
+                    Evidence: res.CandidateProjects.Take(5).Select(p => p.StableId).Append(freshnessTag).ToList(),
+                    Uncertainty: res.AmbiguityReason,
+                    AnswerSource: "ClarificationRequested");
+                return true;
+            }
+            if (res.Project is not null)
+            {
+                string ambNote = res.IsAmbiguous ? $" Note: {res.AmbiguityReason}" : string.Empty;
+                response = new AssistantResponse(
+                    Answer: $"Project '{res.Project.DisplayName}' ({res.RegistrationStatus}) is located at '{res.Project.Path}' (freshness: {res.Freshness}).{ambNote}",
+                    SuggestedCommand: null,
+                    Shell: context.ShellProfile,
+                    WorkingDirectory: context.WorkingDirectory,
+                    Provider: res.Project.Provider,
+                    Prerequisites: [],
+                    Risk: "ReadOnly",
+                    Explanation: res.ProvenanceNote,
+                    Evidence: [res.Project.StableId, freshnessTag],
+                    Uncertainty: res.IsAmbiguous ? res.AmbiguityReason : null,
+                    AnswerSource: "GroundedWorkspaceKnowledge");
+                return true;
+            }
+        }
+
+        if (lower.Contains("which runtime", StringComparison.Ordinal) ||
+            (lower.Contains("runtime", StringComparison.Ordinal) && lower.Contains("this project", StringComparison.Ordinal)))
+        {
+            WorkspaceContextResolution res = WorkspaceContextResolver.ResolvePath(index, context.WorkingDirectory);
+            IReadOnlyList<WorkspaceKnowledgeRecord> bindings = res.RuntimeBindings ?? (res.RuntimeBinding is not null ? [res.RuntimeBinding] : []);
+
+            if (res.IsAmbiguous && bindings.Count > 1)
+            {
+                string cands = string.Join(", ", bindings.Take(5).Select(b => $"{b.Provider}:{b.DisplayName} ({b.Source})"));
+                response = new AssistantResponse(
+                    Answer: $"Multiple runtime bindings are declared for this project ({cands}). Specify which runtime provider you want to inspect before running a provider command.",
+                    SuggestedCommand: null,
+                    Shell: context.ShellProfile,
+                    WorkingDirectory: context.WorkingDirectory,
+                    Provider: "workctl",
+                    Prerequisites: [],
+                    Risk: "ReadOnly",
+                    Explanation: $"Ambiguous runtime bindings ({freshnessTag}). WorkCtl will not arbitrarily choose one provider.",
+                    Evidence: bindings.Take(5).Select(b => b.StableId).Append(freshnessTag).ToList(),
+                    Uncertainty: res.AmbiguityReason ?? "Multiple runtime bindings detected.",
+                    AnswerSource: "ClarificationRequested");
+                return true;
+            }
+
+            if (res.RuntimeBinding is null)
+            {
+                string projLabel = res.Project is not null ? $"'{res.Project.DisplayName}'" : $"'{context.WorkingDirectory}'";
+                response = new AssistantResponse(
+                    Answer: $"No runtime binding is declared in the workspace index for {projLabel} (freshness: {res.Freshness}).",
+                    SuggestedCommand: null,
+                    Shell: context.ShellProfile,
+                    WorkingDirectory: context.WorkingDirectory,
+                    Provider: "workctl",
+                    Prerequisites: [],
+                    Risk: "ReadOnly",
+                    Explanation: $"No verified runtime binding record found ({freshnessTag}).",
+                    Evidence: [freshnessTag],
+                    Uncertainty: "No declared runtime binding in indexed project.",
+                    AnswerSource: "GroundedWorkspaceKnowledge");
+                return true;
+            }
+
+            WorkspaceKnowledgeRecord rb = res.RuntimeBinding;
+            string provider = (rb.Provider ?? string.Empty).Trim().ToLowerInvariant();
+            string staleNote = res.Freshness == KnowledgeFreshness.Stale || rb.Freshness == KnowledgeFreshness.Stale
+                ? " Warning: runtime metadata is stale; reconcile or inspect live state before acting."
+                : string.Empty;
+
+            if (provider == "ulvo")
+            {
+                bool ulvoAvailable = context.AvailableTools.Any(t => t.Equals("ulvo", StringComparison.OrdinalIgnoreCase));
+                response = new AssistantResponse(
+                    Answer: ulvoAvailable
+                        ? $"{rb.Summary} (Authoritative provider: ulvo, availability: available, freshness: {res.Freshness}).{staleNote}"
+                        : $"{rb.Summary} (Authoritative provider: ulvo, availability: unavailable on PATH, freshness: {res.Freshness}). Install or expose 'ulvo' before running ULVO inspection commands.{staleNote}",
+                    SuggestedCommand: ulvoAvailable ? "ulvo inspect . --json" : null,
+                    Shell: context.ShellProfile,
+                    WorkingDirectory: res.Project?.Path ?? context.WorkingDirectory,
+                    Provider: "ulvo",
+                    Prerequisites: ulvoAvailable ? [] : ["ulvo CLI must be available on PATH"],
+                    Risk: "ReadOnly",
+                    Explanation: $"Grounded in verified ULVO connector manifest '{rb.Source}' ({freshnessTag}). WorkCtl never substitutes PATH Python for a verified ULVO-managed runtime.",
+                    Evidence: [rb.StableId, freshnessTag],
+                    Uncertainty: !ulvoAvailable ? "ULVO executable is not reported in available tools." : (staleNote.Length > 0 ? "Stale runtime metadata." : null),
+                    AnswerSource: "GroundedWorkspaceKnowledge");
+                return true;
+            }
+
+            (string? verifiedCmd, string toolName, string providerNote) = provider switch
+            {
+                "dotnet" => ("dotnet --info", "dotnet", "Verified .NET SDK runtime inspection."),
+                "node" or "nodejs" => ("node --version", "node", "Verified Node.js runtime inspection."),
+                "uv" => ("uv --version", "uv", "Verified uv Python toolchain inspection."),
+                "conda" => ("conda info --envs", "conda", "Verified Conda environment inspection."),
+                "poetry" => ("poetry env info", "poetry", "Verified Poetry environment inspection."),
+                _ => ((string?)null, provider, $"Provider '{rb.Provider}' has no verified WorkCtl runtime inspection command contract.")
+            };
+
+            bool providerAvailable = !string.IsNullOrEmpty(toolName) &&
+                                     context.AvailableTools.Any(t => t.Equals(toolName, StringComparison.OrdinalIgnoreCase));
+            string? suggestedCmd = verifiedCmd is not null && providerAvailable ? verifiedCmd : null;
+
+            response = new AssistantResponse(
+                Answer: $"{rb.Summary} (Provider: {rb.Provider}, availability: {(providerAvailable ? "available" : "unavailable/unverified")}, freshness: {res.Freshness}). {(verifiedCmd is null ? providerNote : (providerAvailable ? string.Empty : $"Tool '{toolName}' is not available on PATH."))}{staleNote}".Trim(),
+                SuggestedCommand: suggestedCmd,
+                Shell: context.ShellProfile,
+                WorkingDirectory: res.Project?.Path ?? context.WorkingDirectory,
+                Provider: rb.Provider ?? "unknown",
+                Prerequisites: verifiedCmd is not null && !providerAvailable ? [$"{toolName} must be available on PATH"] : [],
+                Risk: "ReadOnly",
+                Explanation: $"Grounded in runtime binding '{rb.Source}' ({freshnessTag}). {providerNote}",
+                Evidence: [rb.StableId, freshnessTag],
+                Uncertainty: verifiedCmd is null || !providerAvailable ? providerNote : (staleNote.Length > 0 ? "Stale runtime metadata." : null),
+                AnswerSource: "GroundedWorkspaceKnowledge");
+            return true;
+        }
+
+        if (lower.Contains("managed by ulvo", StringComparison.Ordinal) ||
+            (lower.Contains("which projects", StringComparison.Ordinal) && lower.Contains("ulvo", StringComparison.Ordinal)))
+        {
+            List<WorkspaceKnowledgeRecord> bindings = index.Records
+                .Where(r => r.EntityType == WorkspaceEntityType.RuntimeBinding && r.Provider.Equals("ulvo", StringComparison.OrdinalIgnoreCase))
+                .ToList();
+            string summary = bindings.Count == 0
+                ? "No projects in the current workspace index declare an active .ulvo/manifest.toml binding."
+                : $"ULVO-managed projects ({bindings.Count}): " + string.Join(", ", bindings.Select(b => $"{b.ProjectId} ({b.Path})"));
+            response = new AssistantResponse(
+                Answer: summary,
+                SuggestedCommand: "ulvo ls",
+                Shell: context.ShellProfile,
+                WorkingDirectory: context.WorkingDirectory,
+                Provider: "ulvo",
+                Prerequisites: [],
+                Risk: "ReadOnly",
+                Explanation: $"Derived from workspace index ({freshnessTag}). Run 'ulvo ls' to verify live vault state.",
+                Evidence: bindings.Select(b => b.StableId).Append(freshnessTag).ToList(),
+                AnswerSource: "GroundedWorkspaceKnowledge");
+            return true;
+        }
+
+        if (lower.Contains("audit evidence", StringComparison.Ordinal) ||
+            (lower.Contains("latest", StringComparison.Ordinal) && lower.Contains("evidence", StringComparison.Ordinal)))
+        {
+            List<WorkspaceKnowledgeRecord> audits = index.Records
+                .Where(r => r.EntityType == WorkspaceEntityType.AuditEvidence)
+                .OrderByDescending(r => r.Metadata?.GetValueOrDefault("last_write_utc") ?? string.Empty, StringComparer.Ordinal)
+                .Take(5)
+                .ToList();
+            string summary = audits.Count == 0
+                ? "No audit evidence archives were found in the indexed workspace."
+                : "Latest indexed audit evidence: " + string.Join("; ", audits.Select(a => $"{a.DisplayName} ({a.Path})"));
+            response = new AssistantResponse(
+                Answer: summary,
+                SuggestedCommand: null,
+                Shell: context.ShellProfile,
+                WorkingDirectory: context.WorkingDirectory,
+                Provider: "workctl.audit",
+                Prerequisites: [],
+                Risk: "ReadOnly",
+                Explanation: $"Grounded in indexed audit evidence metadata ({freshnessTag}).",
+                Evidence: audits.Select(a => a.StableId).Append(freshnessTag).ToList(),
+                AnswerSource: "GroundedWorkspaceKnowledge");
+            return true;
+        }
+
+        return false;
     }
 }
 
@@ -1090,13 +1295,20 @@ public static class AssistantToolDispatcher
         "inspect_processes",
         "inspect_packages",
         "inspect_ulvo",
-        "inspect_utavo"
+        "inspect_utavo",
+        "workspace_search",
+        "workspace_context",
+        "workspace_projects",
+        "workspace_relationships",
+        "workspace_evidence",
+        "workspace_index_status"
     };
 
     public static AssistantToolCallResult ExecuteReadOnly(
         AssistantToolCallRequest request,
         WorkstationContextSnapshot context,
-        int priorCallsInTurn = 0)
+        int priorCallsInTurn = 0,
+        WorkspaceIndexSnapshot? workspaceIndex = null)
     {
         if (priorCallsInTurn >= MaxToolCallsPerTurn)
             return new AssistantToolCallResult(request.ToolId, false, false, string.Empty, $"Tool-call budget exceeded (max {MaxToolCallsPerTurn} per turn).");
@@ -1128,6 +1340,14 @@ public static class AssistantToolDispatcher
             "inspect_machine" => $"Shell: {context.ShellProfile} | CWD: {context.WorkingDirectory} | Available tools: {context.AvailableTools.Count}",
             "inspect_processes" => "Use read-only WorkCtl Task Manager or 'workctl tasks --json --limit 25' to inspect live processes.",
             "inspect_packages" => "Use read-only WorkCtl Packages drawer or 'workctl packages --json' to inspect WinGet/Scoop packages.",
+            "workspace_search" => FormatWorkspaceSearch(workspaceIndex, request.Arguments?.GetValueOrDefault("query"), request.Arguments?.GetValueOrDefault("project_id")),
+            "workspace_context" => FormatWorkspaceContext(workspaceIndex, request.Arguments?.GetValueOrDefault("path") ?? context.WorkingDirectory),
+            "workspace_projects" => FormatWorkspaceProjects(workspaceIndex),
+            "workspace_relationships" => FormatWorkspaceRelationships(workspaceIndex, request.Arguments?.GetValueOrDefault("project_id") ?? context.DetectedProjectId),
+            "workspace_evidence" => FormatWorkspaceEvidence(workspaceIndex),
+            "workspace_index_status" => workspaceIndex is null
+                ? "Workspace index not loaded."
+                : $"State={workspaceIndex.State} | Records={workspaceIndex.Records.Count} | Roots={workspaceIndex.ManagedRoots.Count} | Reconciled={workspaceIndex.LastReconciledUtc:O}",
             _ => string.Empty
         };
 
@@ -1135,6 +1355,63 @@ public static class AssistantToolDispatcher
             result = result[..MaxOutputChars] + "... [truncated]";
 
         return new AssistantToolCallResult(tool, true, true, result);
+    }
+
+    private static string FormatWorkspaceSearch(WorkspaceIndexSnapshot? index, string? query, string? projectId)
+    {
+        if (index is null) return "Workspace index not loaded.";
+        if (string.IsNullOrWhiteSpace(query)) return "workspace_search requires a non-empty 'query' argument.";
+        IReadOnlyList<WorkspaceSearchHit> hits = WorkspaceContextResolver.Search(index, query, scopeProjectId: projectId, limit: 5);
+        return hits.Count == 0
+            ? $"No workspace records matched '{query}'."
+            : string.Join(" | ", hits.Select(h => $"[{h.Record.EntityType}:{h.Record.StableId}] {h.Record.DisplayName} ({h.Record.Path}, {h.Record.Freshness})"));
+    }
+
+    private static string FormatWorkspaceContext(WorkspaceIndexSnapshot? index, string path)
+    {
+        if (index is null) return "Workspace index not loaded.";
+        WorkspaceContextResolution res = WorkspaceContextResolver.ResolvePath(index, path);
+        if (res.IsAmbiguous)
+        {
+            string cands = res.CandidateProjects.Count > 1
+                ? string.Join(", ", res.CandidateProjects.Take(5).Select(p => $"{p.ProjectId}:{p.DisplayName}"))
+                : string.Join(", ", (res.RuntimeBindings ?? []).Take(5).Select(r => $"{r.Provider}:{r.DisplayName}"));
+            return $"AMBIGUOUS: {res.AmbiguityReason} | Candidates=[{cands}] | Freshness={res.Freshness}";
+        }
+        return res.Project is null
+            ? $"No owning project resolved for '{path}' ({res.ProvenanceNote})."
+            : $"Project={res.Project.DisplayName} ({res.RegistrationStatus}) | Repo={res.Repository?.SourceRevision ?? "none"} | Runtime={res.RuntimeBinding?.Provider ?? "none"} | Freshness={res.Freshness}";
+    }
+
+    private static string FormatWorkspaceProjects(WorkspaceIndexSnapshot? index)
+    {
+        if (index is null) return "Workspace index not loaded.";
+        List<WorkspaceKnowledgeRecord> projects = index.Records.Where(r => r.EntityType == WorkspaceEntityType.Project).Take(15).ToList();
+        return projects.Count == 0
+            ? "No projects indexed."
+            : string.Join(" | ", projects.Select(p => $"{p.ProjectId}:{p.DisplayName} [{p.RegistrationStatus}]"));
+    }
+
+    private static string FormatWorkspaceRelationships(WorkspaceIndexSnapshot? index, string? projectId)
+    {
+        if (index is null) return "Workspace index not loaded.";
+        if (string.IsNullOrWhiteSpace(projectId)) return "workspace_relationships requires 'project_id'.";
+        List<WorkspaceKnowledgeRecord> rels = index.Records
+            .Where(r => string.Equals(r.ProjectId, projectId, StringComparison.OrdinalIgnoreCase) && r.EntityType != WorkspaceEntityType.Project)
+            .Take(10)
+            .ToList();
+        return rels.Count == 0
+            ? $"No related records found for project '{projectId}'."
+            : string.Join(" | ", rels.Select(r => $"{r.EntityType}:{r.DisplayName}"));
+    }
+
+    private static string FormatWorkspaceEvidence(WorkspaceIndexSnapshot? index)
+    {
+        if (index is null) return "Workspace index not loaded.";
+        List<WorkspaceKnowledgeRecord> audits = index.Records.Where(r => r.EntityType == WorkspaceEntityType.AuditEvidence).Take(8).ToList();
+        return audits.Count == 0
+            ? "No audit evidence archives indexed."
+            : string.Join(" | ", audits.Select(a => $"{a.DisplayName} ({a.Path})"));
     }
 
     private static string FormatDocSearch(string? query)

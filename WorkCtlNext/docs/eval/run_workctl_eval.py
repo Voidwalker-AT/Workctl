@@ -126,7 +126,6 @@ def parse_llm_response(raw: str) -> dict:
 
 
 from dataclasses import dataclass
-from pathlib import PureWindowsPath
 
 
 _NON_EXEC_WRAPPERS = {
@@ -205,8 +204,8 @@ def _lex_command(cmd: str, shell: str = "powershell") -> _LexResult:
                 buf.append(ch)
                 i += 1
                 continue
-            if ch == "\\":
-                # Handle escaped quote/backslash/dollar/backtick inside double quotes so \" never closes quote prematurely
+            if ch == "\\" and shell != "powershell":
+                # POSIX double-quoted backslash escape (in PowerShell '\' is literal, only '`' escapes)
                 if i + 1 < n and s[i + 1] in ('"', "\\", "$", "`"):
                     buf.append(s[i + 1])
                     i += 2
