@@ -20,6 +20,41 @@ public sealed record CommandInsertionDecision(
     string Reason,
     string FallbackAction);
 
+public enum ShellActionKind
+{
+    InsertNoEnter = 0,
+    DirectoryNavigation = 1
+}
+
+public enum NavigationVerificationStatus
+{
+    Requested = 0,
+    Confirmed = 1,
+    Failed = 2,
+    Unavailable = 3
+}
+
+public sealed record ShellReadinessSnapshot(
+    int TabId,
+    int SessionPid,
+    TerminalShellProfile Profile,
+    string? WorkingDirectory,
+    ShellPromptState PromptState,
+    bool IsAlternateScreen,
+    bool HasActiveChildProcess,
+    bool SessionExited,
+    bool HasPartiallyTypedInput = false,
+    bool IsMultilinePrompt = false);
+
+public sealed record ShellActionDecision(
+    bool Allowed,
+    ShellActionKind Kind,
+    string? SanitizedCommand,
+    bool AppendEnter,
+    string Reason,
+    string FallbackAction,
+    string? CopyFallbackCommand = null);
+
 /// <summary>
 /// Genuine Windows ConPTY-backed persistent interactive shell session.
 /// Hosts real PowerShell (pwsh / powershell.exe) or CMD (cmd.exe) with persistent
@@ -62,76 +97,197 @@ public sealed class ConPtyTerminalSession : IDisposable
     public event Action<int>? Exited;
 
     /// <summary>
+    /// Single unified shell-readiness boundary for ALL application-generated shell actions
+    /// (InsertNoEnter from Assistant/Guide/Packages/Palette AND DirectoryNavigation from Files/Projects).
+    /// Fails closed with a Copy-only fallback whenever readiness, session identity, shell profile,
+    /// CWD, or prompt cleanliness is unverified. Never auto-sends Enter for InsertNoEnter.
+    /// </summary>
+    public static ShellActionDecision EvaluateShellAction(
+        ShellActionKind kind,
+        string? payloadOrDir,
+        ShellReadinessSnapshot current,
+        int? expectedTabId = null,
+        int? expectedSessionPid = null,
+        TerminalShellProfile? expectedProfile = null,
+        string? expectedWorkingDirectory = null)
+    {
+        if (current is null)
+            return new ShellActionDecision(false, kind, null, false, "Blocked: no active shell session.", "COPY");
+
+        string? copyFallback = null;
+        string? validatedCommand = null;
+
+        if (kind == ShellActionKind.DirectoryNavigation)
+        {
+            if (!TryBuildDirectoryNavigationSyntax(payloadOrDir, current.Profile, out string? navCmd, out string? navErr) || navCmd is null)
+                return new ShellActionDecision(false, kind, null, false, navErr ?? "Blocked shell navigation: invalid target directory.", "NONE");
+
+            validatedCommand = navCmd;
+            copyFallback = navCmd;
+        }
+        else
+        {
+            if (string.IsNullOrWhiteSpace(payloadOrDir))
+                return new ShellActionDecision(false, kind, null, false, "No command to insert.", "NONE");
+
+            if (payloadOrDir.Any(c =>
+                    char.IsControl(c) ||
+                    c is '\r' or '\n' or '\u2028' or '\u2029' ||
+                    System.Globalization.CharUnicodeInfo.GetUnicodeCategory(c) == System.Globalization.UnicodeCategory.Format))
+                return new ShellActionDecision(false, kind, null, false, "Blocked insertion: command contains newlines, control, or Unicode format/BiDi characters.", "COPY");
+
+            validatedCommand = payloadOrDir.Trim();
+            copyFallback = validatedCommand;
+        }
+
+        // 1. Target tab / session identity verification
+        if (expectedTabId.HasValue && current.TabId != expectedTabId.Value)
+            return new ShellActionDecision(false, kind, null, false, $"Blocked: active tab changed (expected Tab #{expectedTabId.Value}, active Tab #{current.TabId}). Use Copy Command or regenerate.", "COPY", copyFallback);
+
+        if (expectedSessionPid.HasValue && current.SessionPid != expectedSessionPid.Value)
+            return new ShellActionDecision(false, kind, null, false, $"Blocked: shell session PID changed (expected {expectedSessionPid.Value}, active {current.SessionPid}). Use Copy Command or regenerate.", "COPY", copyFallback);
+
+        // 2. Shell profile compatibility check (never insert PowerShell into CMD or CMD into PowerShell)
+        if (expectedProfile.HasValue && !AreShellProfilesCompatible(expectedProfile.Value, current.Profile))
+            return new ShellActionDecision(false, kind, null, false, $"Blocked: shell profile mismatch (expected {expectedProfile.Value}, active {current.Profile}). Use Copy Command or regenerate.", "COPY", copyFallback);
+
+        // 3. Working directory drift check (when bound to an expected CWD)
+        if (!string.IsNullOrWhiteSpace(expectedWorkingDirectory) &&
+            !string.IsNullOrWhiteSpace(current.WorkingDirectory) &&
+            !PathsEqual(expectedWorkingDirectory, current.WorkingDirectory))
+            return new ShellActionDecision(false, kind, null, false, $"Blocked: working directory changed from '{expectedWorkingDirectory}' to '{current.WorkingDirectory}'. Use Copy Command or regenerate.", "COPY", copyFallback);
+
+        // 4. Shared live shell readiness checks (identical for InsertNoEnter and DirectoryNavigation)
+        string verb = kind == ShellActionKind.DirectoryNavigation ? "navigation" : "insertion";
+
+        if (current.SessionExited)
+            return new ShellActionDecision(false, kind, null, false, $"Blocked {verb}: shell session has exited.", "COPY", copyFallback);
+
+        if (current.IsAlternateScreen || current.PromptState == ShellPromptState.AlternateScreen)
+            return new ShellActionDecision(false, kind, null, false, $"Blocked {verb}: alternate-screen interactive app is active. Use Copy Command.", "COPY", copyFallback);
+
+        if (current.HasActiveChildProcess)
+            return new ShellActionDecision(false, kind, null, false, $"Blocked {verb}: foreground child process is active. Use Copy Command.", "COPY", copyFallback);
+
+        if (current.PromptState == ShellPromptState.CommandRunning)
+            return new ShellActionDecision(false, kind, null, false, $"Blocked {verb}: shell command is currently running (including in-process prompts like Read-Host). Use Copy Command.", "COPY", copyFallback);
+
+        if (current.PromptState == ShellPromptState.Unknown)
+            return new ShellActionDecision(false, kind, null, false, $"Blocked {verb}: shell prompt readiness is unverified ({current.Profile} has no active OSC 133 marker). Use Copy Command.", "COPY", copyFallback);
+
+        if (current.IsMultilinePrompt)
+            return new ShellActionDecision(false, kind, null, false, $"Blocked {verb}: multiline continuation prompt is active. Finish or cancel current input, or use Copy Command.", "COPY", copyFallback);
+
+        if (current.HasPartiallyTypedInput)
+            return new ShellActionDecision(false, kind, null, false, $"Blocked {verb}: partially typed command detected on the prompt line. Clear prompt or use Copy Command.", "COPY", copyFallback);
+
+        bool appendEnter = kind == ShellActionKind.DirectoryNavigation;
+        string reason = kind == ShellActionKind.DirectoryNavigation
+            ? $"Prompt verified idle ({current.Profile} OSC 133); safe to request directory navigation."
+            : $"Prompt verified idle ({current.Profile} OSC 133); safe to insert without pressing Enter.";
+
+        return new ShellActionDecision(
+            Allowed: true,
+            Kind: kind,
+            SanitizedCommand: validatedCommand,
+            AppendEnter: appendEnter,
+            Reason: reason,
+            FallbackAction: kind == ShellActionKind.DirectoryNavigation ? "NAVIGATE" : "INSERT_OR_COPY",
+            CopyFallbackCommand: copyFallback);
+    }
+
+    public static bool AreShellProfilesCompatible(TerminalShellProfile expected, TerminalShellProfile actual)
+    {
+        if (expected == actual) return true;
+        // PowerShell 7 and Windows PowerShell 5.1 share PowerShell command syntax; CMD is strictly incompatible with both.
+        bool expectedIsPs = expected is TerminalShellProfile.PowerShell or TerminalShellProfile.WindowsPowerShell;
+        bool actualIsPs = actual is TerminalShellProfile.PowerShell or TerminalShellProfile.WindowsPowerShell;
+        return expectedIsPs && actualIsPs;
+    }
+
+    public static bool PathsEqual(string? left, string? right)
+    {
+        if (string.IsNullOrWhiteSpace(left) || string.IsNullOrWhiteSpace(right))
+            return false;
+        try
+        {
+            string a = Path.GetFullPath(left).TrimEnd('\\', '/');
+            string b = Path.GetFullPath(right).TrimEnd('\\', '/');
+            return string.Equals(a, b, StringComparison.OrdinalIgnoreCase);
+        }
+        catch
+        {
+            return string.Equals(left.Trim(), right.Trim(), StringComparison.OrdinalIgnoreCase);
+        }
+    }
+
+    /// <summary>
     /// Evaluates whether a suggested command can be safely inserted (WITHOUT pressing Enter)
-    /// into the active terminal session. Fails closed when the shell is busy, in alternate-screen,
-    /// has an active foreground child, or prompt readiness is not verified (e.g., Read-Host or CMD).
-    /// Rejects multi-line / control-character payloads so insertion can never smuggle Enter.
+    /// into the active terminal session. Delegates to the unified EvaluateShellAction boundary.
     /// </summary>
     public static CommandInsertionDecision EvaluateCommandInsertion(
         string? command,
         ShellPromptState promptState,
         bool isAlternateScreen,
         bool hasActiveChildProcess,
-        bool sessionExited)
+        bool sessionExited,
+        bool hasPartiallyTypedInput = false,
+        bool isMultilinePrompt = false)
     {
-        if (string.IsNullOrWhiteSpace(command))
-            return new CommandInsertionDecision(false, null, "No command to insert.", "NONE");
+        var snap = new ShellReadinessSnapshot(
+            TabId: 0,
+            SessionPid: 0,
+            Profile: TerminalShellProfile.PowerShell,
+            WorkingDirectory: null,
+            PromptState: promptState,
+            IsAlternateScreen: isAlternateScreen,
+            HasActiveChildProcess: hasActiveChildProcess,
+            SessionExited: sessionExited,
+            HasPartiallyTypedInput: hasPartiallyTypedInput,
+            IsMultilinePrompt: isMultilinePrompt);
 
-        if (command.Any(c =>
-                char.IsControl(c) ||
-                c is '\r' or '\n' or '\u2028' or '\u2029' ||
-                System.Globalization.CharUnicodeInfo.GetUnicodeCategory(c) == System.Globalization.UnicodeCategory.Format))
-            return new CommandInsertionDecision(false, null, "Blocked insertion: command contains newlines, control, or Unicode format/BiDi characters.", "COPY");
-
-        if (sessionExited)
-            return new CommandInsertionDecision(false, null, "Blocked insertion: shell session has exited.", "COPY");
-
-        if (isAlternateScreen || promptState == ShellPromptState.AlternateScreen)
-            return new CommandInsertionDecision(false, null, "Blocked insertion: alternate-screen interactive app is active. Use Copy Command.", "COPY");
-
-        if (hasActiveChildProcess)
-            return new CommandInsertionDecision(false, null, "Blocked insertion: foreground child process is active. Use Copy Command.", "COPY");
-
-        if (promptState == ShellPromptState.CommandRunning)
-            return new CommandInsertionDecision(false, null, "Blocked insertion: shell command is currently running (including in-process prompts like Read-Host). Use Copy Command.", "COPY");
-
-        if (promptState == ShellPromptState.Unknown)
-            return new CommandInsertionDecision(false, null, "Blocked insertion: shell prompt readiness is unverified (no OSC 133 marker). Use Copy Command.", "COPY");
-
-        return new CommandInsertionDecision(
-            CanInsert: true,
-            SanitizedCommand: command.Trim(),
-            Reason: "Prompt verified idle (OSC 133); safe to insert without pressing Enter.",
-            FallbackAction: "INSERT_OR_COPY");
+        ShellActionDecision decision = EvaluateShellAction(ShellActionKind.InsertNoEnter, command, snap);
+        return new CommandInsertionDecision(decision.Allowed, decision.SanitizedCommand, decision.Reason, decision.FallbackAction);
     }
 
     /// <summary>
-    /// Validates a target directory and shell foreground state before constructing a shell-specific
-    /// directory navigation command. Fails closed (returns false, command = null) on any unsafe path,
-    /// control character, expansion risk, or active non-shell foreground program.
+    /// Quotes a literal argument for PowerShell (both PS7 and Windows PowerShell 5.1).
+    /// PowerShell treats ASCII apostrophe (U+0027) AND Unicode single-quote delimiters
+    /// (U+2018, U+2019, U+201A, U+201B) as string delimiters; doubling each preserves the exact
+    /// literal character without breaking out of the single-quoted string or mutating the path.
     /// </summary>
-    public static bool TryBuildDirectoryNavigationCommand(
+    public static string QuotePowerShellLiteral(string value)
+    {
+        var sb = new StringBuilder(value.Length + 4);
+        sb.Append('\'');
+        foreach (char c in value)
+        {
+            if (c is '\'' or '\u2018' or '\u2019' or '\u201A' or '\u201B')
+            {
+                sb.Append(c);
+                sb.Append(c);
+            }
+            else
+            {
+                sb.Append(c);
+            }
+        }
+        sb.Append('\'');
+        return sb.ToString();
+    }
+
+    /// <summary>
+    /// Validates a target directory and builds the shell-specific navigation command syntax
+    /// without bypassing shell readiness checks (use EvaluateShellAction to check readiness).
+    /// </summary>
+    public static bool TryBuildDirectoryNavigationSyntax(
         string? dirPath,
         TerminalShellProfile profile,
-        bool isAlternateScreen,
-        bool hasActiveChildProcess,
         out string? command,
         out string? error)
     {
         command = null;
         error = null;
-
-        if (isAlternateScreen)
-        {
-            error = "Blocked shell navigation: terminal is in alternate-screen mode (interactive program active).";
-            return false;
-        }
-
-        if (hasActiveChildProcess)
-        {
-            error = "Blocked shell navigation: shell has an active foreground child process.";
-            return false;
-        }
 
         if (string.IsNullOrWhiteSpace(dirPath))
         {
@@ -181,9 +337,40 @@ public sealed class ConPtyTerminalSession : IDisposable
             return true;
         }
 
-        // PowerShell single-quoted string treats $, &, ;, |, (), `, and % literally; only ' is doubled.
-        command = $"Set-Location -LiteralPath '{normalized.Replace("'", "''", StringComparison.Ordinal)}'";
+        // PowerShell single-quoted literal treats $, &, ;, |, (), `, and % literally;
+        // ASCII ' and Unicode single-quote delimiters (U+2018..U+201B) are doubled.
+        command = $"Set-Location -LiteralPath {QuotePowerShellLiteral(normalized)}";
         return true;
+    }
+
+    /// <summary>
+    /// Legacy helper preserved for compatibility; validates target directory and foreground state.
+    /// Live UI navigation MUST use EvaluateShellAction(ShellActionKind.DirectoryNavigation, ...).
+    /// </summary>
+    public static bool TryBuildDirectoryNavigationCommand(
+        string? dirPath,
+        TerminalShellProfile profile,
+        bool isAlternateScreen,
+        bool hasActiveChildProcess,
+        out string? command,
+        out string? error)
+    {
+        command = null;
+        error = null;
+
+        if (isAlternateScreen)
+        {
+            error = "Blocked shell navigation: terminal is in alternate-screen mode (interactive program active).";
+            return false;
+        }
+
+        if (hasActiveChildProcess)
+        {
+            error = "Blocked shell navigation: shell has an active foreground child process.";
+            return false;
+        }
+
+        return TryBuildDirectoryNavigationSyntax(dirPath, profile, out command, out error);
     }
 
     private ConPtyTerminalSession(

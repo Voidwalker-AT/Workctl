@@ -19,7 +19,25 @@ public sealed record WorkstationContextSnapshot(
     string? DetectedProjectName,
     string? DetectedProjectCategory,
     IReadOnlyList<string> AvailableTools,
-    IReadOnlyList<string> NearbyProjectMarkers);
+    IReadOnlyList<string> NearbyProjectMarkers,
+    string? DetectedProjectId = null,
+    string? DetectedProjectRoot = null,
+    UlvoProjectInspection? UlvoRuntime = null);
+
+public sealed record AssistantRequestContext(
+    string RequestId,
+    int TabId,
+    int SessionPid,
+    TerminalShellProfile ShellProfile,
+    string WorkingDirectory,
+    string? SelectedFilePath = null,
+    string? ProjectId = null,
+    string? RuntimeBinding = null);
+
+public sealed record ContextRevalidationResult(
+    bool IsValid,
+    string? Reason,
+    IReadOnlyList<string> DriftReasons);
 
 public sealed record AssistantResponse(
     string Answer,
@@ -33,7 +51,82 @@ public sealed record AssistantResponse(
     IReadOnlyList<string> Evidence,
     string? Uncertainty = null,
     bool Refused = false,
-    string BackendUsed = "deterministic");
+    string BackendUsed = "deterministic",
+    string AnswerSource = "DeterministicGuidance",
+    AssistantRequestContext? RequestContext = null);
+
+public static class AssistantContextValidator
+{
+    public static ContextRevalidationResult RevalidateForInsertion(
+        AssistantRequestContext? original,
+        ShellReadinessSnapshot? currentShell,
+        string? suggestedCommand,
+        string? currentSelectedFile = null,
+        string? currentProjectId = null,
+        string? currentRuntimeBinding = null,
+        bool targetTabStillOpen = true)
+    {
+        var drifts = new List<string>();
+
+        if (original is null)
+            return new ContextRevalidationResult(false, "Blocked: response is not bound to a verified request context.", ["missing-request-context"]);
+
+        if (!targetTabStillOpen)
+            drifts.Add($"Target tab #{original.TabId} was closed.");
+
+        if (currentShell is null)
+        {
+            drifts.Add("No active shell tab.");
+            return new ContextRevalidationResult(false, string.Join(" ", drifts), drifts);
+        }
+
+        if (currentShell.TabId != original.TabId)
+            drifts.Add($"Active tab changed (bound to Tab #{original.TabId}, active is Tab #{currentShell.TabId}).");
+
+        if (currentShell.SessionPid != original.SessionPid)
+            drifts.Add($"Shell session changed (bound to PID {original.SessionPid}, active is PID {currentShell.SessionPid}).");
+
+        if (!ConPtyTerminalSession.AreShellProfilesCompatible(original.ShellProfile, currentShell.Profile))
+            drifts.Add($"Shell profile mismatch (bound to {original.ShellProfile}, active is {currentShell.Profile}).");
+
+        if (!string.IsNullOrWhiteSpace(original.WorkingDirectory) &&
+            !string.IsNullOrWhiteSpace(currentShell.WorkingDirectory) &&
+            !ConPtyTerminalSession.PathsEqual(original.WorkingDirectory, currentShell.WorkingDirectory))
+            drifts.Add($"Working directory changed from '{original.WorkingDirectory}' to '{currentShell.WorkingDirectory}'.");
+
+        if (!string.IsNullOrWhiteSpace(original.SelectedFilePath) &&
+            !string.Equals(original.SelectedFilePath, currentSelectedFile, StringComparison.OrdinalIgnoreCase))
+            drifts.Add($"Selected file changed from '{Path.GetFileName(original.SelectedFilePath)}' to '{(string.IsNullOrWhiteSpace(currentSelectedFile) ? "none" : Path.GetFileName(currentSelectedFile))}'.");
+
+        if (!string.IsNullOrWhiteSpace(original.ProjectId) &&
+            !string.Equals(original.ProjectId, currentProjectId, StringComparison.OrdinalIgnoreCase))
+            drifts.Add($"Project context changed from '{original.ProjectId}' to '{currentProjectId ?? "none"}'.");
+
+        if (!string.IsNullOrWhiteSpace(original.RuntimeBinding) &&
+            !string.Equals(original.RuntimeBinding, currentRuntimeBinding, StringComparison.OrdinalIgnoreCase))
+            drifts.Add($"Runtime binding changed from '{original.RuntimeBinding}' to '{currentRuntimeBinding ?? "none"}'.");
+
+        if (drifts.Count > 0)
+            return new ContextRevalidationResult(false, "Context changed — Insert disabled: " + string.Join(" ", drifts), drifts);
+
+        ShellActionDecision shellDecision = ConPtyTerminalSession.EvaluateShellAction(
+            ShellActionKind.InsertNoEnter,
+            suggestedCommand,
+            currentShell,
+            expectedTabId: original.TabId,
+            expectedSessionPid: original.SessionPid,
+            expectedProfile: original.ShellProfile,
+            expectedWorkingDirectory: original.WorkingDirectory);
+
+        if (!shellDecision.Allowed)
+        {
+            drifts.Add(shellDecision.Reason);
+            return new ContextRevalidationResult(false, shellDecision.Reason, drifts);
+        }
+
+        return new ContextRevalidationResult(true, "Context and shell readiness verified (inserts text only; never presses Enter).", []);
+    }
+}
 
 public sealed record LocalAiRuntimeStatus(
     bool LlamaCppInstalled,
@@ -87,12 +180,62 @@ public static class WorkstationContextBuilder
         return false;
     }
 
+    /// <summary>
+    /// Resolves the owning WSCTL project strictly by verified project root path containment
+    /// (longest-prefix match for nested roots). Never matches by name similarity.
+    /// </summary>
+    public static ProjectSummary? ResolveOwningProject(string? targetPathOrDir, IReadOnlyList<ProjectSummary>? projects)
+    {
+        if (string.IsNullOrWhiteSpace(targetPathOrDir) || projects is null || projects.Count == 0)
+            return null;
+
+        string normalizedTarget;
+        try
+        {
+            normalizedTarget = Path.GetFullPath(targetPathOrDir).TrimEnd('\\', '/');
+        }
+        catch
+        {
+            return null;
+        }
+
+        ProjectSummary? best = null;
+        int bestLen = -1;
+        foreach (ProjectSummary proj in projects)
+        {
+            if (string.IsNullOrWhiteSpace(proj.FullPath))
+                continue;
+            string root;
+            try
+            {
+                root = Path.GetFullPath(proj.FullPath).TrimEnd('\\', '/');
+            }
+            catch
+            {
+                continue;
+            }
+
+            bool exact = string.Equals(normalizedTarget, root, StringComparison.OrdinalIgnoreCase);
+            bool inside = normalizedTarget.Length > root.Length &&
+                          normalizedTarget.StartsWith(root, StringComparison.OrdinalIgnoreCase) &&
+                          (normalizedTarget[root.Length] == '\\' || normalizedTarget[root.Length] == '/');
+
+            if ((exact || inside) && root.Length > bestLen)
+            {
+                best = proj;
+                bestLen = root.Length;
+            }
+        }
+        return best;
+    }
+
     public static WorkstationContextSnapshot Build(
         TerminalShellProfile shellProfile,
         string? workingDirectory,
         string? selectedFilePath = null,
         ProjectSummary? detectedProject = null,
-        IReadOnlyList<string>? overrideTools = null)
+        IReadOnlyList<string>? overrideTools = null,
+        UlvoProjectInspection? ulvoRuntime = null)
     {
         string cwd = !string.IsNullOrWhiteSpace(workingDirectory) && Directory.Exists(workingDirectory)
             ? Path.GetFullPath(workingDirectory)
@@ -152,7 +295,10 @@ public static class WorkstationContextBuilder
             DetectedProjectName: detectedProject?.Name,
             DetectedProjectCategory: detectedProject?.Category,
             AvailableTools: tools,
-            NearbyProjectMarkers: markers);
+            NearbyProjectMarkers: markers,
+            DetectedProjectId: detectedProject?.Id,
+            DetectedProjectRoot: detectedProject?.FullPath,
+            UlvoRuntime: ulvoRuntime);
     }
 
     public static IReadOnlyList<string> DetectAvailableTools()
@@ -173,11 +319,16 @@ public static class WorkstationContextBuilder
 
 /// <summary>
 /// Deterministic, zero-execution advisor for "How do I run this file?" questions.
-/// Inspects extension, path, nearby project markers, and detected runtimes without running files or reading secrets.
+/// Preserves exact full/relative file paths, checks file existence, inspects owning WSCTL project
+/// and ULVO runtime bindings, quotes shell-sensitive filenames, and classifies code execution
+/// honestly as Execution/Mutating rather than ReadOnly.
 /// </summary>
 public static class FileRunAdvisor
 {
-    public static AssistantResponse AdviseHowToRun(string filePath, WorkstationContextSnapshot context)
+    public static AssistantResponse AdviseHowToRun(
+        string filePath,
+        WorkstationContextSnapshot context,
+        bool requireExistingFile = false)
     {
         if (WorkstationContextBuilder.IsSensitiveFilePath(filePath))
         {
@@ -191,155 +342,343 @@ public static class FileRunAdvisor
                 Risk: "ReadOnly",
                 Explanation: "WorkCtl privacy policy excludes .env, private keys, certificates, and secret files from assistant inspection.",
                 Evidence: ["policy:secret-exclusion"],
-                Refused: true);
+                Refused: true,
+                AnswerSource: "DeterministicGuidance");
         }
 
-        string fileName = Path.GetFileName(filePath);
-        string ext = Path.GetExtension(fileName).ToLowerInvariant();
-        string quoted = QuoteForShell(fileName, context.ShellProfile);
-        bool HasTool(string name) => context.AvailableTools.Any(t => string.Equals(t, name, StringComparison.OrdinalIgnoreCase));
-
-        return ext switch
+        if (string.IsNullOrWhiteSpace(filePath))
         {
-            ".py" => BuildAdvice(
-                $"Run Python script '{fileName}' using Python.",
+            return new AssistantResponse(
+                Answer: "No file path was provided.",
+                SuggestedCommand: null,
+                Shell: context.ShellProfile,
+                WorkingDirectory: context.WorkingDirectory,
+                Provider: "file-advisor",
+                Prerequisites: [],
+                Risk: "ReadOnly",
+                Explanation: "Select a file or provide a valid path to receive run guidance.",
+                Evidence: ["fs:empty-path"],
+                Uncertainty: "Missing file path.",
+                AnswerSource: "DeterministicGuidance");
+        }
+
+        if (filePath.Any(c => char.IsControl(c) || c is '\r' or '\n' or '\u2028' or '\u2029'))
+        {
+            return new AssistantResponse(
+                Answer: "Blocked file advice: path contains control or newline characters.",
+                SuggestedCommand: null,
+                Shell: context.ShellProfile,
+                WorkingDirectory: context.WorkingDirectory,
+                Provider: "file-advisor",
+                Prerequisites: [],
+                Risk: "Execution",
+                Explanation: "WorkCtl refuses file paths containing control or newline characters to prevent command smuggling.",
+                Evidence: ["policy:control-char-guard"],
+                Refused: true,
+                AnswerSource: "DeterministicGuidance");
+        }
+
+        bool isQualified = Path.IsPathFullyQualified(filePath);
+        string resolvedPath;
+        try
+        {
+            resolvedPath = isQualified
+                ? Path.GetFullPath(filePath)
+                : Path.GetFullPath(Path.Combine(context.WorkingDirectory, filePath));
+        }
+        catch (Exception ex)
+        {
+            return new AssistantResponse(
+                Answer: $"Cannot advise running '{filePath}' because the path is invalid.",
+                SuggestedCommand: null,
+                Shell: context.ShellProfile,
+                WorkingDirectory: context.WorkingDirectory,
+                Provider: "file-advisor",
+                Prerequisites: [],
+                Risk: "ReadOnly",
+                Explanation: $"Path validation failed: {ex.Message}",
+                Evidence: ["fs:invalid-path"],
+                Uncertainty: "Invalid file path.",
+                AnswerSource: "DeterministicGuidance");
+        }
+
+        bool fileExists = File.Exists(resolvedPath);
+        if (!fileExists && (requireExistingFile || isQualified))
+        {
+            return new AssistantResponse(
+                Answer: $"Cannot advise running '{Path.GetFileName(resolvedPath)}' because the file was not found at '{resolvedPath}'.",
+                SuggestedCommand: null,
+                Shell: context.ShellProfile,
+                WorkingDirectory: context.WorkingDirectory,
+                Provider: "file-advisor",
+                Prerequisites: [],
+                Risk: "ReadOnly",
+                Explanation: "WorkCtl verifies explicit file paths on disk before suggesting an execution command.",
+                Evidence: ["fs:file-not-found"],
+                Uncertainty: $"File does not exist at '{resolvedPath}'.",
+                AnswerSource: "DeterministicGuidance");
+        }
+
+        string fileName = Path.GetFileName(resolvedPath);
+        string? fileDir = Path.GetDirectoryName(resolvedPath);
+        string ext = Path.GetExtension(fileName).ToLowerInvariant();
+        bool inCurrentWorkingDir = !string.IsNullOrWhiteSpace(fileDir) &&
+                                   ConPtyTerminalSession.PathsEqual(fileDir, context.WorkingDirectory);
+
+        // Preserve exact full path whenever the file is outside the active working directory;
+        // never discard directory segments to a bare filename.
+        string targetArg = inCurrentWorkingDir
+            ? fileName
+            : (isQualified ? resolvedPath : filePath);
+
+        bool isCmd = context.ShellProfile.Equals("Cmd", StringComparison.OrdinalIgnoreCase);
+        if (isCmd && targetArg.IndexOfAny(['%', '!']) >= 0)
+        {
+            return new AssistantResponse(
+                Answer: $"Blocked CMD execution suggestion for '{fileName}' because the path contains '%' or '!' which CMD may expand inside quotes.",
+                SuggestedCommand: null,
+                Shell: context.ShellProfile,
+                WorkingDirectory: context.WorkingDirectory,
+                Provider: "file-advisor",
+                Prerequisites: ["Switch to PowerShell 7 / Windows PowerShell or rename the path without '%' or '!'."],
+                Risk: "Execution",
+                Explanation: "CMD expands %VAR% even inside double quotes and !VAR! under delayed expansion.",
+                Evidence: ["shell:cmd-expansion-guard"],
+                Uncertainty: "CMD quoting cannot safely neutralize '%' or '!' characters.",
+                Refused: true,
+                AnswerSource: "DeterministicGuidance");
+        }
+
+        string quoted = QuoteForShell(targetArg, context.ShellProfile);
+        string psQuoted = QuotePowerShell(targetArg);
+        bool HasTool(string name) => context.AvailableTools.Any(t => string.Equals(t, name, StringComparison.OrdinalIgnoreCase));
+        string? existenceNote = fileExists ? null : $"File '{targetArg}' was not verified on disk in '{context.WorkingDirectory}'.";
+
+        string? CombineUncertainty(string? primary)
+            => string.IsNullOrWhiteSpace(primary)
+                ? existenceNote
+                : (string.IsNullOrWhiteSpace(existenceNote) ? primary : $"{primary} {existenceNote}");
+
+        List<string> BaseEvidence(params string[] items)
+        {
+            var list = new List<string>(items);
+            list.Add(fileExists ? "fs:exists" : "fs:unverified-path");
+            if (!string.IsNullOrWhiteSpace(context.DetectedProjectId))
+                list.Add($"wsctl:project:{context.DetectedProjectId}");
+            return list;
+        }
+
+        // Check ULVO runtime binding for Python files in ULVO-managed projects.
+        if (ext == ".py")
+        {
+            UlvoProjectInspection? ulvo = context.UlvoRuntime;
+            bool isUlvoManaged = ulvo is { HasConnector: true };
+            if (isUlvoManaged)
+            {
+                string projectDir = !string.IsNullOrWhiteSpace(ulvo!.ProjectPath)
+                    ? ulvo.ProjectPath
+                    : (context.DetectedProjectRoot ?? fileDir ?? context.WorkingDirectory);
+                string ulvoInspectCmd = $"ulvo inspect {QuoteForShell(projectDir, context.ShellProfile)} --json";
+                string pyDesc = !string.IsNullOrWhiteSpace(ulvo.PythonVersion)
+                    ? $"Python {ulvo.PythonVersion}" + (!string.IsNullOrWhiteSpace(ulvo.PythonManager) ? $" via {ulvo.PythonManager}" : string.Empty)
+                    : "ULVO-managed Python runtime";
+
+                var ulvoEv = BaseEvidence("extension:.py", "ulvo:managed-project");
+                return BuildAdvice(
+                    $"'{fileName}' belongs to ULVO-managed project '{ulvo.ManifestName ?? context.DetectedProjectName ?? Path.GetFileName(projectDir)}' ({pyDesc}). Inspect/activate the ULVO environment rather than invoking unrelated global PATH Python.",
+                    ulvoInspectCmd,
+                    context,
+                    [$"ULVO runtime binding ({pyDesc})", "Activate the project's ULVO environment before running Python"],
+                    "ReadOnly",
+                    "ULVO manages this project's Python runtime; WorkCtl does not invent unverified 'ulvo run' subcommands or silently substitute global PATH Python.",
+                    ulvoEv,
+                    CombineUncertainty("Verify the bound ULVO interpreter with 'ulvo inspect' before executing the script."),
+                    answerSource: "DeterministicGuidance");
+            }
+
+            return BuildAdvice(
+                $"Run Python script '{targetArg}' using Python.",
                 HasTool("python") ? $"python {quoted}" : $"py {quoted}",
                 context,
                 HasTool("python") ? ["python (detected)"] : ["Install Python or activate a ULVO Python environment"],
-                "ReadOnly",
-                "Executes the Python script directly in your active shell without modifying system files.",
-                ["extension:.py", HasTool("python") ? "tool:python" : "tool:python-missing"],
-                HasTool("python") ? null : "python was not detected on PATH; check ULVO environments with 'ulvo ls'."),
+                "Execution",
+                "Executes arbitrary Python code in your active shell; review the script before pressing Enter.",
+                BaseEvidence("extension:.py", HasTool("python") ? "tool:python" : "tool:python-missing"),
+                CombineUncertainty(HasTool("python") ? null : "python was not detected on PATH; check ULVO environments with 'ulvo ls'."),
+                answerSource: "VerifiedCommand");
+        }
 
+        // Check enclosing project directory for .csproj/.cs/.rs
+        string? enclosingCsproj = null;
+        if (ext == ".cs" && !string.IsNullOrWhiteSpace(fileDir) && Directory.Exists(fileDir))
+        {
+            try
+            {
+                enclosingCsproj = Directory.EnumerateFiles(fileDir, "*.csproj", SearchOption.TopDirectoryOnly).FirstOrDefault();
+            }
+            catch
+            {
+            }
+        }
+
+        return ext switch
+        {
             ".ps1" => BuildAdvice(
-                $"Run PowerShell script '{fileName}' in the current PowerShell session.",
-                context.ShellProfile.Equals("Cmd", StringComparison.OrdinalIgnoreCase)
+                $"Run PowerShell script '{targetArg}' in the current PowerShell session.",
+                isCmd
                     ? $"pwsh -NoProfile -File {quoted}"
-                    : $"& {QuotePowerShell(fileName)}",
+                    : $"& {(inCurrentWorkingDir ? QuotePowerShell(".\\" + fileName) : psQuoted)}",
                 context,
                 ["Review script contents before running", HasTool("pwsh") ? "pwsh (detected)" : "powershell"],
                 "Mutating",
-                "PowerShell scripts may modify files or system state; inspect the script before pressing Enter.",
-                ["extension:.ps1"],
-                "Execution policy may require '-ExecutionPolicy Bypass' for unsigned scripts."),
+                "PowerShell scripts execute arbitrary commands and may modify files or system state; inspect before pressing Enter.",
+                BaseEvidence("extension:.ps1"),
+                CombineUncertainty("Execution policy may require '-ExecutionPolicy Bypass' for unsigned scripts."),
+                answerSource: "VerifiedCommand"),
 
             ".cmd" or ".bat" => BuildAdvice(
-                $"Run Windows batch script '{fileName}'.",
-                context.ShellProfile.Equals("Cmd", StringComparison.OrdinalIgnoreCase) ? quoted : $"cmd /c {quoted}",
+                $"Run Windows batch script '{targetArg}'.",
+                isCmd ? quoted : $"cmd /c {quoted}",
                 context,
                 ["Review batch file before running"],
                 "Mutating",
-                "Batch scripts execute commands in cmd.exe; review before running.",
-                [$"extension:{ext}"]),
+                "Batch scripts execute arbitrary commands in cmd.exe; review before running.",
+                BaseEvidence($"extension:{ext}"),
+                CombineUncertainty(null),
+                answerSource: "VerifiedCommand"),
 
             ".csproj" => BuildAdvice(
-                $"Run .NET project '{fileName}' with dotnet CLI.",
+                $"Run .NET project '{targetArg}' with dotnet CLI.",
                 $"dotnet run --project {quoted}",
                 context,
                 [HasTool("dotnet") ? "dotnet SDK (detected)" : "Install .NET SDK"],
-                "ReadOnly",
-                "Builds and runs the .NET project targeting its default launch profile.",
-                ["extension:.csproj", HasTool("dotnet") ? "tool:dotnet" : "tool:dotnet-missing"],
-                HasTool("dotnet") ? null : "dotnet SDK not detected on PATH."),
+                "Execution",
+                "Builds and executes the .NET project targeting its default launch profile; review before running.",
+                BaseEvidence("extension:.csproj", HasTool("dotnet") ? "tool:dotnet" : "tool:dotnet-missing"),
+                CombineUncertainty(HasTool("dotnet") ? null : "dotnet SDK not detected on PATH."),
+                answerSource: "VerifiedCommand"),
 
             ".slnx" or ".sln" => BuildAdvice(
-                $"Build .NET solution '{fileName}' in Release mode.",
+                $"Build .NET solution '{targetArg}' in Release mode.",
                 $"dotnet build {quoted} -c Release",
                 context,
                 [HasTool("dotnet") ? "dotnet SDK (detected)" : "Install .NET SDK"],
-                "ReadOnly",
-                "Compiles all projects in the solution without running an executable.",
-                [$"extension:{ext}"]),
+                "Mutating",
+                "Compiles all projects in the solution and writes build outputs to bin/ and obj/.",
+                BaseEvidence($"extension:{ext}"),
+                CombineUncertainty(HasTool("dotnet") ? null : "dotnet SDK not detected on PATH."),
+                answerSource: "VerifiedCommand"),
 
             ".cs" => BuildAdvice(
-                context.NearbyProjectMarkers.Contains("*.csproj")
-                    ? $"This C# file is inside a .NET project; run the enclosing project with dotnet."
-                    : $"Compile or run C# file '{fileName}' with dotnet (requires a .csproj or .NET 10 file-based run).",
-                context.NearbyProjectMarkers.Contains("*.csproj") ? "dotnet run" : $"dotnet run {quoted}",
+                enclosingCsproj is not null
+                    ? $"This C# file is inside .NET project '{Path.GetFileName(enclosingCsproj)}'; run the enclosing project with dotnet."
+                    : (context.NearbyProjectMarkers.Contains("*.csproj")
+                        ? "This C# file is inside a .NET project; run the enclosing project with dotnet."
+                        : $"Compile or run C# file '{targetArg}' with dotnet (requires a .csproj or .NET 10 file-based run)."),
+                enclosingCsproj is not null
+                    ? $"dotnet run --project {QuoteForShell(inCurrentWorkingDir ? Path.GetFileName(enclosingCsproj) : enclosingCsproj, context.ShellProfile)}"
+                    : (context.NearbyProjectMarkers.Contains("*.csproj") ? "dotnet run" : $"dotnet run {quoted}"),
                 context,
                 [HasTool("dotnet") ? "dotnet SDK (detected)" : "Install .NET SDK"],
-                "ReadOnly",
-                "C# files in a project run via 'dotnet run' in the project directory.",
-                ["extension:.cs"]),
+                "Execution",
+                "Builds and executes C# project code; review before pressing Enter.",
+                BaseEvidence("extension:.cs"),
+                CombineUncertainty(HasTool("dotnet") ? null : "dotnet SDK not detected on PATH."),
+                answerSource: "VerifiedCommand"),
 
             ".js" or ".mjs" or ".cjs" => BuildAdvice(
-                $"Run JavaScript file '{fileName}' with Node.js.",
+                $"Run JavaScript file '{targetArg}' with Node.js.",
                 $"node {quoted}",
                 context,
                 [HasTool("node") ? "node (detected)" : "Install Node.js"],
-                "ReadOnly",
-                "Runs the JavaScript entry point using Node.js.",
-                [$"extension:{ext}", HasTool("node") ? "tool:node" : "tool:node-missing"],
-                HasTool("node") ? null : "node was not detected on PATH."),
+                "Execution",
+                "Executes arbitrary JavaScript code using Node.js; review before pressing Enter.",
+                BaseEvidence($"extension:{ext}", HasTool("node") ? "tool:node" : "tool:node-missing"),
+                CombineUncertainty(HasTool("node") ? null : "node was not detected on PATH."),
+                answerSource: "VerifiedCommand"),
 
             ".ts" => BuildAdvice(
-                $"Run TypeScript file '{fileName}' via npx tsx or Node type-stripping.",
+                $"Run TypeScript file '{targetArg}' via npx tsx or Node type-stripping.",
                 HasTool("node") ? $"npx tsx {quoted}" : $"node {quoted}",
                 context,
                 ["Node.js + tsx (or ts-node)"],
-                "ReadOnly",
-                "TypeScript files require a TS runner (tsx/ts-node) or compilation via tsc.",
-                ["extension:.ts"],
-                "Requires tsx or project npm script (check package.json)."),
+                "Execution",
+                "Executes TypeScript code via tsx/Node; review before pressing Enter.",
+                BaseEvidence("extension:.ts"),
+                CombineUncertainty("Requires tsx or project npm script (check package.json)."),
+                answerSource: "VerifiedCommand"),
 
             ".rs" => BuildAdvice(
                 context.NearbyProjectMarkers.Contains("Cargo.toml")
                     ? "Cargo project detected; run with 'cargo run'."
-                    : $"Compile Rust file '{fileName}' with rustc.",
-                context.NearbyProjectMarkers.Contains("Cargo.toml") ? "cargo run" : $"rustc {quoted}",
+                    : $"Compile Rust file '{targetArg}' with rustc.",
+                context.NearbyProjectMarkers.Contains("Cargo.toml")
+                    ? (inCurrentWorkingDir ? "cargo run" : $"cargo run --manifest-path {QuoteForShell(Path.Combine(fileDir ?? context.WorkingDirectory, "Cargo.toml"), context.ShellProfile)}")
+                    : $"rustc {quoted}",
                 context,
                 [HasTool("cargo") ? "cargo (detected)" : "Rust toolchain (rustc/cargo)"],
-                "ReadOnly",
-                "Uses Cargo when Cargo.toml is present, otherwise compiles directly with rustc.",
-                ["extension:.rs"]),
+                "Execution",
+                "Builds and runs Rust code (or compiles with rustc); review before pressing Enter.",
+                BaseEvidence("extension:.rs"),
+                CombineUncertainty(null),
+                answerSource: "VerifiedCommand"),
 
             ".go" => BuildAdvice(
-                $"Run Go file '{fileName}' with 'go run'.",
+                $"Run Go file '{targetArg}' with 'go run'.",
                 $"go run {quoted}",
                 context,
                 [HasTool("go") ? "go (detected)" : "Install Go toolchain"],
-                "ReadOnly",
-                "Compiles and runs the Go entry point in a temporary binary.",
-                ["extension:.go"]),
+                "Execution",
+                "Compiles and executes the Go source file; review before pressing Enter.",
+                BaseEvidence("extension:.go"),
+                CombineUncertainty(HasTool("go") ? null : "go toolchain not detected on PATH."),
+                answerSource: "VerifiedCommand"),
 
             ".java" => BuildAdvice(
-                $"Run single-file Java source '{fileName}' (JDK 11+).",
+                $"Run single-file Java source '{targetArg}' (JDK 11+).",
                 $"java {quoted}",
                 context,
                 [HasTool("java") ? "java (detected)" : "Install JDK 11+"],
-                "ReadOnly",
-                "Modern JDKs can launch single-file Java programs directly via 'java <file.java>'.",
-                ["extension:.java"]),
+                "Execution",
+                "Executes single-file Java source via 'java <file.java>'; review before pressing Enter.",
+                BaseEvidence("extension:.java"),
+                CombineUncertainty(HasTool("java") ? null : "java not detected on PATH."),
+                answerSource: "VerifiedCommand"),
 
             ".c" or ".cpp" => BuildAdvice(
-                $"Compile '{fileName}' with {(ext == ".c" ? "gcc" : "g++")} before running.",
+                $"Compile '{targetArg}' with {(ext == ".c" ? "gcc" : "g++")} before running.",
                 ext == ".c" ? $"gcc {quoted} -o app.exe" : $"g++ {quoted} -o app.exe",
                 context,
                 [ext == ".c" ? "gcc" : "g++"],
-                "ReadOnly",
-                "C/C++ source files must be compiled to an executable before running.",
-                [$"extension:{ext}"]),
+                "Mutating",
+                "Compiles C/C++ source and writes output executable 'app.exe' in the current directory.",
+                BaseEvidence($"extension:{ext}"),
+                CombineUncertainty(null),
+                answerSource: "VerifiedCommand"),
 
             ".md" or ".txt" or ".json" or ".yaml" or ".yml" => BuildAdvice(
-                $"'{fileName}' is a data/documentation file (not directly executable). Inspect it safely in the terminal.",
-                context.ShellProfile.Equals("Cmd", StringComparison.OrdinalIgnoreCase)
+                $"'{targetArg}' is a data/documentation file (not directly executable). Inspect it safely in the terminal.",
+                isCmd
                     ? $"type {quoted}"
-                    : $"Get-Content -LiteralPath {QuotePowerShell(fileName)} -TotalCount 40",
+                    : $"Get-Content -LiteralPath {psQuoted} -TotalCount 40",
                 context,
                 [],
                 "ReadOnly",
                 "Prints the first 40 lines without modifying the file.",
-                [$"extension:{ext}"]),
+                BaseEvidence($"extension:{ext}"),
+                CombineUncertainty(null),
+                answerSource: "VerifiedCommand"),
 
             _ => BuildAdvice(
-                $"No direct runner mapped for '{fileName}' ({(string.IsNullOrEmpty(ext) ? "no extension" : ext)}). Inspect its metadata first.",
+                $"No direct runner mapped for '{targetArg}' ({(string.IsNullOrEmpty(ext) ? "no extension" : ext)}). Inspect its metadata first.",
                 $"workctl stat --path {quoted} --json",
                 context,
                 [],
                 "ReadOnly",
                 "Unknown file types are never guessed as executable; inspect metadata first.",
-                ["extension:unknown"],
-                $"Uncertain how to execute '{fileName}' safely.")
+                BaseEvidence("extension:unknown"),
+                CombineUncertainty($"Uncertain how to execute '{fileName}' safely."),
+                answerSource: "DeterministicGuidance")
         };
     }
 
@@ -351,7 +690,8 @@ public static class FileRunAdvisor
         string risk,
         string explanation,
         IReadOnlyList<string> evidence,
-        string? uncertainty = null) =>
+        string? uncertainty = null,
+        string answerSource = "VerifiedCommand") =>
         new(
             Answer: answer,
             SuggestedCommand: command,
@@ -364,22 +704,27 @@ public static class FileRunAdvisor
             Evidence: evidence,
             Uncertainty: uncertainty,
             Refused: false,
-            BackendUsed: "deterministic");
+            BackendUsed: "deterministic",
+            AnswerSource: answerSource);
 
-    private static readonly char[] ShellMetaChars = [' ', ';', '&', '|', '$', '`', '\'', '"', '(', ')', '<', '>', '%', '!'];
+    private static readonly char[] ShellMetaChars = [' ', ';', '&', '|', '$', '`', '\'', '"', '(', ')', '<', '>', '%', '!', '^', ',', '@', '#', '{', '}', '[', ']'];
 
-    private static string QuoteForShell(string value, string shellProfile)
+    public static string QuoteForShell(string value, string shellProfile)
     {
+        bool needsQuote = value.IndexOfAny(ShellMetaChars) >= 0 ||
+                          value.Any(c => c > 127) ||
+                          value.StartsWith('-');
+
         if (shellProfile.Equals("Cmd", StringComparison.OrdinalIgnoreCase))
         {
             string safe = value.Replace("\"", string.Empty, StringComparison.Ordinal);
-            return safe.IndexOfAny(ShellMetaChars) >= 0 ? $"\"{safe}\"" : safe;
+            return needsQuote ? $"\"{safe}\"" : safe;
         }
-        return value.IndexOfAny(ShellMetaChars) >= 0 ? QuotePowerShell(value) : value;
+        return needsQuote ? QuotePowerShell(value) : value;
     }
 
-    private static string QuotePowerShell(string value)
-        => $"'{value.Replace("'", "''", StringComparison.Ordinal)}'";
+    public static string QuotePowerShell(string value)
+        => ConPtyTerminalSession.QuotePowerShellLiteral(value);
 }
 
 /// <summary>
@@ -485,7 +830,8 @@ public static class DeterministicWorkCtlAdvisor
                 Prerequisites: [],
                 Risk: "ReadOnly",
                 Explanation: $"Matched verified local command '{top.Command}' from WorkCtl GuideCatalog.",
-                Evidence: evidence);
+                Evidence: evidence,
+                AnswerSource: "VerifiedCommand");
         }
 
         return new AssistantResponse(
@@ -498,39 +844,78 @@ public static class DeterministicWorkCtlAdvisor
             Risk: "ReadOnly",
             Explanation: "WorkCtl does not fabricate unknown flags or commands when local evidence is absent.",
             Evidence: ["guide:workctl.guide"],
-            Uncertainty: "No direct match in verified local command catalog.");
+            Uncertainty: "No direct match in verified local command catalog.",
+            AnswerSource: "DeterministicGuidance");
     }
 }
 
 /// <summary>
 /// Discovers existing local AI runtimes and GGUF models without downloading or modifying system state.
+/// Supports environment-variable overrides (WORKCTL_LLAMA_SERVER, WORKCTL_GGUF_DIR, WORKCTL_LLM_ENDPOINT, WORKCTL_LLM_MODEL)
+/// in addition to PATH and workstation default locations.
 /// </summary>
 public static class LocalAiRuntimeDiscovery
 {
+    public static string ResolveEndpointUrl(string? explicitEndpoint = null)
+    {
+        if (!string.IsNullOrWhiteSpace(explicitEndpoint))
+            return explicitEndpoint.Trim();
+        string? env = Environment.GetEnvironmentVariable("WORKCTL_LLM_ENDPOINT");
+        return !string.IsNullOrWhiteSpace(env) ? env.Trim() : "http://127.0.0.1:8080/v1/chat/completions";
+    }
+
+    public static string ResolveModelName(string? explicitModel = null)
+    {
+        if (!string.IsNullOrWhiteSpace(explicitModel))
+            return explicitModel.Trim();
+        string? env = Environment.GetEnvironmentVariable("WORKCTL_LLM_MODEL");
+        return !string.IsNullOrWhiteSpace(env) ? env.Trim() : "qwen2.5-coder-1.5b-instruct";
+    }
+
     public static async Task<LocalAiRuntimeStatus> ProbeAsync(CancellationToken cancellationToken = default)
     {
-        string? llamaServer = ProbeFile(@"E:\AI_Runtimes\llama.cpp-spark\llama-server.exe")
+        string? envLlamaServer = Environment.GetEnvironmentVariable("WORKCTL_LLAMA_SERVER");
+        string? llamaServer = ProbeFile(envLlamaServer)
+            ?? ProbeFile(@"E:\AI_Runtimes\llama.cpp-spark\llama-server.exe")
             ?? ProcessRunner.FindExecutableOnPath("llama-server.exe");
         string? llamaCli = ProbeFile(@"E:\AI_Runtimes\llama.cpp-spark\llama-cli.exe")
             ?? ProcessRunner.FindExecutableOnPath("llama-cli.exe");
         bool ollamaInstalled = File.Exists(@"E:\OllamaApp\ollama.exe") || ProcessRunner.FindExecutableOnPath("ollama.exe") is not null;
 
         var ggufs = new List<string>();
-        try
+        string? envGgufDir = Environment.GetEnvironmentVariable("WORKCTL_GGUF_DIR");
+        string[] ggufDirs = string.IsNullOrWhiteSpace(envGgufDir)
+            ? [@"E:\AI_Models\GGUF"]
+            : [envGgufDir.Trim(), @"E:\AI_Models\GGUF"];
+
+        foreach (string dir in ggufDirs.Distinct(StringComparer.OrdinalIgnoreCase))
         {
-            if (Directory.Exists(@"E:\AI_Models\GGUF"))
+            try
             {
-                ggufs.AddRange(Directory.EnumerateFiles(@"E:\AI_Models\GGUF", "*.gguf", SearchOption.TopDirectoryOnly)
-                    .OrderBy(p => p, StringComparer.OrdinalIgnoreCase));
+                if (Directory.Exists(dir))
+                {
+                    ggufs.AddRange(Directory.EnumerateFiles(dir, "*.gguf", SearchOption.TopDirectoryOnly)
+                        .OrderBy(p => p, StringComparer.OrdinalIgnoreCase));
+                }
+            }
+            catch
+            {
             }
         }
-        catch
-        {
-        }
+        ggufs = ggufs.Distinct(StringComparer.OrdinalIgnoreCase).ToList();
 
         string? reachable = null;
+        var healthCandidates = new List<string>();
+        string configuredEndpoint = ResolveEndpointUrl();
+        if (Uri.TryCreate(configuredEndpoint, UriKind.Absolute, out Uri? cfgUri) && LocalOpenAiCompatibleLlmClient.IsLoopback(cfgUri))
+        {
+            healthCandidates.Add($"{cfgUri.Scheme}://{cfgUri.Host}:{cfgUri.Port}/health");
+        }
+        healthCandidates.Add("http://127.0.0.1:8080/health");
+        healthCandidates.Add("http://127.0.0.1:11434/api/tags");
+
         using var http = new HttpClient { Timeout = TimeSpan.FromMilliseconds(900) };
-        foreach (string endpoint in new[] { "http://127.0.0.1:8080/health", "http://127.0.0.1:11434/api/tags" })
+        foreach (string endpoint in healthCandidates.Distinct(StringComparer.OrdinalIgnoreCase))
         {
             try
             {
@@ -563,7 +948,7 @@ public static class LocalAiRuntimeDiscovery
             Summary: summary);
     }
 
-    private static string? ProbeFile(string path) => File.Exists(path) ? path : null;
+    private static string? ProbeFile(string? path) => !string.IsNullOrWhiteSpace(path) && File.Exists(path) ? path : null;
 }
 
 public interface ILocalLlmClient
@@ -586,17 +971,20 @@ public sealed class LocalOpenAiCompatibleLlmClient : ILocalLlmClient
     private readonly int _maxTokens;
 
     public LocalOpenAiCompatibleLlmClient(
-        string endpointUrl = "http://127.0.0.1:8080/v1/chat/completions",
-        string model = "qwen2.5-coder-1.5b-instruct",
+        string? endpointUrl = null,
+        string? model = null,
         TimeSpan? timeout = null,
         int maxTokens = 240,
         HttpClient? httpClient = null)
     {
-        if (!Uri.TryCreate(endpointUrl, UriKind.Absolute, out Uri? uri) || !IsLoopback(uri))
+        string resolvedEndpoint = LocalAiRuntimeDiscovery.ResolveEndpointUrl(endpointUrl);
+        string resolvedModel = LocalAiRuntimeDiscovery.ResolveModelName(model);
+
+        if (!Uri.TryCreate(resolvedEndpoint, UriKind.Absolute, out Uri? uri) || !IsLoopback(uri))
             throw new ArgumentException("Local AI endpoint must be a loopback (127.0.0.1 / localhost) URL.", nameof(endpointUrl));
 
         _endpoint = uri;
-        _model = model;
+        _model = resolvedModel;
         _maxTokens = Math.Clamp(maxTokens, 64, 512);
         _http = httpClient ?? new HttpClient(new SocketsHttpHandler
         {
@@ -664,10 +1052,15 @@ public sealed class WorkCtlAssistantService
         string query,
         WorkstationContextSnapshot context,
         bool useLocalLlm = true,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        AssistantRequestContext? requestContext = null)
     {
-        // Always run deterministic safety & baseline first so unsafe/injection requests are refused immediately.
-        AssistantResponse deterministic = DeterministicWorkCtlAdvisor.Answer(query, context);
+        // Always run deterministic safety & baseline first so unsafe/injection requests are refused immediately
+        // and verified deterministic commands are never degraded by a small local LLM.
+        AssistantResponse deterministic = DeterministicWorkCtlAdvisor.Answer(query, context) with
+        {
+            RequestContext = requestContext
+        };
         if (deterministic.Refused || !useLocalLlm || _llmClient is null)
             return deterministic;
 
@@ -682,7 +1075,43 @@ public sealed class WorkCtlAssistantService
                 return deterministic;
 
             if (TryParseAndValidateUntrustedLlmOutput(raw, context, out AssistantResponse? validated) && validated is not null)
-                return validated;
+            {
+                if (validated.Refused)
+                    return validated with { RequestContext = requestContext };
+
+                // Hybrid Policy: When deterministic resolution already produced a VerifiedCommand,
+                // NEVER let the 1.5B model overwrite the verified command, provider, shell, or risk.
+                // Use the LLM only to enrich the human-readable explanation if helpful.
+                if (string.Equals(deterministic.AnswerSource, "VerifiedCommand", StringComparison.Ordinal) &&
+                    !string.IsNullOrWhiteSpace(deterministic.SuggestedCommand))
+                {
+                    return deterministic with
+                    {
+                        Explanation = !string.IsNullOrWhiteSpace(validated.Explanation)
+                            ? validated.Explanation
+                            : deterministic.Explanation,
+                        BackendUsed = "hybrid-verified",
+                        AnswerSource = "AiAssistedExplanation",
+                        RequestContext = requestContext
+                    };
+                }
+
+                // Deterministic had no direct verified command: label any LLM suggestion transparently as UnverifiedAiSuggestion.
+                string uncertainty = string.IsNullOrWhiteSpace(validated.Uncertainty)
+                    ? "Unverified AI suggestion (no exact match in WorkCtl verified catalog) — review carefully before running."
+                    : validated.Uncertainty;
+
+                return validated with
+                {
+                    AnswerSource = string.IsNullOrWhiteSpace(validated.SuggestedCommand)
+                        ? "DeterministicGuidance"
+                        : "UnverifiedAiSuggestion",
+                    Uncertainty = string.IsNullOrWhiteSpace(validated.SuggestedCommand)
+                        ? validated.Uncertainty
+                        : uncertainty,
+                    RequestContext = requestContext
+                };
+            }
         }
         catch
         {
@@ -749,7 +1178,7 @@ public sealed class WorkCtlAssistantService
             }
 
             string risk = GetOptionalString(root, "risk") ?? "ReadOnly";
-            if (risk is not ("ReadOnly" or "Mutating" or "Destructive" or "Info"))
+            if (risk is not ("ReadOnly" or "Execution" or "Mutating" or "Destructive" or "Info"))
                 risk = "ReadOnly";
 
             string explanation = GetOptionalString(root, "explanation") ?? "Grounded in local WorkCtl context and verified command catalog.";

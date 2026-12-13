@@ -55,6 +55,9 @@ public sealed class VtTerminalBuffer
     private int? _lastCommandExitCode;
     private bool _osc133Seen;
     private int _promptSequenceCount;
+    private bool _hasCommandInputStart;
+    private int _commandInputStartRow;
+    private int _commandInputStartCol;
 
     private enum ParseState { Normal, Escape, Charset, Csi, Osc, OscEsc }
     private ParseState _state = ParseState.Normal;
@@ -82,6 +85,68 @@ public sealed class VtTerminalBuffer
     public int? LastCommandExitCode { get { lock (_lock) return _lastCommandExitCode; } }
     public bool HasShellIntegration { get { lock (_lock) return _osc133Seen; } }
     public int PromptSequenceCount { get { lock (_lock) return _promptSequenceCount; } }
+
+    /// <summary>
+    /// True when OSC 133;B marked the end of the prompt and the user has typed non-whitespace
+    /// input or moved past the command input start position (including multiline input).
+    /// </summary>
+    public bool HasPartiallyTypedInput
+    {
+        get
+        {
+            lock (_lock)
+            {
+                if (_isAlternateScreen || !_hasCommandInputStart)
+                    return false;
+                if (_promptState is not (ShellPromptState.PromptReady or ShellPromptState.CommandEditing))
+                    return false;
+
+                if (_cursorY != _commandInputStartRow || _cursorX > _commandInputStartCol)
+                    return true;
+
+                if (_commandInputStartRow >= 0 && _commandInputStartRow < _rows)
+                {
+                    int startCol = Math.Clamp(_commandInputStartCol, 0, _cols);
+                    for (int c = startCol; c < _cols; c++)
+                    {
+                        if (!char.IsWhiteSpace(_grid[_commandInputStartRow, c].Char))
+                            return true;
+                    }
+                }
+                return false;
+            }
+        }
+    }
+
+    /// <summary>
+    /// True when the active prompt has entered a multiline continuation (e.g. cursor moved below
+    /// the OSC 133;B start row or current line starts with PowerShell's '&gt;&gt;' continuation marker).
+    /// </summary>
+    public bool IsMultilinePrompt
+    {
+        get
+        {
+            lock (_lock)
+            {
+                if (_isAlternateScreen)
+                    return false;
+
+                if (_hasCommandInputStart &&
+                    _promptState is (ShellPromptState.PromptReady or ShellPromptState.CommandEditing) &&
+                    _cursorY > _commandInputStartRow)
+                {
+                    return true;
+                }
+
+                if (_cursorY >= 0 && _cursorY < _rows && _cols >= 2)
+                {
+                    if (_grid[_cursorY, 0].Char == '>' && _grid[_cursorY, 1].Char == '>')
+                        return true;
+                }
+                return false;
+            }
+        }
+    }
 
     public void Resize(int newCols, int newRows)
     {
@@ -426,6 +491,8 @@ public sealed class VtTerminalBuffer
                 _scrollback.Add(topRow);
                 if (_scrollback.Count > MaxScrollbackLines)
                     _scrollback.RemoveAt(0);
+                if (_hasCommandInputStart)
+                    _commandInputStartRow = Math.Max(-1, _commandInputStartRow - 1);
             }
 
             for (int r = top + 1; r <= bottom; r++)
@@ -497,6 +564,7 @@ public sealed class VtTerminalBuffer
     {
         _isAlternateScreen = false;
         _savedMainGrid = null;
+        _hasCommandInputStart = false;
         _scrollTop = 0;
         _scrollBottom = _rows - 1;
         _cursorX = 0;
@@ -547,16 +615,22 @@ public sealed class VtTerminalBuffer
                 {
                     case 'A':
                         _promptState = ShellPromptState.PromptReady;
+                        _hasCommandInputStart = false;
                         _promptSequenceCount++;
                         break;
                     case 'B':
                         _promptState = ShellPromptState.CommandEditing;
+                        _hasCommandInputStart = true;
+                        _commandInputStartRow = _cursorY;
+                        _commandInputStartCol = _cursorX;
                         break;
                     case 'C':
                         _promptState = ShellPromptState.CommandRunning;
+                        _hasCommandInputStart = false;
                         break;
                     case 'D':
                         _promptState = ShellPromptState.PromptReady;
+                        _hasCommandInputStart = false;
                         int nextSemi = body.IndexOf(';');
                         if (nextSemi > 0 && int.TryParse(body[(nextSemi + 1)..].Trim(), out int exitCode))
                             _lastCommandExitCode = exitCode;

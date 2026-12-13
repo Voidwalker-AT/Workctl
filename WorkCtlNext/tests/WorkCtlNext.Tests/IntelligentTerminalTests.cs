@@ -247,11 +247,12 @@ public sealed class IntelligentTerminalTests
         Assert.Equal("deterministic", res2.BackendUsed);
         Assert.Contains("git status", res2.SuggestedCommand ?? string.Empty, StringComparison.OrdinalIgnoreCase);
 
-        // 3. Valid grounded JSON -> accepted as local-llm
+        // 3. Valid grounded JSON on verified catalog query -> hybrid-verified preserves verified command and enriches explanation
         var goodClient = new StubLlmClient("""{"answer":"Check branch and changes.","suggested_command":"git status -sb","shell":"PowerShell","provider":"git","risk":"ReadOnly","explanation":"Compact git status.","evidence":["guide:git.status"]}""");
         var svc3 = new WorkCtlAssistantService(goodClient);
         AssistantResponse res3 = await svc3.AskAsync("git status", ctx, useLocalLlm: true, cancellationToken: ct);
-        Assert.Equal("local-llm", res3.BackendUsed);
+        Assert.Equal("hybrid-verified", res3.BackendUsed);
+        Assert.Equal("AiAssistedExplanation", res3.AnswerSource);
         Assert.Equal("git status -sb", res3.SuggestedCommand);
     }
 

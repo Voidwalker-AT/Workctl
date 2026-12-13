@@ -908,8 +908,27 @@ public sealed class CapabilityDispatcher
             _ => ProcessSortField.Cpu
         };
         int cap = Math.Clamp(req.Limit ?? 50, 1, 200);
-        ProcessListSnapshot snap = Telemetry.GetProcesses(limit: cap, sort: sort, filter: req.Query);
-        return new ProcessListSnapshot(snap.TopProcesses, snap.TotalProcessCount, snap.TotalWorkingSetBytes, snap.CapturedAtUtc);
+        ProcessListSnapshot snap = Telemetry.GetProcesses(limit: cap, sort: sort, filter: req.Query, resolveOwners: req.Detailed);
+        if (req.Detailed)
+        {
+            return new ProcessListSnapshot(snap.TopProcesses, snap.TotalProcessCount, snap.TotalWorkingSetBytes, snap.CapturedAtUtc);
+        }
+
+        // Compact default Agent CLI representation (pid, name, cpuPercent, workingSetMb) to minimize token cost.
+        return new
+        {
+            topProcesses = snap.TopProcesses.Select(p => new
+            {
+                pid = p.Pid,
+                name = p.Name,
+                cpuPercent = Math.Round(p.CpuPercentApprox, 2),
+                workingSetMb = Math.Round(p.WorkingSetBytes / (1024.0 * 1024.0), 1)
+            }).ToArray(),
+            totalProcessCount = snap.TotalProcessCount,
+            totalWorkingSetMb = Math.Round(snap.TotalWorkingSetBytes / (1024.0 * 1024.0), 1),
+            capturedAtUtc = snap.CapturedAtUtc,
+            mode = "compact"
+        };
     }
 
     private ProcessDetailedInspection ExecuteTaskInspect(CapabilityInvocationRequest req)
@@ -1045,17 +1064,60 @@ public sealed class CapabilityDispatcher
         });
     }
 
-    private Task<object?> ExecuteAssistContextAsync(CapabilityInvocationRequest req, CancellationToken ct)
+    private async Task<object?> ExecuteAssistContextAsync(CapabilityInvocationRequest req, CancellationToken ct)
     {
         string cwd = !string.IsNullOrWhiteSpace(req.WorkingDirectory) && Directory.Exists(req.WorkingDirectory)
             ? req.WorkingDirectory
             : Environment.CurrentDirectory;
 
+        TerminalShellProfile shellProfile = req.Tag?.Trim().ToLowerInvariant() switch
+        {
+            "cmd" => TerminalShellProfile.Cmd,
+            "winps" or "windowspowershell" => TerminalShellProfile.WindowsPowerShell,
+            _ => TerminalShellProfile.PowerShell
+        };
+
+        ProjectSummary? owningProject = req.ActiveProject;
+        string probeTarget = !string.IsNullOrWhiteSpace(req.TargetPath)
+            ? (Path.IsPathFullyQualified(req.TargetPath) ? req.TargetPath : Path.Combine(cwd, req.TargetPath))
+            : cwd;
+
+        if (owningProject is null)
+        {
+            try
+            {
+                WsctlProjectsResult wsRes = await Wsctl.GetProjectsAsync(ct).ConfigureAwait(false);
+                if (wsRes.Projects.Count > 0)
+                    owningProject = WorkstationContextBuilder.ResolveOwningProject(probeTarget, wsRes.Projects);
+            }
+            catch
+            {
+            }
+        }
+
+        UlvoProjectInspection? ulvoRuntime = null;
+        string? inspectDir = owningProject?.FullPath
+            ?? (File.Exists(probeTarget) ? Path.GetDirectoryName(probeTarget) : (Directory.Exists(probeTarget) ? probeTarget : null));
+        if (!string.IsNullOrWhiteSpace(inspectDir) &&
+            (File.Exists(Path.Combine(inspectDir, "ulvo.toml")) || owningProject is not null))
+        {
+            try
+            {
+                UlvoProjectInspection insp = await Ulvo.InspectProjectAsync(inspectDir, includeEnvStatus: false, ct).ConfigureAwait(false);
+                if (insp.HasConnector)
+                    ulvoRuntime = insp;
+            }
+            catch
+            {
+            }
+        }
+
         WorkstationContextSnapshot snapshot = WorkstationContextBuilder.Build(
-            TerminalShellProfile.PowerShell,
+            shellProfile,
             cwd,
             req.TargetPath,
-            req.ActiveProject);
+            owningProject,
+            ulvoRuntime: ulvoRuntime);
 
         AssistantResponse? runAdvice = !string.IsNullOrWhiteSpace(req.TargetPath)
             ? FileRunAdvisor.AdviseHowToRun(req.TargetPath, snapshot)
@@ -1067,13 +1129,13 @@ public sealed class CapabilityDispatcher
 
         IReadOnlyList<GuideEntry> guides = GuideCatalog.SearchRanked(req.Query, req.Limit ?? 5);
 
-        return Task.FromResult<object?>(new
+        return new
         {
             context = snapshot,
             fileRunAdvice = runAdvice,
             queryAdvice,
             guides
-        });
+        };
     }
 
     private static DispatchOutcome MakeError(int exitCode, string capId, DateTimeOffset now, long durationMs, ErrorDetail err)
