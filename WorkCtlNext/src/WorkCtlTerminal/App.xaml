@@ -3,17 +3,29 @@
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
              ShutdownMode="OnMainWindowClose">
     <Application.Resources>
-        <!-- WorkCtl Semantic Color System: 85-90% monochrome chrome + restrained functional accents -->
-        <Color x:Key="SurfaceBgColor">#0A0A0A</Color>
-        <Color x:Key="SurfaceSecondaryColor">#141414</Color>
-        <Color x:Key="SurfaceElevatedColor">#1C1C1C</Color>
-        <Color x:Key="SurfaceSelectionColor">#262626</Color>
-        <Color x:Key="TextPrimaryColor">#EDEDED</Color>
-        <Color x:Key="TextSecondaryColor">#929292</Color>
-        <Color x:Key="BorderSubtleColor">#303030</Color>
+        <!-- ================================================================ -->
+        <!-- WorkCtl Design System V2 — Native Monochrome Surface Hierarchy   -->
+        <!-- ================================================================ -->
+        <Color x:Key="SurfaceWindowColor">#0D0D0D</Color>
+        <Color x:Key="SurfaceTerminalColor">#101010</Color>
+        <Color x:Key="SurfaceNavColor">#171717</Color>
+        <Color x:Key="SurfacePanelColor">#1C1C1C</Color>
+        <Color x:Key="SurfaceControlColor">#252525</Color>
+        <Color x:Key="SurfaceHoverColor">#2D2D2D</Color>
+        <Color x:Key="SurfaceSelectedColor">#343434</Color>
+        <Color x:Key="BorderSubtleColor">#383838</Color>
+        <Color x:Key="TextPrimaryColor">#F0F0F0</Color>
+        <Color x:Key="TextSecondaryColor">#B0B0B0</Color>
+        <Color x:Key="TextMutedColor">#929292</Color>
 
-        <!-- Functional Category & State Accents (used only for small indicators, badges, and status labels) -->
-        <Color x:Key="AccentNeutralColor">#A0A0A0</Color>
+        <!-- Backward-compatible surface aliases mapped to V2 tokens -->
+        <Color x:Key="SurfaceBgColor">#0D0D0D</Color>
+        <Color x:Key="SurfaceSecondaryColor">#171717</Color>
+        <Color x:Key="SurfaceElevatedColor">#1C1C1C</Color>
+        <Color x:Key="SurfaceSelectionColor">#343434</Color>
+
+        <!-- Restrained Functional Semantic Accents (labels, indicators, badges only) -->
+        <Color x:Key="AccentNeutralColor">#B0B0B0</Color>
         <Color x:Key="AccentFilesColor">#81A1C1</Color>
         <Color x:Key="AccentDevelopmentColor">#B48EAD</Color>
         <Color x:Key="AccentPackagesColor">#88C0D0</Color>
@@ -22,16 +34,25 @@
         <Color x:Key="AccentErrorColor">#E58088</Color>
         <Color x:Key="AccentAiColor">#C4B5D4</Color>
 
+        <!-- Brushes -->
+        <SolidColorBrush x:Key="SurfaceWindowBrush" Color="{StaticResource SurfaceWindowColor}"/>
+        <SolidColorBrush x:Key="SurfaceTerminalBrush" Color="{StaticResource SurfaceTerminalColor}"/>
+        <SolidColorBrush x:Key="SurfaceNavBrush" Color="{StaticResource SurfaceNavColor}"/>
+        <SolidColorBrush x:Key="SurfacePanelBrush" Color="{StaticResource SurfacePanelColor}"/>
+        <SolidColorBrush x:Key="SurfaceControlBrush" Color="{StaticResource SurfaceControlColor}"/>
+        <SolidColorBrush x:Key="SurfaceHoverBrush" Color="{StaticResource SurfaceHoverColor}"/>
+        <SolidColorBrush x:Key="SurfaceSelectedBrush" Color="{StaticResource SurfaceSelectedColor}"/>
+        <SolidColorBrush x:Key="BorderSubtleBrush" Color="{StaticResource BorderSubtleColor}"/>
+        <SolidColorBrush x:Key="TextPrimaryBrush" Color="{StaticResource TextPrimaryColor}"/>
+        <SolidColorBrush x:Key="TextSecondaryBrush" Color="{StaticResource TextSecondaryColor}"/>
+        <SolidColorBrush x:Key="TextMutedBrush" Color="{StaticResource TextMutedColor}"/>
+
         <SolidColorBrush x:Key="SurfaceBgBrush" Color="{StaticResource SurfaceBgColor}"/>
         <SolidColorBrush x:Key="SurfaceSecondaryBrush" Color="{StaticResource SurfaceSecondaryColor}"/>
         <SolidColorBrush x:Key="SurfaceElevatedBrush" Color="{StaticResource SurfaceElevatedColor}"/>
         <SolidColorBrush x:Key="SurfaceSelectionBrush" Color="{StaticResource SurfaceSelectionColor}"/>
-        <SolidColorBrush x:Key="TextPrimaryBrush" Color="{StaticResource TextPrimaryColor}"/>
-        <SolidColorBrush x:Key="TextSecondaryBrush" Color="{StaticResource TextSecondaryColor}"/>
-        <SolidColorBrush x:Key="BorderSubtleBrush" Color="{StaticResource BorderSubtleColor}"/>
 
         <SolidColorBrush x:Key="AccentNeutralBrush" Color="{StaticResource AccentNeutralColor}"/>
-
         <SolidColorBrush x:Key="AccentFilesBrush" Color="{StaticResource AccentFilesColor}"/>
         <SolidColorBrush x:Key="AccentDevelopmentBrush" Color="{StaticResource AccentDevelopmentColor}"/>
         <SolidColorBrush x:Key="AccentPackagesBrush" Color="{StaticResource AccentPackagesColor}"/>
@@ -39,5 +60,124 @@
         <SolidColorBrush x:Key="AccentWarningBrush" Color="{StaticResource AccentWarningColor}"/>
         <SolidColorBrush x:Key="AccentErrorBrush" Color="{StaticResource AccentErrorColor}"/>
         <SolidColorBrush x:Key="AccentAiBrush" Color="{StaticResource AccentAiColor}"/>
+
+        <!-- Shared Spacing Scale (4, 8, 12, 16, 24, 32) -->
+        <Thickness x:Key="Space4">4</Thickness>
+        <Thickness x:Key="Space8">8</Thickness>
+        <Thickness x:Key="Space12">12</Thickness>
+        <Thickness x:Key="Space16">16</Thickness>
+        <Thickness x:Key="Space24">24</Thickness>
+
+        <!-- ================================================================ -->
+        <!-- Consistent Native Vector Iconography (16x16 viewBox geometries)  -->
+        <!-- ================================================================ -->
+        <Geometry x:Key="IconSettingsGear">M9.4,2 L10.6,2 L11,3.7 C11.4,3.8 11.8,4 12.2,4.3 L13.8,3.6 L14.6,4.5 L13.9,6.1 C14.2,6.5 14.4,6.9 14.5,7.3 L16,7.7 L16,8.9 L14.5,9.3 C14.4,9.7 14.2,10.1 13.9,10.5 L14.6,12.1 L13.8,13 L12.2,12.3 C11.8,12.6 11.4,12.8 11,12.9 L10.6,14.5 L9.4,14.5 L9,12.9 C8.6,12.8 8.2,12.6 7.8,12.3 L6.2,13 L5.4,12.1 L6.1,10.5 C5.8,10.1 5.6,9.7 5.5,9.3 L4,8.9 L4,7.7 L5.5,7.3 C5.6,6.9 5.8,6.5 6.1,6.1 L5.4,4.5 L6.2,3.6 L7.8,4.3 C8.2,4 8.6,3.8 9,3.7 Z M10,6 A2.3,2.3 0 1 0 10,10.6 A2.3,2.3 0 1 0 10,6 Z</Geometry>
+        <Geometry x:Key="IconNewTab">M8,3 L8,13 M3,8 L13,8</Geometry>
+        <Geometry x:Key="IconChevronDown">M4,6 L8,10 L12,6</Geometry>
+        <Geometry x:Key="IconTools">M3,4 L13,4 M3,8 L13,8 M3,12 L10,12</Geometry>
+        <Geometry x:Key="IconSearch">M7,3 A4,4 0 1 0 7,11 A4,4 0 1 0 7,3 M10.2,10.2 L13.5,13.5</Geometry>
+        <Geometry x:Key="IconBack">M10,3 L5,8 L10,13</Geometry>
+        <Geometry x:Key="IconClose">M4,4 L12,12 M12,4 L4,12</Geometry>
+        <Geometry x:Key="IconShortcuts">M2,4 L14,4 L14,12 L2,12 Z M4,7 L5,7 M7,7 L8,7 M10,7 L12,7 M5,10 L11,10</Geometry>
+        <Geometry x:Key="IconFiles">M2,4 L6,4 L7.5,5.5 L14,5.5 L14,12.5 L2,12.5 Z</Geometry>
+        <Geometry x:Key="IconTasks">M2,11 L5,7 L8,9 L11,4 L14,6</Geometry>
+        <Geometry x:Key="IconDevelopment">M5,5 L2,8 L5,11 M11,5 L14,8 L11,11 M9,3 L7,13</Geometry>
+        <Geometry x:Key="IconPackages">M8,2 L14,5 L14,11 L8,14 L2,11 L2,5 Z M2,5 L8,8 L14,5 M8,8 L8,14</Geometry>
+        <Geometry x:Key="IconAssistant">M8,2 L9.5,6.5 L14,8 L9.5,9.5 L8,14 L6.5,9.5 L2,8 L6.5,6.5 Z</Geometry>
+        <Geometry x:Key="IconGuide">M3,3 L13,3 L13,13 L3,13 Z M6,6 L10,6 M6,9 L10,9</Geometry>
+        <Geometry x:Key="IconWarning">M8,2 L14,13 L2,13 Z M8,6 L8,9.5 M8,11 L8,11.5</Geometry>
+        <Geometry x:Key="IconError">M8,2 A6,6 0 1 0 8,14 A6,6 0 1 0 8,2 M5.5,5.5 L10.5,10.5 M10.5,5.5 L5.5,10.5</Geometry>
+
+        <!-- ================================================================ -->
+        <!-- Consistent Dark Native WPF Control Styles (no white defaults)    -->
+        <!-- ================================================================ -->
+        <Style TargetType="Button">
+            <Setter Property="Background" Value="{StaticResource SurfaceControlBrush}"/>
+            <Setter Property="Foreground" Value="{StaticResource TextPrimaryBrush}"/>
+            <Setter Property="BorderBrush" Value="{StaticResource BorderSubtleBrush}"/>
+            <Setter Property="BorderThickness" Value="1"/>
+            <Setter Property="Padding" Value="10,5"/>
+            <Setter Property="FontSize" Value="12"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border x:Name="Bd"
+                                Background="{TemplateBinding Background}"
+                                BorderBrush="{TemplateBinding BorderBrush}"
+                                BorderThickness="{TemplateBinding BorderThickness}"
+                                CornerRadius="4"
+                                Padding="{TemplateBinding Padding}">
+                            <ContentPresenter HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}"
+                                              VerticalAlignment="{TemplateBinding VerticalContentAlignment}"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="Bd" Property="Background" Value="{StaticResource SurfaceHoverBrush}"/>
+                            </Trigger>
+                            <Trigger Property="IsPressed" Value="True">
+                                <Setter TargetName="Bd" Property="Background" Value="{StaticResource SurfaceSelectedBrush}"/>
+                            </Trigger>
+                            <Trigger Property="IsEnabled" Value="False">
+                                <Setter Property="Opacity" Value="0.45"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <Style TargetType="TextBox">
+            <Setter Property="Background" Value="{StaticResource SurfaceControlBrush}"/>
+            <Setter Property="Foreground" Value="{StaticResource TextPrimaryBrush}"/>
+            <Setter Property="BorderBrush" Value="{StaticResource BorderSubtleBrush}"/>
+            <Setter Property="CaretBrush" Value="{StaticResource TextPrimaryBrush}"/>
+            <Setter Property="SelectionBrush" Value="{StaticResource AccentFilesBrush}"/>
+            <Setter Property="BorderThickness" Value="1"/>
+            <Setter Property="Padding" Value="8,6"/>
+            <Setter Property="FontSize" Value="12"/>
+        </Style>
+
+        <Style TargetType="CheckBox">
+            <Setter Property="Foreground" Value="{StaticResource TextPrimaryBrush}"/>
+            <Setter Property="FontSize" Value="12"/>
+            <Setter Property="VerticalContentAlignment" Value="Center"/>
+        </Style>
+
+        <Style TargetType="ListBox">
+            <Setter Property="Background" Value="{StaticResource SurfaceNavBrush}"/>
+            <Setter Property="Foreground" Value="{StaticResource TextPrimaryBrush}"/>
+            <Setter Property="BorderBrush" Value="{StaticResource BorderSubtleBrush}"/>
+            <Setter Property="BorderThickness" Value="1"/>
+        </Style>
+
+        <Style TargetType="ToolTip">
+            <Setter Property="Background" Value="{StaticResource SurfacePanelBrush}"/>
+            <Setter Property="Foreground" Value="{StaticResource TextPrimaryBrush}"/>
+            <Setter Property="BorderBrush" Value="{StaticResource BorderSubtleBrush}"/>
+            <Setter Property="BorderThickness" Value="1"/>
+            <Setter Property="Padding" Value="8,5"/>
+            <Setter Property="FontSize" Value="11"/>
+        </Style>
+
+        <Style TargetType="ContextMenu">
+            <Setter Property="Background" Value="{StaticResource SurfacePanelBrush}"/>
+            <Setter Property="Foreground" Value="{StaticResource TextPrimaryBrush}"/>
+            <Setter Property="BorderBrush" Value="{StaticResource BorderSubtleBrush}"/>
+            <Setter Property="BorderThickness" Value="1"/>
+            <Setter Property="Padding" Value="4"/>
+        </Style>
+
+        <Style TargetType="MenuItem">
+            <Setter Property="Background" Value="{StaticResource SurfacePanelBrush}"/>
+            <Setter Property="Foreground" Value="{StaticResource TextPrimaryBrush}"/>
+            <Setter Property="Padding" Value="8,5"/>
+            <Setter Property="FontSize" Value="12"/>
+        </Style>
+
+        <Style TargetType="Expander">
+            <Setter Property="Foreground" Value="{StaticResource TextSecondaryBrush}"/>
+            <Setter Property="FontSize" Value="11"/>
+        </Style>
     </Application.Resources>
 </Application>

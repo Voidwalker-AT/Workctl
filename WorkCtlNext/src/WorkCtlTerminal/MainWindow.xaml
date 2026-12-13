@@ -17,18 +17,31 @@
         </Grid.RowDefinitions>
 
         <!-- Simplified Terminal-First Monochrome Toolbar -->
-        <Border Grid.Row="0" Background="{StaticResource SurfaceSecondaryBrush}" BorderBrush="{StaticResource BorderSubtleBrush}" BorderThickness="0,0,0,1" Padding="8,0">
+        <Border Grid.Row="0" Background="{StaticResource SurfaceNavBrush}" BorderBrush="{StaticResource BorderSubtleBrush}" BorderThickness="0,0,0,1" Padding="8,0">
             <DockPanel LastChildFill="True">
                 <StackPanel Orientation="Horizontal" DockPanel.Dock="Left" VerticalAlignment="Center">
-                    <TextBlock Text="WORKCTL" FontWeight="SemiBold" Foreground="{StaticResource TextPrimaryBrush}" VerticalAlignment="Center" Margin="2,0,10,0" FontSize="12" FontFamily="Cascadia Mono, Consolas"/>
-                    <Button x:Name="BtnNewDefaultTab" Content="+" ToolTip="New Default Shell Tab (Ctrl+Shift+N)" Click="OnNewDefaultTab" Margin="0,5,0,5" Padding="9,2" Background="{StaticResource SurfaceElevatedBrush}" Foreground="{StaticResource TextPrimaryBrush}" BorderBrush="{StaticResource BorderSubtleBrush}" FontSize="12" FontWeight="SemiBold"/>
-                    <Button x:Name="BtnProfilePicker" Content="▾" ToolTip="Shell Profile Picker (Ctrl+Shift+O)" Click="OnOpenProfilePicker" Margin="0,5,8,5" Padding="6,2" Background="{StaticResource SurfaceElevatedBrush}" Foreground="{StaticResource TextSecondaryBrush}" BorderBrush="{StaticResource BorderSubtleBrush}" FontSize="11"/>
+                    <TextBlock Text="WorkCtl" FontWeight="SemiBold" Foreground="{StaticResource TextPrimaryBrush}" VerticalAlignment="Center" Margin="2,0,10,0" FontSize="12" FontFamily="Segoe UI, Cascadia Mono"/>
+                    <Button x:Name="BtnNewDefaultTab" AutomationProperties.Name="New Default Shell Tab" ToolTip="New Default Shell Tab (Ctrl+Shift+N)" Click="OnNewDefaultTab" Margin="0,4,0,4" Padding="7,4">
+                        <Path Data="{StaticResource IconNewTab}" Stroke="{StaticResource TextPrimaryBrush}" StrokeThickness="1.5" Width="12" Height="12" Stretch="Uniform"/>
+                    </Button>
+                    <Button x:Name="BtnProfilePicker" AutomationProperties.Name="Shell Profile Picker" ToolTip="Shell Profile Picker (Ctrl+Shift+O)" Click="OnOpenProfilePicker" Margin="2,4,8,4" Padding="6,4">
+                        <Path Data="{StaticResource IconChevronDown}" Stroke="{StaticResource TextSecondaryBrush}" StrokeThickness="1.5" Width="10" Height="10" Stretch="Uniform"/>
+                    </Button>
                 </StackPanel>
 
                 <StackPanel x:Name="TopModuleButtonsPanel" Orientation="Horizontal" DockPanel.Dock="Right" VerticalAlignment="Center">
-                    <Button x:Name="BtnToolsMenu" Content="Tools ▾" ToolTip="Workstation Tools &amp; Modules (Ctrl+Shift+M)" Click="OnOpenToolsMenu" Margin="2,5" Padding="9,2" Background="{StaticResource SurfaceElevatedBrush}" Foreground="{StaticResource TextPrimaryBrush}" BorderBrush="{StaticResource BorderSubtleBrush}" FontSize="11"/>
-                    <Button x:Name="BtnShortcutsRef" Content="?" ToolTip="Keyboard Shortcut Quick Reference (Ctrl+Shift+/)" Click="OnToggleShortcutReference" Margin="2,5" Padding="8,2" Background="{StaticResource SurfaceElevatedBrush}" Foreground="{StaticResource TextSecondaryBrush}" BorderBrush="{StaticResource BorderSubtleBrush}" FontSize="11" FontWeight="SemiBold"/>
-                    <Button x:Name="BtnTopSettings" Content="⚙" ToolTip="Open Settings (Ctrl+,)" Click="OnToggleSettings" Margin="2,5,2,5" Padding="9,2" Background="{StaticResource SurfaceElevatedBrush}" Foreground="{StaticResource TextPrimaryBrush}" BorderBrush="{StaticResource BorderSubtleBrush}" FontSize="12"/>
+                    <Button x:Name="BtnToolsMenu" AutomationProperties.Name="Workstation Tools Menu" ToolTip="Workstation Tools &amp; Modules (Ctrl+Shift+M)" Click="OnOpenToolsMenu" Margin="2,4" Padding="8,4">
+                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                            <Path Data="{StaticResource IconTools}" Stroke="{StaticResource TextPrimaryBrush}" StrokeThickness="1.4" Width="12" Height="12" Stretch="Uniform" Margin="0,0,6,0"/>
+                            <TextBlock Text="Tools" FontSize="11" VerticalAlignment="Center"/>
+                        </StackPanel>
+                    </Button>
+                    <Button x:Name="BtnShortcutsRef" AutomationProperties.Name="Keyboard Shortcut Reference" ToolTip="Keyboard Shortcut Quick Reference (Ctrl+Shift+/)" Click="OnToggleShortcutReference" Margin="2,4" Padding="7,4">
+                        <Path Data="{StaticResource IconShortcuts}" Stroke="{StaticResource TextSecondaryBrush}" StrokeThickness="1.3" Width="13" Height="13" Stretch="Uniform"/>
+                    </Button>
+                    <Button x:Name="BtnTopSettings" AutomationProperties.Name="Open Settings" ToolTip="Open Settings (Ctrl+,)" Click="OnToggleSettings" Margin="2,4,2,4" Padding="7,4">
+                        <Path Data="{StaticResource IconSettingsGear}" Fill="{StaticResource TextPrimaryBrush}" Width="14" Height="14" Stretch="Uniform"/>
+                    </Button>
                 </StackPanel>
 
                 <!-- Dynamic Active Shell Tabs -->
@@ -91,52 +104,67 @@
         </Border>
 
         <!-- Collapsible Monochrome Local AI Assistant Drawer (Ctrl+Shift+A — hidden by default, never auto-executes) -->
-        <Border x:Name="AssistantOverlay" Grid.Row="2" Visibility="Collapsed" Background="#F7141414" BorderBrush="{StaticResource BorderSubtleBrush}" BorderThickness="1,0,0,0" Width="560" HorizontalAlignment="Right">
+        <Border x:Name="AssistantOverlay" Grid.Row="2" Visibility="Collapsed" Background="{StaticResource SurfaceNavBrush}" BorderBrush="{StaticResource BorderSubtleBrush}" BorderThickness="1,0,0,0" Width="560" HorizontalAlignment="Right">
             <DockPanel>
                 <Border DockPanel.Dock="Top" Height="2" Background="{StaticResource AccentAiBrush}"/>
 
-                <DockPanel Margin="14">
-                    <DockPanel DockPanel.Dock="Top" Margin="0,0,0,6">
+                <DockPanel Margin="16">
+                    <!-- Clean Conversation Header -->
+                    <DockPanel DockPanel.Dock="Top" Margin="0,0,0,12">
                         <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                            <Border Background="{StaticResource SurfaceSelectionBrush}" BorderBrush="{StaticResource AccentAiBrush}" BorderThickness="1" CornerRadius="2" Padding="5,1" Margin="0,0,8,0">
-                                <TextBlock Text="INTELLIGENCE" FontFamily="Cascadia Mono, Consolas" FontSize="10" FontWeight="SemiBold" Foreground="{StaticResource AccentAiBrush}"/>
-                            </Border>
-                            <TextBlock Text="WorkCtl Assistant" FontWeight="SemiBold" FontSize="14" Foreground="{StaticResource TextPrimaryBrush}" VerticalAlignment="Center"/>
+                            <Path Data="{StaticResource IconAssistant}" Fill="{StaticResource AccentAiBrush}" Width="14" Height="14" Stretch="Uniform" Margin="0,0,8,0"/>
+                            <TextBlock Text="Assistant" FontWeight="SemiBold" FontSize="15" Foreground="{StaticResource TextPrimaryBrush}" VerticalAlignment="Center"/>
                         </StackPanel>
-                        <Button Content="Close (Esc)" DockPanel.Dock="Right" Click="OnCloseAssistant" Padding="8,2" Background="{StaticResource SurfaceElevatedBrush}" Foreground="{StaticResource TextPrimaryBrush}" BorderBrush="{StaticResource BorderSubtleBrush}" FontSize="11"/>
+                        <Button AutomationProperties.Name="Close Assistant" ToolTip="Close Assistant (Esc)" DockPanel.Dock="Right" Click="OnCloseAssistant" Padding="7,4">
+                            <Path Data="{StaticResource IconClose}" Stroke="{StaticResource TextSecondaryBrush}" StrokeThickness="1.5" Width="11" Height="11" Stretch="Uniform"/>
+                        </Button>
                     </DockPanel>
 
-                    <DockPanel DockPanel.Dock="Top" Margin="0,0,0,8">
-                        <CheckBox x:Name="ChkUseLocalLlm" Content="Use Local LLM when running" IsChecked="True" Foreground="{StaticResource TextSecondaryBrush}" FontSize="11" VerticalAlignment="Center"/>
-                        <TextBlock x:Name="TxtAssistantRuntime" DockPanel.Dock="Right" Text="Deterministic mode" Foreground="{StaticResource TextSecondaryBrush}" FontSize="11" VerticalAlignment="Center"/>
-                    </DockPanel>
+                    <!-- Bottom Input & Compact Runtime Footer -->
+                    <StackPanel DockPanel.Dock="Bottom" Margin="0,12,0,0">
+                        <DockPanel Margin="0,0,0,8">
+                            <Button Content="Send" DockPanel.Dock="Right" Click="OnAskAssistant" Margin="8,0,0,0" Padding="14,6" Background="{StaticResource TextPrimaryBrush}" Foreground="{StaticResource SurfaceWindowBrush}" BorderBrush="{StaticResource TextPrimaryBrush}" FontWeight="SemiBold" FontSize="12"/>
+                            <TextBox x:Name="AssistantInput" AutomationProperties.Name="Ask WorkCtl Assistant" Background="{StaticResource SurfaceControlBrush}" Foreground="{StaticResource TextPrimaryBrush}" BorderBrush="{StaticResource BorderSubtleBrush}" CaretBrush="{StaticResource TextPrimaryBrush}" Padding="10,7" FontFamily="Segoe UI, Cascadia Mono" FontSize="12" KeyDown="OnAssistantInputKeyDown"/>
+                        </DockPanel>
+                        <DockPanel>
+                            <CheckBox x:Name="ChkUseLocalLlm" Content="Use local model when available" IsChecked="True" Foreground="{StaticResource TextMutedBrush}" FontSize="11" VerticalAlignment="Center"/>
+                            <TextBlock x:Name="TxtAssistantRuntime" DockPanel.Dock="Right" Text="Deterministic mode" Foreground="{StaticResource TextMutedBrush}" FontSize="11" VerticalAlignment="Center"/>
+                        </DockPanel>
+                    </StackPanel>
 
-                    <DockPanel DockPanel.Dock="Top" Margin="0,0,0,10">
-                        <Button Content="Ask" DockPanel.Dock="Right" Click="OnAskAssistant" Margin="6,0,0,0" Padding="14,4" Background="{StaticResource TextPrimaryBrush}" Foreground="{StaticResource SurfaceBgBrush}" BorderBrush="{StaticResource TextPrimaryBrush}" FontWeight="SemiBold" FontSize="11"/>
-                        <TextBox x:Name="AssistantInput" Background="{StaticResource SurfaceBgBrush}" Foreground="{StaticResource TextPrimaryBrush}" BorderBrush="{StaticResource BorderSubtleBrush}" CaretBrush="{StaticResource TextPrimaryBrush}" Padding="8,5" FontFamily="Cascadia Mono, Consolas" FontSize="12" KeyDown="OnAssistantInputKeyDown"/>
-                    </DockPanel>
-
+                    <!-- Conversation Surface -->
                     <ScrollViewer VerticalScrollBarVisibility="Auto">
                         <StackPanel x:Name="AssistantResponseCard">
-                            <TextBlock x:Name="TxtAssistantSourceBadge" Visibility="Collapsed" FontFamily="Cascadia Mono, Consolas" FontSize="10" FontWeight="SemiBold" Margin="0,0,0,4"/>
-                            <TextBlock x:Name="TxtAssistantAnswer" Text="Ask about commands, files, processes, packages, ULVO, UTAVO, or WSCTL. Commands are never auto-executed." Foreground="{StaticResource TextPrimaryBrush}" FontSize="12" TextWrapping="Wrap" Margin="0,0,0,10"/>
-
-                            <Border x:Name="AssistantCmdBox" Visibility="Collapsed" Background="{StaticResource SurfaceBgBrush}" BorderBrush="{StaticResource BorderSubtleBrush}" BorderThickness="1" Padding="10,8" Margin="0,0,0,8">
+                            <Border Background="{StaticResource SurfacePanelBrush}" BorderBrush="{StaticResource BorderSubtleBrush}" BorderThickness="1" CornerRadius="6" Padding="14,12" Margin="0,0,0,10">
                                 <StackPanel>
-                                    <TextBlock x:Name="TxtAssistantMeta" Foreground="{StaticResource TextSecondaryBrush}" FontSize="10" Margin="0,0,0,4" FontFamily="Cascadia Mono, Consolas"/>
-                                    <TextBlock x:Name="TxtAssistantCommand" Foreground="{StaticResource TextPrimaryBrush}" FontFamily="Cascadia Mono, Consolas" FontSize="12" TextWrapping="Wrap"/>
+                                    <TextBlock x:Name="TxtAssistantAnswer" Text="Ask about commands, files, processes, packages, ULVO, UTAVO, or WSCTL. Commands are never auto-executed." Foreground="{StaticResource TextPrimaryBrush}" FontSize="13" LineHeight="20" TextWrapping="Wrap"/>
+
+                                    <Border x:Name="AssistantCmdBox" Visibility="Collapsed" Background="{StaticResource SurfaceTerminalBrush}" BorderBrush="{StaticResource BorderSubtleBrush}" BorderThickness="1" CornerRadius="4" Padding="12,10" Margin="0,12,0,0">
+                                        <StackPanel>
+                                            <TextBlock x:Name="TxtAssistantMeta" Foreground="{StaticResource TextMutedBrush}" FontSize="11" Margin="0,0,0,6" FontFamily="Cascadia Mono, Consolas"/>
+                                            <TextBlock x:Name="TxtAssistantCommand" Foreground="{StaticResource TextPrimaryBrush}" FontFamily="Cascadia Mono, Consolas" FontSize="12" TextWrapping="Wrap"/>
+                                        </StackPanel>
+                                    </Border>
+
+                                    <WrapPanel x:Name="AssistantActionRow" Orientation="Horizontal" Margin="0,10,0,0">
+                                        <Button x:Name="BtnAssistantCopy" Content="Copy" Visibility="Collapsed" Click="OnAssistantCopyCommand" Margin="0,0,8,4" Padding="12,5" FontSize="11"/>
+                                        <Button x:Name="BtnAssistantInsert" Content="Insert (no Enter)" Visibility="Collapsed" Click="OnAssistantInsertCommand" Margin="0,0,8,4" Padding="12,5" Background="{StaticResource TextPrimaryBrush}" Foreground="{StaticResource SurfaceWindowBrush}" BorderBrush="{StaticResource TextPrimaryBrush}" FontWeight="SemiBold" FontSize="11"/>
+                                        <Button x:Name="BtnAssistantRegenerate" Content="Regenerate" Visibility="Collapsed" Click="OnAssistantRegenerate" Margin="0,0,8,4" Padding="12,5" Foreground="{StaticResource AccentWarningBrush}" BorderBrush="{StaticResource AccentWarningBrush}" FontSize="11"/>
+                                        <Button x:Name="BtnAssistantExplain" Content="Explain" Visibility="Collapsed" Click="OnAssistantExplain" Margin="0,0,8,4" Padding="12,5" Foreground="{StaticResource TextSecondaryBrush}" FontSize="11"/>
+                                    </WrapPanel>
                                 </StackPanel>
                             </Border>
 
-                            <WrapPanel x:Name="AssistantActionRow" Orientation="Horizontal" Margin="0,0,0,8">
-                                <Button x:Name="BtnAssistantCopy" Content="COPY COMMAND" Visibility="Collapsed" Click="OnAssistantCopyCommand" Margin="0,0,6,4" Padding="10,4" Background="{StaticResource SurfaceElevatedBrush}" Foreground="{StaticResource TextPrimaryBrush}" BorderBrush="{StaticResource BorderSubtleBrush}" FontSize="11"/>
-                                <Button x:Name="BtnAssistantInsert" Content="INSERT COMMAND (NO ENTER)" Visibility="Collapsed" Click="OnAssistantInsertCommand" Margin="0,0,6,4" Padding="10,4" Background="{StaticResource TextPrimaryBrush}" Foreground="{StaticResource SurfaceBgBrush}" BorderBrush="{StaticResource TextPrimaryBrush}" FontWeight="SemiBold" FontSize="11"/>
-                                <Button x:Name="BtnAssistantRegenerate" Content="REGENERATE" Visibility="Collapsed" Click="OnAssistantRegenerate" Margin="0,0,6,4" Padding="10,4" Background="{StaticResource SurfaceElevatedBrush}" Foreground="{StaticResource AccentWarningBrush}" BorderBrush="{StaticResource AccentWarningBrush}" FontSize="11"/>
-                                <Button x:Name="BtnAssistantExplain" Content="EXPLAIN" Visibility="Collapsed" Click="OnAssistantExplain" Margin="0,0,6,4" Padding="10,4" Background="{StaticResource SurfaceSecondaryBrush}" Foreground="{StaticResource TextSecondaryBrush}" BorderBrush="{StaticResource BorderSubtleBrush}" FontSize="11"/>
-                            </WrapPanel>
-
-                            <TextBlock x:Name="TxtAssistantInsertGuard" Foreground="{StaticResource TextSecondaryBrush}" FontSize="11" TextWrapping="Wrap" Margin="0,0,0,8"/>
-                            <TextBlock x:Name="TxtAssistantExplanation" Visibility="Collapsed" Foreground="{StaticResource TextSecondaryBrush}" FontFamily="Cascadia Mono, Consolas" FontSize="11" TextWrapping="Wrap"/>
+                            <!-- Expandable Developer Provenance & Context Details -->
+                            <Expander x:Name="AssistantDetailsExpander" Header="Details &amp; context" IsExpanded="False" Margin="2,0,0,0">
+                                <Border Background="{StaticResource SurfaceWindowBrush}" BorderBrush="{StaticResource BorderSubtleBrush}" BorderThickness="1" CornerRadius="4" Padding="10,8" Margin="0,6,0,0">
+                                    <StackPanel>
+                                        <TextBlock x:Name="TxtAssistantSourceBadge" Visibility="Collapsed" FontFamily="Cascadia Mono, Consolas" FontSize="11" FontWeight="SemiBold" Margin="0,0,0,6"/>
+                                        <TextBlock x:Name="TxtAssistantInsertGuard" Foreground="{StaticResource TextSecondaryBrush}" FontSize="11" TextWrapping="Wrap" Margin="0,0,0,6"/>
+                                        <TextBlock x:Name="TxtAssistantExplanation" Visibility="Collapsed" Foreground="{StaticResource TextMutedBrush}" FontFamily="Cascadia Mono, Consolas" FontSize="11" TextWrapping="Wrap"/>
+                                    </StackPanel>
+                                </Border>
+                            </Expander>
                         </StackPanel>
                     </ScrollViewer>
                 </DockPanel>

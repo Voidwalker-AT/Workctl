@@ -1,7 +1,9 @@
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
+using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Threading;
 using WorkCtlNext.Assistant;
@@ -58,10 +60,11 @@ public partial class MainWindow : Window
     private string? _lastAssistantQuery;
     private string? _assistantContextFile;
 
-    public MainWindow(TerminalShellProfile initialProfile, string? initialCwd = null)
+    public MainWindow(TerminalShellProfile initialProfile, string? initialCwd = null, string? explicitSettingsPath = null)
     {
         InitializeComponent();
 
+        _settingsStore = new WorkCtlSettingsStore(explicitSettingsPath);
         _config = WorkctlPathsConfig.FromEnvironment();
         _runner = new ProcessRunner();
         _telemetryProvider = new WindowsTelemetryProvider(_config);
@@ -109,6 +112,7 @@ public partial class MainWindow : Window
         };
 
         SizeChanged += (_, _) => UpdateAdaptiveOverlayLayout();
+        SourceInitialized += (_, _) => EnableNativeDarkTitleBar();
         Deactivated += (_, _) => CancelShortcutCaptureIfActive();
 
         Closed += (_, _) =>
@@ -1635,5 +1639,26 @@ public partial class MainWindow : Window
         }
 
         OverlayDetailPanel.Visibility = Visibility.Collapsed;
+    }
+
+    [DllImport("dwmapi.dll", PreserveSig = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
+
+    private void EnableNativeDarkTitleBar()
+    {
+        try
+        {
+            IntPtr hwnd = new WindowInteropHelper(this).Handle;
+            if (hwnd == IntPtr.Zero) return;
+            int dark = 1;
+            // Windows 11 / Windows 10 20H1+ (attribute 20), with fallback to 19 for older Win10 builds
+            if (DwmSetWindowAttribute(hwnd, 20, ref dark, sizeof(int)) != 0)
+                _ = DwmSetWindowAttribute(hwnd, 19, ref dark, sizeof(int));
+        }
+        catch
+        {
+            // Graceful fallback on unsupported OS versions; never crash startup.
+        }
     }
 }
