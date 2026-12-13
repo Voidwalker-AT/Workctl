@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using WorkCtlNext.Core;
+using WorkCtlNext.Observability;
 
 namespace WorkCtlNext.Workspace;
 
@@ -24,10 +25,12 @@ public sealed record WorkspaceSnapshotResult(
 public sealed class WorkspaceKnowledgeService
 {
     private readonly WorkspaceKnowledgeIndexStore _store;
+    private readonly WorkCtlTelemetryLogger? _telemetry;
 
-    public WorkspaceKnowledgeService(WorkspaceKnowledgeIndexStore? store = null)
+    public WorkspaceKnowledgeService(WorkspaceKnowledgeIndexStore? store = null, WorkCtlTelemetryLogger? telemetry = null)
     {
         _store = store ?? new WorkspaceKnowledgeIndexStore();
+        _telemetry = telemetry;
     }
 
     public WorkspaceKnowledgeIndexStore Store => _store;
@@ -107,6 +110,20 @@ public sealed class WorkspaceKnowledgeService
             if (!string.IsNullOrWhiteSpace(targetPathForLiveCheck))
                 cached = ApplyTargetedLiveVerification(cached, targetPathForLiveCheck);
 
+            _telemetry?.Emit(
+                component: "WorkspaceKnowledgeService",
+                category: TelemetryCategory.Performance,
+                severity: DiagnosticSeverity.Info,
+                eventName: "workspace_index.reused",
+                outcome: "ok",
+                durationMs: readSw.ElapsedMilliseconds,
+                metadata: new Dictionary<string, string>
+                {
+                    ["source"] = "PersistedIndex",
+                    ["record_count"] = cached.Records.Count.ToString(),
+                    ["unavailable_roots"] = unavailableRoots.Count.ToString()
+                });
+
             return new WorkspaceSnapshotResult(
                 cached,
                 Source: "PersistedIndex",
@@ -175,6 +192,21 @@ public sealed class WorkspaceKnowledgeService
                 : !loaded.LoadedFromDisk
                     ? "InitialDiscovery"
                     : "ReconciledStaleIndex";
+
+        _telemetry?.Emit(
+            component: "WorkspaceKnowledgeService",
+            category: TelemetryCategory.Performance,
+            severity: unavailableRoots.Count > 0 ? DiagnosticSeverity.Warning : DiagnosticSeverity.Info,
+            eventName: "workspace_index.reconciled",
+            outcome: finalState.ToString(),
+            durationMs: readSw.ElapsedMilliseconds + discSw.ElapsedMilliseconds,
+            metadata: new Dictionary<string, string>
+            {
+                ["source"] = source,
+                ["record_count"] = finalSnap.Records.Count.ToString(),
+                ["discovery_ms"] = discSw.ElapsedMilliseconds.ToString(),
+                ["recovered_corruption"] = loaded.WasCorruptedAndQuarantined.ToString()
+            });
 
         return new WorkspaceSnapshotResult(
             finalSnap,
@@ -262,14 +294,36 @@ public sealed class WorkspaceKnowledgeService
 
             if (res.Repository is not null && string.Equals(rec.StableId, res.Repository.StableId, StringComparison.OrdinalIgnoreCase))
             {
-                string? liveBranch = ReadLiveGitBranch(rec.Path);
-                if (!string.IsNullOrWhiteSpace(liveBranch))
+                LiveGitHeadResult head = ResolveLiveGitHead(rec.Path);
+                if (head.Found && !string.IsNullOrWhiteSpace(head.BranchOrRef))
                 {
                     records.Add(rec with
                     {
-                        SourceRevision = liveBranch,
+                        SourceRevision = head.BranchOrRef,
+                        EntityType = head.IsWorktree ? WorkspaceEntityType.Worktree : rec.EntityType,
                         VerifiedUtc = now,
-                        Freshness = KnowledgeFreshness.Fresh
+                        Freshness = KnowledgeFreshness.Fresh,
+                        Availability = "available"
+                    });
+                    continue;
+                }
+                if (!Directory.Exists(rec.Path))
+                {
+                    records.Add(rec with
+                    {
+                        VerifiedUtc = now,
+                        Freshness = KnowledgeFreshness.Unavailable,
+                        Availability = "missing"
+                    });
+                    continue;
+                }
+                if (!string.IsNullOrWhiteSpace(head.Error))
+                {
+                    records.Add(rec with
+                    {
+                        VerifiedUtc = now,
+                        Freshness = KnowledgeFreshness.Stale,
+                        Availability = "error"
                     });
                     continue;
                 }
@@ -281,22 +335,143 @@ public sealed class WorkspaceKnowledgeService
         return snap with { Records = records };
     }
 
-    private static string? ReadLiveGitBranch(string repoPath)
+    public sealed record LiveGitHeadResult(
+        bool Found,
+        bool IsWorktree,
+        bool IsDetached,
+        string? BranchOrRef,
+        string? ResolvedGitDir,
+        string? ResolutionMethod,
+        string? Error = null);
+
+    /// <summary>
+    /// Resolves the live Git branch or detached HEAD for both standard repositories (.git directory)
+    /// and linked Git worktrees (.git file with 'gitdir:' pointer). Uses structured git plumbing
+    /// (ProcessStartInfo.ArgumentList, no shell interpolation, no hooks) with safe file fallback when
+    /// git is unavailable.
+    /// </summary>
+    public static LiveGitHeadResult ResolveLiveGitHead(string repoPath, string? gitExecutable = "git")
     {
+        if (string.IsNullOrWhiteSpace(repoPath) || !Directory.Exists(repoPath))
+            return new LiveGitHeadResult(false, false, false, null, null, "none", "Repository or worktree directory does not exist.");
+
+        string dotGitPath = Path.Combine(repoPath, ".git");
+        bool isWorktree = false;
+        string? resolvedGitDir = null;
+
+        if (Directory.Exists(dotGitPath))
+        {
+            resolvedGitDir = dotGitPath;
+        }
+        else if (File.Exists(dotGitPath))
+        {
+            isWorktree = true;
+            try
+            {
+                string pointerLine = File.ReadLines(dotGitPath).FirstOrDefault(l => !string.IsNullOrWhiteSpace(l))?.Trim() ?? string.Empty;
+                const string prefix = "gitdir:";
+                if (!pointerLine.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+                    return new LiveGitHeadResult(false, true, false, null, null, "pointer", "Invalid .git pointer file (missing 'gitdir:' prefix).");
+
+                string rawTarget = pointerLine[prefix.Length..].Trim();
+                if (string.IsNullOrWhiteSpace(rawTarget))
+                    return new LiveGitHeadResult(false, true, false, null, null, "pointer", "Invalid .git pointer file (empty gitdir target).");
+
+                string candidateDir = Path.IsPathRooted(rawTarget)
+                    ? Path.GetFullPath(rawTarget)
+                    : Path.GetFullPath(Path.Combine(repoPath, rawTarget));
+
+                if (!Directory.Exists(candidateDir))
+                    return new LiveGitHeadResult(false, true, false, null, candidateDir, "pointer", "Linked worktree gitdir target does not exist.");
+
+                resolvedGitDir = candidateDir;
+            }
+            catch (Exception ex)
+            {
+                return new LiveGitHeadResult(false, true, false, null, null, "pointer", $"Failed to parse .git pointer: {ex.GetType().Name}");
+            }
+        }
+        else
+        {
+            return new LiveGitHeadResult(false, false, false, null, null, "none", "No .git directory or worktree pointer found.");
+        }
+
+        if (!string.IsNullOrWhiteSpace(gitExecutable))
+        {
+            if (TryRunGitPlumbing(gitExecutable, repoPath, ["symbolic-ref", "--quiet", "--short", "HEAD"], out string? symRef) &&
+                !string.IsNullOrWhiteSpace(symRef))
+            {
+                return new LiveGitHeadResult(true, isWorktree, false, symRef.Trim(), resolvedGitDir, "git-symbolic-ref");
+            }
+
+            if (TryRunGitPlumbing(gitExecutable, repoPath, ["rev-parse", "--short", "HEAD"], out string? shortSha) &&
+                !string.IsNullOrWhiteSpace(shortSha))
+            {
+                return new LiveGitHeadResult(true, isWorktree, true, $"detached@{shortSha.Trim()}", resolvedGitDir, "git-rev-parse");
+            }
+        }
+
         try
         {
-            string headPath = Path.Combine(repoPath, ".git", "HEAD");
+            string headPath = Path.Combine(resolvedGitDir, "HEAD");
             if (!File.Exists(headPath))
-                return null;
+                return new LiveGitHeadResult(false, isWorktree, false, null, resolvedGitDir, "head-file", "Resolved gitdir does not contain HEAD.");
+
             string line = File.ReadAllText(headPath).Trim();
             const string refPrefix = "ref: refs/heads/";
-            if (line.StartsWith(refPrefix, StringComparison.Ordinal))
-                return line[refPrefix.Length..].Trim();
-            return line.Length >= 8 ? line[..8] : line;
+            if (line.StartsWith(refPrefix, StringComparison.OrdinalIgnoreCase))
+                return new LiveGitHeadResult(true, isWorktree, false, line[refPrefix.Length..].Trim(), resolvedGitDir, "head-file");
+
+            if (line.Length >= 7)
+                return new LiveGitHeadResult(true, isWorktree, true, $"detached@{line[..Math.Min(8, line.Length)]}", resolvedGitDir, "head-file");
+
+            return new LiveGitHeadResult(false, isWorktree, false, null, resolvedGitDir, "head-file", "Unrecognized HEAD format.");
+        }
+        catch (Exception ex)
+        {
+            return new LiveGitHeadResult(false, isWorktree, false, null, resolvedGitDir, "head-file", $"Failed to read HEAD: {ex.GetType().Name}");
+        }
+    }
+
+    private static bool TryRunGitPlumbing(string gitExe, string repoPath, IReadOnlyList<string> args, out string? output)
+    {
+        output = null;
+        try
+        {
+            var psi = new ProcessStartInfo
+            {
+                FileName = gitExe,
+                UseShellExecute = false,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                CreateNoWindow = true
+            };
+            psi.ArgumentList.Add("-C");
+            psi.ArgumentList.Add(repoPath);
+            foreach (string a in args)
+                psi.ArgumentList.Add(a);
+
+            using Process? proc = Process.Start(psi);
+            if (proc is null)
+                return false;
+
+            string stdout = proc.StandardOutput.ReadToEnd();
+            if (!proc.WaitForExit(2000))
+            {
+                try { proc.Kill(entireProcessTree: true); } catch { }
+                return false;
+            }
+
+            if (proc.ExitCode == 0 && !string.IsNullOrWhiteSpace(stdout))
+            {
+                output = stdout.Trim();
+                return true;
+            }
+            return false;
         }
         catch
         {
-            return null;
+            return false;
         }
     }
 }

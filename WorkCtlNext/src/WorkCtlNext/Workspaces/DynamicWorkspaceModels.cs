@@ -1,0 +1,117 @@
+using System.Text.Json.Serialization;
+
+namespace WorkCtlNext.Workspaces;
+
+[JsonConverter(typeof(JsonStringEnumConverter))]
+public enum WorkspacePaneType
+{
+    Terminal,
+    Files,
+    Assistant,
+    Guide,
+    Output,
+    Verification,
+    VisualPreview,
+    Diagnostics
+}
+
+[JsonConverter(typeof(JsonStringEnumConverter))]
+public enum SplitOrientation
+{
+    Horizontal,
+    Vertical
+}
+
+[JsonConverter(typeof(JsonStringEnumConverter))]
+public enum WorkspaceAdaptiveMode
+{
+    Wide,
+    Compact
+}
+
+public static class WorkspaceLayoutLimits
+{
+    public const int MaxSplitDepth = 4;
+    public const int MaxPanesPerWorkspace = 12;
+    public const int MaxTabsPerGroup = 8;
+    public const double MinSplitRatio = 0.15;
+    public const double MaxSplitRatio = 0.85;
+    public const double CompactWidthThresholdPx = 920.0;
+}
+
+public sealed record WorkspacePaneDescriptor(
+    string PaneId,
+    WorkspacePaneType PaneType,
+    string Title,
+    string? ProjectId = null,
+    string? WorkingDirectory = null,
+    string? SessionId = null,
+    bool IsSessionSpawned = false,
+    DateTimeOffset? CreatedUtc = null);
+
+/// <summary>
+/// Single-level internal tab group inside a layout leaf. Arbitrary recursive tab nesting is disallowed.
+/// </summary>
+public sealed class PaneTabGroup
+{
+    public string GroupId { get; init; } = $"grp-{Guid.NewGuid():N}"[..12];
+    public List<WorkspacePaneDescriptor> Tabs { get; init; } = [];
+    public string? ActivePaneId { get; set; }
+
+    public WorkspacePaneDescriptor? ActivePane =>
+        Tabs.FirstOrDefault(t => string.Equals(t.PaneId, ActivePaneId, StringComparison.OrdinalIgnoreCase))
+        ?? Tabs.FirstOrDefault();
+}
+
+/// <summary>
+/// Composable binary layout tree: either a SplitNode (Horizontal or Vertical) or a LeafGroupNode.
+/// </summary>
+public sealed class WorkspaceLayoutNode
+{
+    public string NodeId { get; init; } = $"node-{Guid.NewGuid():N}"[..13];
+    public bool IsSplit { get; init; }
+    public SplitOrientation Orientation { get; set; } = SplitOrientation.Vertical;
+    public double Ratio { get; set; } = 0.5;
+    public WorkspaceLayoutNode? First { get; set; }
+    public WorkspaceLayoutNode? Second { get; set; }
+    public PaneTabGroup? TabGroup { get; set; }
+
+    public static WorkspaceLayoutNode CreateLeaf(PaneTabGroup group) => new()
+    {
+        IsSplit = false,
+        TabGroup = group
+    };
+
+    public static WorkspaceLayoutNode CreateSplit(SplitOrientation orientation, WorkspaceLayoutNode first, WorkspaceLayoutNode second, double ratio = 0.5) => new()
+    {
+        IsSplit = true,
+        Orientation = Enum.IsDefined(orientation) ? orientation : SplitOrientation.Vertical,
+        Ratio = double.IsFinite(ratio) ? Math.Clamp(ratio, WorkspaceLayoutLimits.MinSplitRatio, WorkspaceLayoutLimits.MaxSplitRatio) : 0.5,
+        First = first,
+        Second = second
+    };
+}
+
+public sealed class WorkspaceTabState
+{
+    public string WorkspaceId { get; init; } = $"ws-{Guid.NewGuid():N}"[..11];
+    public string Name { get; set; } = "Terminal";
+    public string? ProjectId { get; set; }
+    public string? PresetName { get; set; }
+    public WorkspaceLayoutNode Root { get; set; } = null!;
+    public string ActiveGroupId { get; set; } = string.Empty;
+    public string? MaximizedPaneId { get; set; }
+    public WorkspaceAdaptiveMode AdaptiveMode { get; set; } = WorkspaceAdaptiveMode.Wide;
+}
+
+/// <summary>
+/// Persisted workspace layout metadata ONLY (never replays commands or claims to restore live shell state).
+/// </summary>
+public sealed class PersistedWorkspaceLayout
+{
+    public string WorkspaceName { get; set; } = "Default";
+    public string? ProjectId { get; set; }
+    public string? PresetName { get; set; }
+    public WorkspaceLayoutNode? Root { get; set; }
+    public string? ActiveGroupId { get; set; }
+}

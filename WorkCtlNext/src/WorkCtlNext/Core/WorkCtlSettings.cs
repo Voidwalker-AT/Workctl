@@ -31,6 +31,8 @@ public sealed class WorkCtlSettings
     public PerformanceSettings Performance { get; set; } = new();
     public AgentSettings Agent { get; set; } = new();
     public WorkspaceIntelligenceSettings Workspace { get; set; } = new();
+    public ObservabilitySettings Observability { get; set; } = new();
+    public WorkspaceLayoutSettings Layout { get; set; } = new();
 
     [JsonExtensionData]
     public Dictionary<string, JsonElement>? UnknownFields { get; set; }
@@ -276,6 +278,32 @@ public static class WorkCtlSettingsValidator
                 errors.Add(new("Workspace.ContentIndexingPolicy", $"Invalid Workspace content indexing policy '{settings.Workspace.ContentIndexingPolicy}'."));
         }
 
+        if (settings.Observability is not null)
+        {
+            if (settings.Observability.ExternalTelemetryEnabled)
+                errors.Add(new("Observability.ExternalTelemetryEnabled", "External telemetry upload is permanently forbidden; WorkCtl telemetry is strictly local-only."));
+            if (settings.Observability.RetentionDays is < 1 or > 90)
+                errors.Add(new("Observability.RetentionDays", "Telemetry log retention must be between 1 and 90 days."));
+            if (settings.Observability.MaxLogFileBytes is < 65_536 or > 50 * 1024 * 1024)
+                errors.Add(new("Observability.MaxLogFileBytes", "Max telemetry log file size must be between 64 KB and 50 MB."));
+            if (settings.Observability.MaxTotalLogBytes is < 262_144 or > 200 * 1024 * 1024)
+                errors.Add(new("Observability.MaxTotalLogBytes", "Total telemetry log storage budget must be between 256 KB and 200 MB."));
+            if (!ObservabilitySettings.ValidSeverities.Contains(settings.Observability.MinSeverity))
+                errors.Add(new("Observability.MinSeverity", $"Invalid telemetry minimum severity '{settings.Observability.MinSeverity}'."));
+        }
+
+        if (settings.Layout is not null)
+        {
+            if (settings.Layout.MaxSplitDepth is < 1 or > 6)
+                errors.Add(new("Layout.MaxSplitDepth", "Workspace max split depth must be between 1 and 6."));
+            if (settings.Layout.MaxPanesPerWorkspace is < 1 or > 16)
+                errors.Add(new("Layout.MaxPanesPerWorkspace", "Workspace max panes per tab must be between 1 and 16."));
+            if (settings.Layout.MaxTabsPerGroup is < 1 or > 12)
+                errors.Add(new("Layout.MaxTabsPerGroup", "Workspace max internal tabs per pane group must be between 1 and 12."));
+            if (settings.Layout.VisualPreviewMaxBytes is < 65_536 or > 20 * 1024 * 1024)
+                errors.Add(new("Layout.VisualPreviewMaxBytes", "Visual preview max file size must be between 64 KB and 20 MB."));
+        }
+
         IReadOnlyList<ShortcutConflict> shortcutConflicts = ShortcutRegistry.ValidateBindings(settings.Shortcuts);
         foreach (ShortcutConflict conflict in shortcutConflicts)
             errors.Add(new($"Shortcuts.{conflict.ActionId}", conflict.Reason));
@@ -351,6 +379,8 @@ public static class SettingsSearchCatalog
         new("security", "Security & Privacy", "Non-Configurable Safety Invariants", "Review protected processes, protected paths, prompt readiness, and privacy boundaries.", "security privacy policy invariants safety protected path process", SettingApplyTiming.Immediate),
         new("agent", "Agent Interface", "Structured Agent CLI", "Inspect read-only JSON capabilities, compact/detailed defaults, and copy agent instructions.", "agent cli json compact detailed schema mcp", SettingApplyTiming.FutureRequests),
         new("workspace", "Workspace Intelligence", "Managed Roots, Index & Privacy", "Configure managed workspace roots, automatic incremental updates, exclusions, file-size limits, and rebuild/clear derived index.", "workspace index roots watcher rag exclusions privacy rebuild clear", SettingApplyTiming.Immediate),
+        new("layout", "Dynamic Workspaces", "Splits, Internal Tabs & Preview", "Configure split depth limits, optional coding workspace presets, layout metadata persistence, and bounded visual previews.", "workspace split pane tabs coding preset neovim preview layout adaptive", SettingApplyTiming.Immediate),
+        new("observability", "Observability & Telemetry", "Local Diagnostics & Retention", "Configure local-only JSONL telemetry logs, retention days, storage caps, path redaction, and opt-in reviewed training data capture.", "telemetry logs diagnostics receipts retention privacy training data export clear", SettingApplyTiming.Immediate),
         new("diagnostics", "Diagnostics & About", "Diagnostics, Import/Export & About", "Open settings.json, copy redacted diagnostics, import/export validated settings, and About.", "diagnostics about version commit export import reset backup", SettingApplyTiming.Immediate)
     ];
 
@@ -468,4 +498,39 @@ public sealed class WorkspaceIntelligenceSettings
         byte[] hash = System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(payload));
         return Convert.ToHexString(hash)[..16].ToLowerInvariant();
     }
+}
+
+public sealed class ObservabilitySettings
+{
+    public static readonly IReadOnlySet<string> ValidSeverities = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+    {
+        "Debug", "Info", "Warning", "Error"
+    };
+
+    public bool LocalTelemetryEnabled { get; set; } = true;
+    public bool ExternalTelemetryEnabled { get; set; }
+    public string MinSeverity { get; set; } = "Info";
+    public int RetentionDays { get; set; } = 14;
+    public long MaxLogFileBytes { get; set; } = 5 * 1024 * 1024;
+    public long MaxTotalLogBytes { get; set; } = 25 * 1024 * 1024;
+    public bool RedactPaths { get; set; }
+    public bool TrainingDataCaptureEnabled { get; set; }
+
+    [JsonExtensionData]
+    public Dictionary<string, JsonElement>? UnknownFields { get; set; }
+}
+
+public sealed class WorkspaceLayoutSettings
+{
+    public bool PersistLayoutMetadata { get; set; } = true;
+    public bool RestoreLayoutOnStartup { get; set; }
+    public bool DefaultCodingWorkspaceEnabled { get; set; } = true;
+    public int MaxSplitDepth { get; set; } = 4;
+    public int MaxPanesPerWorkspace { get; set; } = 12;
+    public int MaxTabsPerGroup { get; set; } = 8;
+    public bool VisualPreviewEnabled { get; set; } = true;
+    public long VisualPreviewMaxBytes { get; set; } = 5 * 1024 * 1024;
+
+    [JsonExtensionData]
+    public Dictionary<string, JsonElement>? UnknownFields { get; set; }
 }

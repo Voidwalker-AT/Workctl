@@ -75,6 +75,19 @@ public static class ShortcutRegistry
         new("terminal.zoom_out", "Zoom Out Font", "Terminal", ShortcutScope.Terminal, "Ctrl+-", "Decrease terminal font size."),
         new("terminal.zoom_reset", "Reset Font Size", "Terminal", ShortcutScope.Terminal, "Ctrl+0", "Reset terminal font size to configured default."),
 
+        // Dynamic Workspace & Diagnostics (Global, shell-safe Alt+Shift / Ctrl+Shift chords)
+        new("workspace.split_right", "Split Pane Right", "Workspace", ShortcutScope.Global, "Alt+Shift+V", "Split the active workspace pane group vertically (side-by-side)."),
+        new("workspace.split_down", "Split Pane Down", "Workspace", ShortcutScope.Global, "Alt+Shift+H", "Split the active workspace pane group horizontally (top/bottom)."),
+        new("workspace.new_internal_tab", "New Internal Pane Tab", "Workspace", ShortcutScope.Global, "Alt+Shift+T", "Add a new internal tab inside the active pane group."),
+        new("workspace.close_pane", "Close Active Pane", "Workspace", ShortcutScope.Global, "Alt+Shift+W", "Close the active pane without disturbing unrelated sessions."),
+        new("workspace.toggle_maximize", "Toggle Maximize Pane", "Workspace", ShortcutScope.Global, "Alt+Shift+Z", "Temporarily maximize or restore the active pane within the workspace."),
+        new("workspace.coding_preset", "New Coding Workspace Preset", "Workspace", ShortcutScope.Global, "Alt+Shift+C", "Open an optional 4-role coding workspace preset (Editor, Shell, Assistant, Verification)."),
+        new("workspace.focus_left", "Focus Pane Left", "Workspace", ShortcutScope.Global, "Alt+Shift+Left", "Move keyboard focus to the workspace pane group on the left."),
+        new("workspace.focus_right", "Focus Pane Right", "Workspace", ShortcutScope.Global, "Alt+Shift+Right", "Move keyboard focus to the workspace pane group on the right."),
+        new("workspace.focus_up", "Focus Pane Up", "Workspace", ShortcutScope.Global, "Alt+Shift+Up", "Move keyboard focus to the workspace pane group above."),
+        new("workspace.focus_down", "Focus Pane Down", "Workspace", ShortcutScope.Global, "Alt+Shift+Down", "Move keyboard focus to the workspace pane group below."),
+        new("open.diagnostics", "Open Diagnostics & Telemetry", "Modules", ShortcutScope.Global, "Ctrl+Shift+L", "Open the local Diagnostics, Telemetry Logs, and Execution Receipts viewer."),
+
         // Contextual Module Scopes (mutually exclusive — never steal native shell typing)
         new("files.search", "Search Files Drawer", "Files", ShortcutScope.Files, "Ctrl+F", "Focus the Files Explorer filter box."),
         new("files.parent", "Parent Directory", "Files", ShortcutScope.Files, "Alt+Up", "Navigate to the parent directory in Files Explorer."),
