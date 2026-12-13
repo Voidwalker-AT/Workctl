@@ -21,7 +21,8 @@ public sealed class VtTerminalBuffer
 {
     public const uint DefaultFg = 0xF2F2F2;
     public const uint DefaultBg = 0x0A0A0A;
-    private const int MaxScrollbackLines = 2000;
+    public const int DefaultMaxScrollbackLines = 2000;
+    private readonly int _maxScrollbackLines;
 
     private static readonly uint[] Ansi16Palette =
     [
@@ -64,10 +65,11 @@ public sealed class VtTerminalBuffer
     private readonly StringBuilder _paramBuf = new();
     private readonly StringBuilder _oscBuf = new();
 
-    public VtTerminalBuffer(int cols = 120, int rows = 32)
+    public VtTerminalBuffer(int cols = 120, int rows = 32, int maxScrollbackLines = DefaultMaxScrollbackLines)
     {
         _cols = Math.Max(1, cols);
         _rows = Math.Max(1, rows);
+        _maxScrollbackLines = Math.Clamp(maxScrollbackLines, 200, 20000);
         _scrollTop = 0;
         _scrollBottom = _rows - 1;
         _grid = new TerminalCell[_rows, _cols];
@@ -76,6 +78,7 @@ public sealed class VtTerminalBuffer
 
     public int Columns { get { lock (_lock) return _cols; } }
     public int Rows { get { lock (_lock) return _rows; } }
+    public int MaxScrollbackLines => _maxScrollbackLines;
     public int ScrollbackCount { get { lock (_lock) return _isAlternateScreen ? 0 : _scrollback.Count; } }
     public string WindowTitle { get { lock (_lock) return _windowTitle; } }
     public string? CurrentWorkingDirectory { get { lock (_lock) return _currentWorkingDirectory; } }
@@ -489,7 +492,7 @@ public sealed class VtTerminalBuffer
                 for (int c = 0; c < _cols; c++)
                     topRow[c] = _grid[0, c];
                 _scrollback.Add(topRow);
-                if (_scrollback.Count > MaxScrollbackLines)
+                if (_scrollback.Count > _maxScrollbackLines)
                     _scrollback.RemoveAt(0);
                 if (_hasCommandInputStart)
                     _commandInputStartRow = Math.Max(-1, _commandInputStartRow - 1);

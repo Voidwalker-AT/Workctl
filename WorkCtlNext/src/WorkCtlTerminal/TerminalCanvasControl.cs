@@ -15,13 +15,17 @@ namespace WorkCtlTerminal;
 /// </summary>
 public sealed class TerminalCanvasControl : FrameworkElement
 {
-    private readonly Typeface _regularTypeface = new(new FontFamily("Cascadia Mono, Consolas, Courier New"), FontStyles.Normal, FontWeights.Normal, FontStretches.Normal);
-    private readonly Typeface _boldTypeface = new(new FontFamily("Cascadia Mono, Consolas, Courier New"), FontStyles.Normal, FontWeights.Bold, FontStretches.Normal);
+    private Typeface _regularTypeface = new(new FontFamily("Cascadia Mono, Consolas, Courier New"), FontStyles.Normal, FontWeights.Normal, FontStretches.Normal);
+    private Typeface _boldTypeface = new(new FontFamily("Cascadia Mono, Consolas, Courier New"), FontStyles.Normal, FontWeights.Bold, FontStretches.Normal);
     private double _fontSizeDip = 14.0;
+    private double _defaultFontSizeDip = 14.0;
+    private double _lineSpacingMultiplier = 1.0;
+    private string _cursorShape = "Underline";
+    private uint _canvasBgRgb = VtTerminalBuffer.DefaultBg;
 
     private const int MaxBrushCacheEntries = 512;
     private readonly Dictionary<uint, SolidColorBrush> _brushCache = new();
-    private readonly SolidColorBrush _selectionBrush;
+    private SolidColorBrush _selectionBrush;
     private readonly SolidColorBrush _searchMatchBrush;
     private double _cellWidth = 8.4;
     private double _cellHeight = 18.0;
@@ -37,6 +41,9 @@ public sealed class TerminalCanvasControl : FrameworkElement
     private int _selEndCol;
 
     private string? _searchHighlightQuery;
+
+    public bool CopyOnSelect { get; set; }
+    public bool ConfirmMultilinePaste { get; set; } = true;
 
     public event Action<string>? StatusNotification;
 
@@ -118,13 +125,34 @@ public sealed class TerminalCanvasControl : FrameworkElement
         StatusNotification?.Invoke($"Terminal font size: {_fontSizeDip:F0}pt");
     }
 
-    public void ResetFontSize()
+    public void ApplyAppearance(string fontFamily, double fontSizeDip, double lineSpacingMultiplier, string cursorShape, bool highContrast)
     {
-        _fontSizeDip = 14.0;
+        var family = new FontFamily(string.IsNullOrWhiteSpace(fontFamily) ? "Cascadia Mono, Consolas, Courier New" : fontFamily);
+        _regularTypeface = new Typeface(family, FontStyles.Normal, FontWeights.Normal, FontStretches.Normal);
+        _boldTypeface = new Typeface(family, FontStyles.Normal, FontWeights.Bold, FontStretches.Normal);
+        _defaultFontSizeDip = Math.Clamp(fontSizeDip, 10.0, 26.0);
+        _fontSizeDip = _defaultFontSizeDip;
+        _lineSpacingMultiplier = Math.Clamp(lineSpacingMultiplier, 1.0, 1.6);
+        _cursorShape = string.IsNullOrWhiteSpace(cursorShape) ? "Underline" : cursorShape;
+        _canvasBgRgb = highContrast ? 0x000000u : VtTerminalBuffer.DefaultBg;
+
+        _selectionBrush = highContrast
+            ? new SolidColorBrush(Color.FromArgb(0x88, 0xFF, 0xFF, 0xFF))
+            : new SolidColorBrush(Color.FromArgb(0x55, 0xD4, 0xD4, 0xD4));
+        _selectionBrush.Freeze();
+
         MeasureCellMetrics();
         SyncSizeToConPty();
         InvalidateVisual();
-        StatusNotification?.Invoke("Terminal font size reset to 14pt.");
+    }
+
+    public void ResetFontSize()
+    {
+        _fontSizeDip = _defaultFontSizeDip;
+        MeasureCellMetrics();
+        SyncSizeToConPty();
+        InvalidateVisual();
+        StatusNotification?.Invoke($"Terminal font size reset to {_defaultFontSizeDip:F0}pt.");
     }
 
     public void ClearSelection()
@@ -170,6 +198,22 @@ public sealed class TerminalCanvasControl : FrameworkElement
                 string clip = Clipboard.GetText();
                 if (!string.IsNullOrEmpty(clip))
                 {
+                    if (ConfirmMultilinePaste && (clip.Contains('\n') || clip.Contains('\r')))
+                    {
+                        int lineCount = clip.Replace("\r\n", "\n", StringComparison.Ordinal).Split('\n').Length;
+                        MessageBoxResult choice = MessageBox.Show(
+                            $"Clipboard contains {lineCount} lines. Multiline paste may immediately execute commands in the active shell.\n\nPaste anyway?",
+                            "Confirm Multiline Paste",
+                            MessageBoxButton.YesNo,
+                            MessageBoxImage.Warning,
+                            MessageBoxResult.No);
+                        if (choice != MessageBoxResult.Yes)
+                        {
+                            StatusNotification?.Invoke("Multiline paste cancelled.");
+                            return;
+                        }
+                    }
+
                     _scrollOffset = 0;
                     ClearSelection();
                     _session.WriteInput(clip.Replace("\r\n", "\r", StringComparison.Ordinal));
@@ -259,7 +303,10 @@ public sealed class TerminalCanvasControl : FrameworkElement
         {
             _isSelecting = false;
             ReleaseMouseCapture();
-            InvalidateVisual();
+            if (CopyOnSelect && _hasSelection)
+                CopySelectionOrVisibleToClipboard();
+            else
+                InvalidateVisual();
             e.Handled = true;
         }
     }
@@ -400,7 +447,7 @@ public sealed class TerminalCanvasControl : FrameworkElement
 
     protected override void OnRender(DrawingContext dc)
     {
-        dc.DrawRectangle(GetBrush(VtTerminalBuffer.DefaultBg), null, new Rect(0, 0, ActualWidth, ActualHeight));
+        dc.DrawRectangle(GetBrush(_canvasBgRgb), null, new Rect(0, 0, ActualWidth, ActualHeight));
         if (_buffer is null) return;
 
         var (grid, cursorX, cursorY, cursorVisible, _) = _buffer.Snapshot(_scrollOffset);
@@ -503,7 +550,16 @@ public sealed class TerminalCanvasControl : FrameworkElement
         {
             double cx = padX + cursorX * _cellWidth;
             double cy = padY + cursorY * _cellHeight;
-            dc.DrawRectangle(GetBrush(0xE8E8E8), null, new Rect(cx, cy + _cellHeight - 3, _cellWidth, 3));
+            Rect cursorRect = _cursorShape switch
+            {
+                "Block" => new Rect(cx, cy, _cellWidth, _cellHeight),
+                "Bar" => new Rect(cx, cy, 2.0, _cellHeight),
+                _ => new Rect(cx, cy + _cellHeight - 3, _cellWidth, 3)
+            };
+            Brush cursorBrush = _cursorShape == "Block"
+                ? new SolidColorBrush(Color.FromArgb(0x66, 0xE8, 0xE8, 0xE8))
+                : GetBrush(0xE8E8E8);
+            dc.DrawRectangle(cursorBrush, null, cursorRect);
         }
     }
 
@@ -521,7 +577,7 @@ public sealed class TerminalCanvasControl : FrameworkElement
             Brushes.White,
             dpi);
         _cellWidth = Math.Max(6.0, ft.WidthIncludingTrailingWhitespace);
-        _cellHeight = Math.Max(14.0, Math.Ceiling(ft.Height));
+        _cellHeight = Math.Max(14.0, Math.Ceiling(ft.Height * _lineSpacingMultiplier));
     }
 
     private SolidColorBrush GetBrush(uint rgb)

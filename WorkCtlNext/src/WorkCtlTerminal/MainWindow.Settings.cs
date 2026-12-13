@@ -1,0 +1,897 @@
+using System.Diagnostics;
+using System.IO;
+using System.Text;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Input;
+using System.Windows.Media;
+using Microsoft.Win32;
+using WorkCtlNext.Assistant;
+using WorkCtlNext.Core;
+using WorkCtlNext.Providers;
+using WorkCtlNext.TerminalEngine;
+
+namespace WorkCtlTerminal;
+
+public partial class MainWindow
+{
+    private sealed record SettingsCategoryItem(string Id, string Title, string AccentBrushKey);
+
+    private static readonly SettingsCategoryItem[] AllSettingsCategories =
+    [
+        new("startup", "Startup & Profiles", "AccentNeutralBrush"),
+        new("appearance", "Appearance & Accessibility", "AccentNeutralBrush"),
+        new("terminal", "Terminal I/O", "AccentNeutralBrush"),
+        new("shortcuts", "Shortcuts", "AccentNeutralBrush"),
+        new("modules", "Workstation Modules", "AccentFilesBrush"),
+        new("integrations", "Integrations", "AccentDevelopmentBrush"),
+        new("assistant", "AI Assistant", "AccentAiBrush"),
+        new("learning", "Learning & Completion", "AccentAiBrush"),
+        new("performance", "Performance", "AccentPackagesBrush"),
+        new("security", "Security & Privacy", "AccentWarningBrush"),
+        new("agent", "Agent Interface", "AccentDevelopmentBrush"),
+        new("diagnostics", "Diagnostics & About", "AccentNeutralBrush")
+    ];
+
+    private readonly WorkCtlSettingsStore _settingsStore = new();
+    private readonly AsyncRequestGate _settingsGate = new();
+    private WorkCtlSettings _effectiveSettings = WorkCtlSettings.CreateDefaults();
+    private WorkCtlSettings? _settingsDraft;
+    private long _loadedSettingsRevision = 1;
+    private bool _settingsDirty;
+    private string _activeSettingsCategoryId = "startup";
+    private List<SettingsCategoryItem> _visibleSettingsCategories = [.. AllSettingsCategories];
+    private string? _lastSettingsLoadNotice;
+
+    private void InitializeSettingsOnStartup()
+    {
+        SettingsLoadResult load = _settingsStore.Load();
+        _effectiveSettings = load.Settings;
+        _loadedSettingsRevision = load.Settings.Revision;
+        if (load.Warnings.Count > 0)
+            _lastSettingsLoadNotice = string.Join(" ", load.Warnings);
+        ApplyEffectiveSettings(_effectiveSettings);
+    }
+
+    private void ApplyEffectiveSettings(WorkCtlSettings s)
+    {
+        ApplyThemeAndAppearancePreview(s.Appearance);
+
+        TerminalCanvas.CopyOnSelect = s.Terminal.CopyOnSelect;
+        TerminalCanvas.ConfirmMultilinePaste = s.Terminal.ConfirmMultilinePaste;
+
+        _taskSortMode = s.Modules.TaskManagerDefaultSort;
+        _learningStore.Enabled = s.Learning.Enabled;
+        if (_learningStore.Enabled)
+            _learningStore.LoadFromDisk();
+
+        _renderTimer.Interval = s.Performance.ReducedBackgroundActivity
+            ? TimeSpan.FromMilliseconds(33)
+            : TimeSpan.FromMilliseconds(16);
+
+        ApplyModuleVisibilitySettings(s.Modules);
+        UpdateTopBarTooltips(s.Shortcuts);
+    }
+
+    private void ApplyThemeAndAppearancePreview(AppearanceSettings a)
+    {
+        bool hc = a.Theme.Equals("HighContrast", StringComparison.OrdinalIgnoreCase);
+
+        void SetBrush(string key, string hex)
+        {
+            if (ColorConverter.ConvertFromString(hex) is Color c)
+            {
+                var b = new SolidColorBrush(c);
+                b.Freeze();
+                Application.Current.Resources[key] = b;
+            }
+        }
+
+        if (hc)
+        {
+            SetBrush("SurfaceBgBrush", "#000000");
+            SetBrush("SurfaceSecondaryBrush", "#0A0A0A");
+            SetBrush("SurfaceElevatedBrush", "#141414");
+            SetBrush("SurfaceSelectionBrush", "#2B2B2B");
+            SetBrush("TextPrimaryBrush", "#FFFFFF");
+            SetBrush("TextSecondaryBrush", "#D0D0D0");
+            SetBrush("BorderSubtleBrush", "#666666");
+        }
+        else
+        {
+            SetBrush("SurfaceBgBrush", "#0A0A0A");
+            SetBrush("SurfaceSecondaryBrush", "#141414");
+            SetBrush("SurfaceElevatedBrush", "#1C1C1C");
+            SetBrush("SurfaceSelectionBrush", "#262626");
+            SetBrush("TextPrimaryBrush", "#EDEDED");
+            SetBrush("TextSecondaryBrush", "#929292");
+            SetBrush("BorderSubtleBrush", "#303030");
+        }
+
+        if (a.CategoryAccentsEnabled)
+        {
+            SetBrush("AccentFilesBrush", "#81A1C1");
+            SetBrush("AccentDevelopmentBrush", "#B48EAD");
+            SetBrush("AccentPackagesBrush", "#88C0D0");
+            SetBrush("AccentAiBrush", "#C4B5D4");
+        }
+        else
+        {
+            string neutral = hc ? "#FFFFFF" : "#BDBDBD";
+            SetBrush("AccentFilesBrush", neutral);
+            SetBrush("AccentDevelopmentBrush", neutral);
+            SetBrush("AccentPackagesBrush", neutral);
+            SetBrush("AccentAiBrush", neutral);
+        }
+
+        TerminalCanvas.ApplyAppearance(a.FontFamily, a.FontSize, a.LineSpacingMultiplier, a.CursorShape, hc);
+    }
+
+    private void ApplyModuleVisibilitySettings(ModulesSettings m)
+    {
+        var vis = new HashSet<string>(m.VisibleCategories, StringComparer.OrdinalIgnoreCase);
+        BtnTopTasks.Visibility = vis.Contains("Machine") ? Visibility.Visible : Visibility.Collapsed;
+        BtnTopFiles.Visibility = vis.Contains("Filesystem") ? Visibility.Visible : Visibility.Collapsed;
+        BtnTopDev.Visibility = vis.Contains("Development") ? Visibility.Visible : Visibility.Collapsed;
+        BtnTopPackages.Visibility = vis.Contains("Packages") ? Visibility.Visible : Visibility.Collapsed;
+        BtnTopAi.Visibility = vis.Contains("Intelligence") ? Visibility.Visible : Visibility.Collapsed;
+        BtnTopGuide.Visibility = vis.Contains("Reference") ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    private void UpdateTopBarTooltips(IReadOnlyDictionary<string, string> shortcuts)
+    {
+        BtnTopTasks.ToolTip = $"Machine · Task Manager ({ShortcutRegistry.GetChord(shortcuts, "open.tasks")})";
+        BtnTopFiles.ToolTip = $"Filesystem · Explorer ({ShortcutRegistry.GetChord(shortcuts, "open.files")})";
+        BtnTopDev.ToolTip = $"Development · WSCTL, ULVO & UTAVO ({ShortcutRegistry.GetChord(shortcuts, "open.projects")})";
+        BtnTopPackages.ToolTip = $"Packages · WinGet & Scoop ({ShortcutRegistry.GetChord(shortcuts, "open.packages")})";
+        BtnTopGuide.ToolTip = $"Reference · Unified Command Guide ({ShortcutRegistry.GetChord(shortcuts, "open.guide")})";
+        BtnTopAi.ToolTip = $"Intelligence · Local Grounded Assistant ({ShortcutRegistry.GetChord(shortcuts, "open.assistant")})";
+        BtnTopPalette.ToolTip = $"Grouped Command Palette ({ShortcutRegistry.GetChord(shortcuts, "open.palette")})";
+        BtnTopSettings.ToolTip = $"Open Settings ({ShortcutRegistry.GetChord(shortcuts, "open.settings")})";
+    }
+
+    private void OnToggleSettings(object sender, RoutedEventArgs e) => ToggleSettingsOverlay();
+
+    private void ToggleSettingsOverlay(string? initialCategory = null)
+    {
+        if (SettingsOverlay.Visibility == Visibility.Visible)
+        {
+            CancelAndCloseSettings();
+            return;
+        }
+
+        CloseOverlay();
+        CloseAssistantOverlay();
+
+        _settingsDraft = _effectiveSettings.Clone();
+        _settingsDirty = false;
+        _activeSettingsCategoryId = initialCategory ?? _activeSettingsCategoryId;
+        SettingsSearchBox.Text = string.Empty;
+        SettingsValidationBanner.Visibility = Visibility.Collapsed;
+        UpdateDirtyIndicator();
+        PopulateSettingsCategories(null);
+        SettingsOverlay.Visibility = Visibility.Visible;
+        SettingsSearchBox.Focus();
+    }
+
+    private void CancelAndCloseSettings()
+    {
+        if (_settingsDirty)
+        {
+            MessageBoxResult res = MessageBox.Show(
+                "You have unsaved Settings changes. Discard changes and restore previous appearance?",
+                "Unsaved Settings",
+                MessageBoxButton.YesNo,
+                MessageBoxImage.Question,
+                MessageBoxResult.No);
+            if (res != MessageBoxResult.Yes)
+                return;
+        }
+
+        _settingsGate.CancelCurrent();
+        _settingsDraft = null;
+        _settingsDirty = false;
+        // Revert any live Appearance preview immediately!
+        ApplyEffectiveSettings(_effectiveSettings);
+        SettingsOverlay.Visibility = Visibility.Collapsed;
+        TerminalCanvas.Focus();
+        StatusText.Text = "Settings closed — active shell session preserved.";
+    }
+
+    private void MarkSettingsDirty(bool previewAppearance = false)
+    {
+        _settingsDirty = true;
+        UpdateDirtyIndicator();
+        if (previewAppearance && _settingsDraft is not null)
+            ApplyThemeAndAppearancePreview(_settingsDraft.Appearance);
+    }
+
+    private void UpdateDirtyIndicator()
+    {
+        TxtSettingsDirtyState.Text = _settingsDirty ? "● Unsaved changes" : "All changes saved";
+        TxtSettingsDirtyState.Foreground = SemanticBrush(_settingsDirty ? "AccentWarningBrush" : "TextSecondaryBrush");
+    }
+
+    private void PopulateSettingsCategories(string? searchQuery)
+    {
+        IReadOnlyList<SettingsSearchEntry> matches = SettingsSearchCatalog.Search(searchQuery);
+        var matchedIds = new HashSet<string>(matches.Select(m => m.CategoryId), StringComparer.OrdinalIgnoreCase);
+
+        _visibleSettingsCategories = string.IsNullOrWhiteSpace(searchQuery)
+            ? [.. AllSettingsCategories]
+            : AllSettingsCategories.Where(c => matchedIds.Contains(c.Id)).ToList();
+
+        SettingsCategoryList.Items.Clear();
+        int selectIdx = 0;
+        for (int i = 0; i < _visibleSettingsCategories.Count; i++)
+        {
+            SettingsCategoryItem cat = _visibleSettingsCategories[i];
+            SettingsCategoryList.Items.Add(cat.Title);
+            if (cat.Id.Equals(_activeSettingsCategoryId, StringComparison.OrdinalIgnoreCase))
+                selectIdx = i;
+        }
+
+        if (_visibleSettingsCategories.Count > 0)
+        {
+            SettingsCategoryList.SelectedIndex = selectIdx;
+            _activeSettingsCategoryId = _visibleSettingsCategories[selectIdx].Id;
+            RenderSettingsPage(_activeSettingsCategoryId, searchQuery);
+        }
+        else
+        {
+            SettingsContentHost.Children.Clear();
+            SettingsContentHost.Children.Add(MakeHelpText($"No settings match '{searchQuery}'. Try 'larger text', 'disable AI', 'CMD', or 'slow packages'."));
+        }
+    }
+
+    private void OnSettingsSearchChanged(object sender, TextChangedEventArgs e)
+    {
+        if (SettingsOverlay.Visibility != Visibility.Visible) return;
+        PopulateSettingsCategories(SettingsSearchBox.Text);
+    }
+
+    private void OnSettingsCategoryChanged(object sender, SelectionChangedEventArgs e)
+    {
+        int idx = SettingsCategoryList.SelectedIndex;
+        if (idx < 0 || idx >= _visibleSettingsCategories.Count) return;
+        _activeSettingsCategoryId = _visibleSettingsCategories[idx].Id;
+        RenderSettingsPage(_activeSettingsCategoryId, SettingsSearchBox.Text);
+    }
+
+    private void OnSettingsCancel(object sender, RoutedEventArgs e) => CancelAndCloseSettings();
+
+    private void OnSettingsApply(object sender, RoutedEventArgs e) => SaveSettingsDraft(closeAfterSave: false);
+
+    private void OnSettingsSaveAndClose(object sender, RoutedEventArgs e) => SaveSettingsDraft(closeAfterSave: true);
+
+    private void SaveSettingsDraft(bool closeAfterSave)
+    {
+        if (_settingsDraft is null) return;
+
+        SettingsValidationResult val = WorkCtlSettingsValidator.Validate(_settingsDraft);
+        if (!val.IsValid)
+        {
+            TxtSettingsValidationMessage.Text = "Cannot save invalid settings: " +
+                string.Join(" | ", val.Errors.Select(err => $"{err.Field}: {err.Message}"));
+            SettingsValidationBanner.Visibility = Visibility.Visible;
+            return;
+        }
+
+        SettingsSaveResult save = _settingsStore.Save(_settingsDraft, _loadedSettingsRevision, forceOverwrite: false);
+        if (save.ConflictDetected)
+        {
+            MessageBoxResult overwrite = MessageBox.Show(
+                $"{save.ErrorMessage}\n\nOverwrite disk settings with your current draft?",
+                "Settings Conflict Detected",
+                MessageBoxButton.YesNo,
+                MessageBoxImage.Warning,
+                MessageBoxResult.No);
+            if (overwrite != MessageBoxResult.Yes)
+                return;
+            save = _settingsStore.Save(_settingsDraft, _loadedSettingsRevision, forceOverwrite: true);
+        }
+
+        if (!save.Succeeded)
+        {
+            TxtSettingsValidationMessage.Text = save.ErrorMessage ?? "Settings save failed.";
+            SettingsValidationBanner.Visibility = Visibility.Visible;
+            return;
+        }
+
+        SettingsValidationBanner.Visibility = Visibility.Collapsed;
+        _effectiveSettings = _settingsDraft.Clone();
+        _loadedSettingsRevision = save.SavedRevision;
+        _settingsDirty = false;
+        ApplyEffectiveSettings(_effectiveSettings);
+        UpdateDirtyIndicator();
+        StatusText.Text = $"Settings saved (rev {save.SavedRevision}) to {_settingsStore.SettingsFilePath}";
+
+        if (closeAfterSave)
+        {
+            _settingsGate.CancelCurrent();
+            SettingsOverlay.Visibility = Visibility.Collapsed;
+            TerminalCanvas.Focus();
+        }
+    }
+
+    private void OnSettingsRestoreSection(object sender, RoutedEventArgs e)
+    {
+        if (_settingsDraft is null) return;
+        WorkCtlSettings defs = WorkCtlSettings.CreateDefaults();
+        switch (_activeSettingsCategoryId)
+        {
+            case "startup": _settingsDraft.Startup = defs.Startup; break;
+            case "appearance": _settingsDraft.Appearance = defs.Appearance; break;
+            case "terminal": _settingsDraft.Terminal = defs.Terminal; break;
+            case "shortcuts": _settingsDraft.Shortcuts = defs.Shortcuts; break;
+            case "modules": _settingsDraft.Modules = defs.Modules; break;
+            case "assistant": _settingsDraft.Assistant = defs.Assistant; break;
+            case "learning": _settingsDraft.Learning = defs.Learning; break;
+            case "performance": _settingsDraft.Performance = defs.Performance; break;
+            case "agent": _settingsDraft.Agent = defs.Agent; break;
+        }
+        MarkSettingsDirty(previewAppearance: _activeSettingsCategoryId == "appearance");
+        RenderSettingsPage(_activeSettingsCategoryId, SettingsSearchBox.Text);
+    }
+
+    private void OnSettingsRestoreAll(object sender, RoutedEventArgs e)
+    {
+        if (_settingsDraft is null) return;
+        MessageBoxResult res = MessageBox.Show(
+            "Restore all WorkCtl settings to their factory defaults? Click Save to persist.",
+            "Restore All Defaults",
+            MessageBoxButton.YesNo,
+            MessageBoxImage.Warning,
+            MessageBoxResult.No);
+        if (res != MessageBoxResult.Yes) return;
+
+        _settingsDraft = WorkCtlSettings.CreateDefaults();
+        MarkSettingsDirty(previewAppearance: true);
+        RenderSettingsPage(_activeSettingsCategoryId, SettingsSearchBox.Text);
+    }
+
+    // --- Page Rendering Helpers ---
+
+    private TextBlock MakeSectionHeader(string title, string subtitle)
+    {
+        var tb = new TextBlock
+        {
+            Text = title,
+            FontSize = 16,
+            FontWeight = FontWeights.SemiBold,
+            Foreground = SemanticBrush("TextPrimaryBrush"),
+            Margin = new Thickness(0, 0, 0, 4)
+        };
+        SettingsContentHost.Children.Add(tb);
+        SettingsContentHost.Children.Add(new TextBlock
+        {
+            Text = subtitle,
+            FontSize = 11,
+            Foreground = SemanticBrush("TextSecondaryBrush"),
+            TextWrapping = TextWrapping.Wrap,
+            Margin = new Thickness(0, 0, 0, 12)
+        });
+        return tb;
+    }
+
+    private TextBlock MakeHelpText(string text, string brushKey = "TextSecondaryBrush") => new()
+    {
+        Text = text,
+        FontSize = 11,
+        Foreground = SemanticBrush(brushKey),
+        TextWrapping = TextWrapping.Wrap,
+        Margin = new Thickness(0, 2, 0, 8)
+    };
+
+    private void AddSettingRow(string label, string description, string timingTag, UIElement control)
+    {
+        var panel = new StackPanel { Margin = new Thickness(0, 0, 0, 12) };
+        var header = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 0, 0, 2) };
+        header.Children.Add(new TextBlock
+        {
+            Text = label,
+            FontSize = 12,
+            FontWeight = FontWeights.SemiBold,
+            Foreground = SemanticBrush("TextPrimaryBrush"),
+            VerticalAlignment = VerticalAlignment.Center
+        });
+        header.Children.Add(new TextBlock
+        {
+            Text = $"  [{timingTag}]",
+            FontFamily = new FontFamily("Cascadia Mono, Consolas"),
+            FontSize = 10,
+            Foreground = SemanticBrush("TextSecondaryBrush"),
+            VerticalAlignment = VerticalAlignment.Center
+        });
+        panel.Children.Add(header);
+        panel.Children.Add(new TextBlock
+        {
+            Text = description,
+            FontSize = 11,
+            Foreground = SemanticBrush("TextSecondaryBrush"),
+            TextWrapping = TextWrapping.Wrap,
+            Margin = new Thickness(0, 0, 0, 5)
+        });
+        panel.Children.Add(control);
+        SettingsContentHost.Children.Add(panel);
+    }
+
+    private ComboBox MakeCombo(IEnumerable<string> options, string selected, Action<string> onChange)
+    {
+        var cb = new ComboBox
+        {
+            Width = 300,
+            HorizontalAlignment = HorizontalAlignment.Left,
+            FontSize = 12,
+            Padding = new Thickness(6, 3, 6, 3)
+        };
+        foreach (string o in options) cb.Items.Add(o);
+        cb.SelectedItem = selected;
+        cb.SelectionChanged += (_, _) =>
+        {
+            if (cb.SelectedItem is string val) onChange(val);
+        };
+        return cb;
+    }
+
+    private TextBox MakeTextBox(string initial, double width, Action<string> onChange)
+    {
+        var tb = new TextBox
+        {
+            Text = initial,
+            Width = width,
+            HorizontalAlignment = HorizontalAlignment.Left,
+            Background = SemanticBrush("SurfaceSecondaryBrush"),
+            Foreground = SemanticBrush("TextPrimaryBrush"),
+            BorderBrush = SemanticBrush("BorderSubtleBrush"),
+            CaretBrush = SemanticBrush("TextPrimaryBrush"),
+            FontFamily = new FontFamily("Cascadia Mono, Consolas"),
+            FontSize = 12,
+            Padding = new Thickness(6, 4, 6, 4)
+        };
+        tb.TextChanged += (_, _) => onChange(tb.Text);
+        return tb;
+    }
+
+    private CheckBox MakeCheckBox(string text, bool isChecked, Action<bool> onChange)
+    {
+        var chk = new CheckBox
+        {
+            Content = text,
+            IsChecked = isChecked,
+            Foreground = SemanticBrush("TextPrimaryBrush"),
+            FontSize = 12
+        };
+        chk.Checked += (_, _) => onChange(true);
+        chk.Unchecked += (_, _) => onChange(false);
+        return chk;
+    }
+
+    private void RenderSettingsPage(string categoryId, string? searchQuery)
+    {
+        SettingsContentHost.Children.Clear();
+        if (_settingsDraft is null) return;
+        WorkCtlSettings d = _settingsDraft;
+
+        if (!string.IsNullOrWhiteSpace(_lastSettingsLoadNotice))
+        {
+            SettingsContentHost.Children.Add(MakeHelpText($"Settings Load Notice: {_lastSettingsLoadNotice}", "AccentWarningBrush"));
+        }
+
+        switch (categoryId)
+        {
+            case "startup": RenderStartupPage(d); break;
+            case "appearance": RenderAppearancePage(d); break;
+            case "terminal": RenderTerminalPage(d); break;
+            case "shortcuts": RenderShortcutsPage(d, searchQuery); break;
+            case "modules": RenderModulesPage(d); break;
+            case "integrations": RenderIntegrationsPage(); break;
+            case "assistant": RenderAssistantPage(d); break;
+            case "learning": RenderLearningPage(d); break;
+            case "performance": RenderPerformancePage(d); break;
+            case "security": RenderSecurityPage(); break;
+            case "agent": RenderAgentPage(d); break;
+            case "diagnostics": RenderDiagnosticsPage(d); break;
+        }
+    }
+
+    private void RenderStartupPage(WorkCtlSettings d)
+    {
+        MakeSectionHeader("Startup & Shell Profiles", "Configure default shell, starting directory, and tab closing confirmation. Changing defaults never restarts active shells.");
+
+        AddSettingRow("Default Shell", "Shell profile launched when opening a new tab. Prefers PowerShell 7 when available.", "NEW TABS",
+            MakeCombo(["PowerShell7", "WindowsPowerShell", "Cmd"], d.Startup.DefaultShell, v => { d.Startup.DefaultShell = v; MarkSettingsDirty(); }));
+
+        AddSettingRow("Starting Directory Mode", "Directory used for newly created terminal tabs.", "NEW TABS",
+            MakeCombo(["WorkspaceRoot", "Inherit", "Custom"], d.Startup.StartingDirectoryMode, v => { d.Startup.StartingDirectoryMode = v; MarkSettingsDirty(); }));
+
+        AddSettingRow("Custom Starting Directory", "Required only when Starting Directory Mode is set to Custom.", "NEW TABS",
+            MakeTextBox(d.Startup.CustomStartingDirectory ?? string.Empty, 460, v => { d.Startup.CustomStartingDirectory = string.IsNullOrWhiteSpace(v) ? null : v.Trim(); MarkSettingsDirty(); }));
+
+        AddSettingRow("Close Running Tab Confirmation", "Prompt before closing a tab with an active foreground command or child process.", "IMMEDIATE",
+            MakeCheckBox("Confirm before closing a busy terminal tab", d.Startup.ConfirmCloseRunningTab, v => { d.Startup.ConfirmCloseRunningTab = v; MarkSettingsDirty(); }));
+
+        SettingsContentHost.Children.Add(MakeHelpText("Detected Shell Profiles (read-only verification):", "TextPrimaryBrush"));
+        foreach ((TerminalShellProfile p, string label) in new[] {
+            (TerminalShellProfile.PowerShell, "PowerShell 7 (pwsh.exe)"),
+            (TerminalShellProfile.WindowsPowerShell, "Windows PowerShell 5.1 (powershell.exe)"),
+            (TerminalShellProfile.Cmd, "Command Prompt (cmd.exe)") })
+        {
+            string exe = ResolveShellExecutableForDisplay(p);
+            string status = File.Exists(exe) || exe.Equals("cmd.exe", StringComparison.OrdinalIgnoreCase) ? "Detected" : "Fallback / PATH";
+            SettingsContentHost.Children.Add(MakeHelpText($"• {label}: [{status}] → {exe}"));
+        }
+    }
+
+    private static string ResolveShellExecutableForDisplay(TerminalShellProfile profile)
+    {
+        string target = profile switch
+        {
+            TerminalShellProfile.PowerShell => "pwsh.exe",
+            TerminalShellProfile.WindowsPowerShell => "powershell.exe",
+            _ => "cmd.exe"
+        };
+        string pathEnv = Environment.GetEnvironmentVariable("PATH") ?? string.Empty;
+        foreach (string dir in pathEnv.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            try
+            {
+                string candidate = Path.Combine(dir, target);
+                if (File.Exists(candidate)) return candidate;
+            }
+            catch { }
+        }
+        return target;
+    }
+
+    private void RenderAppearancePage(WorkCtlSettings d)
+    {
+        MakeSectionHeader("Appearance & Accessibility", "Predominantly monochrome chrome with restrained semantic accents. Native terminal ANSI output is always preserved. Preview reverts on Cancel.");
+
+        AddSettingRow("Application Theme", "Graphite (default near-black monochrome) or High Contrast (>= 4.5:1 text contrast).", "IMMEDIATE · LIVE PREVIEW",
+            MakeCombo(["Graphite", "HighContrast"], d.Appearance.Theme, v => { d.Appearance.Theme = v; MarkSettingsDirty(previewAppearance: true); }));
+
+        AddSettingRow("Semantic Category Accents", "Subtle 2px bars, badges, and status indicators for Files, Dev, Packages, and AI.", "IMMEDIATE · LIVE PREVIEW",
+            MakeCheckBox("Enable restrained category accents", d.Appearance.CategoryAccentsEnabled, v => { d.Appearance.CategoryAccentsEnabled = v; MarkSettingsDirty(previewAppearance: true); }));
+
+        AddSettingRow("Terminal Font Family", "Monospace font fallback chain for the ConPTY cell grid.", "IMMEDIATE · LIVE PREVIEW",
+            MakeTextBox(d.Appearance.FontFamily, 380, v => { d.Appearance.FontFamily = v; MarkSettingsDirty(previewAppearance: true); }));
+
+        AddSettingRow("Terminal Font Size (10–26 pt)", "Base font size for terminal output and zoom reset.", "IMMEDIATE · LIVE PREVIEW",
+            MakeTextBox(d.Appearance.FontSize.ToString("F0"), 100, v =>
+            {
+                if (double.TryParse(v, out double fs)) { d.Appearance.FontSize = fs; MarkSettingsDirty(previewAppearance: fs is >= 10 and <= 26); }
+            }));
+
+        AddSettingRow("Line Spacing Multiplier (1.0–1.6)", "Vertical cell height multiplier.", "IMMEDIATE · LIVE PREVIEW",
+            MakeTextBox(d.Appearance.LineSpacingMultiplier.ToString("F2"), 100, v =>
+            {
+                if (double.TryParse(v, out double ls)) { d.Appearance.LineSpacingMultiplier = ls; MarkSettingsDirty(previewAppearance: ls is >= 1.0 and <= 1.6); }
+            }));
+
+        AddSettingRow("Cursor Shape", "Cursor indicator rendered at the active shell cell.", "IMMEDIATE · LIVE PREVIEW",
+            MakeCombo(["Underline", "Block", "Bar"], d.Appearance.CursorShape, v => { d.Appearance.CursorShape = v; MarkSettingsDirty(previewAppearance: true); }));
+
+        AddSettingRow("Interface Density & Reduced Motion", "Compact chrome spacing and reduced motion preference.", "IMMEDIATE",
+            MakeCheckBox("Reduced motion (disables non-essential animations)", d.Appearance.ReducedMotion, v => { d.Appearance.ReducedMotion = v; MarkSettingsDirty(); }));
+
+        // Live Terminal Appearance Preview Box
+        var previewBorder = new Border
+        {
+            Background = SemanticBrush("SurfaceSecondaryBrush"),
+            BorderBrush = SemanticBrush("BorderSubtleBrush"),
+            BorderThickness = new Thickness(1),
+            Padding = new Thickness(10),
+            Margin = new Thickness(0, 6, 0, 8)
+        };
+        var pStack = new StackPanel();
+        pStack.Children.Add(new TextBlock { Text = "LIVE APPEARANCE PREVIEW (reverts on Cancel)", FontSize = 10, Foreground = SemanticBrush("TextSecondaryBrush"), Margin = new Thickness(0, 0, 0, 6) });
+        pStack.Children.Add(new TextBlock { Text = "PS E:\\Workspace\\Active\\WorkCtlNext> git status -sb", FontFamily = new FontFamily("Cascadia Mono, Consolas"), FontSize = Math.Clamp(d.Appearance.FontSize, 10, 26), Foreground = SemanticBrush("TextPrimaryBrush") });
+        pStack.Children.Add(new TextBlock { Text = "[DIR] src/WorkCtlNext   [READY] 0 warnings   [WARN] Unsaved draft   [ERROR] Blocked path", FontFamily = new FontFamily("Cascadia Mono, Consolas"), FontSize = 11, Foreground = SemanticBrush("AccentFilesBrush"), Margin = new Thickness(0, 4, 0, 0) });
+        pStack.Children.Add(new TextBlock { Text = "Error red (#E58088) · Warning (#EBCB8B) · Success (#A3BE8C) · AI (#C4B5D4)", FontFamily = new FontFamily("Cascadia Mono, Consolas"), FontSize = 11, Foreground = SemanticBrush("AccentErrorBrush"), Margin = new Thickness(0, 2, 0, 0) });
+        previewBorder.Child = pStack;
+        SettingsContentHost.Children.Add(previewBorder);
+    }
+
+    private void RenderTerminalPage(WorkCtlSettings d)
+    {
+        MakeSectionHeader("Terminal Input & Output", "Configure scrollback capacity, selection copy, and multiline paste protection. Security-critical prompt-readiness checks cannot be disabled.");
+
+        AddSettingRow("Scrollback Capacity (200–20,000 lines)", "Lines retained per terminal buffer.", "NEW TABS",
+            MakeTextBox(d.Terminal.ScrollbackCapacity.ToString(), 120, v =>
+            {
+                if (int.TryParse(v, out int cap)) { d.Terminal.ScrollbackCapacity = cap; MarkSettingsDirty(); }
+            }));
+
+        AddSettingRow("Copy on Select", "Automatically copy selected terminal text to clipboard when releasing the mouse button (default: Off).", "IMMEDIATE",
+            MakeCheckBox("Enable Copy on Select", d.Terminal.CopyOnSelect, v => { d.Terminal.CopyOnSelect = v; MarkSettingsDirty(); }));
+
+        AddSettingRow("Multiline Paste Confirmation", "Prompt before sending multiline clipboard text to the active shell (default: On).", "IMMEDIATE",
+            MakeCheckBox("Confirm before pasting multiple lines", d.Terminal.ConfirmMultilinePaste, v => { d.Terminal.ConfirmMultilinePaste = v; MarkSettingsDirty(); }));
+
+        string activeInt = _activeTab is null
+            ? "No active tab"
+            : $"{_activeTab.Label}: {(_activeTab.Buffer.HasShellIntegration ? "Verified (OSC 133 active)" : (_activeTab.Profile == TerminalShellProfile.Cmd ? "Unsupported (CMD fail-closed COPY fallback)" : "Unverified / Waiting for prompt"))}";
+        SettingsContentHost.Children.Add(MakeHelpText($"Active Shell Integration Status: {activeInt}", "TextPrimaryBrush"));
+    }
+
+    private void RenderShortcutsPage(WorkCtlSettings d, string? searchQuery)
+    {
+        MakeSectionHeader("Keyboard Shortcuts", "One shared registry used by MainWindow, Command Palette, Guide, and Settings. Shell-owned chords (Ctrl+C, Tab, Enter, typing) are protected.");
+
+        IReadOnlyList<ShortcutConflict> conflicts = ShortcutRegistry.ValidateBindings(d.Shortcuts);
+        if (conflicts.Count > 0)
+            SettingsContentHost.Children.Add(MakeHelpText("Conflicts detected: " + string.Join("; ", conflicts.Select(c => $"{c.ActionId}: {c.Reason}")), "AccentErrorBrush"));
+
+        foreach (ShortcutActionDescriptor act in ShortcutRegistry.Actions)
+        {
+            string current = ShortcutRegistry.GetChord(d.Shortcuts, act.ActionId);
+            if (!string.IsNullOrWhiteSpace(searchQuery) &&
+                !act.Label.Contains(searchQuery, StringComparison.OrdinalIgnoreCase) &&
+                !current.Contains(searchQuery, StringComparison.OrdinalIgnoreCase) &&
+                !act.Category.Contains(searchQuery, StringComparison.OrdinalIgnoreCase) &&
+                !"shortcut hotkey keybinding".Contains(searchQuery, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            var row = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 0, 0, 6) };
+            row.Children.Add(new TextBlock
+            {
+                Text = $"[{act.Category,-12}] {act.Label,-26}",
+                FontFamily = new FontFamily("Cascadia Mono, Consolas"),
+                FontSize = 11,
+                Foreground = SemanticBrush("TextPrimaryBrush"),
+                Width = 310,
+                VerticalAlignment = VerticalAlignment.Center
+            });
+            row.Children.Add(MakeTextBox(current, 150, v =>
+            {
+                d.Shortcuts[act.ActionId] = ShortcutRegistry.NormalizeChord(v);
+                MarkSettingsDirty();
+            }));
+            row.Children.Add(MakeDrawerButton("Reset", (_, _) =>
+            {
+                d.Shortcuts[act.ActionId] = act.DefaultChord;
+                MarkSettingsDirty();
+                RenderSettingsPage("shortcuts", searchQuery);
+            }));
+            SettingsContentHost.Children.Add(row);
+        }
+
+        SettingsContentHost.Children.Add(MakeHelpText("Protected Shell-Owned Shortcuts (never intercepted): Ctrl+C (SIGINT), Tab / Shift+Tab (completion), Ctrl+R (history), Enter, normal typing."));
+    }
+
+    private void RenderModulesPage(WorkCtlSettings d)
+    {
+        MakeSectionHeader("Workstation Modules", "Show or hide implemented management drawers and tune Task Manager, Files, and Packages defaults. Hiding a module does not alter providers.");
+
+        var vis = new HashSet<string>(d.Modules.VisibleCategories, StringComparer.OrdinalIgnoreCase);
+        var visPanel = new WrapPanel { Margin = new Thickness(0, 0, 0, 12) };
+        foreach (string cat in ModulesSettings.AllCategories)
+        {
+            var chk = MakeCheckBox(cat + "   ", vis.Contains(cat), isChecked =>
+            {
+                if (isChecked) { if (!d.Modules.VisibleCategories.Contains(cat, StringComparer.OrdinalIgnoreCase)) d.Modules.VisibleCategories.Add(cat); }
+                else { d.Modules.VisibleCategories.RemoveAll(x => x.Equals(cat, StringComparison.OrdinalIgnoreCase)); }
+                MarkSettingsDirty();
+            });
+            visPanel.Children.Add(chk);
+        }
+        AddSettingRow("Visible Module Categories", "Controls top-bar module buttons without disabling CLI or providers.", "IMMEDIATE", visPanel);
+
+        AddSettingRow("Task Manager Default Sort", "Default sort column when opening Task Manager (CPU uses live sampled utilization).", "NEXT MODULE OPEN",
+            MakeCombo(["mem", "cpu", "pid", "name"], d.Modules.TaskManagerDefaultSort, v => { d.Modules.TaskManagerDefaultSort = v; MarkSettingsDirty(); }));
+
+        AddSettingRow("Task Manager Display Limit (20–500)", "Maximum rows displayed after full-snapshot Name/PID search.", "IMMEDIATE",
+            MakeTextBox(d.Modules.TaskManagerResultLimit.ToString(), 100, v => { if (int.TryParse(v, out int n)) { d.Modules.TaskManagerResultLimit = n; MarkSettingsDirty(); } }));
+
+        AddSettingRow("Files Explorer Preferences", "Show hidden files and directories-first ordering (ProtectedPathPolicy always enforced).", "NEXT MODULE OPEN",
+            MakeCheckBox("Show hidden files in Files Explorer", d.Modules.FilesShowHidden, v => { d.Modules.FilesShowHidden = v; MarkSettingsDirty(); }));
+
+        AddSettingRow("Packages Default Provider Filter", "Keep WinGet and Scoop strictly separated.", "NEXT MODULE OPEN",
+            MakeCombo(["All", "Scoop", "WinGet"], d.Modules.PackagesDefaultProviderFilter, v => { d.Modules.PackagesDefaultProviderFilter = v; MarkSettingsDirty(); }));
+
+        AddSettingRow("Packages Cache Lifetime (5–600 seconds)", "Reduces repeated WinGet/Scoop polling latency.", "FUTURE REFRESHES",
+            MakeTextBox(d.Modules.PackagesCacheTtlSeconds.ToString(), 100, v => { if (int.TryParse(v, out int n)) { d.Modules.PackagesCacheTtlSeconds = n; MarkSettingsDirty(); } }));
+    }
+
+    private void RenderIntegrationsPage()
+    {
+        MakeSectionHeader("Integrations (Read-Only)", "Verify availability of authoritative local tools without modifying their registries or configs.");
+
+        var statusOutput = new TextBlock
+        {
+            Text = "Click 'Check Connections (Read-Only)' to run bounded asynchronous provider checks.",
+            FontFamily = new FontFamily("Cascadia Mono, Consolas"),
+            FontSize = 11,
+            Foreground = SemanticBrush("TextSecondaryBrush"),
+            TextWrapping = TextWrapping.Wrap,
+            Margin = new Thickness(0, 8, 0, 8)
+        };
+
+        Button checkBtn = MakeDrawerButton("Check Connections (Read-Only)", (_, _) =>
+        {
+            AsyncRequestTicket ticket = _settingsGate.Begin(TimeSpan.FromSeconds(12));
+            statusOutput.Text = "Checking WSCTL, ULVO, UTAVO, Git, PowerShell, and CMD asynchronously...";
+            _ = Task.Run(async () =>
+            {
+                using (ticket)
+                {
+                    try
+                    {
+                        Task<WsctlProjectsResult> wsTask = _wsctlProvider.GetProjectsAsync(ticket.Token);
+                        Task<UlvoStatusSummary> ulvoTask = _ulvoProvider.GetStatusAsync(ticket.Token);
+                        Task<UtavoStatusResult> utavoTask = _utavoProvider.GetStatusAsync(ticket.Token);
+                        await Task.WhenAll(wsTask, ulvoTask, utavoTask).ConfigureAwait(false);
+
+                        WsctlProjectsResult ws = await wsTask;
+                        UlvoStatusSummary ulvo = await ulvoTask;
+                        UtavoStatusResult utavo = await utavoTask;
+
+                        long gen = ticket.Generation;
+                        _ = Dispatcher.BeginInvoke(() =>
+                        {
+                            if (_windowClosed || !_settingsGate.IsCurrent(gen)) return;
+                            statusOutput.Text = string.Join(Environment.NewLine, [
+                                $"• WSCTL   : {ws.Status} ({ws.Projects.Count} projects) · Authoritative project registry",
+                                $"• ULVO    : {ulvo.Status} ({ulvo.Version ?? "n/a"}) · Authoritative Python/env runtime",
+                                $"• UTAVO   : {utavo.Status} ({utavo.Version ?? "n/a"}) · Authoritative verification/tool orchestrator",
+                                $"• PowerShell 7 : {ResolveShellExecutableForDisplay(TerminalShellProfile.PowerShell)}",
+                                $"• WinPS 5.1    : {ResolveShellExecutableForDisplay(TerminalShellProfile.WindowsPowerShell)}",
+                                $"• CMD          : {ResolveShellExecutableForDisplay(TerminalShellProfile.Cmd)}",
+                                $"Checked at {DateTimeOffset.Now:HH:mm:ss} (read-only, non-mutating)."
+                            ]);
+                        });
+                    }
+                    catch (OperationCanceledException) { }
+                }
+            });
+        });
+
+        SettingsContentHost.Children.Add(checkBtn);
+        SettingsContentHost.Children.Add(statusOutput);
+    }
+
+    private void RenderAssistantPage(WorkCtlSettings d)
+    {
+        MakeSectionHeader("AI Assistant", "Default: DeterministicOnly (32/40 verified parity with hybrid; 7/7 safety). Loopback-only local inference, zero auto-execution, strict context revalidation.");
+
+        AddSettingRow("Assistant Mode", "Deterministic advisor remains primary; local 1.5B LLM is optional and never replaces verified commands.", "FUTURE REQUESTS",
+            MakeCombo(["Disabled", "DeterministicOnly", "DeterministicWithLocalAiExplanation", "GroundedLocalAiFallback"], d.Assistant.Mode, v => { d.Assistant.Mode = v; MarkSettingsDirty(); }));
+
+        AddSettingRow("Local Loopback Endpoint (http:// loopback only)", "Strictly restricted to 127.0.0.1 / localhost / ::1. Remote endpoints are blocked.", "FUTURE REQUESTS",
+            MakeTextBox(d.Assistant.LocalEndpointUrl, 440, v => { d.Assistant.LocalEndpointUrl = v.Trim(); MarkSettingsDirty(); }));
+
+        AddSettingRow("Model Name", "Identifier sent to your local OpenAI-compatible runtime.", "FUTURE REQUESTS",
+            MakeTextBox(d.Assistant.ModelName, 360, v => { d.Assistant.ModelName = v.Trim(); MarkSettingsDirty(); }));
+
+        AddSettingRow("Request Timeout (3–120 seconds)", "Maximum wait time per assistant request.", "FUTURE REQUESTS",
+            MakeTextBox(d.Assistant.RequestTimeoutSeconds.ToString(), 100, v => { if (int.TryParse(v, out int n)) { d.Assistant.RequestTimeoutSeconds = n; MarkSettingsDirty(); } }));
+
+        AddSettingRow("Context Budget (500–8,000 chars)", "Bounded local context submitted when local AI is enabled (secrets always excluded).", "FUTURE REQUESTS",
+            MakeTextBox(d.Assistant.ContextBudgetChars.ToString(), 100, v => { if (int.TryParse(v, out int n)) { d.Assistant.ContextBudgetChars = n; MarkSettingsDirty(); } }));
+
+        // Bounded Context Preview
+        string previewCtx = $"Shell: {_activeTab?.Profile.ToString() ?? d.Startup.DefaultShell} | CWD: {_activeTab?.Buffer.CurrentWorkingDirectory ?? _currentFileBrowserDir} | Secret files (.env, .pem, .key, id_rsa) excluded.";
+        SettingsContentHost.Children.Add(MakeHelpText($"Bounded Context Preview: {previewCtx}"));
+    }
+
+    private void RenderLearningPage(WorkCtlSettings d)
+    {
+        MakeSectionHeader("Learning & Completion", "Local frequency heuristic for Unified Command Guide ranking — NOT a trained ML model. Disabled by default; never imports external PowerShell history.");
+
+        AddSettingRow("Opt-In Local Frequency Heuristic", "Records only sanitized command stems (never raw secrets/flags) when you accept commands in WorkCtl.", "IMMEDIATE",
+            MakeCheckBox("Enable opt-in Guide ranking heuristic", d.Learning.Enabled, v => { d.Learning.Enabled = v; MarkSettingsDirty(); }));
+
+        LocalLearningStats stats = _learningStore.GetStats();
+        SettingsContentHost.Children.Add(MakeHelpText($"Current Retained Data: {stats.EventCount} events across {stats.UniqueStems} unique command stems. (Note: hashed paths are pseudonymized, not cryptographically anonymous.)"));
+
+        var btnRow = new WrapPanel { Margin = new Thickness(0, 4, 0, 8) };
+        btnRow.Children.Add(MakeDrawerButton("Inspect Retained Stems", (_, _) => InspectLocalLearning()));
+        btnRow.Children.Add(MakeDrawerButton("Clear Learning Data", (_, _) => { ClearLocalLearning(); RenderSettingsPage("learning", null); }));
+        SettingsContentHost.Children.Add(btnRow);
+    }
+
+    private void RenderPerformancePage(WorkCtlSettings d)
+    {
+        MakeSectionHeader("Performance & Measured Resources", "Live measured metrics for this WorkCtl process (no fabricated GPU or idle polling).");
+
+        using Process proc = Process.GetCurrentProcess();
+        double wsMb = proc.WorkingSet64 / (1024.0 * 1024.0);
+        SettingsContentHost.Children.Add(MakeHelpText($"• Application Working Set: {wsMb:F1} MB  |  Active Terminal Sessions: {_tabs.Count}  |  Scrollback Budget: {d.Terminal.ScrollbackCapacity} lines/tab  |  Packages Cache TTL: {d.Modules.PackagesCacheTtlSeconds}s", "TextPrimaryBrush"));
+
+        AddSettingRow("Reduced Background Activity", "Reduces UI render cadence from 60 Hz (16 ms) to 30 Hz (33 ms) to lower idle wakeups.", "IMMEDIATE",
+            MakeCheckBox("Enable reduced background activity", d.Performance.ReducedBackgroundActivity, v => { d.Performance.ReducedBackgroundActivity = v; MarkSettingsDirty(); }));
+    }
+
+    private void RenderSecurityPage()
+    {
+        MakeSectionHeader("Security & Privacy (Non-Configurable Invariants)", "WorkCtl's native shell runs with your standard Windows user permissions and is NOT a sandbox. The following WorkCtl-managed safeguards cannot be disabled:");
+
+        string[] invariants =
+        [
+            "• Protected-Process & PID+CreationTime Identity Verification (prevents PID-reuse termination).",
+            "• ProtectedPathPolicy (blocks unsafe destructive mutations on critical system/user paths).",
+            "• Safe Package Target Validation & WinGet/Scoop separation (no shell injection).",
+            "• Shell Prompt-Readiness & OSC 133 Fail-Closed Guards (blocks insertion into busy/multiline/Read-Host prompts).",
+            "• Assistant Automatic-Execution Prohibition (INSERT never appends Enter; stale context disables Insert).",
+            "• Loopback-Only Local AI Endpoint Enforcement (no redirects, no proxy, no remote upload).",
+            "• Read-Only Structured Agent CLI (no agent filesystem mutation or process kill)."
+        ];
+        foreach (string line in invariants)
+            SettingsContentHost.Children.Add(MakeHelpText(line, "TextPrimaryBrush"));
+    }
+
+    private void RenderAgentPage(WorkCtlSettings d)
+    {
+        MakeSectionHeader("Agent Interface (Structured CLI)", "Read-only JSON capabilities for AI coding agents. Explicit CLI flags always override these defaults.");
+
+        AddSettingRow("Default Structured Output Mode", "Compact mode reduces token overhead by ~76% on process listings.", "FUTURE CLI CALLS",
+            MakeCombo(["Compact", "Detailed"], d.Agent.DefaultOutputMode, v => { d.Agent.DefaultOutputMode = v; MarkSettingsDirty(); }));
+
+        AddSettingRow("Default Result Limit (5–500)", "Bounded default item count for structured agent listings.", "FUTURE CLI CALLS",
+            MakeTextBox(d.Agent.DefaultResultLimit.ToString(), 100, v => { if (int.TryParse(v, out int n)) { d.Agent.DefaultResultLimit = n; MarkSettingsDirty(); } }));
+
+        string agentGuide = "workctl-next tasks list --json | workctl-next storage volumes --json | workctl-next assist-context --json";
+        SettingsContentHost.Children.Add(MakeHelpText($"Example Commands: {agentGuide}"));
+        SettingsContentHost.Children.Add(MakeDrawerButton("Copy Agent Instructions", (_, _) => SafeCopyToClipboard(agentGuide)));
+    }
+
+    private void RenderDiagnosticsPage(WorkCtlSettings d)
+    {
+        MakeSectionHeader("Diagnostics & About", "WorkCtl Native Windows Terminal · https://github.com/Voidwalker-AT/Workctl");
+
+        string exePath = Environment.ProcessPath ?? "workctl-terminal.exe";
+        SettingsContentHost.Children.Add(MakeHelpText($"• Runtime: .NET {Environment.Version}  |  Executable: {exePath}", "TextPrimaryBrush"));
+        SettingsContentHost.Children.Add(MakeHelpText($"• Effective Settings Path: {_settingsStore.SettingsFilePath} (Revision {_loadedSettingsRevision})"));
+        SettingsContentHost.Children.Add(MakeHelpText("• Redaction Policy: Diagnostic exports never include credentials, tokens, command history, conversations, or ULVO vault secrets."));
+
+        var actions = new WrapPanel { Margin = new Thickness(0, 6, 0, 12) };
+        actions.Children.Add(MakeDrawerButton("Copy Redacted Diagnostics", (_, _) =>
+        {
+            string diag = $"WorkCtl Diagnostics (Redacted)\nRuntime: .NET {Environment.Version}\nTheme: {d.Appearance.Theme}\nDefaultShell: {d.Startup.DefaultShell}\nAssistantMode: {d.Assistant.Mode}\nActiveTabs: {_tabs.Count}\nSettingsRevision: {_loadedSettingsRevision}";
+            SafeCopyToClipboard(diag);
+        }));
+        actions.Children.Add(MakeDrawerButton("Open Settings Folder", (_, _) =>
+        {
+            try
+            {
+                Directory.CreateDirectory(_settingsStore.SettingsDirectory);
+                Process.Start(new ProcessStartInfo("explorer.exe", _settingsStore.SettingsDirectory) { UseShellExecute = true });
+            }
+            catch (Exception ex) { StatusText.Text = $"Could not open folder: {ex.Message}"; }
+        }));
+        actions.Children.Add(MakeDrawerButton("Export Safe Settings...", (_, _) =>
+        {
+            var dlg = new SaveFileDialog { Filter = "JSON Files (*.json)|*.json", FileName = "workctl-settings-export.json" };
+            if (dlg.ShowDialog() == true)
+            {
+                SettingsSaveResult res = _settingsStore.ExportSafeSettings(d, dlg.FileName);
+                StatusText.Text = res.Succeeded ? $"Exported validated settings to {dlg.FileName}" : (res.ErrorMessage ?? "Export failed.");
+            }
+        }));
+        actions.Children.Add(MakeDrawerButton("Import Validated Settings...", (_, _) =>
+        {
+            var dlg = new OpenFileDialog { Filter = "JSON Files (*.json)|*.json" };
+            if (dlg.ShowDialog() == true)
+            {
+                var (imported, errors, _) = _settingsStore.ImportValidatedSettings(dlg.FileName);
+                if (imported is null || errors.Count > 0)
+                {
+                    TxtSettingsValidationMessage.Text = "Import rejected: " + string.Join(" | ", errors.Select(x => $"{x.Field}: {x.Message}"));
+                    SettingsValidationBanner.Visibility = Visibility.Visible;
+                }
+                else
+                {
+                    _settingsDraft = imported;
+                    SettingsValidationBanner.Visibility = Visibility.Collapsed;
+                    MarkSettingsDirty(previewAppearance: true);
+                    RenderSettingsPage(_activeSettingsCategoryId, null);
+                    StatusText.Text = "Imported validated settings into draft — review and click Save to persist.";
+                }
+            }
+        }));
+        SettingsContentHost.Children.Add(actions);
+    }
+}

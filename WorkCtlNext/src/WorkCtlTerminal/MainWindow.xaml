@@ -26,14 +26,15 @@
                     <Button Content="+ CMD" ToolTip="New CMD Tab" Click="OnNewCmdTab" Margin="0,5,10,5" Padding="8,2" Background="{StaticResource SurfaceElevatedBrush}" Foreground="{StaticResource TextPrimaryBrush}" BorderBrush="{StaticResource BorderSubtleBrush}" FontSize="11"/>
                 </StackPanel>
 
-                <StackPanel Orientation="Horizontal" DockPanel.Dock="Right" VerticalAlignment="Center">
-                    <Button Content="Tasks" ToolTip="Machine · Task Manager Drawer (Ctrl+Shift+T)" Click="OnToggleTasks" Margin="2,5" Padding="8,2" Background="{StaticResource SurfaceElevatedBrush}" Foreground="{StaticResource TextPrimaryBrush}" BorderBrush="{StaticResource BorderSubtleBrush}" FontSize="11"/>
-                    <Button Content="Files" ToolTip="Filesystem · Explorer Drawer (Ctrl+Shift+E)" Click="OnToggleFiles" Margin="2,5" Padding="8,2" Background="{StaticResource SurfaceElevatedBrush}" Foreground="{StaticResource AccentFilesBrush}" BorderBrush="{StaticResource BorderSubtleBrush}" FontSize="11"/>
-                    <Button Content="Dev" ToolTip="Development · WSCTL, ULVO &amp; UTAVO (Ctrl+Shift+P)" Click="OnToggleProjects" Margin="2,5" Padding="8,2" Background="{StaticResource SurfaceElevatedBrush}" Foreground="{StaticResource AccentDevelopmentBrush}" BorderBrush="{StaticResource BorderSubtleBrush}" FontSize="11"/>
-                    <Button Content="Packages" ToolTip="Packages · WinGet &amp; Scoop (Ctrl+Shift+G)" Click="OnTogglePackages" Margin="2,5" Padding="8,2" Background="{StaticResource SurfaceElevatedBrush}" Foreground="{StaticResource AccentPackagesBrush}" BorderBrush="{StaticResource BorderSubtleBrush}" FontSize="11"/>
-                    <Button Content="Guide" ToolTip="Reference · Unified Command Guide (Ctrl+Shift+H / F1)" Click="OnToggleGuide" Margin="2,5" Padding="8,2" Background="{StaticResource SurfaceElevatedBrush}" Foreground="{StaticResource TextPrimaryBrush}" BorderBrush="{StaticResource BorderSubtleBrush}" FontSize="11"/>
-                    <Button Content="AI" ToolTip="Intelligence · Local Grounded Assistant (Ctrl+Shift+A)" Click="OnToggleAssistant" Margin="2,5" Padding="9,2" Background="{StaticResource SurfaceSelectionBrush}" Foreground="{StaticResource AccentAiBrush}" BorderBrush="{StaticResource AccentAiBrush}" FontWeight="SemiBold" FontSize="11"/>
-                    <Button Content="Palette" ToolTip="Grouped Command Palette (Ctrl+Shift+K)" Click="OnTogglePalette" Margin="2,5,2,5" Padding="8,2" Background="{StaticResource SurfaceElevatedBrush}" Foreground="{StaticResource TextSecondaryBrush}" BorderBrush="{StaticResource BorderSubtleBrush}" FontSize="11"/>
+                <StackPanel x:Name="TopModuleButtonsPanel" Orientation="Horizontal" DockPanel.Dock="Right" VerticalAlignment="Center">
+                    <Button x:Name="BtnTopTasks" Content="Tasks" ToolTip="Machine · Task Manager Drawer" Click="OnToggleTasks" Margin="2,5" Padding="8,2" Background="{StaticResource SurfaceElevatedBrush}" Foreground="{StaticResource TextPrimaryBrush}" BorderBrush="{StaticResource BorderSubtleBrush}" FontSize="11"/>
+                    <Button x:Name="BtnTopFiles" Content="Files" ToolTip="Filesystem · Explorer Drawer" Click="OnToggleFiles" Margin="2,5" Padding="8,2" Background="{StaticResource SurfaceElevatedBrush}" Foreground="{StaticResource AccentFilesBrush}" BorderBrush="{StaticResource BorderSubtleBrush}" FontSize="11"/>
+                    <Button x:Name="BtnTopDev" Content="Dev" ToolTip="Development · WSCTL, ULVO &amp; UTAVO" Click="OnToggleProjects" Margin="2,5" Padding="8,2" Background="{StaticResource SurfaceElevatedBrush}" Foreground="{StaticResource AccentDevelopmentBrush}" BorderBrush="{StaticResource BorderSubtleBrush}" FontSize="11"/>
+                    <Button x:Name="BtnTopPackages" Content="Packages" ToolTip="Packages · WinGet &amp; Scoop" Click="OnTogglePackages" Margin="2,5" Padding="8,2" Background="{StaticResource SurfaceElevatedBrush}" Foreground="{StaticResource AccentPackagesBrush}" BorderBrush="{StaticResource BorderSubtleBrush}" FontSize="11"/>
+                    <Button x:Name="BtnTopGuide" Content="Guide" ToolTip="Reference · Unified Command Guide" Click="OnToggleGuide" Margin="2,5" Padding="8,2" Background="{StaticResource SurfaceElevatedBrush}" Foreground="{StaticResource TextPrimaryBrush}" BorderBrush="{StaticResource BorderSubtleBrush}" FontSize="11"/>
+                    <Button x:Name="BtnTopAi" Content="AI" ToolTip="Intelligence · Local Grounded Assistant" Click="OnToggleAssistant" Margin="2,5" Padding="9,2" Background="{StaticResource SurfaceSelectionBrush}" Foreground="{StaticResource AccentAiBrush}" BorderBrush="{StaticResource AccentAiBrush}" FontWeight="SemiBold" FontSize="11"/>
+                    <Button x:Name="BtnTopPalette" Content="Palette" ToolTip="Grouped Command Palette" Click="OnTogglePalette" Margin="2,5" Padding="8,2" Background="{StaticResource SurfaceElevatedBrush}" Foreground="{StaticResource TextSecondaryBrush}" BorderBrush="{StaticResource BorderSubtleBrush}" FontSize="11"/>
+                    <Button x:Name="BtnTopSettings" Content="⚙ Settings" ToolTip="Open Settings (Ctrl+,)" Click="OnToggleSettings" Margin="4,5,2,5" Padding="8,2" Background="{StaticResource SurfaceElevatedBrush}" Foreground="{StaticResource TextPrimaryBrush}" BorderBrush="{StaticResource BorderSubtleBrush}" FontSize="11"/>
                 </StackPanel>
 
                 <!-- Dynamic Active Shell Tabs -->
@@ -145,6 +146,55 @@
                         </StackPanel>
                     </ScrollViewer>
                 </DockPanel>
+            </DockPanel>
+        </Border>
+
+        <!-- Dedicated Full-Window Settings View (preserves live ConPTY shell sessions underneath) -->
+        <Border x:Name="SettingsOverlay" Grid.Row="2" Visibility="Collapsed" Background="{StaticResource SurfaceBgBrush}">
+            <DockPanel>
+                <!-- Bottom Action Bar: Unsaved State, Resets, Cancel, Apply, Save -->
+                <Border DockPanel.Dock="Bottom" Background="{StaticResource SurfaceSecondaryBrush}" BorderBrush="{StaticResource BorderSubtleBrush}" BorderThickness="0,1,0,0" Padding="14,8">
+                    <DockPanel>
+                        <StackPanel Orientation="Horizontal" DockPanel.Dock="Left" VerticalAlignment="Center">
+                            <TextBlock x:Name="TxtSettingsDirtyState" Text="All changes saved" Foreground="{StaticResource TextSecondaryBrush}" FontSize="11" VerticalAlignment="Center" Margin="0,0,14,0"/>
+                            <Button Content="Restore Section" Click="OnSettingsRestoreSection" Padding="9,4" Margin="0,0,6,0" Background="{StaticResource SurfaceElevatedBrush}" Foreground="{StaticResource TextPrimaryBrush}" BorderBrush="{StaticResource BorderSubtleBrush}" FontSize="11"/>
+                            <Button Content="Restore All Defaults" Click="OnSettingsRestoreAll" Padding="9,4" Background="{StaticResource SurfaceElevatedBrush}" Foreground="{StaticResource AccentWarningBrush}" BorderBrush="{StaticResource BorderSubtleBrush}" FontSize="11"/>
+                        </StackPanel>
+                        <StackPanel Orientation="Horizontal" DockPanel.Dock="Right" VerticalAlignment="Center">
+                            <Button Content="Cancel (Esc)" Click="OnSettingsCancel" Padding="12,4" Margin="0,0,6,0" Background="{StaticResource SurfaceElevatedBrush}" Foreground="{StaticResource TextPrimaryBrush}" BorderBrush="{StaticResource BorderSubtleBrush}" FontSize="11"/>
+                            <Button Content="Apply" Click="OnSettingsApply" Padding="12,4" Margin="0,0,6,0" Background="{StaticResource SurfaceElevatedBrush}" Foreground="{StaticResource TextPrimaryBrush}" BorderBrush="{StaticResource BorderSubtleBrush}" FontSize="11"/>
+                            <Button Content="Save &amp; Close" Click="OnSettingsSaveAndClose" Padding="14,4" Background="{StaticResource TextPrimaryBrush}" Foreground="{StaticResource SurfaceBgBrush}" BorderBrush="{StaticResource TextPrimaryBrush}" FontWeight="SemiBold" FontSize="11"/>
+                        </StackPanel>
+                    </DockPanel>
+                </Border>
+
+                <!-- Left Navigation + Right Content Split -->
+                <Grid>
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="240"/>
+                        <ColumnDefinition Width="*"/>
+                    </Grid.ColumnDefinitions>
+
+                    <!-- Left: Search + Category Navigation -->
+                    <Border Grid.Column="0" Background="{StaticResource SurfaceSecondaryBrush}" BorderBrush="{StaticResource BorderSubtleBrush}" BorderThickness="0,0,1,0" Padding="10">
+                        <DockPanel>
+                            <TextBlock DockPanel.Dock="Top" Text="SETTINGS" FontFamily="Cascadia Mono, Consolas" FontWeight="SemiBold" FontSize="12" Foreground="{StaticResource TextPrimaryBrush}" Margin="2,0,0,8"/>
+                            <TextBox x:Name="SettingsSearchBox" DockPanel.Dock="Top" Background="{StaticResource SurfaceBgBrush}" Foreground="{StaticResource TextPrimaryBrush}" BorderBrush="{StaticResource BorderSubtleBrush}" CaretBrush="{StaticResource TextPrimaryBrush}" Padding="7,5" FontSize="12" Margin="0,0,0,8" ToolTip="Search settings (e.g. 'larger text', 'disable AI', 'CMD', 'slow packages')" TextChanged="OnSettingsSearchChanged"/>
+                            <ListBox x:Name="SettingsCategoryList" Background="Transparent" Foreground="{StaticResource TextPrimaryBrush}" BorderThickness="0" FontSize="12" SelectionChanged="OnSettingsCategoryChanged"/>
+                        </DockPanel>
+                    </Border>
+
+                    <!-- Right: Selected Category Form + Validation Banner -->
+                    <DockPanel Grid.Column="1" Margin="20,14,20,10">
+                        <Border x:Name="SettingsValidationBanner" DockPanel.Dock="Top" Visibility="Collapsed" Background="{StaticResource SurfaceElevatedBrush}" BorderBrush="{StaticResource AccentErrorBrush}" BorderThickness="1" Padding="10,7" Margin="0,0,0,10">
+                            <TextBlock x:Name="TxtSettingsValidationMessage" Foreground="{StaticResource AccentErrorBrush}" FontSize="11" TextWrapping="Wrap"/>
+                        </Border>
+
+                        <ScrollViewer VerticalScrollBarVisibility="Auto">
+                            <StackPanel x:Name="SettingsContentHost" MaxWidth="780" HorizontalAlignment="Left"/>
+                        </ScrollViewer>
+                    </DockPanel>
+                </Grid>
             </DockPanel>
         </Border>
 

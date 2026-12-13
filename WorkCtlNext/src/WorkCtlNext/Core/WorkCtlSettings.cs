@@ -1,0 +1,327 @@
+using System.Text.Json;
+using System.Text.Json.Serialization;
+using WorkCtlNext.Assistant;
+using WorkCtlNext.TerminalEngine;
+
+namespace WorkCtlNext.Core;
+
+public enum SettingApplyTiming
+{
+    Immediate,
+    NewTerminalTabs,
+    NextModuleOpen,
+    FutureRequests,
+    RestartRequired
+}
+
+public sealed class WorkCtlSettings
+{
+    public const int CurrentSchemaVersion = 1;
+
+    public int SchemaVersion { get; set; } = CurrentSchemaVersion;
+    public long Revision { get; set; } = 1;
+
+    public StartupSettings Startup { get; set; } = new();
+    public AppearanceSettings Appearance { get; set; } = new();
+    public TerminalSettings Terminal { get; set; } = new();
+    public Dictionary<string, string> Shortcuts { get; set; } = ShortcutRegistry.CreateDefaultBindings();
+    public ModulesSettings Modules { get; set; } = new();
+    public AssistantSettings Assistant { get; set; } = new();
+    public LearningSettings Learning { get; set; } = new();
+    public PerformanceSettings Performance { get; set; } = new();
+    public AgentSettings Agent { get; set; } = new();
+
+    [JsonExtensionData]
+    public Dictionary<string, JsonElement>? UnknownFields { get; set; }
+
+    public static WorkCtlSettings CreateDefaults() => new();
+
+    public WorkCtlSettings Clone()
+    {
+        string json = JsonSerializer.Serialize(this, WorkCtlSettingsStore.SerializerOptions);
+        return JsonSerializer.Deserialize<WorkCtlSettings>(json, WorkCtlSettingsStore.SerializerOptions) ?? CreateDefaults();
+    }
+}
+
+public sealed class StartupSettings
+{
+    public string DefaultShell { get; set; } = "PowerShell7";
+    public string StartingDirectoryMode { get; set; } = "WorkspaceRoot";
+    public string? CustomStartingDirectory { get; set; }
+    public bool ConfirmCloseRunningTab { get; set; } = true;
+
+    public TerminalShellProfile ResolveShellProfile() => DefaultShell switch
+    {
+        "WindowsPowerShell" => TerminalShellProfile.WindowsPowerShell,
+        "Cmd" => TerminalShellProfile.Cmd,
+        _ => TerminalShellProfile.PowerShell
+    };
+}
+
+public sealed class AppearanceSettings
+{
+    public string Theme { get; set; } = "Graphite";
+    public bool CategoryAccentsEnabled { get; set; } = true;
+    public string FontFamily { get; set; } = "Cascadia Mono, Consolas, Courier New";
+    public double FontSize { get; set; } = 14.0;
+    public double LineSpacingMultiplier { get; set; } = 1.0;
+    public string CursorShape { get; set; } = "Underline";
+    public string Density { get; set; } = "Standard";
+    public bool ReducedMotion { get; set; }
+}
+
+public sealed class TerminalSettings
+{
+    public int ScrollbackCapacity { get; set; } = 2000;
+    public bool CopyOnSelect { get; set; }
+    public bool ConfirmMultilinePaste { get; set; } = true;
+}
+
+public sealed class ModulesSettings
+{
+    public static readonly string[] AllCategories =
+        ["Machine", "Filesystem", "Development", "Packages", "Intelligence", "Reference"];
+
+    public List<string> VisibleCategories { get; set; } = [.. AllCategories];
+    public string TaskManagerDefaultSort { get; set; } = "mem";
+    public int TaskManagerResultLimit { get; set; } = 80;
+    public bool FilesShowHidden { get; set; }
+    public bool FilesDirectoriesFirst { get; set; } = true;
+    public string PackagesDefaultProviderFilter { get; set; } = "All";
+    public int PackagesCacheTtlSeconds { get; set; } = 45;
+    public int PackagesResultLimit { get; set; } = 200;
+}
+
+public sealed class AssistantSettings
+{
+    public string Mode { get; set; } = "DeterministicOnly";
+    public string LocalEndpointUrl { get; set; } = "http://127.0.0.1:8080/v1/chat/completions";
+    public string ModelName { get; set; } = "qwen2.5-coder-1.5b-instruct-q4_k_m.gguf";
+    public int RequestTimeoutSeconds { get; set; } = 18;
+    public int MaxResponseTokens { get; set; } = 256;
+    public int ContextBudgetChars { get; set; } = 2000;
+}
+
+public sealed class LearningSettings
+{
+    public bool Enabled { get; set; }
+}
+
+public sealed class PerformanceSettings
+{
+    public bool ReducedBackgroundActivity { get; set; }
+}
+
+public sealed class AgentSettings
+{
+    public string DefaultOutputMode { get; set; } = "Compact";
+    public int DefaultResultLimit { get; set; } = 25;
+}
+
+public sealed record SettingsValidationError(string Field, string Message);
+
+public sealed record SettingsValidationResult(bool IsValid, IReadOnlyList<SettingsValidationError> Errors);
+
+public sealed record SettingsSearchEntry(
+    string CategoryId,
+    string CategoryTitle,
+    string Title,
+    string Description,
+    string Keywords,
+    SettingApplyTiming Timing);
+
+public static class WorkCtlSettingsValidator
+{
+    private static readonly HashSet<string> ValidShells = new(StringComparer.OrdinalIgnoreCase)
+        { "PowerShell7", "WindowsPowerShell", "Cmd" };
+    private static readonly HashSet<string> ValidDirModes = new(StringComparer.OrdinalIgnoreCase)
+        { "Inherit", "WorkspaceRoot", "Custom" };
+    private static readonly HashSet<string> ValidThemes = new(StringComparer.OrdinalIgnoreCase)
+        { "Graphite", "HighContrast" };
+    private static readonly HashSet<string> ValidCursorShapes = new(StringComparer.OrdinalIgnoreCase)
+        { "Underline", "Block", "Bar" };
+    private static readonly HashSet<string> ValidDensities = new(StringComparer.OrdinalIgnoreCase)
+        { "Compact", "Standard" };
+    private static readonly HashSet<string> ValidTaskSorts = new(StringComparer.OrdinalIgnoreCase)
+        { "mem", "cpu", "pid", "name" };
+    private static readonly HashSet<string> ValidPkgFilters = new(StringComparer.OrdinalIgnoreCase)
+        { "All", "Scoop", "WinGet" };
+    private static readonly HashSet<string> ValidAssistantModes = new(StringComparer.OrdinalIgnoreCase)
+        { "Disabled", "DeterministicOnly", "DeterministicWithLocalAiExplanation", "GroundedLocalAiFallback" };
+    private static readonly HashSet<string> ValidAgentModes = new(StringComparer.OrdinalIgnoreCase)
+        { "Compact", "Detailed" };
+
+    public static SettingsValidationResult Validate(WorkCtlSettings settings)
+    {
+        var errors = new List<SettingsValidationError>();
+
+        if (settings.SchemaVersion < 1 || settings.SchemaVersion > WorkCtlSettings.CurrentSchemaVersion)
+            errors.Add(new("SchemaVersion", $"Unsupported schema version {settings.SchemaVersion}; supported version is 1."));
+
+        if (!ValidShells.Contains(settings.Startup.DefaultShell))
+            errors.Add(new("Startup.DefaultShell", $"Invalid default shell '{settings.Startup.DefaultShell}'."));
+
+        if (!ValidDirModes.Contains(settings.Startup.StartingDirectoryMode))
+            errors.Add(new("Startup.StartingDirectoryMode", $"Invalid starting directory mode '{settings.Startup.StartingDirectoryMode}'."));
+
+        if (settings.Startup.StartingDirectoryMode.Equals("Custom", StringComparison.OrdinalIgnoreCase))
+        {
+            string? dir = settings.Startup.CustomStartingDirectory;
+            if (string.IsNullOrWhiteSpace(dir))
+                errors.Add(new("Startup.CustomStartingDirectory", "Custom starting directory is required when mode is Custom."));
+            else if (dir.Any(char.IsControl) || !Path.IsPathFullyQualified(dir))
+                errors.Add(new("Startup.CustomStartingDirectory", "Custom starting directory must be a fully qualified path without control characters."));
+            else if (!Directory.Exists(dir))
+                errors.Add(new("Startup.CustomStartingDirectory", $"Custom starting directory does not exist: {dir}"));
+        }
+
+        if (!ValidThemes.Contains(settings.Appearance.Theme))
+            errors.Add(new("Appearance.Theme", $"Unsupported theme '{settings.Appearance.Theme}'."));
+
+        if (string.IsNullOrWhiteSpace(settings.Appearance.FontFamily) || settings.Appearance.FontFamily.Any(char.IsControl))
+            errors.Add(new("Appearance.FontFamily", "Font family must be non-empty and contain no control characters."));
+
+        if (settings.Appearance.FontSize is < 10.0 or > 26.0 || double.IsNaN(settings.Appearance.FontSize))
+            errors.Add(new("Appearance.FontSize", "Font size must be between 10 and 26 pt."));
+
+        if (settings.Appearance.LineSpacingMultiplier is < 1.0 or > 1.6 || double.IsNaN(settings.Appearance.LineSpacingMultiplier))
+            errors.Add(new("Appearance.LineSpacingMultiplier", "Line spacing multiplier must be between 1.0 and 1.6."));
+
+        if (!ValidCursorShapes.Contains(settings.Appearance.CursorShape))
+            errors.Add(new("Appearance.CursorShape", $"Unsupported cursor shape '{settings.Appearance.CursorShape}'."));
+
+        if (!ValidDensities.Contains(settings.Appearance.Density))
+            errors.Add(new("Appearance.Density", $"Unsupported density '{settings.Appearance.Density}'."));
+
+        if (settings.Terminal.ScrollbackCapacity is < 200 or > 20000)
+            errors.Add(new("Terminal.ScrollbackCapacity", "Scrollback capacity must be between 200 and 20,000 lines."));
+
+        if (!ValidTaskSorts.Contains(settings.Modules.TaskManagerDefaultSort))
+            errors.Add(new("Modules.TaskManagerDefaultSort", $"Invalid Task Manager sort '{settings.Modules.TaskManagerDefaultSort}'."));
+
+        if (settings.Modules.TaskManagerResultLimit is < 20 or > 500)
+            errors.Add(new("Modules.TaskManagerResultLimit", "Task Manager result limit must be between 20 and 500."));
+
+        if (!ValidPkgFilters.Contains(settings.Modules.PackagesDefaultProviderFilter))
+            errors.Add(new("Modules.PackagesDefaultProviderFilter", $"Invalid Packages provider filter '{settings.Modules.PackagesDefaultProviderFilter}'."));
+
+        if (settings.Modules.PackagesCacheTtlSeconds is < 5 or > 600)
+            errors.Add(new("Modules.PackagesCacheTtlSeconds", "Packages cache lifetime must be between 5 and 600 seconds."));
+
+        if (settings.Modules.PackagesResultLimit is < 20 or > 1000)
+            errors.Add(new("Modules.PackagesResultLimit", "Packages result limit must be between 20 and 1,000."));
+
+        if (!ValidAssistantModes.Contains(settings.Assistant.Mode))
+            errors.Add(new("Assistant.Mode", $"Invalid Assistant mode '{settings.Assistant.Mode}'."));
+
+        if (!IsValidLoopbackEndpoint(settings.Assistant.LocalEndpointUrl, out string? endpointErr))
+            errors.Add(new("Assistant.LocalEndpointUrl", endpointErr ?? "Endpoint must be a valid http:// loopback URL."));
+
+        if (string.IsNullOrWhiteSpace(settings.Assistant.ModelName) || settings.Assistant.ModelName.Any(char.IsControl))
+            errors.Add(new("Assistant.ModelName", "Model name must be non-empty and contain no control characters."));
+
+        if (settings.Assistant.RequestTimeoutSeconds is < 3 or > 120)
+            errors.Add(new("Assistant.RequestTimeoutSeconds", "Assistant timeout must be between 3 and 120 seconds."));
+
+        if (settings.Assistant.MaxResponseTokens is < 64 or > 1024)
+            errors.Add(new("Assistant.MaxResponseTokens", "Assistant max response tokens must be between 64 and 1,024."));
+
+        if (settings.Assistant.ContextBudgetChars is < 500 or > 8000)
+            errors.Add(new("Assistant.ContextBudgetChars", "Assistant context budget must be between 500 and 8,000 characters."));
+
+        if (!ValidAgentModes.Contains(settings.Agent.DefaultOutputMode))
+            errors.Add(new("Agent.DefaultOutputMode", $"Invalid Agent output mode '{settings.Agent.DefaultOutputMode}'."));
+
+        if (settings.Agent.DefaultResultLimit is < 5 or > 500)
+            errors.Add(new("Agent.DefaultResultLimit", "Agent result limit must be between 5 and 500."));
+
+        IReadOnlyList<ShortcutConflict> shortcutConflicts = ShortcutRegistry.ValidateBindings(settings.Shortcuts);
+        foreach (ShortcutConflict conflict in shortcutConflicts)
+            errors.Add(new($"Shortcuts.{conflict.ActionId}", conflict.Reason));
+
+        return new SettingsValidationResult(errors.Count == 0, errors);
+    }
+
+    public static bool IsValidLoopbackEndpoint(string? url, out string? error)
+    {
+        error = null;
+        if (string.IsNullOrWhiteSpace(url))
+        {
+            error = "Local AI endpoint URL cannot be empty.";
+            return false;
+        }
+
+        if (!Uri.TryCreate(url.Trim(), UriKind.Absolute, out Uri? uri))
+        {
+            error = "Local AI endpoint is not a valid absolute URI.";
+            return false;
+        }
+
+        if (!uri.Scheme.Equals("http", StringComparison.OrdinalIgnoreCase))
+        {
+            error = "Local AI endpoint must use http:// on loopback (remote https:// endpoints are forbidden).";
+            return false;
+        }
+
+        if (!string.IsNullOrEmpty(uri.UserInfo) || !string.IsNullOrEmpty(uri.Fragment))
+        {
+            error = "Local AI endpoint must not contain credentials or URL fragments.";
+            return false;
+        }
+
+        bool isLoopback = uri.IsLoopback
+            || uri.Host.Equals("127.0.0.1", StringComparison.OrdinalIgnoreCase)
+            || uri.Host.Equals("localhost", StringComparison.OrdinalIgnoreCase)
+            || uri.Host.Equals("::1", StringComparison.OrdinalIgnoreCase);
+
+        if (!isLoopback)
+        {
+            error = $"Blocked non-loopback AI endpoint '{uri.Host}'. Only local loopback (127.0.0.1 / localhost / ::1) is permitted.";
+            return false;
+        }
+
+        return true;
+    }
+}
+
+public static class SettingsSearchCatalog
+{
+    public static IReadOnlyList<SettingsSearchEntry> Entries { get; } =
+    [
+        new("startup", "Startup & Profiles", "Default Shell & Profiles", "Choose PowerShell 7, Windows PowerShell 5.1, or CMD for new tabs.", "shell powershell pwsh cmd profile startup default tab", SettingApplyTiming.NewTerminalTabs),
+        new("startup", "Startup & Profiles", "Starting Directory", "Inherit launch directory, use Workspace root, or specify a custom folder.", "cwd folder directory workspace path launch startup", SettingApplyTiming.NewTerminalTabs),
+        new("startup", "Startup & Profiles", "Confirm Close Running Tab", "Warn before closing a terminal tab with an active command or child process.", "close tab confirm warn running session exit", SettingApplyTiming.Immediate),
+        new("appearance", "Appearance & Accessibility", "App Theme (Graphite / High Contrast)", "Switch between Graphite monochrome and High Contrast (>= 4.5:1).", "theme dark black white contrast color accessibility", SettingApplyTiming.Immediate),
+        new("appearance", "Appearance & Accessibility", "Category Accents", "Toggle subtle category accent strips and badges while preserving native ANSI output.", "accent color semantic badge monochrome", SettingApplyTiming.Immediate),
+        new("appearance", "Appearance & Accessibility", "Font Family, Size & Line Spacing", "Adjust terminal typography, larger text, zoom base, and line spacing.", "font text size larger smaller zoom typeface line spacing cascadia consolas", SettingApplyTiming.Immediate),
+        new("appearance", "Appearance & Accessibility", "Cursor Shape & Density", "Select Underline, Block, or Bar cursor and Standard or Compact chrome density.", "cursor block underline bar density compact reduced motion", SettingApplyTiming.Immediate),
+        new("terminal", "Terminal I/O", "Scrollback Capacity", "Configure lines retained per terminal tab buffer (200–20,000).", "scrollback history lines buffer memory", SettingApplyTiming.NewTerminalTabs),
+        new("terminal", "Terminal I/O", "Copy on Select & Multiline Paste Guard", "Configure mouse selection copy and multiline paste confirmation.", "copy select clipboard paste multiline safety guard", SettingApplyTiming.Immediate),
+        new("shortcuts", "Shortcuts", "Keyboard Shortcuts", "View, search, and rebind WorkCtl shortcuts with conflict and shell-protection checks.", "hotkey keybinding shortcut ctrl key chord bind", SettingApplyTiming.Immediate),
+        new("modules", "Workstation Modules", "Module Visibility & Order", "Show or hide implemented management drawers without altering providers.", "modules tasks files projects packages guide palette visibility", SettingApplyTiming.Immediate),
+        new("modules", "Workstation Modules", "Task Manager Preferences", "Default sort (RAM, sampled CPU, PID, Name) and display result limit.", "task manager process cpu ram sort limit", SettingApplyTiming.NextModuleOpen),
+        new("modules", "Workstation Modules", "Files Explorer Preferences", "Show hidden files and directories-first ordering.", "files explorer hidden dotfiles folders sort", SettingApplyTiming.NextModuleOpen),
+        new("modules", "Workstation Modules", "Packages Preferences", "Default WinGet/Scoop filter, cache lifetime, and result limit.", "packages slow packages cache ttl winget scoop refresh", SettingApplyTiming.FutureRequests),
+        new("integrations", "Integrations", "Provider Status & Connection Checks", "Inspect WSCTL, ULVO, UTAVO, WinGet, Scoop, Git, PowerShell, and CMD (read-only).", "integrations wsctl ulvo utavo winget scoop git status check", SettingApplyTiming.Immediate),
+        new("assistant", "AI Assistant", "Assistant Mode", "Choose Disabled, Deterministic only (default), Hybrid explanations, or Grounded fallback.", "ai assistant disable ai llm qwen deterministic hybrid mode", SettingApplyTiming.FutureRequests),
+        new("assistant", "AI Assistant", "Local Loopback Endpoint & Model", "Configure loopback llama.cpp endpoint, model name, timeout, and context budget.", "endpoint llama localhost 127.0.0.1 model timeout tokens context budget", SettingApplyTiming.FutureRequests),
+        new("learning", "Learning & Completion", "Opt-In Frequency Heuristic", "Enable, disable, inspect, or clear local Guide ranking heuristic (disabled by default).", "learning heuristic history privacy clear inspect completion", SettingApplyTiming.Immediate),
+        new("performance", "Performance", "Resource Budgets & Live Metrics", "Inspect app memory, active tabs, cache status, and reduced background activity.", "performance memory cpu lag slow cache scrollback background", SettingApplyTiming.Immediate),
+        new("security", "Security & Privacy", "Non-Configurable Safety Invariants", "Review protected processes, protected paths, prompt readiness, and privacy boundaries.", "security privacy policy invariants safety protected path process", SettingApplyTiming.Immediate),
+        new("agent", "Agent Interface", "Structured Agent CLI", "Inspect read-only JSON capabilities, compact/detailed defaults, and copy agent instructions.", "agent cli json compact detailed schema mcp", SettingApplyTiming.FutureRequests),
+        new("diagnostics", "Diagnostics & About", "Diagnostics, Import/Export & About", "Open settings.json, copy redacted diagnostics, import/export validated settings, and About.", "diagnostics about version commit export import reset backup", SettingApplyTiming.Immediate)
+    ];
+
+    public static IReadOnlyList<SettingsSearchEntry> Search(string? query)
+    {
+        if (string.IsNullOrWhiteSpace(query))
+            return Entries;
+
+        string[] terms = query.Trim().Split(' ', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        return Entries.Where(e =>
+        {
+            string haystack = $"{e.CategoryTitle} {e.Title} {e.Description} {e.Keywords}";
+            return terms.All(t => haystack.Contains(t, StringComparison.OrdinalIgnoreCase));
+        }).ToList();
+    }
+}

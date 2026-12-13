@@ -1,0 +1,77 @@
+{
+  "schemaVersion": 1,
+  "revision": 1,
+  "startup": {
+    "defaultShell": "PowerShell7",
+    "startingDirectoryMode": "WorkspaceRoot",
+    "confirmCloseRunningTab": true
+  },
+  "appearance": {
+    "theme": "Graphite",
+    "categoryAccentsEnabled": true,
+    "fontFamily": "Cascadia Mono, Consolas, Courier New",
+    "fontSize": 14,
+    "lineSpacingMultiplier": 1.0,
+    "cursorShape": "Underline",
+    "density": "Standard",
+    "reducedMotion": false
+  },
+  "terminal": {
+    "scrollbackCapacity": 2000,
+    "copyOnSelect": false,
+    "confirmMultilinePaste": true
+  },
+  "shortcuts": {
+    "open.settings": "Ctrl+,",
+    "open.palette": "Ctrl+Shift+K",
+    "open.assistant": "Ctrl+Shift+A",
+    "open.tasks": "Ctrl+Shift+T",
+    "open.projects": "Ctrl+Shift+P",
+    "open.files": "Ctrl+Shift+E",
+    "open.packages": "Ctrl+Shift+G",
+    "open.guide": "Ctrl+Shift+H",
+    "terminal.new_tab": "Ctrl+Shift+N",
+    "terminal.close_tab": "Ctrl+Shift+W",
+    "terminal.find": "Ctrl+Shift+F",
+    "terminal.copy": "Ctrl+Shift+C",
+    "terminal.paste": "Ctrl+Shift+V",
+    "terminal.zoom_in": "Ctrl+=",
+    "terminal.zoom_out": "Ctrl+-",
+    "terminal.zoom_reset": "Ctrl+0"
+  },
+  "modules": {
+    "visibleCategories": [
+      "Machine",
+      "Filesystem",
+      "Development",
+      "Packages",
+      "Intelligence",
+      "Reference"
+    ],
+    "taskManagerDefaultSort": "mem",
+    "taskManagerResultLimit": 80,
+    "filesShowHidden": false,
+    "filesDirectoriesFirst": true,
+    "packagesDefaultProviderFilter": "All",
+    "packagesCacheTtlSeconds": 45,
+    "packagesResultLimit": 200
+  },
+  "assistant": {
+    "mode": "DeterministicOnly",
+    "localEndpointUrl": "http://127.0.0.1:8080/v1/chat/completions",
+    "modelName": "qwen2.5-coder-1.5b-instruct-q4_k_m.gguf",
+    "requestTimeoutSeconds": 18,
+    "maxResponseTokens": 256,
+    "contextBudgetChars": 2000
+  },
+  "learning": {
+    "enabled": false
+  },
+  "performance": {
+    "reducedBackgroundActivity": false
+  },
+  "agent": {
+    "defaultOutputMode": "Compact",
+    "defaultResultLimit": 25
+  }
+}

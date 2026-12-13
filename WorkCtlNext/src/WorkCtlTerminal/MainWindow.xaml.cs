@@ -97,7 +97,12 @@ public partial class MainWindow : Window
 
         Loaded += (_, _) =>
         {
-            OpenNewTab(initialProfile, _initialCwd);
+            InitializeSettingsOnStartup();
+            string? launchCwd = _initialCwd ?? ResolveDefaultStartingDirectory();
+            TerminalShellProfile launchProfile = initialProfile == TerminalShellProfile.PowerShell
+                ? _effectiveSettings.Startup.ResolveShellProfile()
+                : initialProfile;
+            OpenNewTab(launchProfile, launchCwd);
             _renderTimer.Start();
             TerminalCanvas.Focus();
         };
@@ -108,6 +113,7 @@ public partial class MainWindow : Window
             _renderTimer.Stop();
             _drawerGate.Dispose();
             _assistantGate.Dispose();
+            _settingsGate.Dispose();
             foreach (TerminalTabSession tab in _tabs.ToArray())
             {
                 tab.Session.Dispose();
@@ -119,9 +125,21 @@ public partial class MainWindow : Window
         PreviewKeyDown += OnWindowPreviewKeyDown;
     }
 
+    private string? ResolveDefaultStartingDirectory()
+    {
+        return _effectiveSettings.Startup.StartingDirectoryMode switch
+        {
+            "Custom" when !string.IsNullOrWhiteSpace(_effectiveSettings.Startup.CustomStartingDirectory) &&
+                          Directory.Exists(_effectiveSettings.Startup.CustomStartingDirectory)
+                => _effectiveSettings.Startup.CustomStartingDirectory,
+            "Inherit" => Environment.CurrentDirectory,
+            _ => Directory.Exists(_config.WorkspaceRoot) ? _config.WorkspaceRoot : Environment.CurrentDirectory
+        };
+    }
+
     private void OpenNewTab(TerminalShellProfile profile, string? cwd = null)
     {
-        var buffer = new VtTerminalBuffer(120, 32);
+        var buffer = new VtTerminalBuffer(120, 32, _effectiveSettings.Terminal.ScrollbackCapacity);
         int tabId = _nextTabId++;
         TerminalTabSession? tabRef = null;
 
@@ -172,8 +190,23 @@ public partial class MainWindow : Window
         TerminalCanvas.Focus();
     }
 
-    private void CloseTab(TerminalTabSession tab)
+    private void CloseTab(TerminalTabSession tab, bool bypassRunningConfirm = false)
     {
+        if (!bypassRunningConfirm &&
+            _effectiveSettings.Startup.ConfirmCloseRunningTab &&
+            !tab.Session.HasExited &&
+            (tab.Buffer.PromptState == ShellPromptState.CommandRunning || HasActiveShellChild(tab)))
+        {
+            MessageBoxResult res = MessageBox.Show(
+                $"{tab.Label} appears to have a running command or active child process.\n\nClose this tab anyway?",
+                "Confirm Close Running Tab",
+                MessageBoxButton.YesNo,
+                MessageBoxImage.Warning,
+                MessageBoxResult.No);
+            if (res != MessageBoxResult.Yes)
+                return;
+        }
+
         if (!_tabs.Remove(tab)) return;
         tab.Session.Dispose();
 
@@ -338,38 +371,14 @@ public partial class MainWindow : Window
 
     private void OnWindowPreviewKeyDown(object sender, KeyEventArgs e)
     {
-        bool ctrl = (Keyboard.Modifiers & ModifierKeys.Control) != 0;
-        bool shift = (Keyboard.Modifiers & ModifierKeys.Shift) != 0;
-
-        if (ctrl && shift)
-        {
-            switch (e.Key)
-            {
-                case Key.A: ToggleAssistantOverlay(); e.Handled = true; return;
-                case Key.T: ToggleTasksOverlay(); e.Handled = true; return;
-                case Key.P: ToggleProjectsOverlay(); e.Handled = true; return;
-                case Key.E: ToggleFilesOverlay(); e.Handled = true; return;
-                case Key.G: TogglePackagesOverlay(); e.Handled = true; return;
-                case Key.H: ToggleGuideOverlay(); e.Handled = true; return;
-                case Key.K: ToggleCommandPalette(); e.Handled = true; return;
-                case Key.F: OpenSearchBar(); e.Handled = true; return;
-                case Key.N: OpenNewTab(TerminalShellProfile.PowerShell); e.Handled = true; return;
-                case Key.W:
-                    if (_activeTab is not null) CloseTab(_activeTab);
-                    e.Handled = true;
-                    return;
-            }
-        }
-
-        if (e.Key == Key.F1)
-        {
-            ToggleGuideOverlay();
-            e.Handled = true;
-            return;
-        }
-
         if (e.Key == Key.Escape)
         {
+            if (SettingsOverlay.Visibility == Visibility.Visible)
+            {
+                CancelAndCloseSettings();
+                e.Handled = true;
+                return;
+            }
             if (SearchBar.Visibility == Visibility.Visible)
             {
                 CloseSearchBar();
@@ -386,7 +395,59 @@ public partial class MainWindow : Window
             {
                 CloseOverlay();
                 e.Handled = true;
+                return;
             }
+        }
+
+        if (e.Key == Key.F1)
+        {
+            ToggleGuideOverlay();
+            e.Handled = true;
+            return;
+        }
+
+        bool ctrl = (Keyboard.Modifiers & ModifierKeys.Control) != 0;
+        bool alt = (Keyboard.Modifiers & ModifierKeys.Alt) != 0;
+        bool shift = (Keyboard.Modifiers & ModifierKeys.Shift) != 0;
+        if (!ctrl && !alt)
+            return;
+
+        Key key = e.Key == Key.System ? e.SystemKey : e.Key;
+        if (key is Key.LeftCtrl or Key.RightCtrl or Key.LeftShift or Key.RightShift or Key.LeftAlt or Key.RightAlt)
+            return;
+
+        var parts = new List<string>(4);
+        if (ctrl) parts.Add("Ctrl");
+        if (alt) parts.Add("Alt");
+        if (shift) parts.Add("Shift");
+        parts.Add(ShortcutRegistry.NormalizeKeyToken(key.ToString()));
+        string chord = ShortcutRegistry.NormalizeChord(string.Join("+", parts));
+
+        string? actionId = ShortcutRegistry.ResolveActionForChord(_effectiveSettings.Shortcuts, chord);
+        if (actionId is null)
+            return;
+
+        switch (actionId)
+        {
+            case "open.settings": ToggleSettingsOverlay(); e.Handled = true; return;
+            case "open.palette": ToggleCommandPalette(); e.Handled = true; return;
+            case "open.assistant": ToggleAssistantOverlay(); e.Handled = true; return;
+            case "open.tasks": ToggleTasksOverlay(); e.Handled = true; return;
+            case "open.projects": ToggleProjectsOverlay(); e.Handled = true; return;
+            case "open.files": ToggleFilesOverlay(); e.Handled = true; return;
+            case "open.packages": TogglePackagesOverlay(); e.Handled = true; return;
+            case "open.guide": ToggleGuideOverlay(); e.Handled = true; return;
+            case "terminal.new_tab": OpenNewTab(_effectiveSettings.Startup.ResolveShellProfile(), ResolveDefaultStartingDirectory()); e.Handled = true; return;
+            case "terminal.close_tab":
+                if (_activeTab is not null) CloseTab(_activeTab);
+                e.Handled = true;
+                return;
+            case "terminal.find": OpenSearchBar(); e.Handled = true; return;
+            case "terminal.copy": TerminalCanvas.CopySelectionOrVisibleToClipboard(); e.Handled = true; return;
+            case "terminal.paste": TerminalCanvas.PasteFromClipboard(); e.Handled = true; return;
+            case "terminal.zoom_in": TerminalCanvas.AdjustFontSize(1.0); e.Handled = true; return;
+            case "terminal.zoom_out": TerminalCanvas.AdjustFontSize(-1.0); e.Handled = true; return;
+            case "terminal.zoom_reset": TerminalCanvas.ResetFontSize(); e.Handled = true; return;
         }
     }
 
@@ -568,7 +629,18 @@ public partial class MainWindow : Window
 
     private async Task ExecuteAssistantQueryAsync(string query)
     {
-        using AsyncRequestTicket ticket = _assistantGate.Begin(TimeSpan.FromSeconds(18));
+        if (_effectiveSettings.Assistant.Mode.Equals("Disabled", StringComparison.OrdinalIgnoreCase))
+        {
+            TxtAssistantSourceBadge.Text = "[DISABLED IN SETTINGS]";
+            TxtAssistantSourceBadge.Foreground = SemanticBrush("TextSecondaryBrush");
+            TxtAssistantSourceBadge.Visibility = Visibility.Visible;
+            TxtAssistantAnswer.Text = "The AI Assistant is currently disabled in Settings → AI Assistant.";
+            AssistantCmdBox.Visibility = Visibility.Collapsed;
+            return;
+        }
+
+        int timeoutSec = Math.Clamp(_effectiveSettings.Assistant.RequestTimeoutSeconds, 3, 120);
+        using AsyncRequestTicket ticket = _assistantGate.Begin(TimeSpan.FromSeconds(timeoutSec));
         CancellationToken ct = ticket.Token;
         _lastAssistantQuery = query;
 
@@ -585,7 +657,8 @@ public partial class MainWindow : Window
         TerminalTabSession? boundTab = _activeTab;
         TerminalShellProfile profile = boundTab?.Profile ?? TerminalShellProfile.PowerShell;
         string cwd = boundTab?.Buffer.CurrentWorkingDirectory ?? boundTab?.Session.InitialWorkingDirectory ?? _currentFileBrowserDir;
-        bool useLlm = ChkUseLocalLlm.IsChecked == true;
+        bool settingsAllowsLlm = !_effectiveSettings.Assistant.Mode.Equals("DeterministicOnly", StringComparison.OrdinalIgnoreCase);
+        bool useLlm = settingsAllowsLlm && (ChkUseLocalLlm.IsChecked == true);
         string? contextFile = _assistantContextFile;
 
         AssistantResponse resp;
@@ -814,7 +887,8 @@ public partial class MainWindow : Window
                 _ => matched.OrderByDescending(p => p.WorkingSetBytes)
             };
 
-            foreach (ProcessEntrySnapshot p in sorted.Take(80))
+            int taskLimit = Math.Clamp(_effectiveSettings.Modules.TaskManagerResultLimit, 20, 500);
+            foreach (ProcessEntrySnapshot p in sorted.Take(taskLimit))
             {
                 double mb = p.WorkingSetBytes / (1024.0 * 1024.0);
                 var item = new DrawerItem($"{p.Pid,6}  {p.CpuPercentApprox,5:F1}%  {mb,7:F1} MB  {p.Name}", p);
@@ -1118,7 +1192,13 @@ public partial class MainWindow : Window
                     {
                         items.Add(new DrawerItem("[DIR]  ..", new FsEntry("..", parent.FullName, FsEntryKind.Directory, true, false, false, false, false, FsReparseKind.None, null, 0, 1, DateTimeOffset.MinValue, string.Empty, FsProtectionTier.None, null)));
                     }
-                    foreach (FsEntry entry in res.Entries)
+                    IEnumerable<FsEntry> entries = res.Entries;
+                    if (!_effectiveSettings.Modules.FilesShowHidden)
+                        entries = entries.Where(e => !e.IsHidden);
+                    if (_effectiveSettings.Modules.FilesDirectoriesFirst)
+                        entries = entries.OrderByDescending(e => e.IsDirectory).ThenBy(e => e.Name, StringComparer.OrdinalIgnoreCase);
+
+                    foreach (FsEntry entry in entries)
                     {
                         string kind = entry.IsReparsePoint ? "[LINK]" : (entry.IsDirectory ? "[DIR] " : "[FILE]");
                         string size = entry.IsDirectory ? "" : $" ({entry.SizeBytes / 1024.0:F1} KB)";
@@ -1153,15 +1233,23 @@ public partial class MainWindow : Window
                 try
                 {
                     if (ticket.Token.IsCancellationRequested) return;
-                    PackageListResult res = await _packageProvider.ListInstalledAsync(limit: 200, cancellationToken: ticket.Token, forceRefresh: forceRefresh).ConfigureAwait(false);
+                    int pkgLimit = Math.Clamp(_effectiveSettings.Modules.PackagesResultLimit, 20, 1000);
+                    PackageListResult res = await _packageProvider.ListInstalledAsync(limit: pkgLimit, cancellationToken: ticket.Token, forceRefresh: forceRefresh).ConfigureAwait(false);
                     long gen = ticket.Generation;
+                    string pkgFilter = _effectiveSettings.Modules.PackagesDefaultProviderFilter;
                     _ = Dispatcher.BeginInvoke(() =>
                     {
                         if (_windowClosed || !_drawerGate.IsCurrent(gen) || _activeModule != "packages") return;
                         string fresh = res.FromCache ? "cached" : "live";
-                        OverlaySubtitle.Text = $"Scoop: {res.ScoopStatus} · WinGet: {res.WinGetStatus} · {res.Packages.Count} packages ({fresh})";
-                        var items = new List<DrawerItem>(res.Packages.Count);
-                        foreach (PackageEntry pkg in res.Packages)
+                        IEnumerable<PackageEntry> pkgs = res.Packages;
+                        if (pkgFilter.Equals("Scoop", StringComparison.OrdinalIgnoreCase))
+                            pkgs = pkgs.Where(p => p.Manager == PackageManagerKind.Scoop);
+                        else if (pkgFilter.Equals("WinGet", StringComparison.OrdinalIgnoreCase))
+                            pkgs = pkgs.Where(p => p.Manager == PackageManagerKind.WinGet);
+                        List<PackageEntry> filteredPkgs = pkgs.ToList();
+                        OverlaySubtitle.Text = $"Scoop: {res.ScoopStatus} · WinGet: {res.WinGetStatus} · {filteredPkgs.Count} packages ({fresh}, filter: {pkgFilter})";
+                        var items = new List<DrawerItem>(filteredPkgs.Count);
+                        foreach (PackageEntry pkg in filteredPkgs)
                         {
                             string badge = pkg.Manager == PackageManagerKind.Scoop ? "[Scoop] " : "[WinGet]";
                             items.Add(new DrawerItem($"{badge} {pkg.Name,-28} {pkg.Version,-14} ({pkg.Source})", pkg));
@@ -1199,40 +1287,46 @@ public partial class MainWindow : Window
         if (!BeginModule("palette", "Command Palette", "Grouped by module — type to filter actions and press Enter."))
             return;
 
-        ApplyModuleCategoryHeader("PALETTE", "AccentNeutralBrush", "Terminal · Machine · Files · Dev · Packages · AI");
+        ApplyModuleCategoryHeader("PALETTE", "AccentNeutralBrush", "Application · Terminal · Machine · Files · Dev · Packages · AI");
         LocalLearningStats learnStats = _learningStore.GetStats();
+        IReadOnlyDictionary<string, string> sc = _effectiveSettings.Shortcuts;
+        string Chord(string id) => ShortcutRegistry.GetChord(sc, id);
         var items = new List<DrawerItem>
         {
+            // APPLICATION
+            new($"[APPLICATION]  Open Settings ({Chord("open.settings")})", (Action)(() => ToggleSettingsOverlay())),
+
             // TERMINAL
-            new("[TERMINAL]     New PowerShell 7 Tab (Ctrl+Shift+N)", (Action)(() => OpenNewTab(TerminalShellProfile.PowerShell))),
+            new($"[TERMINAL]     New Default Shell Tab ({Chord("terminal.new_tab")})", (Action)(() => OpenNewTab(_effectiveSettings.Startup.ResolveShellProfile(), ResolveDefaultStartingDirectory()))),
+            new("[TERMINAL]     New PowerShell 7 Tab", (Action)(() => OpenNewTab(TerminalShellProfile.PowerShell))),
             new("[TERMINAL]     New Windows PowerShell 5.1 Tab", (Action)(() => OpenNewTab(TerminalShellProfile.WindowsPowerShell))),
             new("[TERMINAL]     New CMD Tab", (Action)(() => OpenNewTab(TerminalShellProfile.Cmd))),
-            new("[TERMINAL]     Find in Terminal (Ctrl+Shift+F)", (Action)OpenSearchBar),
-            new("[TERMINAL]     Copy Terminal Selection / Buffer (Ctrl+Shift+C)", (Action)(() => TerminalCanvas.CopySelectionOrVisibleToClipboard())),
-            new("[TERMINAL]     Zoom In Font (Ctrl+=)", (Action)(() => TerminalCanvas.AdjustFontSize(1.0))),
-            new("[TERMINAL]     Zoom Out Font (Ctrl+-)", (Action)(() => TerminalCanvas.AdjustFontSize(-1.0))),
-            new("[TERMINAL]     Reset Font Size (Ctrl+0)", (Action)(() => TerminalCanvas.ResetFontSize())),
+            new($"[TERMINAL]     Find in Terminal ({Chord("terminal.find")})", (Action)OpenSearchBar),
+            new($"[TERMINAL]     Copy Terminal Selection / Buffer ({Chord("terminal.copy")})", (Action)(() => TerminalCanvas.CopySelectionOrVisibleToClipboard())),
+            new($"[TERMINAL]     Zoom In Font ({Chord("terminal.zoom_in")})", (Action)(() => TerminalCanvas.AdjustFontSize(1.0))),
+            new($"[TERMINAL]     Zoom Out Font ({Chord("terminal.zoom_out")})", (Action)(() => TerminalCanvas.AdjustFontSize(-1.0))),
+            new($"[TERMINAL]     Reset Font Size ({Chord("terminal.zoom_reset")})", (Action)(() => TerminalCanvas.ResetFontSize())),
 
             // MACHINE
-            new("[MACHINE]      Open Task Manager Drawer (Ctrl+Shift+T)", (Action)ToggleTasksOverlay),
+            new($"[MACHINE]      Open Task Manager Drawer ({Chord("open.tasks")})", (Action)ToggleTasksOverlay),
 
             // FILESYSTEM
-            new("[FILESYSTEM]   Open Files Explorer Drawer (Ctrl+Shift+E)", (Action)ToggleFilesOverlay),
+            new($"[FILESYSTEM]   Open Files Explorer Drawer ({Chord("open.files")})", (Action)ToggleFilesOverlay),
 
             // DEVELOPMENT
-            new("[DEVELOPMENT]  Open Projects & Runtimes Drawer — WSCTL / ULVO / UTAVO (Ctrl+Shift+P)", (Action)ToggleProjectsOverlay),
+            new($"[DEVELOPMENT]  Open Projects & Runtimes Drawer — WSCTL / ULVO / UTAVO ({Chord("open.projects")})", (Action)ToggleProjectsOverlay),
 
             // PACKAGES
-            new("[PACKAGES]     Open Packages Drawer — WinGet & Scoop (Ctrl+Shift+G)", (Action)TogglePackagesOverlay),
+            new($"[PACKAGES]     Open Packages Drawer — WinGet & Scoop ({Chord("open.packages")})", (Action)TogglePackagesOverlay),
 
             // INTELLIGENCE
-            new("[INTELLIGENCE] Open Local AI Assistant (Ctrl+Shift+A)", (Action)(() => ToggleAssistantOverlay())),
+            new($"[INTELLIGENCE] Open Local AI Assistant ({Chord("open.assistant")})", (Action)(() => ToggleAssistantOverlay())),
             new($"[INTELLIGENCE] Local Learning Heuristic: {(learnStats.Enabled ? "ON — Click to Disable" : "OFF — Click to Enable")}", (Action)ToggleLocalLearning),
             new($"[INTELLIGENCE] Inspect Local Learning Data ({learnStats.EventCount} events, {learnStats.UniqueStems} stems)", (Action)InspectLocalLearning),
             new("[INTELLIGENCE] Clear Local Learning Data", (Action)ClearLocalLearning),
 
             // REFERENCE
-            new("[REFERENCE]    Open Unified Command Guide (Ctrl+Shift+H / F1)", (Action)ToggleGuideOverlay)
+            new($"[REFERENCE]    Open Unified Command Guide ({Chord("open.guide")} / F1)", (Action)ToggleGuideOverlay)
         };
         PopulateDrawerItems(items);
     }
