@@ -65,6 +65,16 @@ public sealed class UtavoProvider
             timeout: TimeSpan.FromSeconds(8),
             cancellationToken: cancellationToken).ConfigureAwait(false);
 
+        if (infoRes.TimedOut)
+        {
+            return new UtavoStatusResult(
+                ProviderStatus.Available,
+                exe,
+                version,
+                $"{version} (utavo info timed out)",
+                "utavo info timed out; version verified.");
+        }
+
         string summary = !infoRes.StartFailed && infoRes.ExitCode == 0
             ? infoRes.Stdout.Trim()
             : version;

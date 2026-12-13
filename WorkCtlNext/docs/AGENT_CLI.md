@@ -20,6 +20,10 @@ AI coding agents invoke `workctl-next.exe` directly without entering interactive
 - `workctl-next storage --json`
 - `workctl-next network --json`
 - `workctl-next git [--path <dir>] --json`
+- `workctl-next packages [--query <text>] [--limit <n>] --json`
+- `workctl-next utavo --json`
+- `workctl-next guide [--query <text>] [--category <provider>] [--limit <n>] --json`
+- `workctl-next assist-context [--path <file>] [--query <text>] [--cwd <dir>] [--limit <n>] --json`
 
 ## Blocked Operations on Agent CLI
 - Filesystem mutating verbs (`rm`, `delete`, `del`, `mv`, `move`, `cp`, `copy`, `mkdir`, `rename`) exit immediately with **exit code `2`** and `error.code = "POLICY_BLOCKED"`.

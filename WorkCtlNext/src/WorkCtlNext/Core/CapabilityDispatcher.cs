@@ -1,5 +1,7 @@
 using System.Diagnostics;
+using WorkCtlNext.Assistant;
 using WorkCtlNext.Providers;
+using WorkCtlNext.TerminalEngine;
 
 namespace WorkCtlNext.Core;
 
@@ -358,6 +360,17 @@ public sealed class CapabilityDispatcher
             formats,
             "guide [--query <text>] [--category <provider>] [--limit <n>] --json",
             ExecuteGuideAsync));
+
+        reg.Register(new RegisteredCapability(
+            "workctl.assist.context",
+            "Compact Grounded Assistant Context",
+            "Return bounded secret-free workstation context, optional deterministic file-run advice, and ranked command guides.",
+            "core",
+            RiskClassification.ReadOnly,
+            [],
+            formats,
+            "assist-context [--path <file>] [--query <text>] [--cwd <dir>] --json",
+            ExecuteAssistContextAsync));
 
         if (PolicyMode == DispatcherPolicyMode.InteractivePhase2)
         {
@@ -1029,6 +1042,37 @@ public sealed class CapabilityDispatcher
             returned = entries.Count,
             total = GuideCatalog.All.Count,
             entries
+        });
+    }
+
+    private Task<object?> ExecuteAssistContextAsync(CapabilityInvocationRequest req, CancellationToken ct)
+    {
+        string cwd = !string.IsNullOrWhiteSpace(req.WorkingDirectory) && Directory.Exists(req.WorkingDirectory)
+            ? req.WorkingDirectory
+            : Environment.CurrentDirectory;
+
+        WorkstationContextSnapshot snapshot = WorkstationContextBuilder.Build(
+            TerminalShellProfile.PowerShell,
+            cwd,
+            req.TargetPath,
+            req.ActiveProject);
+
+        AssistantResponse? runAdvice = !string.IsNullOrWhiteSpace(req.TargetPath)
+            ? FileRunAdvisor.AdviseHowToRun(req.TargetPath, snapshot)
+            : null;
+
+        AssistantResponse? queryAdvice = !string.IsNullOrWhiteSpace(req.Query)
+            ? DeterministicWorkCtlAdvisor.Answer(req.Query, snapshot)
+            : null;
+
+        IReadOnlyList<GuideEntry> guides = GuideCatalog.SearchRanked(req.Query, req.Limit ?? 5);
+
+        return Task.FromResult<object?>(new
+        {
+            context = snapshot,
+            fileRunAdvice = runAdvice,
+            queryAdvice,
+            guides
         });
     }
 

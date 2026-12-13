@@ -14,11 +14,17 @@ public enum TerminalShellProfile
     WindowsPowerShell = 2
 }
 
+public sealed record CommandInsertionDecision(
+    bool CanInsert,
+    string? SanitizedCommand,
+    string Reason,
+    string FallbackAction);
+
 /// <summary>
 /// Genuine Windows ConPTY-backed persistent interactive shell session.
 /// Hosts real PowerShell (pwsh / powershell.exe) or CMD (cmd.exe) with persistent
 /// working directory, environment variables, pipelines, quoting, interactive child apps,
-/// dynamic resizing, and clean owned-process lifecycle.
+/// dynamic resizing, optional session-scoped OSC 133 shell integration, and clean owned-process lifecycle.
 /// </summary>
 public sealed class ConPtyTerminalSession : IDisposable
 {
@@ -54,6 +60,50 @@ public sealed class ConPtyTerminalSession : IDisposable
 
     public event Action<string>? OutputReceived;
     public event Action<int>? Exited;
+
+    /// <summary>
+    /// Evaluates whether a suggested command can be safely inserted (WITHOUT pressing Enter)
+    /// into the active terminal session. Fails closed when the shell is busy, in alternate-screen,
+    /// has an active foreground child, or prompt readiness is not verified (e.g., Read-Host or CMD).
+    /// Rejects multi-line / control-character payloads so insertion can never smuggle Enter.
+    /// </summary>
+    public static CommandInsertionDecision EvaluateCommandInsertion(
+        string? command,
+        ShellPromptState promptState,
+        bool isAlternateScreen,
+        bool hasActiveChildProcess,
+        bool sessionExited)
+    {
+        if (string.IsNullOrWhiteSpace(command))
+            return new CommandInsertionDecision(false, null, "No command to insert.", "NONE");
+
+        if (command.Any(c =>
+                char.IsControl(c) ||
+                c is '\r' or '\n' or '\u2028' or '\u2029' ||
+                System.Globalization.CharUnicodeInfo.GetUnicodeCategory(c) == System.Globalization.UnicodeCategory.Format))
+            return new CommandInsertionDecision(false, null, "Blocked insertion: command contains newlines, control, or Unicode format/BiDi characters.", "COPY");
+
+        if (sessionExited)
+            return new CommandInsertionDecision(false, null, "Blocked insertion: shell session has exited.", "COPY");
+
+        if (isAlternateScreen || promptState == ShellPromptState.AlternateScreen)
+            return new CommandInsertionDecision(false, null, "Blocked insertion: alternate-screen interactive app is active. Use Copy Command.", "COPY");
+
+        if (hasActiveChildProcess)
+            return new CommandInsertionDecision(false, null, "Blocked insertion: foreground child process is active. Use Copy Command.", "COPY");
+
+        if (promptState == ShellPromptState.CommandRunning)
+            return new CommandInsertionDecision(false, null, "Blocked insertion: shell command is currently running (including in-process prompts like Read-Host). Use Copy Command.", "COPY");
+
+        if (promptState == ShellPromptState.Unknown)
+            return new CommandInsertionDecision(false, null, "Blocked insertion: shell prompt readiness is unverified (no OSC 133 marker). Use Copy Command.", "COPY");
+
+        return new CommandInsertionDecision(
+            CanInsert: true,
+            SanitizedCommand: command.Trim(),
+            Reason: "Prompt verified idle (OSC 133); safe to insert without pressing Enter.",
+            FallbackAction: "INSERT_OR_COPY");
+    }
 
     /// <summary>
     /// Validates a target directory and shell foreground state before constructing a shell-specific
@@ -157,7 +207,8 @@ public sealed class ConPtyTerminalSession : IDisposable
         short cols = 120,
         short rows = 32,
         string? workctlCliExecutable = null,
-        Action<string>? onOutput = null)
+        Action<string>? onOutput = null,
+        bool enableShellIntegration = false)
     {
         if (!OperatingSystem.IsWindows())
             throw new PlatformNotSupportedException("ConPtyTerminalSession requires Windows 10 1809+.");
@@ -167,33 +218,33 @@ public sealed class ConPtyTerminalSession : IDisposable
             : (Directory.Exists(config.WorkspaceRoot) ? config.WorkspaceRoot : Environment.CurrentDirectory);
 
         string exe;
-        string cmdLine;
         if (profile == TerminalShellProfile.Cmd)
         {
             exe = "cmd.exe";
-            cmdLine = "cmd.exe";
         }
         else if (profile == TerminalShellProfile.WindowsPowerShell)
         {
             exe = "powershell.exe";
-            cmdLine = "powershell.exe -NoLogo";
         }
         else
         {
             exe = !string.IsNullOrWhiteSpace(config.PwshExecutable) && File.Exists(config.PwshExecutable)
                 ? config.PwshExecutable
                 : "powershell.exe";
-            cmdLine = $"\"{exe}\" -NoLogo";
         }
 
         var session = new ConPtyTerminalSession(profile, exe, cwd, cols, rows);
         if (onOutput is not null)
             session.OutputReceived += onOutput;
-        session.StartInternal(cmdLine, workctlCliExecutable);
+        session.StartInternal(profile, exe, workctlCliExecutable, enableShellIntegration);
         return session;
     }
 
-    private void StartInternal(string commandLine, string? workctlCliExecutable)
+    private void StartInternal(
+        TerminalShellProfile profile,
+        string exe,
+        string? workctlCliExecutable,
+        bool enableShellIntegration)
     {
         if (!CreatePipe(out SafeFileHandle ptyInRead, out SafeFileHandle ptyInWrite, nint.Zero, 0))
             throw new Win32Exception(Marshal.GetLastWin32Error(), "CreatePipe (stdin) failed.");
@@ -222,9 +273,23 @@ public sealed class ConPtyTerminalSession : IDisposable
         _inputStream = new FileStream(_inputWrite, FileAccess.Write, bufferSize: 4096, isAsync: false);
         _outputStream = new FileStream(_outputRead, FileAccess.Read, bufferSize: 8192, isAsync: false);
 
-        // Prepare session-scoped workctl shim directory (never touches global PATH or user profiles).
+        // Prepare session-scoped workctl shim + optional OSC 133 init script (never touches global PATH or user profiles).
         string? cliExe = ResolveWorkctlCliExecutable(workctlCliExecutable);
-        string? envBlock = BuildSessionEnvironmentBlock(cliExe, out _sessionShimDir);
+        string? envBlock = BuildSessionEnvironmentBlock(cliExe, enableShellIntegration && profile != TerminalShellProfile.Cmd, out _sessionShimDir, out string? initScriptPath);
+
+        string commandLine;
+        if (profile == TerminalShellProfile.Cmd)
+        {
+            commandLine = "cmd.exe";
+        }
+        else if (!string.IsNullOrWhiteSpace(initScriptPath) && File.Exists(initScriptPath))
+        {
+            commandLine = $"\"{exe}\" -NoLogo -NoExit -ExecutionPolicy Bypass -File \"{initScriptPath}\"";
+        }
+        else
+        {
+            commandLine = $"\"{exe}\" -NoLogo";
+        }
 
         nint attrSize = nint.Zero;
         InitializeProcThreadAttributeList(nint.Zero, 1, 0, ref attrSize);
@@ -460,27 +525,71 @@ public sealed class ConPtyTerminalSession : IDisposable
         if (File.Exists(sameDir))
             return sameDir;
 
-        // Sibling project build output when running WorkCtlTerminal from repo checkout.
-        string? candidate = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "WorkCtlNext", "bin", "Release", "net10.0", "workctl-next.exe"));
-        if (File.Exists(candidate))
-            return candidate;
+        // Sibling project build output when running WorkCtlTerminal from repo checkout (Release then Debug).
+        foreach (string configName in new[] { "Release", "Debug" })
+        {
+            string candidate = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "WorkCtlNext", "bin", configName, "net10.0", "workctl-next.exe"));
+            if (File.Exists(candidate))
+                return candidate;
+        }
 
         return null;
     }
 
-    private static string? BuildSessionEnvironmentBlock(string? cliExe, out string? shimDir)
+    private static string? BuildSessionEnvironmentBlock(
+        string? cliExe,
+        bool createPsShellIntegrationScript,
+        out string? shimDir,
+        out string? initScriptPath)
     {
         shimDir = null;
-        if (string.IsNullOrWhiteSpace(cliExe))
-            return null;
+        initScriptPath = null;
 
         try
         {
-            string dir = Path.Combine(Path.GetTempPath(), $"workctl-term-shim-{Environment.ProcessId}-{Guid.NewGuid():N}");
-            Directory.CreateDirectory(dir);
-            string cmdPath = Path.Combine(dir, "workctl.cmd");
-            File.WriteAllText(cmdPath, $"@echo off\r\n\"{cliExe}\" %*\r\n", Encoding.ASCII);
-            shimDir = dir;
+            bool needTempDir = !string.IsNullOrWhiteSpace(cliExe) || createPsShellIntegrationScript;
+            if (needTempDir)
+            {
+                string dir = Path.Combine(Path.GetTempPath(), $"workctl-term-shim-{Environment.ProcessId}-{Guid.NewGuid():N}");
+                Directory.CreateDirectory(dir);
+                shimDir = dir;
+
+                if (!string.IsNullOrWhiteSpace(cliExe))
+                {
+                    string cmdPath = Path.Combine(dir, "workctl.cmd");
+                    File.WriteAllText(cmdPath, $"@echo off\r\n\"{cliExe}\" %*\r\n", new UTF8Encoding(false));
+                }
+
+                if (createPsShellIntegrationScript)
+                {
+                    string psInit = Path.Combine(dir, "workctl-init.ps1");
+                    // Session-scoped OSC 133 + OSC 9;9 prompt wrapper; never touches user's global PowerShell profile.
+                    const string initScript = """
+                        try {
+                            $script:__workctlOrigPrompt = $function:prompt
+                            function global:prompt {
+                                $ec = if ($global:LASTEXITCODE -is [int]) { $global:LASTEXITCODE } elseif ($?) { 0 } else { 1 }
+                                $esc = [char]27
+                                $bel = [char]7
+                                $cwd = (Get-Location).ProviderPath
+                                [Console]::Write("$esc]133;D;$ec$bel$esc]9;9;$cwd$bel$esc]133;A$bel")
+                                $out = if ($null -ne $script:__workctlOrigPrompt) { & $script:__workctlOrigPrompt } else { "PS $cwd> " }
+                                return "$out$esc]133;B$bel"
+                            }
+                            if (Get-Module -Name PSReadLine -ErrorAction SilentlyContinue) {
+                                Set-PSReadLineKeyHandler -Key Enter -ScriptBlock {
+                                    $esc = [char]27
+                                    $bel = [char]7
+                                    [Console]::Write("$esc]133;C$bel")
+                                    [Microsoft.PowerShell.PSConsoleReadLine]::AcceptLine()
+                                }
+                            }
+                        } catch { }
+                        """;
+                    File.WriteAllText(psInit, initScript, new UTF8Encoding(false));
+                    initScriptPath = psInit;
+                }
+            }
 
             var env = new SortedDictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             foreach (System.Collections.DictionaryEntry de in Environment.GetEnvironmentVariables())
@@ -489,8 +598,12 @@ public sealed class ConPtyTerminalSession : IDisposable
                     env[k] = v;
             }
 
-            string existingPath = env.TryGetValue("PATH", out string? p) ? p : string.Empty;
-            env["PATH"] = string.IsNullOrEmpty(existingPath) ? dir : $"{dir};{existingPath}";
+            if (!string.IsNullOrWhiteSpace(shimDir))
+            {
+                string existingPath = env.TryGetValue("PATH", out string? p) ? p : string.Empty;
+                env["PATH"] = string.IsNullOrEmpty(existingPath) ? shimDir : $"{shimDir};{existingPath}";
+            }
+
             env["WORKCTL_TERMINAL"] = "1";
             env["TERM"] = "xterm-256color";
 

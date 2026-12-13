@@ -4,6 +4,7 @@ using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Threading;
+using WorkCtlNext.Assistant;
 using WorkCtlNext.Core;
 using WorkCtlNext.Providers;
 using WorkCtlNext.TerminalEngine;
@@ -33,6 +34,7 @@ public partial class MainWindow : Window
     private readonly UtavoProvider _utavoProvider;
     private readonly PackageProvider _packageProvider;
     private readonly FileSystemService _fileSystemService;
+    private readonly WorkCtlAssistantService _assistantService;
     private readonly DispatcherTimer _renderTimer;
     private readonly string? _initialCwd;
 
@@ -42,9 +44,14 @@ public partial class MainWindow : Window
 
     private string? _activeModule;
     private List<DrawerItem> _allDrawerItems = [];
+    private List<DrawerItem> _filteredDrawerItems = [];
     private string _currentFileBrowserDir;
+    private string _taskSortMode = "mem";
     private bool _forceKillArmed;
     private int _searchSkipMatches;
+    private AssistantResponse? _lastAssistantResponse;
+    private string? _assistantContextFile;
+    private CancellationTokenSource? _assistantCts;
 
     public MainWindow(TerminalShellProfile initialProfile, string? initialCwd = null)
     {
@@ -59,6 +66,7 @@ public partial class MainWindow : Window
         _utavoProvider = new UtavoProvider(_runner);
         _packageProvider = new PackageProvider(_runner, _config);
         _fileSystemService = new FileSystemService(_config);
+        _assistantService = new WorkCtlAssistantService(new LocalOpenAiCompatibleLlmClient());
         _initialCwd = initialCwd;
         _currentFileBrowserDir = !string.IsNullOrWhiteSpace(initialCwd) && Directory.Exists(initialCwd)
             ? initialCwd
@@ -92,6 +100,7 @@ public partial class MainWindow : Window
         Closed += (_, _) =>
         {
             _renderTimer.Stop();
+            try { _assistantCts?.Cancel(); } catch { }
             foreach (TerminalTabSession tab in _tabs.ToArray())
             {
                 tab.Session.Dispose();
@@ -119,7 +128,8 @@ public partial class MainWindow : Window
             {
                 buffer.Feed(chunk);
                 if (tabRef is not null) tabRef.Dirty = true;
-            });
+            },
+            enableShellIntegration: profile != TerminalShellProfile.Cmd);
 
         tabRef = new TerminalTabSession
         {
@@ -184,10 +194,10 @@ public partial class MainWindow : Window
             bool isActive = tab == _activeTab;
             var border = new Border
             {
-                Background = new SolidColorBrush(isActive ? Color.FromRgb(0x21, 0x26, 0x2D) : Color.FromRgb(0x16, 0x1B, 0x22)),
-                BorderBrush = new SolidColorBrush(isActive ? Color.FromRgb(0x58, 0xA6, 0xFF) : Color.FromRgb(0x30, 0x36, 0x3D)),
+                Background = new SolidColorBrush(isActive ? Color.FromRgb(0x1E, 0x1E, 0x1E) : Color.FromRgb(0x11, 0x11, 0x11)),
+                BorderBrush = new SolidColorBrush(isActive ? Color.FromRgb(0xE6, 0xE6, 0xE6) : Color.FromRgb(0x2A, 0x2A, 0x2A)),
                 BorderThickness = new Thickness(1),
-                CornerRadius = new CornerRadius(3),
+                CornerRadius = new CornerRadius(2),
                 Margin = new Thickness(0, 4, 4, 4),
                 Padding = new Thickness(6, 1, 4, 1)
             };
@@ -198,7 +208,7 @@ public partial class MainWindow : Window
                 Content = tab.Label,
                 Background = Brushes.Transparent,
                 BorderThickness = new Thickness(0),
-                Foreground = new SolidColorBrush(isActive ? Color.FromRgb(0xE6, 0xED, 0xF3) : Color.FromRgb(0x8B, 0x94, 0x9E)),
+                Foreground = new SolidColorBrush(isActive ? Color.FromRgb(0xFF, 0xFF, 0xFF) : Color.FromRgb(0x88, 0x88, 0x88)),
                 FontSize = 11,
                 Padding = new Thickness(2, 1, 6, 1),
                 Cursor = Cursors.Hand
@@ -211,7 +221,7 @@ public partial class MainWindow : Window
                 Content = "×",
                 Background = Brushes.Transparent,
                 BorderThickness = new Thickness(0),
-                Foreground = new SolidColorBrush(Color.FromRgb(0x8B, 0x94, 0x9E)),
+                Foreground = new SolidColorBrush(Color.FromRgb(0x88, 0x88, 0x88)),
                 FontSize = 12,
                 Padding = new Thickness(3, 0, 3, 0),
                 Cursor = Cursors.Hand,
@@ -231,7 +241,49 @@ public partial class MainWindow : Window
         string cwdPart = !string.IsNullOrWhiteSpace(tab.Buffer.CurrentWorkingDirectory)
             ? $" · {tab.Buffer.CurrentWorkingDirectory}"
             : string.Empty;
-        TxtProfileInfo.Text = $"{tab.Label} · PID {tab.Session.ProcessId}{cwdPart} | Ctrl+Shift+F Find | Ctrl+Shift+K Palette";
+        string stateTag = tab.Buffer.PromptState switch
+        {
+            ShellPromptState.PromptReady or ShellPromptState.CommandEditing => "Ready",
+            ShellPromptState.CommandRunning => "Running",
+            ShellPromptState.AlternateScreen => "AltScreen",
+            _ => "Unverified"
+        };
+        TxtProfileInfo.Text = $"{tab.Label} [{stateTag}] · PID {tab.Session.ProcessId}{cwdPart} | Ctrl+Shift+A AI | Ctrl+Shift+F Find | Ctrl+Shift+K Palette";
+    }
+
+    private bool HasActiveShellChild(TerminalTabSession tab)
+    {
+        ProcessDetailedInspection? procInfo = _telemetryProvider.InspectProcess(tab.Session.ProcessId);
+        return procInfo is not null && procInfo.VerifiedChildren.Count > 0;
+    }
+
+    private CommandInsertionDecision EvaluateActiveShellInsertion(string? command)
+    {
+        if (_activeTab is null)
+            return new CommandInsertionDecision(false, null, "No active shell tab.", "COPY");
+
+        return ConPtyTerminalSession.EvaluateCommandInsertion(
+            command,
+            _activeTab.Buffer.PromptState,
+            _activeTab.Buffer.IsAlternateScreen,
+            HasActiveShellChild(_activeTab),
+            _activeTab.Session.HasExited);
+    }
+
+    private bool TrySafeInsertIntoActiveShell(string command)
+    {
+        CommandInsertionDecision decision = EvaluateActiveShellInsertion(command);
+        if (!decision.CanInsert || decision.SanitizedCommand is null || _activeTab is null)
+        {
+            StatusText.Text = decision.Reason;
+            return false;
+        }
+
+        // Strictly NEVER append Enter (\r / \n) on insertion.
+        _activeTab.Session.WriteInput(decision.SanitizedCommand);
+        StatusText.Text = "Inserted command into shell prompt (not executed — review and press Enter).";
+        TerminalCanvas.Focus();
+        return true;
     }
 
     private void SendToActiveShell(string text, bool execute = false)
@@ -250,6 +302,7 @@ public partial class MainWindow : Window
         {
             switch (e.Key)
             {
+                case Key.A: ToggleAssistantOverlay(); e.Handled = true; return;
                 case Key.T: ToggleTasksOverlay(); e.Handled = true; return;
                 case Key.P: ToggleProjectsOverlay(); e.Handled = true; return;
                 case Key.E: ToggleFilesOverlay(); e.Handled = true; return;
@@ -280,6 +333,12 @@ public partial class MainWindow : Window
                 e.Handled = true;
                 return;
             }
+            if (AssistantOverlay.Visibility == Visibility.Visible)
+            {
+                CloseAssistantOverlay();
+                e.Handled = true;
+                return;
+            }
             if (ModuleOverlay.Visibility == Visibility.Visible)
             {
                 CloseOverlay();
@@ -296,8 +355,10 @@ public partial class MainWindow : Window
     private void OnToggleFiles(object sender, RoutedEventArgs e) => ToggleFilesOverlay();
     private void OnTogglePackages(object sender, RoutedEventArgs e) => TogglePackagesOverlay();
     private void OnToggleGuide(object sender, RoutedEventArgs e) => ToggleGuideOverlay();
+    private void OnToggleAssistant(object sender, RoutedEventArgs e) => ToggleAssistantOverlay();
     private void OnTogglePalette(object sender, RoutedEventArgs e) => ToggleCommandPalette();
     private void OnCloseOverlay(object sender, RoutedEventArgs e) => CloseOverlay();
+    private void OnCloseAssistant(object sender, RoutedEventArgs e) => CloseAssistantOverlay();
 
     // --- In-Terminal Search ---
     private void OpenSearchBar()
@@ -328,7 +389,7 @@ public partial class MainWindow : Window
         if (e.Key == Key.Enter)
         {
             _searchSkipMatches++;
-            RunSearch();
+            RunSearch(wrapOnMiss: true);
             e.Handled = true;
         }
     }
@@ -336,16 +397,16 @@ public partial class MainWindow : Window
     private void OnSearchPrev(object sender, RoutedEventArgs e)
     {
         _searchSkipMatches++;
-        RunSearch();
+        RunSearch(wrapOnMiss: true);
     }
 
     private void OnSearchNext(object sender, RoutedEventArgs e)
     {
         _searchSkipMatches = Math.Max(0, _searchSkipMatches - 1);
-        RunSearch();
+        RunSearch(wrapOnMiss: false);
     }
 
-    private void RunSearch()
+    private void RunSearch(bool wrapOnMiss = false)
     {
         string q = SearchInput.Text;
         if (string.IsNullOrEmpty(q))
@@ -355,7 +416,159 @@ public partial class MainWindow : Window
             return;
         }
         bool found = TerminalCanvas.ScrollToSearchMatch(q, _searchSkipMatches);
+        if (!found && wrapOnMiss && _searchSkipMatches > 0)
+        {
+            _searchSkipMatches = 0;
+            found = TerminalCanvas.ScrollToSearchMatch(q, 0);
+        }
         SearchStatus.Text = found ? $"Match #{_searchSkipMatches + 1}" : "No match";
+    }
+
+    // --- Collapsible AI Assistant Drawer (Ctrl+Shift+A) ---
+    private void ToggleAssistantOverlay(string? prefillQuestion = null, string? selectedFilePath = null)
+    {
+        if (prefillQuestion is null && AssistantOverlay.Visibility == Visibility.Visible)
+        {
+            CloseAssistantOverlay();
+            return;
+        }
+
+        CloseOverlay();
+        _assistantContextFile = selectedFilePath;
+        AssistantOverlay.Visibility = Visibility.Visible;
+        if (!string.IsNullOrWhiteSpace(prefillQuestion))
+            AssistantInput.Text = prefillQuestion;
+        AssistantInput.Focus();
+        AssistantInput.SelectAll();
+
+        _ = Task.Run(async () =>
+        {
+            LocalAiRuntimeStatus status = await LocalAiRuntimeDiscovery.ProbeAsync().ConfigureAwait(false);
+            Dispatcher.Invoke(() => TxtAssistantRuntime.Text = status.Summary);
+        });
+
+        if (!string.IsNullOrWhiteSpace(prefillQuestion))
+            _ = ExecuteAssistantQueryAsync(prefillQuestion);
+    }
+
+    private void CloseAssistantOverlay()
+    {
+        AssistantOverlay.Visibility = Visibility.Collapsed;
+        TerminalCanvas.Focus();
+    }
+
+    private void OnAssistantInputKeyDown(object sender, KeyEventArgs e)
+    {
+        if (e.Key == Key.Enter)
+        {
+            _ = ExecuteAssistantQueryAsync(AssistantInput.Text);
+            e.Handled = true;
+        }
+    }
+
+    private void OnAskAssistant(object sender, RoutedEventArgs e)
+        => _ = ExecuteAssistantQueryAsync(AssistantInput.Text);
+
+    private async Task ExecuteAssistantQueryAsync(string query)
+    {
+        CancellationTokenSource? prev = _assistantCts;
+        var cts = new CancellationTokenSource(TimeSpan.FromSeconds(18));
+        _assistantCts = cts;
+        try { prev?.Cancel(); } catch { }
+        CancellationToken ct = cts.Token;
+
+        TxtAssistantAnswer.Text = "Thinking (grounded in local workstation context)...";
+        AssistantCmdBox.Visibility = Visibility.Collapsed;
+        BtnAssistantCopy.Visibility = Visibility.Collapsed;
+        BtnAssistantInsert.Visibility = Visibility.Collapsed;
+        BtnAssistantExplain.Visibility = Visibility.Collapsed;
+        TxtAssistantExplanation.Visibility = Visibility.Collapsed;
+        TxtAssistantInsertGuard.Text = string.Empty;
+
+        TerminalShellProfile profile = _activeTab?.Profile ?? TerminalShellProfile.PowerShell;
+        string cwd = _activeTab?.Buffer.CurrentWorkingDirectory ?? _currentFileBrowserDir;
+        bool useLlm = ChkUseLocalLlm.IsChecked == true;
+        string? contextFile = _assistantContextFile;
+
+        AssistantResponse resp;
+        try
+        {
+            resp = await Task.Run(async () =>
+            {
+                WorkstationContextSnapshot ctx = WorkstationContextBuilder.Build(profile, cwd, contextFile);
+                return await _assistantService.AskAsync(query, ctx, useLocalLlm: useLlm, cancellationToken: ct).ConfigureAwait(false);
+            }, ct);
+        }
+        catch (OperationCanceledException)
+        {
+            return;
+        }
+        finally
+        {
+            cts.Dispose();
+        }
+
+        if (!ReferenceEquals(_assistantCts, cts))
+            return;
+
+        _lastAssistantResponse = resp;
+        TxtAssistantAnswer.Text = resp.Answer;
+
+        if (!string.IsNullOrWhiteSpace(resp.SuggestedCommand) && !resp.Refused)
+        {
+            TxtAssistantMeta.Text = $"[{resp.Risk}] · Provider: {resp.Provider} · Backend: {resp.BackendUsed} · Shell: {resp.Shell}";
+            TxtAssistantCommand.Text = resp.SuggestedCommand;
+            AssistantCmdBox.Visibility = Visibility.Visible;
+            BtnAssistantCopy.Visibility = Visibility.Visible;
+            BtnAssistantInsert.Visibility = Visibility.Visible;
+            BtnAssistantExplain.Visibility = Visibility.Visible;
+
+            CommandInsertionDecision guard = EvaluateActiveShellInsertion(resp.SuggestedCommand);
+            BtnAssistantInsert.IsEnabled = guard.CanInsert;
+            TxtAssistantInsertGuard.Text = guard.CanInsert
+                ? "Safe Insert ready (inserts text only; never presses Enter)."
+                : guard.Reason;
+        }
+        else
+        {
+            TxtAssistantInsertGuard.Text = resp.Refused
+                ? "Blocked by WorkCtl safety policy."
+                : (resp.Uncertainty ?? string.Empty);
+            BtnAssistantExplain.Visibility = Visibility.Visible;
+        }
+
+        var detailLines = new List<string>
+        {
+            $"Explanation: {resp.Explanation}",
+            $"Evidence: {string.Join(", ", resp.Evidence)}"
+        };
+        if (resp.Prerequisites.Count > 0)
+            detailLines.Add($"Prerequisites: {string.Join("; ", resp.Prerequisites)}");
+        if (!string.IsNullOrWhiteSpace(resp.Uncertainty))
+            detailLines.Add($"Uncertainty: {resp.Uncertainty}");
+        TxtAssistantExplanation.Text = string.Join(Environment.NewLine, detailLines);
+    }
+
+    private void OnAssistantCopyCommand(object sender, RoutedEventArgs e)
+    {
+        if (!string.IsNullOrWhiteSpace(_lastAssistantResponse?.SuggestedCommand))
+            SafeCopyToClipboard(_lastAssistantResponse.SuggestedCommand);
+    }
+
+    private void OnAssistantInsertCommand(object sender, RoutedEventArgs e)
+    {
+        if (!string.IsNullOrWhiteSpace(_lastAssistantResponse?.SuggestedCommand))
+        {
+            if (TrySafeInsertIntoActiveShell(_lastAssistantResponse.SuggestedCommand))
+                CloseAssistantOverlay();
+        }
+    }
+
+    private void OnAssistantExplain(object sender, RoutedEventArgs e)
+    {
+        TxtAssistantExplanation.Visibility = TxtAssistantExplanation.Visibility == Visibility.Visible
+            ? Visibility.Collapsed
+            : Visibility.Visible;
     }
 
     // --- Drawer Common Helpers ---
@@ -363,6 +576,7 @@ public partial class MainWindow : Window
     {
         ModuleOverlay.Visibility = Visibility.Collapsed;
         OverlayDetailPanel.Visibility = Visibility.Collapsed;
+        OverlayHeaderActions.Children.Clear();
         _activeModule = null;
         _forceKillArmed = false;
         TerminalCanvas.Focus();
@@ -376,9 +590,12 @@ public partial class MainWindow : Window
             return false;
         }
 
+        AssistantOverlay.Visibility = Visibility.Collapsed;
         _activeModule = moduleName;
         _allDrawerItems = [];
+        _filteredDrawerItems = [];
         _forceKillArmed = false;
+        OverlayHeaderActions.Children.Clear();
         OverlayTitle.Text = title;
         OverlaySubtitle.Text = subtitle;
         OverlayFilterBox.Text = string.Empty;
@@ -398,11 +615,13 @@ public partial class MainWindow : Window
     private void ApplyDrawerFilter()
     {
         string filter = OverlayFilterBox.Text.Trim();
+        _filteredDrawerItems.Clear();
         OverlayList.Items.Clear();
         foreach (DrawerItem item in _allDrawerItems)
         {
             if (string.IsNullOrEmpty(filter) || item.Display.Contains(filter, StringComparison.OrdinalIgnoreCase))
             {
+                _filteredDrawerItems.Add(item);
                 OverlayList.Items.Add(item.Display);
             }
         }
@@ -410,8 +629,9 @@ public partial class MainWindow : Window
 
     private DrawerItem? GetSelectedDrawerItem()
     {
-        if (OverlayList.SelectedItem is not string text) return null;
-        return _allDrawerItems.FirstOrDefault(i => i.Display == text);
+        int idx = OverlayList.SelectedIndex;
+        if (idx < 0 || idx >= _filteredDrawerItems.Count) return null;
+        return _filteredDrawerItems[idx];
     }
 
     private void OnOverlayFilterChanged(object sender, TextChangedEventArgs e) => ApplyDrawerFilter();
@@ -456,17 +676,14 @@ public partial class MainWindow : Window
         if (_activeModule == "files" && item.Payload is FsEntry fsEntry)
         {
             if (fsEntry.IsDirectory)
-            {
                 LoadFilesDirectory(fsEntry.FullPath);
-            }
             return;
         }
 
         if (_activeModule == "guide" && item.Payload is GuideEntry guide)
         {
-            SendToActiveShell(guide.Example, execute: false);
-            StatusText.Text = $"Inserted '{guide.Example}' into shell (review and press Enter).";
-            CloseOverlay();
+            if (TrySafeInsertIntoActiveShell(guide.Example))
+                CloseOverlay();
         }
     }
 
@@ -474,9 +691,7 @@ public partial class MainWindow : Window
     {
         if (_activeTab is null || _activeTab.Session.HasExited) return;
 
-        ProcessDetailedInspection? procInfo = _telemetryProvider.InspectProcess(_activeTab.Session.ProcessId);
-        bool hasActiveChild = procInfo is not null && procInfo.VerifiedChildren.Count > 0;
-
+        bool hasActiveChild = HasActiveShellChild(_activeTab);
         if (!ConPtyTerminalSession.TryBuildDirectoryNavigationCommand(
                 dirPath,
                 _activeTab.Profile,
@@ -493,7 +708,7 @@ public partial class MainWindow : Window
         StatusText.Text = $"Navigated active shell to {dirPath}";
     }
 
-    private Button MakeDrawerButton(string label, RoutedEventHandler onClick, uint bgRgb = 0x21262D, uint fgRgb = 0xE6EDF3)
+    private Button MakeDrawerButton(string label, RoutedEventHandler onClick, uint bgRgb = 0x1C1C1C, uint fgRgb = 0xE6E6E6)
     {
         var btn = new Button
         {
@@ -503,33 +718,50 @@ public partial class MainWindow : Window
             FontSize = 11,
             Background = new SolidColorBrush(Color.FromRgb((byte)(bgRgb >> 16), (byte)((bgRgb >> 8) & 0xFF), (byte)(bgRgb & 0xFF))),
             Foreground = new SolidColorBrush(Color.FromRgb((byte)(fgRgb >> 16), (byte)((fgRgb >> 8) & 0xFF), (byte)(fgRgb & 0xFF))),
-            BorderBrush = new SolidColorBrush(Color.FromRgb(0x30, 0x36, 0x3D)),
+            BorderBrush = new SolidColorBrush(Color.FromRgb(0x33, 0x33, 0x33)),
             Cursor = Cursors.Hand
         };
         btn.Click += onClick;
         return btn;
     }
 
-    // --- 1. Tasks Drawer (Inspect + Impact Preview + Guarded Terminate) ---
+    // --- 1. Tasks Drawer (Inspect + Sort + Impact Preview + Guarded Terminate) ---
     private void ToggleTasksOverlay()
     {
         if (!BeginModule("tasks", "Task Manager (Guarded)", "Loading live Windows processes via WindowsTelemetryProvider..."))
             return;
+
+        OverlayHeaderActions.Children.Add(MakeDrawerButton("Sort: RAM", (_, _) => { _taskSortMode = "mem"; RefreshTasksList(); }));
+        OverlayHeaderActions.Children.Add(MakeDrawerButton("Sort: CPU", (_, _) => { _taskSortMode = "cpu"; RefreshTasksList(); }));
+        OverlayHeaderActions.Children.Add(MakeDrawerButton("Sort: PID", (_, _) => { _taskSortMode = "pid"; RefreshTasksList(); }));
+        OverlayHeaderActions.Children.Add(MakeDrawerButton("Sort: Name", (_, _) => { _taskSortMode = "name"; RefreshTasksList(); }));
+        OverlayHeaderActions.Children.Add(MakeDrawerButton("Refresh", (_, _) => RefreshTasksList()));
+
         RefreshTasksList();
     }
 
     private void RefreshTasksList()
     {
+        string sortMode = _taskSortMode;
         Task.Run(() =>
         {
-            ProcessListSnapshot snap = _telemetryProvider.GetTopProcesses(60);
+            ProcessListSnapshot snap = _telemetryProvider.GetTopProcesses(80);
+            IEnumerable<ProcessEntrySnapshot> sorted = sortMode switch
+            {
+                "cpu" => snap.TopProcesses.OrderByDescending(p => p.TotalProcessorTime),
+                "pid" => snap.TopProcesses.OrderBy(p => p.Pid),
+                "name" => snap.TopProcesses.OrderBy(p => p.Name, StringComparer.OrdinalIgnoreCase),
+                _ => snap.TopProcesses.OrderByDescending(p => p.WorkingSetBytes)
+            };
+            List<ProcessEntrySnapshot> list = sorted.Take(60).ToList();
+
             Dispatcher.Invoke(() =>
             {
                 if (_activeModule != "tasks") return;
                 double totalGb = snap.TotalWorkingSetBytes / (1024.0 * 1024.0 * 1024.0);
-                OverlaySubtitle.Text = $"{snap.TotalProcessCount} live processes · {totalGb:F2} GB RAM · Select a process for Impact Preview";
-                var items = new List<DrawerItem>(snap.TopProcesses.Count);
-                foreach (ProcessEntrySnapshot p in snap.TopProcesses)
+                OverlaySubtitle.Text = $"{snap.TotalProcessCount} processes · {totalGb:F2} GB RAM · Sort: {sortMode.ToUpperInvariant()} · Select for Impact Preview";
+                var items = new List<DrawerItem>(list.Count);
+                foreach (ProcessEntrySnapshot p in list)
                 {
                     double mb = p.WorkingSetBytes / (1024.0 * 1024.0);
                     items.Add(new DrawerItem($"{p.Pid,6}  {mb,7:F1} MB  {p.Name}", p));
@@ -610,20 +842,28 @@ public partial class MainWindow : Window
         });
     }
 
-    // --- 4. Packages Drawer (WinGet + Scoop, Strict Separation) ---
+    // --- 4. Packages Drawer (WinGet + Scoop, Strict Separation + Cached Freshness) ---
     private void TogglePackagesOverlay()
     {
         if (!BeginModule("packages", "Packages (WinGet & Scoop)", "Querying installed Scoop and WinGet packages (read-only)..."))
             return;
 
+        OverlayHeaderActions.Children.Add(MakeDrawerButton("Force Refresh", (_, _) => LoadPackages(forceRefresh: true)));
+        LoadPackages(forceRefresh: false);
+    }
+
+    private void LoadPackages(bool forceRefresh)
+    {
+        OverlaySubtitle.Text = forceRefresh ? "Refreshing live Scoop & WinGet inventory..." : "Loading Scoop & WinGet inventory...";
         Task.Run(async () =>
         {
             using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(20));
-            PackageListResult res = await _packageProvider.ListInstalledAsync(limit: 200, cancellationToken: cts.Token).ConfigureAwait(false);
+            PackageListResult res = await _packageProvider.ListInstalledAsync(limit: 200, cancellationToken: cts.Token, forceRefresh: forceRefresh).ConfigureAwait(false);
             Dispatcher.Invoke(() =>
             {
                 if (_activeModule != "packages") return;
-                OverlaySubtitle.Text = $"Scoop: {res.ScoopStatus} · WinGet: {res.WinGetStatus} · {res.Packages.Count} packages (read-only)";
+                string fresh = res.FromCache ? "cached" : "live";
+                OverlaySubtitle.Text = $"Scoop: {res.ScoopStatus} · WinGet: {res.WinGetStatus} · {res.Packages.Count} packages ({fresh})";
                 var items = new List<DrawerItem>(res.Packages.Count);
                 foreach (PackageEntry pkg in res.Packages)
                 {
@@ -638,7 +878,7 @@ public partial class MainWindow : Window
     // --- 5. Unified Command Guide Drawer ---
     private void ToggleGuideOverlay()
     {
-        if (!BeginModule("guide", "Unified Command Guide", "Verified local commands — double-click inserts into shell without executing."))
+        if (!BeginModule("guide", "Unified Command Guide", "Verified local commands — select to copy or safely insert (no Enter)."))
             return;
 
         var items = GuideCatalog.All
@@ -655,6 +895,7 @@ public partial class MainWindow : Window
 
         var items = new List<DrawerItem>
         {
+            new("Open Local AI Assistant (Ctrl+Shift+A)", (Action)(() => ToggleAssistantOverlay())),
             new("New PowerShell 7 Tab (Ctrl+Shift+N)", (Action)(() => OpenNewTab(TerminalShellProfile.PowerShell))),
             new("New Windows PowerShell 5.1 Tab", (Action)(() => OpenNewTab(TerminalShellProfile.WindowsPowerShell))),
             new("New CMD Tab", (Action)(() => OpenNewTab(TerminalShellProfile.Cmd))),
@@ -678,7 +919,7 @@ public partial class MainWindow : Window
         try
         {
             Clipboard.SetText(text);
-            StatusText.Text = $"Copied {text}";
+            StatusText.Text = $"Copied: {text}";
         }
         catch
         {
@@ -728,7 +969,7 @@ public partial class MainWindow : Window
                         {
                             StatusText.Text = $"Graceful close failed: {ex.Message}";
                         }
-                    }, 0x1F6FEB));
+                    }, 0xE6E6E6, 0x0A0A0A));
                 }
 
                 Button? forceBtn = null;
@@ -746,7 +987,7 @@ public partial class MainWindow : Window
                     _forceKillArmed = false;
                     OverlayDetailPanel.Visibility = Visibility.Collapsed;
                     RefreshTasksList();
-                }, 0x8B2635, 0xFFCDD2);
+                }, 0x6E1E24, 0xFFE0E0);
                 OverlayActionButtons.Children.Add(forceBtn);
             }
             return;
@@ -760,7 +1001,7 @@ public partial class MainWindow : Window
             {
                 NavigateShellToDirectory(proj.FullPath);
                 CloseOverlay();
-            }, 0x1F6FEB));
+            }, 0xE6E6E6, 0x0A0A0A));
             OverlayActionButtons.Children.Add(MakeDrawerButton("Copy Path", (_, _) => SafeCopyToClipboard(proj.FullPath)));
             return;
         }
@@ -771,12 +1012,19 @@ public partial class MainWindow : Window
             OverlayDetailPanel.Visibility = Visibility.Visible;
             if (fsEntry.IsDirectory)
             {
-                OverlayActionButtons.Children.Add(MakeDrawerButton("Open Folder", (_, _) => LoadFilesDirectory(fsEntry.FullPath), 0x1F6FEB));
+                OverlayActionButtons.Children.Add(MakeDrawerButton("Open Folder", (_, _) => LoadFilesDirectory(fsEntry.FullPath), 0xE6E6E6, 0x0A0A0A));
                 OverlayActionButtons.Children.Add(MakeDrawerButton("CD in Shell", (_, _) =>
                 {
                     NavigateShellToDirectory(fsEntry.FullPath);
                     CloseOverlay();
                 }));
+            }
+            else
+            {
+                OverlayActionButtons.Children.Add(MakeDrawerButton("Ask AI: How to Run", (_, _) =>
+                {
+                    ToggleAssistantOverlay($"How do I run {fsEntry.Name}?", fsEntry.FullPath);
+                }, 0xE6E6E6, 0x0A0A0A));
             }
             OverlayActionButtons.Children.Add(MakeDrawerButton("Copy Path", (_, _) => SafeCopyToClipboard(fsEntry.FullPath)));
             return;
@@ -790,12 +1038,12 @@ public partial class MainWindow : Window
                 PackageActionPreview preview = PackageProvider.BuildActionPreview(pkg.Manager, "upgrade", targetForPreview);
                 OverlayDetailText.Text = $"{pkg.Name} ({pkg.Manager}) · Version: {pkg.Version}\nID: {pkg.Id} · Source: {pkg.Source}\nUpgrade preview: {preview.ExactCommand}";
                 OverlayDetailPanel.Visibility = Visibility.Visible;
+                OverlayActionButtons.Children.Add(MakeDrawerButton("Copy Upgrade Cmd", (_, _) => SafeCopyToClipboard(preview.ExactCommand)));
                 OverlayActionButtons.Children.Add(MakeDrawerButton("Insert Upgrade Cmd (No Run)", (_, _) =>
                 {
-                    SendToActiveShell(preview.ExactCommand, execute: false);
-                    StatusText.Text = "Inserted upgrade command into shell (review before pressing Enter).";
-                    CloseOverlay();
-                }, 0x1F6FEB));
+                    if (TrySafeInsertIntoActiveShell(preview.ExactCommand))
+                        CloseOverlay();
+                }, 0xE6E6E6, 0x0A0A0A));
             }
             catch (ArgumentException ex)
             {
@@ -809,12 +1057,12 @@ public partial class MainWindow : Window
         {
             OverlayDetailText.Text = $"{guide.Command}\n{guide.Summary}\nExample: {guide.Example}";
             OverlayDetailPanel.Visibility = Visibility.Visible;
+            OverlayActionButtons.Children.Add(MakeDrawerButton("Copy Command", (_, _) => SafeCopyToClipboard(guide.Example)));
             OverlayActionButtons.Children.Add(MakeDrawerButton("Insert into Shell (No Run)", (_, _) =>
             {
-                SendToActiveShell(guide.Example, execute: false);
-                StatusText.Text = $"Inserted '{guide.Example}' into shell (review and press Enter).";
-                CloseOverlay();
-            }, 0x1F6FEB));
+                if (TrySafeInsertIntoActiveShell(guide.Example))
+                    CloseOverlay();
+            }, 0xE6E6E6, 0x0A0A0A));
             return;
         }
 

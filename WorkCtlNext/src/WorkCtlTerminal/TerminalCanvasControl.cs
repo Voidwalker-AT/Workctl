@@ -19,6 +19,7 @@ public sealed class TerminalCanvasControl : FrameworkElement
     private readonly Typeface _boldTypeface = new(new FontFamily("Cascadia Mono, Consolas, Courier New"), FontStyles.Normal, FontWeights.Bold, FontStretches.Normal);
     private double _fontSizeDip = 14.0;
 
+    private const int MaxBrushCacheEntries = 512;
     private readonly Dictionary<uint, SolidColorBrush> _brushCache = new();
     private readonly SolidColorBrush _selectionBrush;
     private readonly SolidColorBrush _searchMatchBrush;
@@ -54,12 +55,20 @@ public sealed class TerminalCanvasControl : FrameworkElement
         Focusable = true;
         FocusVisualStyle = null;
 
-        _selectionBrush = new SolidColorBrush(Color.FromArgb(0x70, 0x58, 0xA6, 0xFF));
+        _selectionBrush = new SolidColorBrush(Color.FromArgb(0x55, 0xD4, 0xD4, 0xD4));
         _selectionBrush.Freeze();
-        _searchMatchBrush = new SolidColorBrush(Color.FromArgb(0x88, 0xD2, 0x99, 0x22));
+        _searchMatchBrush = new SolidColorBrush(Color.FromArgb(0x70, 0xB8, 0x9C, 0x48));
         _searchMatchBrush.Freeze();
 
         MeasureCellMetrics();
+    }
+
+    protected override void OnDpiChanged(DpiScale oldDpi, DpiScale newDpi)
+    {
+        base.OnDpiChanged(oldDpi, newDpi);
+        MeasureCellMetrics();
+        SyncSizeToConPty();
+        InvalidateVisual();
     }
 
     public void Attach(VtTerminalBuffer buffer, ConPtyTerminalSession session)
@@ -494,12 +503,15 @@ public sealed class TerminalCanvasControl : FrameworkElement
         {
             double cx = padX + cursorX * _cellWidth;
             double cy = padY + cursorY * _cellHeight;
-            dc.DrawRectangle(GetBrush(0x58A6FF), null, new Rect(cx, cy + _cellHeight - 3, _cellWidth, 3));
+            dc.DrawRectangle(GetBrush(0xE8E8E8), null, new Rect(cx, cy + _cellHeight - 3, _cellWidth, 3));
         }
     }
 
     private void MeasureCellMetrics()
     {
+        double dpi = VisualTreeHelper.GetDpi(this).PixelsPerDip;
+        if (dpi <= 0.0) dpi = 1.0;
+
         var ft = new FormattedText(
             "W",
             CultureInfo.InvariantCulture,
@@ -507,7 +519,7 @@ public sealed class TerminalCanvasControl : FrameworkElement
             _regularTypeface,
             _fontSizeDip,
             Brushes.White,
-            1.0);
+            dpi);
         _cellWidth = Math.Max(6.0, ft.WidthIncludingTrailingWhitespace);
         _cellHeight = Math.Max(14.0, Math.Ceiling(ft.Height));
     }
@@ -516,6 +528,9 @@ public sealed class TerminalCanvasControl : FrameworkElement
     {
         if (!_brushCache.TryGetValue(rgb, out SolidColorBrush? brush))
         {
+            if (_brushCache.Count >= MaxBrushCacheEntries)
+                _brushCache.Clear();
+
             byte r = (byte)((rgb >> 16) & 0xFF);
             byte g = (byte)((rgb >> 8) & 0xFF);
             byte b = (byte)(rgb & 0xFF);

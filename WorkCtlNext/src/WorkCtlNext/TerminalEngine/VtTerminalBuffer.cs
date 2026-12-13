@@ -4,20 +4,29 @@ namespace WorkCtlNext.TerminalEngine;
 
 public readonly record struct TerminalCell(char Char, uint ForegroundRgb, uint BackgroundRgb, bool Bold);
 
+public enum ShellPromptState
+{
+    Unknown = 0,
+    PromptReady = 1,
+    CommandEditing = 2,
+    CommandRunning = 3,
+    AlternateScreen = 4
+}
+
 /// <summary>
 /// Thread-safe VT100/ANSI screen buffer with scrollback ring, SGR 16/256/TrueColor support,
-/// cursor movement, erase sequences, OSC title parsing, and clean resize.
+/// cursor movement, erase sequences, OSC title/CWD/133 shell-integration parsing, and clean resize.
 /// </summary>
 public sealed class VtTerminalBuffer
 {
-    public const uint DefaultFg = 0xE6EDF3;
-    public const uint DefaultBg = 0x0D1117;
+    public const uint DefaultFg = 0xF2F2F2;
+    public const uint DefaultBg = 0x0A0A0A;
     private const int MaxScrollbackLines = 2000;
 
     private static readonly uint[] Ansi16Palette =
     [
-        0x161B22, 0xF85149, 0x3FB950, 0xD29922, 0x58A6FF, 0xBC8CFF, 0x39C5CF, 0xB1BAC4,
-        0x6E7681, 0xFF7B72, 0x56D364, 0xE3B341, 0x79C0FF, 0xD2A8FF, 0x56D4DD, 0xF0F6FC
+        0x161B22, 0xF85149, 0x3FB950, 0xD29922, 0x58A6FF, 0xBC8CFF, 0x39C5CF, 0xD0D7DE,
+        0x6E7681, 0xFF7B72, 0x56D364, 0xE3B341, 0x79C0FF, 0xD2A8FF, 0x56D4DD, 0xFFFFFF
     ];
 
     private readonly object _lock = new();
@@ -42,6 +51,10 @@ public sealed class VtTerminalBuffer
     private bool _isAlternateScreen;
     private string _windowTitle = "WorkCtl Terminal";
     private string? _currentWorkingDirectory;
+    private ShellPromptState _promptState = ShellPromptState.Unknown;
+    private int? _lastCommandExitCode;
+    private bool _osc133Seen;
+    private int _promptSequenceCount;
 
     private enum ParseState { Normal, Escape, Charset, Csi, Osc, OscEsc }
     private ParseState _state = ParseState.Normal;
@@ -65,6 +78,10 @@ public sealed class VtTerminalBuffer
     public string? CurrentWorkingDirectory { get { lock (_lock) return _currentWorkingDirectory; } }
     public bool CursorVisible { get { lock (_lock) return _cursorVisible; } }
     public bool IsAlternateScreen { get { lock (_lock) return _isAlternateScreen; } }
+    public ShellPromptState PromptState { get { lock (_lock) return _isAlternateScreen ? ShellPromptState.AlternateScreen : _promptState; } }
+    public int? LastCommandExitCode { get { lock (_lock) return _lastCommandExitCode; } }
+    public bool HasShellIntegration { get { lock (_lock) return _osc133Seen; } }
+    public int PromptSequenceCount { get { lock (_lock) return _promptSequenceCount; } }
 
     public void Resize(int newCols, int newRows)
     {
@@ -259,11 +276,14 @@ public sealed class VtTerminalBuffer
         lock (_lock)
         {
             var sb = new StringBuilder();
-            foreach (TerminalCell[] line in _scrollback)
+            if (!_isAlternateScreen)
             {
-                var arr = new char[line.Length];
-                for (int i = 0; i < line.Length; i++) arr[i] = line[i].Char;
-                sb.AppendLine(new string(arr).TrimEnd());
+                foreach (TerminalCell[] line in _scrollback)
+                {
+                    var arr = new char[line.Length];
+                    for (int i = 0; i < line.Length; i++) arr[i] = line[i].Char;
+                    sb.AppendLine(new string(arr).TrimEnd());
+                }
             }
             for (int r = 0; r < _rows; r++)
             {
@@ -512,6 +532,36 @@ public sealed class VtTerminalBuffer
                 string localPath = uri.LocalPath;
                 if (!string.IsNullOrEmpty(localPath))
                     _currentWorkingDirectory = localPath;
+            }
+        }
+        else if (payload.StartsWith("133;", StringComparison.Ordinal))
+        {
+            // FinalTerm / Windows Terminal OSC 133 shell integration markers:
+            // A = Prompt start, B = Command input start, C = Command execution start, D[;exit] = Command finished.
+            string body = payload[4..].Trim();
+            if (body.Length > 0)
+            {
+                _osc133Seen = true;
+                char marker = body[0];
+                switch (marker)
+                {
+                    case 'A':
+                        _promptState = ShellPromptState.PromptReady;
+                        _promptSequenceCount++;
+                        break;
+                    case 'B':
+                        _promptState = ShellPromptState.CommandEditing;
+                        break;
+                    case 'C':
+                        _promptState = ShellPromptState.CommandRunning;
+                        break;
+                    case 'D':
+                        _promptState = ShellPromptState.PromptReady;
+                        int nextSemi = body.IndexOf(';');
+                        if (nextSemi > 0 && int.TryParse(body[(nextSemi + 1)..].Trim(), out int exitCode))
+                            _lastCommandExitCode = exitCode;
+                        break;
+                }
             }
         }
     }

@@ -21,7 +21,9 @@ public sealed record PackageListResult(
     ProviderStatus WinGetStatus,
     ProviderStatus ScoopStatus,
     IReadOnlyList<PackageEntry> Packages,
-    IReadOnlyList<string> Diagnostics);
+    IReadOnlyList<string> Diagnostics,
+    bool FromCache = false,
+    DateTimeOffset? CapturedAtUtc = null);
 
 public sealed record PackageActionPreview(
     PackageManagerKind Manager,
@@ -37,13 +39,26 @@ public sealed record PackageActionPreview(
 /// </summary>
 public sealed class PackageProvider
 {
+    private static readonly TimeSpan CacheTtl = TimeSpan.FromMinutes(3);
     private readonly IProcessRunner _runner;
     private readonly WorkctlPathsConfig _config;
+    private readonly object _cacheLock = new();
+    private PackageListResult? _cachedFull;
+    private DateTimeOffset _cachedAtUtc;
 
     public PackageProvider(IProcessRunner runner, WorkctlPathsConfig config)
     {
         _runner = runner ?? throw new ArgumentNullException(nameof(runner));
         _config = config ?? throw new ArgumentNullException(nameof(config));
+    }
+
+    public void InvalidateCache()
+    {
+        lock (_cacheLock)
+        {
+            _cachedFull = null;
+            _cachedAtUtc = DateTimeOffset.MinValue;
+        }
     }
 
     public static string? ResolveWingetExecutable()
@@ -74,12 +89,26 @@ public sealed class PackageProvider
     public async Task<PackageListResult> ListInstalledAsync(
         string? query = null,
         int limit = 100,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        bool forceRefresh = false)
     {
         int cappedLimit = Math.Clamp(limit, 1, 500);
-        var diagnostics = new List<string>();
-        var all = new List<PackageEntry>();
+        PackageListResult? cachedSnapshot = null;
+        if (!forceRefresh)
+        {
+            lock (_cacheLock)
+            {
+                if (_cachedFull is not null && DateTimeOffset.UtcNow - _cachedAtUtc <= CacheTtl)
+                    cachedSnapshot = _cachedFull;
+            }
+        }
 
+        if (cachedSnapshot is not null)
+        {
+            return FilterAndSlice(cachedSnapshot, query, cappedLimit, fromCache: true);
+        }
+
+        var diagnostics = new List<string>();
         Task<(ProviderStatus Status, List<PackageEntry> Items, string? Diag)> scoopTask =
             QueryScoopListAsync(cancellationToken);
         Task<(ProviderStatus Status, List<PackageEntry> Items, string? Diag)> wingetTask =
@@ -92,7 +121,34 @@ public sealed class PackageProvider
         if (scoop.Diag is not null) diagnostics.Add(scoop.Diag);
         if (winget.Diag is not null) diagnostics.Add(winget.Diag);
 
-        IEnumerable<PackageEntry> combined = scoop.Items.Concat(winget.Items);
+        DateTimeOffset captured = DateTimeOffset.UtcNow;
+        var fullResult = new PackageListResult(
+            winget.Status,
+            scoop.Status,
+            scoop.Items.Concat(winget.Items).ToList(),
+            diagnostics,
+            FromCache: false,
+            CapturedAtUtc: captured);
+
+        if (scoop.Status == ProviderStatus.Available || winget.Status == ProviderStatus.Available)
+        {
+            lock (_cacheLock)
+            {
+                _cachedFull = fullResult;
+                _cachedAtUtc = captured;
+            }
+        }
+
+        return FilterAndSlice(fullResult, query, cappedLimit, fromCache: false);
+    }
+
+    private static PackageListResult FilterAndSlice(
+        PackageListResult source,
+        string? query,
+        int cappedLimit,
+        bool fromCache)
+    {
+        IEnumerable<PackageEntry> combined = source.Packages;
         if (!string.IsNullOrWhiteSpace(query))
         {
             string q = query.Trim();
@@ -102,8 +158,13 @@ public sealed class PackageProvider
                 p.Source.Contains(q, StringComparison.OrdinalIgnoreCase));
         }
 
-        all.AddRange(combined.Take(cappedLimit));
-        return new PackageListResult(winget.Status, scoop.Status, all, diagnostics);
+        return new PackageListResult(
+            source.WinGetStatus,
+            source.ScoopStatus,
+            combined.Take(cappedLimit).ToList(),
+            source.Diagnostics,
+            FromCache: fromCache,
+            CapturedAtUtc: source.CapturedAtUtc);
     }
 
     private static readonly Regex SafeWinGetTargetRegex = new(@"^[A-Za-z0-9][A-Za-z0-9._+\-]*$", RegexOptions.Compiled);

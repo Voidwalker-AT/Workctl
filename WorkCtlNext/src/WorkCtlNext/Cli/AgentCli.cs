@@ -70,6 +70,7 @@ public sealed class AgentCli
             "packages" or "pkg" => "packages.list",
             "utavo" => "utavo.status",
             "guide" => "workctl.guide",
+            "assist-context" or "assist" => "workctl.assist.context",
             "rm" or "delete" or "del" => "fs.delete",
             "mv" or "move" => "fs.move",
             "cp" or "copy" => "fs.copy",
@@ -282,6 +283,7 @@ public sealed class AgentCli
         "  workctl-next packages [--query <text>] [--limit <n>] --json",
         "  workctl-next utavo --json",
         "  workctl-next guide [--query <text>] [--category <provider>] [--limit <n>] --json",
+        "  workctl-next assist-context [--path <file>] [--query <text>] [--cwd <dir>] [--limit <n>] --json",
         "",
         "Flags: --json (default on CLI commands), --pretty, --verbose (stderr diagnostics)",
         "Exit codes: 0=ok, 1=error, 2=usage/policy, 3=not_found/ambiguous, 4=provider_unavailable, 5=timeout/cancelled"

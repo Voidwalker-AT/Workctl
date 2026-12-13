@@ -24,6 +24,7 @@ public static class GuideCatalog
         new("workctl.packages", "workctl", "workctl packages --json", "List installed Scoop and WinGet packages with provider identity.", "workctl packages --query git --json", ["packages", "winget", "scoop"]),
         new("workctl.health", "workctl", "workctl health --json", "Check workstation CPU, memory, storage, and provider health.", "workctl health --json", ["health", "telemetry", "resources"]),
         new("workctl.guide", "workctl", "workctl guide --query <term> --json", "Search verified workstation command guides.", "workctl guide --query ulvo --json", ["help", "guide", "docs"]),
+        new("workctl.assist.context", "workctl", "workctl assist-context [--path <file>] --json", "Return compact grounded workstation context, file-run advice, and relevant guides.", "workctl assist-context --json", ["assist", "ai", "context", "run", "file"]),
 
         // ULVO
         new("ulvo.ls", "ulvo", "ulvo ls", "List managed ULVO toolchains and environments.", "ulvo ls", ["ulvo", "runtimes", "env"]),
@@ -51,12 +52,19 @@ public static class GuideCatalog
         new("scoop.search", "scoop", "scoop search <query>", "Search configured Scoop buckets.", "scoop search fd", ["scoop", "search"]),
 
         // PowerShell, CMD, Git & Fast CLI Tools
-        new("pwsh.gci", "powershell", "Get-ChildItem -Force", "List files including hidden items in PowerShell.", "Get-ChildItem -Force | Sort-Object Length -Descending", ["powershell", "files", "ls"]),
+        new("pwsh.gci", "powershell", "Get-ChildItem -Force", "List files including hidden items in PowerShell.", "Get-ChildItem -Force | Sort-Object Length -Descending", ["powershell", "files", "ls", "hidden"]),
+        new("pwsh.processes.ram", "powershell", "Get-Process | Sort-Object WorkingSet64 -Descending | Select-Object -First 15", "List top memory-consuming processes in PowerShell.", "Get-Process | Sort-Object WorkingSet64 -Descending | Select-Object -First 15 Name, Id, @{N='MB';E={[math]::Round($_.WS/1MB,1)}}", ["powershell", "process", "ram", "memory", "top"]),
+        new("pwsh.ports", "powershell", "Get-NetTCPConnection -State Listen", "Inspect listening TCP ports and owning process IDs.", "Get-NetTCPConnection -State Listen | Select-Object LocalAddress, LocalPort, OwningProcess", ["powershell", "network", "port", "listen", "tcp"]),
         new("pwsh.services", "powershell", "Get-Service | Where-Object Status -eq Running", "Inspect running Windows services natively.", "Get-Service | Where-Object Status -eq Running | Select-Object -First 20", ["powershell", "services", "windows"]),
-        new("cmd.where", "cmd", "where <executable>", "Locate executable resolution order on Windows PATH.", "where pwsh", ["cmd", "path", "which"]),
-        new("git.status", "git", "git status -sb", "Compact branch and working-tree status.", "git status -sb", ["git", "vcs"]),
-        new("git.log", "git", "git log --oneline --graph -n 15", "Compact commit graph.", "git log --oneline --graph -n 15", ["git", "log"]),
-        new("rg.search", "ripgrep", "rg <pattern>", "Fast recursive text search respecting .gitignore.", "rg --line-number ConPty src/", ["rg", "ripgrep", "search", "files"]),
+        new("pwsh.disk", "powershell", "Get-PSDrive -PSProvider FileSystem", "Check free and used space on mounted drives.", "Get-PSDrive -PSProvider FileSystem", ["powershell", "disk", "storage", "drive", "space"]),
+        new("cmd.where", "cmd", "where <executable>", "Locate executable resolution order on Windows PATH.", "where pwsh", ["cmd", "path", "which", "find"]),
+        new("git.status", "git", "git status -sb", "Compact branch and working-tree status.", "git status -sb", ["git", "vcs", "branch", "changes"]),
+        new("git.diff", "git", "git diff --stat", "Show compact summary of modified files in working tree.", "git diff --stat", ["git", "diff", "changes"]),
+        new("git.log", "git", "git log --oneline --graph -n 15", "Compact commit graph.", "git log --oneline --graph -n 15", ["git", "log", "history", "commits"]),
+        new("dotnet.build", "dotnet", "dotnet build -c Release", "Build a .NET solution or project in Release configuration.", "dotnet build -c Release", ["dotnet", "csharp", "build", "compile"]),
+        new("dotnet.test", "dotnet", "dotnet test", "Run unit tests in a .NET solution or project.", "dotnet test", ["dotnet", "test", "xunit"]),
+        new("python.run", "python", "python <script.py>", "Run a Python script using the active Python interpreter.", "python main.py", ["python", "run", "script"]),
+        new("rg.search", "ripgrep", "rg <pattern>", "Fast recursive text search respecting .gitignore.", "rg --line-number ConPty src/", ["rg", "ripgrep", "search", "files", "grep"]),
         new("fd.find", "fd", "fd <pattern>", "Fast file finder respecting .gitignore.", "fd -e cs src/", ["fd", "find", "files"])
     ];
 
@@ -84,4 +92,53 @@ public static class GuideCatalog
 
         return seq.Take(Math.Clamp(limit, 1, 200)).ToList();
     }
+
+    /// <summary>
+    /// Token-scored deterministic retrieval for natural-language assistant queries and contextual help.
+    /// </summary>
+    public static IReadOnlyList<GuideEntry> SearchRanked(string? query, int limit = 6)
+    {
+        int capped = Math.Clamp(limit, 1, 50);
+        if (string.IsNullOrWhiteSpace(query))
+            return Entries.Take(capped).ToList();
+
+        string[] tokens = query
+            .ToLowerInvariant()
+            .Split([' ', '\t', '\r', '\n', ',', '.', '?', '!', ':', ';', '/', '\\', '"', '\''], StringSplitOptions.RemoveEmptyEntries)
+            .Where(t => t.Length >= 2 && !StopWords.Contains(t))
+            .Distinct(StringComparer.Ordinal)
+            .ToArray();
+
+        if (tokens.Length == 0)
+            return Entries.Take(capped).ToList();
+
+        var scored = new List<(GuideEntry Entry, int Score)>();
+        foreach (GuideEntry entry in Entries)
+        {
+            int score = 0;
+            foreach (string tok in tokens)
+            {
+                if (string.Equals(entry.Provider, tok, StringComparison.OrdinalIgnoreCase)) score += 35;
+                if (entry.Tags.Any(t => string.Equals(t, tok, StringComparison.OrdinalIgnoreCase))) score += 28;
+                else if (entry.Tags.Any(t => t.Contains(tok, StringComparison.OrdinalIgnoreCase))) score += 14;
+                if (entry.Command.Contains(tok, StringComparison.OrdinalIgnoreCase)) score += 18;
+                if (entry.Summary.Contains(tok, StringComparison.OrdinalIgnoreCase)) score += 10;
+                if (entry.Id.Contains(tok, StringComparison.OrdinalIgnoreCase)) score += 12;
+            }
+            if (score > 0)
+                scored.Add((entry, score));
+        }
+
+        return scored
+            .OrderByDescending(x => x.Score)
+            .ThenBy(x => x.Entry.Id, StringComparer.OrdinalIgnoreCase)
+            .Take(capped)
+            .Select(x => x.Entry)
+            .ToList();
+    }
+
+    private static readonly HashSet<string> StopWords = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "how", "do", "does", "can", "the", "this", "that", "for", "with", "from", "into", "what", "which", "show", "me", "my", "to", "in", "on", "of", "is", "are", "and", "or", "all"
+    };
 }
