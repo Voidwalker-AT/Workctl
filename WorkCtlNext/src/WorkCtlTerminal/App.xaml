@@ -2,4 +2,42 @@
              xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
              ShutdownMode="OnMainWindowClose">
+    <Application.Resources>
+        <!-- WorkCtl Semantic Color System: 85-90% monochrome chrome + restrained functional accents -->
+        <Color x:Key="SurfaceBgColor">#0A0A0A</Color>
+        <Color x:Key="SurfaceSecondaryColor">#141414</Color>
+        <Color x:Key="SurfaceElevatedColor">#1C1C1C</Color>
+        <Color x:Key="SurfaceSelectionColor">#262626</Color>
+        <Color x:Key="TextPrimaryColor">#EDEDED</Color>
+        <Color x:Key="TextSecondaryColor">#929292</Color>
+        <Color x:Key="BorderSubtleColor">#303030</Color>
+
+        <!-- Functional Category & State Accents (used only for small indicators, badges, and status labels) -->
+        <Color x:Key="AccentNeutralColor">#A0A0A0</Color>
+        <Color x:Key="AccentFilesColor">#81A1C1</Color>
+        <Color x:Key="AccentDevelopmentColor">#B48EAD</Color>
+        <Color x:Key="AccentPackagesColor">#88C0D0</Color>
+        <Color x:Key="AccentSuccessColor">#A3BE8C</Color>
+        <Color x:Key="AccentWarningColor">#EBCB8B</Color>
+        <Color x:Key="AccentErrorColor">#BF616A</Color>
+        <Color x:Key="AccentAiColor">#C4B5D4</Color>
+
+        <SolidColorBrush x:Key="SurfaceBgBrush" Color="{StaticResource SurfaceBgColor}"/>
+        <SolidColorBrush x:Key="SurfaceSecondaryBrush" Color="{StaticResource SurfaceSecondaryColor}"/>
+        <SolidColorBrush x:Key="SurfaceElevatedBrush" Color="{StaticResource SurfaceElevatedColor}"/>
+        <SolidColorBrush x:Key="SurfaceSelectionBrush" Color="{StaticResource SurfaceSelectionColor}"/>
+        <SolidColorBrush x:Key="TextPrimaryBrush" Color="{StaticResource TextPrimaryColor}"/>
+        <SolidColorBrush x:Key="TextSecondaryBrush" Color="{StaticResource TextSecondaryColor}"/>
+        <SolidColorBrush x:Key="BorderSubtleBrush" Color="{StaticResource BorderSubtleColor}"/>
+
+        <SolidColorBrush x:Key="AccentNeutralBrush" Color="{StaticResource AccentNeutralColor}"/>
+
+        <SolidColorBrush x:Key="AccentFilesBrush" Color="{StaticResource AccentFilesColor}"/>
+        <SolidColorBrush x:Key="AccentDevelopmentBrush" Color="{StaticResource AccentDevelopmentColor}"/>
+        <SolidColorBrush x:Key="AccentPackagesBrush" Color="{StaticResource AccentPackagesColor}"/>
+        <SolidColorBrush x:Key="AccentSuccessBrush" Color="{StaticResource AccentSuccessColor}"/>
+        <SolidColorBrush x:Key="AccentWarningBrush" Color="{StaticResource AccentWarningColor}"/>
+        <SolidColorBrush x:Key="AccentErrorBrush" Color="{StaticResource AccentErrorColor}"/>
+        <SolidColorBrush x:Key="AccentAiBrush" Color="{StaticResource AccentAiColor}"/>
+    </Application.Resources>
 </Application>
