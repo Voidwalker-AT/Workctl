@@ -158,7 +158,7 @@ public sealed class WorkCtlSettingsStore
                 string? backupUsed = null;
                 if (targetExists)
                 {
-                    File.Replace(tempPath, SettingsFilePath, BackupFilePath, ignoreMetadataErrors: true);
+                    ReplaceWithBoundedRetry(tempPath, SettingsFilePath, BackupFilePath);
                     backupUsed = BackupFilePath;
                 }
                 else
@@ -166,6 +166,7 @@ public sealed class WorkCtlSettingsStore
                     File.Move(tempPath, SettingsFilePath);
                 }
 
+                CleanupStaleTempFiles();
                 draft.Revision = toWrite.Revision;
                 return new SettingsSaveResult(true, false, toWrite.Revision, backupUsed, [], null);
             }
@@ -303,6 +304,41 @@ public sealed class WorkCtlSettingsStore
 
         if (settings.Modules.VisibleCategories is null || settings.Modules.VisibleCategories.Count == 0)
             settings.Modules.VisibleCategories = [.. ModulesSettings.AllCategories];
+    }
+
+    private static void ReplaceWithBoundedRetry(string tempPath, string targetPath, string backupPath)
+    {
+        const int maxAttempts = 3;
+        for (int attempt = 1; attempt <= maxAttempts; attempt++)
+        {
+            try
+            {
+                File.Replace(tempPath, targetPath, backupPath, ignoreMetadataErrors: true);
+                return;
+            }
+            catch (Exception ex) when ((ex is IOException or UnauthorizedAccessException) && attempt < maxAttempts)
+            {
+                Thread.Sleep(30 * attempt);
+            }
+        }
+    }
+
+    private void CleanupStaleTempFiles()
+    {
+        try
+        {
+            DateTime cutoff = DateTime.UtcNow.AddMinutes(-5);
+            foreach (string tmp in Directory.EnumerateFiles(SettingsDirectory, "settings.*.tmp"))
+            {
+                try
+                {
+                    if (File.GetLastWriteTimeUtc(tmp) < cutoff)
+                        File.Delete(tmp);
+                }
+                catch { }
+            }
+        }
+        catch { }
     }
 
     private T WithCrossProcessLock<T>(Func<T> action)

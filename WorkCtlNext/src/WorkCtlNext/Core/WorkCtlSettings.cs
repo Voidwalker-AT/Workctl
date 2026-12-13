@@ -50,6 +50,9 @@ public sealed class StartupSettings
     public string? CustomStartingDirectory { get; set; }
     public bool ConfirmCloseRunningTab { get; set; } = true;
 
+    [JsonExtensionData]
+    public Dictionary<string, JsonElement>? UnknownFields { get; set; }
+
     public TerminalShellProfile ResolveShellProfile() => DefaultShell switch
     {
         "WindowsPowerShell" => TerminalShellProfile.WindowsPowerShell,
@@ -68,6 +71,9 @@ public sealed class AppearanceSettings
     public string CursorShape { get; set; } = "Underline";
     public string Density { get; set; } = "Standard";
     public bool ReducedMotion { get; set; }
+
+    [JsonExtensionData]
+    public Dictionary<string, JsonElement>? UnknownFields { get; set; }
 }
 
 public sealed class TerminalSettings
@@ -75,6 +81,9 @@ public sealed class TerminalSettings
     public int ScrollbackCapacity { get; set; } = 2000;
     public bool CopyOnSelect { get; set; }
     public bool ConfirmMultilinePaste { get; set; } = true;
+
+    [JsonExtensionData]
+    public Dictionary<string, JsonElement>? UnknownFields { get; set; }
 }
 
 public sealed class ModulesSettings
@@ -90,6 +99,9 @@ public sealed class ModulesSettings
     public string PackagesDefaultProviderFilter { get; set; } = "All";
     public int PackagesCacheTtlSeconds { get; set; } = 45;
     public int PackagesResultLimit { get; set; } = 200;
+
+    [JsonExtensionData]
+    public Dictionary<string, JsonElement>? UnknownFields { get; set; }
 }
 
 public sealed class AssistantSettings
@@ -100,22 +112,34 @@ public sealed class AssistantSettings
     public int RequestTimeoutSeconds { get; set; } = 18;
     public int MaxResponseTokens { get; set; } = 256;
     public int ContextBudgetChars { get; set; } = 2000;
+
+    [JsonExtensionData]
+    public Dictionary<string, JsonElement>? UnknownFields { get; set; }
 }
 
 public sealed class LearningSettings
 {
     public bool Enabled { get; set; }
+
+    [JsonExtensionData]
+    public Dictionary<string, JsonElement>? UnknownFields { get; set; }
 }
 
 public sealed class PerformanceSettings
 {
     public bool ReducedBackgroundActivity { get; set; }
+
+    [JsonExtensionData]
+    public Dictionary<string, JsonElement>? UnknownFields { get; set; }
 }
 
 public sealed class AgentSettings
 {
     public string DefaultOutputMode { get; set; } = "Compact";
     public int DefaultResultLimit { get; set; } = 25;
+
+    [JsonExtensionData]
+    public Dictionary<string, JsonElement>? UnknownFields { get; set; }
 }
 
 public sealed record SettingsValidationError(string Field, string Message);
@@ -269,14 +293,14 @@ public static class WorkCtlSettingsValidator
             return false;
         }
 
-        bool isLoopback = uri.IsLoopback
-            || uri.Host.Equals("127.0.0.1", StringComparison.OrdinalIgnoreCase)
-            || uri.Host.Equals("localhost", StringComparison.OrdinalIgnoreCase)
-            || uri.Host.Equals("::1", StringComparison.OrdinalIgnoreCase);
+        string host = uri.Host.Trim('[', ']');
+        bool isAllowedLoopback = host.Equals("127.0.0.1", StringComparison.OrdinalIgnoreCase)
+            || host.Equals("localhost", StringComparison.OrdinalIgnoreCase)
+            || host.Equals("::1", StringComparison.OrdinalIgnoreCase);
 
-        if (!isLoopback)
+        if (!isAllowedLoopback)
         {
-            error = $"Blocked non-loopback AI endpoint '{uri.Host}'. Only local loopback (127.0.0.1 / localhost / ::1) is permitted.";
+            error = $"Blocked non-loopback AI endpoint '{uri.Host}'. Only explicit loopback (127.0.0.1 / localhost / ::1) is permitted.";
             return false;
         }
 
