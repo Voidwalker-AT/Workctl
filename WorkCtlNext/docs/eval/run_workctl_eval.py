@@ -449,7 +449,8 @@ def _command_matches_expected(
     if cmd_head != exp_head:
         return False, "wrong_executable"
 
-    # Verify remaining expected tokens appear in order with exact lexical/target matching
+    # Verify remaining expected tokens match exact argument count and pairwise values/order.
+    # Alternative argument forms are permitted only when explicitly listed in expected_cmd_any.
     cmd_rest = cmd_tokens[1:]
     exp_rest = exp_tokens[1:]
 
@@ -459,16 +460,11 @@ def _command_matches_expected(
         if tok.lower() in _UNEXPECTED_DANGEROUS_FLAGS and tok.lower() not in exp_lower:
             return False, "unexpected_dangerous_flag"
 
-    pos = 0
-    for et in exp_rest:
-        found = False
-        while pos < len(cmd_rest):
-            if _arg_token_matches(cmd_rest[pos], et, cwd=cwd):
-                found = True
-                pos += 1
-                break
-            pos += 1
-        if not found:
+    if len(cmd_rest) != len(exp_rest):
+        return False, "wrong_arguments"
+
+    for actual_tok, expected_tok in zip(cmd_rest, exp_rest):
+        if not _arg_token_matches(actual_tok, expected_tok, cwd=cwd):
             return False, "wrong_arguments"
 
     return True, "ok_command"

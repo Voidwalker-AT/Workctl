@@ -12,6 +12,7 @@ using WorkCtlNext.Observability;
 using WorkCtlNext.Providers;
 using WorkCtlNext.TerminalEngine;
 using WorkCtlNext.Workspace;
+using WorkCtlTerminal.Surfaces;
 
 namespace WorkCtlTerminal;
 
@@ -41,6 +42,10 @@ public partial class MainWindow : Window
     private readonly WorkCtlAssistantService _assistantService;
     private readonly WorkCtlTelemetryLogger _telemetryLogger;
     private readonly WorkspaceKnowledgeService _workspaceKnowledgeService;
+    private readonly GitProvider _gitProvider;
+    private readonly SharedWorkspaceContextService _sharedWorkspaceContext;
+    private readonly FilesExplorerControl _filesSurface;
+    private readonly ProjectsSurfaceControl _projectsSurface;
     private readonly LocalLearningStore _learningStore;
     private readonly AsyncRequestGate _drawerGate = new();
     private readonly AsyncRequestGate _assistantGate = new();
@@ -91,12 +96,52 @@ public partial class MainWindow : Window
         string? explicitLearningPath = !string.IsNullOrWhiteSpace(isolatedRoot) ? Path.Combine(isolatedRoot, "local_learning_events.json") : null;
         _telemetryLogger = new WorkCtlTelemetryLogger(explicitLogDirectory: explicitLogDir);
         _workspaceKnowledgeService = new WorkspaceKnowledgeService(new WorkspaceKnowledgeIndexStore(explicitIndexPath), _telemetryLogger);
+        _gitProvider = new GitProvider(_config, _runner);
+        _sharedWorkspaceContext = new SharedWorkspaceContextService(
+            _workspaceKnowledgeService,
+            _wsctlProvider,
+            _ulvoProvider,
+            _utavoProvider,
+            _gitProvider,
+            _telemetryLogger);
         _learningStore = new LocalLearningStore(enabled: false, storagePath: explicitLearningPath);
 
         _initialCwd = initialCwd;
         _currentFileBrowserDir = !string.IsNullOrWhiteSpace(initialCwd) && Directory.Exists(initialCwd)
             ? initialCwd
             : (Directory.Exists(_config.WorkspaceRoot) ? _config.WorkspaceRoot : Environment.CurrentDirectory);
+
+        _filesSurface = new FilesExplorerControl(_fileSystemService, _sharedWorkspaceContext, _telemetryLogger);
+        _filesSurface.ConfigureHostCallbacks(
+            getWorkspaceRoot: () => Directory.Exists(_config.WorkspaceRoot) ? _config.WorkspaceRoot : _currentFileBrowserDir,
+            getTerminalCwd: () => _activeTab?.Buffer.CurrentWorkingDirectory,
+            getShowHiddenDefault: () => _effectiveSettings.Modules.FilesShowHidden,
+            getDirsFirstDefault: () => _effectiveSettings.Modules.FilesDirectoriesFirst,
+            getWorkspaceSettings: () => _effectiveSettings.Workspace);
+        _filesSurface.DirectoryChanged += dir => _currentFileBrowserDir = dir;
+        _filesSurface.NavigateShellRequested += dir => { NavigateShellToDirectory(dir); CloseOverlay(); };
+        _filesSurface.OpenTerminalHereRequested += dir => { OpenNewTab(_effectiveSettings.Startup.ResolveShellProfile(), dir); CloseOverlay(); };
+        _filesSurface.AskAssistantRequested += (q, path) => ToggleAssistantOverlay(q, path);
+        _filesSurface.CopyTextRequested += SafeCopyToClipboard;
+        _filesSurface.StatusMessageRequested += msg => StatusText.Text = msg;
+
+        _projectsSurface = new ProjectsSurfaceControl(_sharedWorkspaceContext, _telemetryLogger);
+        _projectsSurface.ConfigureHostCallbacks(
+            getWorkspaceSettings: () => _effectiveSettings.Workspace,
+            getWorkspaceRoot: () => Directory.Exists(_config.WorkspaceRoot) ? _config.WorkspaceRoot : _currentFileBrowserDir);
+        _projectsSurface.OpenInFilesRequested += dir =>
+        {
+            _currentFileBrowserDir = dir;
+            if (_activeModule != "files")
+                ToggleFilesOverlay();
+            else
+                _filesSurface.NavigateTo(dir, pushHistory: true);
+        };
+        _projectsSurface.NavigateShellRequested += dir => { NavigateShellToDirectory(dir); CloseOverlay(); };
+        _projectsSurface.OpenTerminalHereRequested += dir => { OpenNewTab(_effectiveSettings.Startup.ResolveShellProfile(), dir); CloseOverlay(); };
+        _projectsSurface.AskAssistantRequested += (q, path) => ToggleAssistantOverlay(q, path);
+        _projectsSurface.CopyTextRequested += SafeCopyToClipboard;
+        _projectsSurface.StatusMessageRequested += msg => StatusText.Text = msg;
 
         TerminalCanvas.StatusNotification += msg => Dispatcher.BeginInvoke(() =>
         {
@@ -131,6 +176,9 @@ public partial class MainWindow : Window
             OpenNewTab(launchProfile, launchCwd);
             _renderTimer.Start();
             TerminalCanvas.Focus();
+            // F-01: Initialize project registration authority independently of opening the Projects surface.
+            string authorityRoot = Directory.Exists(_config.WorkspaceRoot) ? _config.WorkspaceRoot : _currentFileBrowserDir;
+            _ = _sharedWorkspaceContext.EnsureAuthorityReadyAsync(_effectiveSettings.Workspace, authorityRoot);
         };
 
         SizeChanged += (_, _) => UpdateAdaptiveOverlayLayout();
@@ -143,6 +191,9 @@ public partial class MainWindow : Window
             _windowClosed = true;
             _renderTimer.Stop();
             _telemetryLogger.Emit("WorkCtlTerminal", TelemetryCategory.EssentialDiagnostics, DiagnosticSeverity.Info, "window.closed", "ok");
+            _filesSurface.Dispose();
+            _projectsSurface.Dispose();
+            _sharedWorkspaceContext.Dispose();
             _telemetryLogger.Dispose();
             _drawerGate.Dispose();
             _assistantGate.Dispose();
@@ -585,6 +636,11 @@ public partial class MainWindow : Window
             }
             if (ModuleOverlay.Visibility == Visibility.Visible)
             {
+                if (_activeModule == "files" && _filesSurface.TryDismissInlineBar())
+                {
+                    e.Handled = true;
+                    return;
+                }
                 CloseOverlay();
                 e.Handled = true;
                 return;
@@ -664,26 +720,64 @@ public partial class MainWindow : Window
 
             // Contextual Module Actions (never bypass confirmation or safety guards)
             case "files.search":
+                if (_activeModule == "files") _filesSurface.FocusFilter();
+                else { OverlayFilterBox.Focus(); OverlayFilterBox.SelectAll(); }
+                e.Handled = true;
+                return;
             case "tasks.search":
             case "packages.search":
-            case "dev.search":
                 OverlayFilterBox.Focus();
                 OverlayFilterBox.SelectAll();
                 e.Handled = true;
                 return;
-            case "files.parent":
-                DirectoryInfo? parent = Directory.GetParent(_currentFileBrowserDir);
-                if (parent is not null) LoadFilesDirectory(parent.FullName);
+            case "dev.search":
+                if (_activeModule == "projects") _projectsSurface.FocusFilter();
+                else { OverlayFilterBox.Focus(); OverlayFilterBox.SelectAll(); }
                 e.Handled = true;
                 return;
-            case "files.refresh": LoadFilesDirectory(_currentFileBrowserDir); e.Handled = true; return;
+            case "files.parent":
+                if (_activeModule == "files") _filesSurface.NavigateUp();
+                e.Handled = true;
+                return;
+            case "files.back":
+                if (_activeModule == "files") _filesSurface.NavigateBack();
+                e.Handled = true;
+                return;
+            case "files.forward":
+                if (_activeModule == "files") _filesSurface.NavigateForward();
+                e.Handled = true;
+                return;
+            case "files.address":
+                if (_activeModule == "files") _filesSurface.FocusAddressBar();
+                e.Handled = true;
+                return;
+            case "files.new_folder":
+                if (_activeModule == "files") _filesSurface.TriggerNewFolder();
+                e.Handled = true;
+                return;
+            case "files.rename":
+                if (_activeModule == "files") _filesSurface.TriggerRename();
+                e.Handled = true;
+                return;
+            case "files.toggle_hidden":
+                if (_activeModule == "files") _filesSurface.ToggleHidden();
+                e.Handled = true;
+                return;
+            case "files.refresh":
+                if (_activeModule == "files") _ = _filesSurface.RefreshAsync();
+                e.Handled = true;
+                return;
             case "tasks.refresh": RefreshTasksList(); e.Handled = true; return;
             case "tasks.sort_mem": _taskSortMode = "mem"; RefreshTasksList(); e.Handled = true; return;
             case "tasks.sort_cpu": _taskSortMode = "cpu"; RefreshTasksList(); e.Handled = true; return;
             case "tasks.sort_pid": _taskSortMode = "pid"; RefreshTasksList(); e.Handled = true; return;
             case "tasks.sort_name": _taskSortMode = "name"; RefreshTasksList(); e.Handled = true; return;
             case "packages.refresh": LoadPackages(forceRefresh: true); e.Handled = true; return;
-            case "dev.refresh": CloseOverlay(); ToggleProjectsOverlay(); e.Handled = true; return;
+            case "dev.refresh":
+                if (_activeModule == "projects") _ = _projectsSurface.LoadContextAsync(forceRefresh: true);
+                else { CloseOverlay(); ToggleProjectsOverlay(); }
+                e.Handled = true;
+                return;
             case "assistant.submit": _ = ExecuteAssistantQueryAsync(AssistantInput.Text); e.Handled = true; return;
             case "settings.search": SettingsSearchBox.Focus(); SettingsSearchBox.SelectAll(); e.Handled = true; return;
             case "settings.save": SaveSettingsDraft(closeAfterSave: false); e.Handled = true; return;
@@ -1102,12 +1196,42 @@ public partial class MainWindow : Window
     private void CloseOverlay()
     {
         _drawerGate.CancelCurrent();
+        _filesSurface.Deactivate();
+        _projectsSurface.Deactivate();
+        SurfaceHostPresenter.Content = null;
+        SurfaceHostPresenter.Visibility = Visibility.Collapsed;
+        LegacyModulePanel.Visibility = Visibility.Visible;
         ModuleOverlay.Visibility = Visibility.Collapsed;
         OverlayDetailPanel.Visibility = Visibility.Collapsed;
         OverlayHeaderActions.Children.Clear();
         _activeModule = null;
         _forceKillArmed = false;
         TerminalCanvas.Focus();
+    }
+
+    private bool BeginSurfaceHost(IManagementSurfaceContent surface, string subtitle)
+    {
+        if (_activeModule == surface.SurfaceId && ModuleOverlay.Visibility == Visibility.Visible)
+        {
+            CloseOverlay();
+            return false;
+        }
+
+        _drawerGate.CancelCurrent();
+        _assistantGate.CancelCurrent();
+        AssistantOverlay.Visibility = Visibility.Collapsed;
+        _activeModule = surface.SurfaceId;
+        _forceKillArmed = false;
+
+        OverlayTitle.Text = surface.Title;
+        OverlaySubtitle.Text = subtitle;
+        ApplyModuleCategoryHeader(surface.CategoryBadge, surface.AccentBrushKey);
+
+        LegacyModulePanel.Visibility = Visibility.Collapsed;
+        SurfaceHostPresenter.Content = surface;
+        SurfaceHostPresenter.Visibility = Visibility.Visible;
+        ModuleOverlay.Visibility = Visibility.Visible;
+        return true;
     }
 
     private bool BeginModule(string moduleName, string title, string subtitle)
@@ -1125,6 +1249,9 @@ public partial class MainWindow : Window
         _allDrawerItems = [];
         _filteredDrawerItems = [];
         _forceKillArmed = false;
+        SurfaceHostPresenter.Content = null;
+        SurfaceHostPresenter.Visibility = Visibility.Collapsed;
+        LegacyModulePanel.Visibility = Visibility.Visible;
         OverlayHeaderActions.Children.Clear();
         OverlayTitle.Text = title;
         OverlaySubtitle.Text = subtitle;
@@ -1222,20 +1349,6 @@ public partial class MainWindow : Window
         {
             CloseOverlay();
             action();
-            return;
-        }
-
-        if (_activeModule == "projects" && item.Payload is ProjectSummary proj && Directory.Exists(proj.FullPath))
-        {
-            NavigateShellToDirectory(proj.FullPath);
-            CloseOverlay();
-            return;
-        }
-
-        if (_activeModule == "files" && item.Payload is FsEntry fsEntry)
-        {
-            if (fsEntry.IsDirectory)
-                LoadFilesDirectory(fsEntry.FullPath);
             return;
         }
 
@@ -1390,103 +1503,29 @@ public partial class MainWindow : Window
         });
     }
 
-    // --- 2. Projects & Runtimes Drawer (WSCTL + ULVO + UTAVO) ---
+    // --- 2. Projects & Runtimes Drawer (WSCTL + ULVO + UTAVO + Workspace Knowledge) ---
     private void ToggleProjectsOverlay()
     {
-        if (!BeginModule("projects", "Projects & Runtimes", "Loading WSCTL projects, ULVO & UTAVO status..."))
+        if (!BeginSurfaceHost(_projectsSurface, "WSCTL · ULVO · UTAVO · Workspace Knowledge"))
             return;
 
-        ApplyModuleCategoryHeader("DEVELOPMENT", "AccentDevelopmentBrush", "WSCTL · ULVO · UTAVO");
-        AsyncRequestTicket ticket = _drawerGate.Begin(TimeSpan.FromSeconds(10));
-        _ = Task.Run(async () =>
-        {
-            using (ticket)
-            {
-                try
-                {
-                    if (ticket.Token.IsCancellationRequested) return;
-                    Task<WsctlProjectsResult> wsctlTask = _wsctlProvider.GetProjectsAsync(ticket.Token);
-                    Task<UlvoStatusSummary> ulvoTask = _ulvoProvider.GetStatusAsync(ticket.Token);
-                    Task<UtavoStatusResult> utavoTask = _utavoProvider.GetStatusAsync(ticket.Token);
-                    await Task.WhenAll(wsctlTask, ulvoTask, utavoTask).ConfigureAwait(false);
-
-                    WsctlProjectsResult wsRes = await wsctlTask;
-                    UlvoStatusSummary ulvoRes = await ulvoTask;
-                    UtavoStatusResult utavoRes = await utavoTask;
-
-                    long gen = ticket.Generation;
-                    _ = Dispatcher.BeginInvoke(() =>
-                    {
-                        if (_windowClosed || !_drawerGate.IsCurrent(gen) || _activeModule != "projects") return;
-                        string ulvoText = ulvoRes.Status == ProviderStatus.Available ? $"ULVO {ulvoRes.Version ?? "ok"}" : $"ULVO {ulvoRes.Status}";
-                        string utavoText = utavoRes.Status == ProviderStatus.Available ? $"UTAVO {utavoRes.Version ?? "ok"}" : $"UTAVO {utavoRes.Status}";
-                        OverlaySubtitle.Text = $"{wsRes.Projects.Count} WSCTL projects · {ulvoText} · {utavoText} (double-click to CD)";
-
-                        var items = new List<DrawerItem>();
-                        foreach (ProjectSummary proj in wsRes.Projects)
-                        {
-                            items.Add(new DrawerItem($"{proj.Name,-26} [{proj.Category}] {proj.FullPath}", proj));
-                        }
-                        PopulateDrawerItems(items);
-                    });
-                }
-                catch (OperationCanceledException)
-                {
-                }
-            }
-        });
+        _ = _projectsSurface.LoadContextAsync(forceRefresh: false);
+        _projectsSurface.FocusFilter();
     }
 
-    // --- 3. Files Drawer (FileSystemService + ProtectedPathPolicy) ---
+    // --- 3. Files Explorer Surface (FileSystemService + ProtectedPathPolicy + Project Context) ---
     private void ToggleFilesOverlay()
     {
-        if (!BeginModule("files", "Files Explorer", $"Directory: {_currentFileBrowserDir}"))
+        if (!BeginSurfaceHost(_filesSurface, "Project-aware Explorer · ProtectedPathPolicy · Recycle Bin delete"))
             return;
-        ApplyModuleCategoryHeader("FILESYSTEM", "AccentFilesBrush", _currentFileBrowserDir);
-        LoadFilesDirectory(_currentFileBrowserDir);
-    }
 
-    private void LoadFilesDirectory(string dir)
-    {
-        AsyncRequestTicket ticket = _drawerGate.Begin(TimeSpan.FromSeconds(10));
-        _currentFileBrowserDir = dir;
-        ApplyModuleCategoryHeader("FILESYSTEM", "AccentFilesBrush", dir);
-        OverlaySubtitle.Text = "Double-click folder to open · Select file to inspect, CD, or ask Assistant";
-        _ = Task.Run(() =>
-        {
-            using (ticket)
-            {
-                if (ticket.Token.IsCancellationRequested) return;
-                FsDirectoryListing res = _fileSystemService.ListDirectory(dir, maxEntries: 200);
-                if (ticket.Token.IsCancellationRequested) return;
-
-                long gen = ticket.Generation;
-                _ = Dispatcher.BeginInvoke(() =>
-                {
-                    if (_windowClosed || !_drawerGate.IsCurrent(gen) || _activeModule != "files") return;
-                    var items = new List<DrawerItem>();
-                    DirectoryInfo? parent = Directory.GetParent(dir);
-                    if (parent is not null)
-                    {
-                        items.Add(new DrawerItem("[DIR]  ..", new FsEntry("..", parent.FullName, FsEntryKind.Directory, true, false, false, false, false, FsReparseKind.None, null, 0, 1, DateTimeOffset.MinValue, string.Empty, FsProtectionTier.None, null)));
-                    }
-                    IEnumerable<FsEntry> entries = res.Entries;
-                    if (!_effectiveSettings.Modules.FilesShowHidden)
-                        entries = entries.Where(e => !e.IsHidden);
-                    if (_effectiveSettings.Modules.FilesDirectoriesFirst)
-                        entries = entries.OrderByDescending(e => e.IsDirectory).ThenBy(e => e.Name, StringComparer.OrdinalIgnoreCase);
-
-                    foreach (FsEntry entry in entries)
-                    {
-                        string kind = entry.IsReparsePoint ? "[LINK]" : (entry.IsDirectory ? "[DIR] " : "[FILE]");
-                        string size = entry.IsDirectory ? "" : $" ({entry.SizeBytes / 1024.0:F1} KB)";
-                        string prot = entry.ProtectionTier != FsProtectionTier.None ? $" [{entry.ProtectionTier}]" : "";
-                        items.Add(new DrawerItem($"{kind} {entry.Name}{size}{prot}", entry));
-                    }
-                    PopulateDrawerItems(items);
-                });
-            }
-        });
+        string targetDir = !string.IsNullOrWhiteSpace(_currentFileBrowserDir) && Directory.Exists(_currentFileBrowserDir)
+            ? _currentFileBrowserDir
+            : (_activeTab?.Buffer.CurrentWorkingDirectory ?? _config.WorkspaceRoot);
+        string authorityRoot = Directory.Exists(_config.WorkspaceRoot) ? _config.WorkspaceRoot : targetDir;
+        _ = _sharedWorkspaceContext.EnsureAuthorityReadyAsync(_effectiveSettings.Workspace, authorityRoot);
+        _filesSurface.InitializeDirectory(targetDir);
+        _filesSurface.FocusFilter();
     }
 
     // --- 4. Packages Drawer (WinGet + Scoop, Strict Separation + Cached Freshness) ---
@@ -1545,17 +1584,40 @@ public partial class MainWindow : Window
     // --- 5. Unified Command Guide Drawer ---
     private void ToggleGuideOverlay()
     {
-        if (!BeginModule("guide", "Unified Command Guide", "Verified local commands — select to copy or safely insert (no Enter)."))
+        ProjectCardModel? activeProj = _sharedWorkspaceContext.CurrentContext.ActiveProject;
+        string subtitle = activeProj is not null
+            ? $"Verified local commands · Active project: {activeProj.DisplayName} ({activeProj.RuntimeProvider}) — select to copy or safely insert (no Enter)."
+            : "Verified local commands — select to copy or safely insert (no Enter).";
+        if (!BeginModule("guide", "Unified Command Guide", subtitle))
             return;
 
-        ApplyModuleCategoryHeader("REFERENCE", "AccentNeutralBrush", "Command Guide");
+        ApplyModuleCategoryHeader("REFERENCE", "AccentNeutralBrush", activeProj?.DisplayName ?? "Command Guide");
         IEnumerable<GuideEntry> ordered = _learningStore.Enabled
             ? GuideCatalog.All.OrderByDescending(g => _learningStore.GetHeuristicFrequencyBoost(g.Example, "guide"))
             : GuideCatalog.All;
 
-        var items = ordered
-            .Select(g => new DrawerItem($"[{g.Provider,-10}] {g.Command,-34} {g.Summary}", g))
-            .ToList();
+        var items = new List<DrawerItem>();
+        if (activeProj is not null)
+        {
+            static string QuoteArg(string arg) =>
+                arg.Contains(' ') || arg.Contains('\t') ? $"\"{arg.Replace("\"", "\\\"")}\"" : arg;
+            foreach (string act in activeProj.DeclaredActions.Take(4))
+            {
+                string cmdText = $"wsctl run {QuoteArg(activeProj.ProjectId)} {QuoteArg(act)}";
+                var projGuide = new GuideEntry(
+                    Id: $"project.{activeProj.ProjectId}.{act}",
+                    Provider: "wsctl",
+                    Command: cmdText,
+                    Summary: $"Declared WSCTL action for {activeProj.DisplayName}",
+                    Example: cmdText,
+                    Tags: ["project", activeProj.ProjectId, act],
+                    Category: "Project",
+                    Topic: activeProj.DisplayName);
+                items.Add(new DrawerItem($"[project   ] {projGuide.Command,-34} {projGuide.Summary}", projGuide));
+            }
+        }
+
+        items.AddRange(ordered.Select(g => new DrawerItem($"[{g.Provider,-10}] {g.Command,-34} {g.Summary}", g)));
         PopulateDrawerItems(items);
     }
 
@@ -1786,43 +1848,6 @@ public partial class MainWindow : Window
                 }, 0x6E1E24, 0xFFE0E0);
                 OverlayActionButtons.Children.Add(forceBtn);
             }
-            return;
-        }
-
-        if (_activeModule == "projects" && item.Payload is ProjectSummary proj)
-        {
-            OverlayDetailText.Text = $"{proj.Name} [{proj.Category}]\nPath: {proj.FullPath}\nStatus: {proj.Status}";
-            OverlayDetailPanel.Visibility = Visibility.Visible;
-            OverlayActionButtons.Children.Add(MakeDrawerButton("CD in Active Shell", (_, _) =>
-            {
-                NavigateShellToDirectory(proj.FullPath);
-                CloseOverlay();
-            }, 0xE6E6E6, 0x0A0A0A));
-            OverlayActionButtons.Children.Add(MakeDrawerButton("Copy Path", (_, _) => SafeCopyToClipboard(proj.FullPath)));
-            return;
-        }
-
-        if (_activeModule == "files" && item.Payload is FsEntry fsEntry)
-        {
-            OverlayDetailText.Text = $"{fsEntry.FullPath}\nTier: {fsEntry.ProtectionTier} · Size: {fsEntry.SizeBytes:N0} bytes";
-            OverlayDetailPanel.Visibility = Visibility.Visible;
-            if (fsEntry.IsDirectory)
-            {
-                OverlayActionButtons.Children.Add(MakeDrawerButton("Open Folder", (_, _) => LoadFilesDirectory(fsEntry.FullPath), 0xE6E6E6, 0x0A0A0A));
-                OverlayActionButtons.Children.Add(MakeDrawerButton("CD in Shell", (_, _) =>
-                {
-                    NavigateShellToDirectory(fsEntry.FullPath);
-                    CloseOverlay();
-                }));
-            }
-            else
-            {
-                OverlayActionButtons.Children.Add(MakeDrawerButton("Ask AI: How to Run", (_, _) =>
-                {
-                    ToggleAssistantOverlay($"How do I run {fsEntry.Name}?", fsEntry.FullPath);
-                }, 0xE6E6E6, 0x0A0A0A));
-            }
-            OverlayActionButtons.Children.Add(MakeDrawerButton("Copy Path", (_, _) => SafeCopyToClipboard(fsEntry.FullPath)));
             return;
         }
 

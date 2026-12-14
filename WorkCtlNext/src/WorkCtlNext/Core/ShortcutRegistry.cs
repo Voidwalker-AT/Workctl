@@ -91,6 +91,12 @@ public static class ShortcutRegistry
         // Contextual Module Scopes (mutually exclusive — never steal native shell typing)
         new("files.search", "Search Files Drawer", "Files", ShortcutScope.Files, "Ctrl+F", "Focus the Files Explorer filter box."),
         new("files.parent", "Parent Directory", "Files", ShortcutScope.Files, "Alt+Up", "Navigate to the parent directory in Files Explorer."),
+        new("files.back", "Back Directory", "Files", ShortcutScope.Files, "Alt+Left", "Navigate back in Files Explorer history."),
+        new("files.forward", "Forward Directory", "Files", ShortcutScope.Files, "Alt+Right", "Navigate forward in Files Explorer history."),
+        new("files.address", "Focus Address Bar", "Files", ShortcutScope.Files, "Alt+D", "Switch Files Explorer breadcrumb bar to direct path entry."),
+        new("files.new_folder", "New Folder", "Files", ShortcutScope.Files, "Ctrl+N", "Create a new folder in the current Files Explorer directory."),
+        new("files.rename", "Rename Selected Item", "Files", ShortcutScope.Files, "F2", "Rename the selected file or folder in Files Explorer."),
+        new("files.toggle_hidden", "Toggle Hidden Files", "Files", ShortcutScope.Files, "Ctrl+H", "Show or hide hidden files in Files Explorer."),
         new("files.refresh", "Refresh Directory", "Files", ShortcutScope.Files, "F5", "Reload the current Files Explorer directory."),
 
         new("tasks.search", "Search Processes", "Task Manager", ShortcutScope.Tasks, "Ctrl+F", "Focus the full-snapshot Task Manager process search."),

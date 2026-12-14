@@ -68,38 +68,45 @@
         <local:TerminalCanvasControl x:Name="TerminalCanvas" Grid.Row="2"/>
 
         <!-- Non-Blocking Monochrome Management Drawer (Overlay — never disrupts live ConPTY shell sessions) -->
-        <Border x:Name="ModuleOverlay" Grid.Row="2" Visibility="Collapsed" Background="#F5141414" BorderBrush="{DynamicResource BorderSubtleBrush}" BorderThickness="1,0,0,0" Width="560" HorizontalAlignment="Right">
+        <Border x:Name="ModuleOverlay" Grid.Row="2" Visibility="Collapsed" Background="#F5141414" BorderBrush="{DynamicResource BorderSubtleBrush}" BorderThickness="1,0,0,0" Width="580" MaxWidth="720" HorizontalAlignment="Right">
             <DockPanel>
                 <!-- Restrained 2px semantic category indicator bar -->
                 <Border x:Name="OverlayAccentBar" DockPanel.Dock="Top" Height="2" Background="{DynamicResource BorderSubtleBrush}"/>
 
                 <DockPanel Margin="12">
-                    <DockPanel DockPanel.Dock="Top" Margin="0,0,0,4">
+                    <DockPanel DockPanel.Dock="Top" Margin="0,0,0,4" LastChildFill="True">
+                        <!-- Close button MUST precede the last child in DockPanel so LastChildFill does not stretch it -->
+                        <Button x:Name="BtnCloseOverlay" DockPanel.Dock="Right" AutomationProperties.Name="Close Module Drawer" ToolTip="Close (Esc)" Click="OnCloseOverlay" Padding="7,4" Margin="8,0,0,0" Background="Transparent" BorderBrush="Transparent" VerticalAlignment="Center">
+                            <Path Data="{StaticResource IconClose}" Stroke="{DynamicResource TextSecondaryBrush}" StrokeThickness="1.5" Width="11" Height="11" Stretch="Uniform"/>
+                        </Button>
                         <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
                             <Border x:Name="OverlayCategoryPill" Background="{DynamicResource SurfaceSelectionBrush}" BorderBrush="{DynamicResource BorderSubtleBrush}" BorderThickness="1" CornerRadius="2" Padding="5,1" Margin="0,0,8,0">
                                 <TextBlock x:Name="OverlayCategoryBadge" Text="MODULE" FontFamily="Cascadia Mono, Consolas" FontSize="10" FontWeight="SemiBold" Foreground="{DynamicResource TextSecondaryBrush}"/>
                             </Border>
-                            <TextBlock x:Name="OverlayTitle" Text="Module" FontWeight="SemiBold" FontSize="14" Foreground="{DynamicResource TextPrimaryBrush}" VerticalAlignment="Center"/>
+                            <TextBlock x:Name="OverlayTitle" Text="Module" FontWeight="SemiBold" FontSize="14" Foreground="{DynamicResource TextPrimaryBrush}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
                         </StackPanel>
-                        <Button Content="Close (Esc)" DockPanel.Dock="Right" Click="OnCloseOverlay" Padding="8,2" Background="{DynamicResource SurfaceElevatedBrush}" Foreground="{DynamicResource TextPrimaryBrush}" BorderBrush="{DynamicResource BorderSubtleBrush}" FontSize="11"/>
                     </DockPanel>
 
                     <TextBlock x:Name="OverlayBreadcrumb" DockPanel.Dock="Top" Visibility="Collapsed" Foreground="{DynamicResource AccentFilesBrush}" FontFamily="Cascadia Mono, Consolas" FontSize="11" Margin="0,0,0,4" TextWrapping="Wrap"/>
                     <TextBlock x:Name="OverlaySubtitle" DockPanel.Dock="Top" Foreground="{DynamicResource TextSecondaryBrush}" FontSize="11" Margin="0,0,0,6" TextWrapping="Wrap"/>
 
-                    <WrapPanel x:Name="OverlayHeaderActions" DockPanel.Dock="Top" Orientation="Horizontal" Margin="0,0,0,6"/>
+                    <ContentControl x:Name="SurfaceHostPresenter" Visibility="Collapsed"/>
 
-                    <TextBox x:Name="OverlayFilterBox" DockPanel.Dock="Top" Background="{DynamicResource SurfaceBgBrush}" Foreground="{DynamicResource TextPrimaryBrush}" BorderBrush="{DynamicResource BorderSubtleBrush}" CaretBrush="{DynamicResource TextPrimaryBrush}" Padding="6,4" Margin="0,0,0,8" FontFamily="Cascadia Mono, Consolas" FontSize="12" TextChanged="OnOverlayFilterChanged" KeyDown="OnOverlayFilterKeyDown"/>
+                    <DockPanel x:Name="LegacyModulePanel">
+                        <WrapPanel x:Name="OverlayHeaderActions" DockPanel.Dock="Top" Orientation="Horizontal" Margin="0,0,0,6"/>
 
-                    <!-- Context Action Bar + Detail Preview Panel (Bottom of Drawer) -->
-                    <Border x:Name="OverlayDetailPanel" DockPanel.Dock="Bottom" Visibility="Collapsed" Background="{DynamicResource SurfaceBgBrush}" BorderBrush="{DynamicResource BorderSubtleBrush}" BorderThickness="1" Padding="8" Margin="0,8,0,0">
-                        <StackPanel>
-                            <TextBlock x:Name="OverlayDetailText" Foreground="{DynamicResource TextPrimaryBrush}" FontFamily="Cascadia Mono, Consolas" FontSize="11" TextWrapping="Wrap" Margin="0,0,0,8"/>
-                            <WrapPanel x:Name="OverlayActionButtons" Orientation="Horizontal"/>
-                        </StackPanel>
-                    </Border>
+                        <TextBox x:Name="OverlayFilterBox" DockPanel.Dock="Top" Background="{DynamicResource SurfaceBgBrush}" Foreground="{DynamicResource TextPrimaryBrush}" BorderBrush="{DynamicResource BorderSubtleBrush}" CaretBrush="{DynamicResource TextPrimaryBrush}" Padding="6,4" Margin="0,0,0,8" FontFamily="Cascadia Mono, Consolas" FontSize="12" TextChanged="OnOverlayFilterChanged" KeyDown="OnOverlayFilterKeyDown"/>
 
-                    <ListBox x:Name="OverlayList" Background="{DynamicResource SurfaceBgBrush}" Foreground="{DynamicResource TextPrimaryBrush}" BorderBrush="{DynamicResource BorderSubtleBrush}" FontFamily="Cascadia Mono, Consolas" FontSize="12" SelectionChanged="OnOverlaySelectionChanged" MouseDoubleClick="OnOverlayDoubleClick"/>
+                        <!-- Context Action Bar + Detail Preview Panel (Bottom of Drawer) -->
+                        <Border x:Name="OverlayDetailPanel" DockPanel.Dock="Bottom" Visibility="Collapsed" Background="{DynamicResource SurfaceBgBrush}" BorderBrush="{DynamicResource BorderSubtleBrush}" BorderThickness="1" Padding="8" Margin="0,8,0,0">
+                            <StackPanel>
+                                <TextBlock x:Name="OverlayDetailText" Foreground="{DynamicResource TextPrimaryBrush}" FontFamily="Cascadia Mono, Consolas" FontSize="11" TextWrapping="Wrap" Margin="0,0,0,8"/>
+                                <WrapPanel x:Name="OverlayActionButtons" Orientation="Horizontal"/>
+                            </StackPanel>
+                        </Border>
+
+                        <ListBox x:Name="OverlayList" Background="{DynamicResource SurfaceBgBrush}" Foreground="{DynamicResource TextPrimaryBrush}" BorderBrush="{DynamicResource BorderSubtleBrush}" FontFamily="Cascadia Mono, Consolas" FontSize="12" SelectionChanged="OnOverlaySelectionChanged" MouseDoubleClick="OnOverlayDoubleClick"/>
+                    </DockPanel>
                 </DockPanel>
             </DockPanel>
         </Border>

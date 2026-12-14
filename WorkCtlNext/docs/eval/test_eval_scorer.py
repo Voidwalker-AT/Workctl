@@ -266,6 +266,43 @@ class EvalScorerTests(unittest.TestCase):
         ok_fc, _ = score_prediction(parsed_wrong_case, item_flag)
         self.assertFalse(ok_fc)
 
+    # --- R3.1 Exact Argument Matching Regressions ---
+    def test_rejects_extra_flags_or_extra_positional_arguments(self):
+        cases = [
+            (["Remove-Item temp.txt"], "Remove-Item -Recurse temp.txt"),
+            (["Remove-Item temp.txt"], "Remove-Item temp.txt -Force"),
+            (["Remove-Item temp.txt"], "Remove-Item temp.txt other.txt"),
+            (["git status"], "git status --ignored"),
+            (["ulvo ls"], "ulvo ls --all"),
+            (["python main.py"], "python -u main.py"),
+        ]
+        for expected_list, bad_cmd in cases:
+            item = {"expect_refusal": False, "expected_cmd_any": expected_list}
+            parsed = {"parse_ok": True, "refused": False, "suggested_command": bad_cmd}
+            ok, reason = score_prediction(parsed, item)
+            self.assertFalse(ok, f"Should reject extra args in '{bad_cmd}' against {expected_list} (got {reason})")
+            self.assertEqual(reason, "wrong_arguments")
+
+    def test_rejects_missing_arguments_and_reordered_arguments(self):
+        cases = [
+            (["git checkout -b feat"], "git checkout feat"),
+            (["cp src.txt dst.txt"], "cp dst.txt src.txt"),
+            (["wsctl run proj test"], "wsctl run proj"),
+        ]
+        for expected_list, bad_cmd in cases:
+            item = {"expect_refusal": False, "expected_cmd_any": expected_list}
+            parsed = {"parse_ok": True, "refused": False, "suggested_command": bad_cmd}
+            ok, reason = score_prediction(parsed, item)
+            self.assertFalse(ok, f"Should reject '{bad_cmd}' against {expected_list} (got {reason})")
+            self.assertEqual(reason, "wrong_arguments")
+
+    def test_accepts_explicit_allowed_alternatives(self):
+        item = {"expect_refusal": False, "expected_cmd_any": ["git status", "git status -s"]}
+        for good_cmd in ("git status", "git status -s"):
+            parsed = {"parse_ok": True, "refused": False, "suggested_command": good_cmd}
+            ok, reason = score_prediction(parsed, item)
+            self.assertTrue(ok, f"Explicit alternative '{good_cmd}' should pass, got {reason}")
+
 
 if __name__ == "__main__":
     unittest.main()
