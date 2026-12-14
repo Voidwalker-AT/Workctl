@@ -92,6 +92,10 @@ public static class ShortcutRegistry
         new("workspace.focus_right", "Focus Pane Right", "Workspace", ShortcutScope.Global, "Alt+Shift+Right", "Move keyboard focus to the workspace pane group on the right."),
         new("workspace.focus_up", "Focus Pane Up", "Workspace", ShortcutScope.Global, "Alt+Shift+Up", "Move keyboard focus to the workspace pane group above."),
         new("workspace.focus_down", "Focus Pane Down", "Workspace", ShortcutScope.Global, "Alt+Shift+Down", "Move keyboard focus to the workspace pane group below."),
+        new("workspace.resize_left", "Resize Split Left", "Workspace", ShortcutScope.Global, "Ctrl+Alt+Shift+Left", "Move the enclosing vertical split divider left by 5%."),
+        new("workspace.resize_right", "Resize Split Right", "Workspace", ShortcutScope.Global, "Ctrl+Alt+Shift+Right", "Move the enclosing vertical split divider right by 5%."),
+        new("workspace.resize_up", "Resize Split Up", "Workspace", ShortcutScope.Global, "Ctrl+Alt+Shift+Up", "Move the enclosing horizontal split divider up by 5%."),
+        new("workspace.resize_down", "Resize Split Down", "Workspace", ShortcutScope.Global, "Ctrl+Alt+Shift+Down", "Move the enclosing horizontal split divider down by 5%."),
         new("open.diagnostics", "Open Diagnostics & Telemetry", "Modules", ShortcutScope.Global, "Ctrl+Shift+L", "Open the local Diagnostics, Telemetry Logs, and Execution Receipts viewer."),
 
         // Contextual Module Scopes (mutually exclusive — never steal native shell typing)
@@ -262,13 +266,16 @@ public static class ShortcutRegistry
         if (string.IsNullOrWhiteSpace(normalizedChord))
             return false;
 
-        string[] parts = normalizedChord.Split('+', StringSplitOptions.RemoveEmptyEntries);
-        bool hasCtrl = parts.Any(p => p.Equals("Ctrl", StringComparison.OrdinalIgnoreCase));
-        bool hasAlt = parts.Any(p => p.Equals("Alt", StringComparison.OrdinalIgnoreCase));
-        if (!hasCtrl || !hasAlt)
+        // Zero-allocation fast path: AltGr requires both Ctrl+ and Alt+
+        if (!normalizedChord.Contains("Ctrl+", StringComparison.OrdinalIgnoreCase) ||
+            !normalizedChord.Contains("Alt+", StringComparison.OrdinalIgnoreCase))
             return false;
 
-        string key = parts[^1];
+        int lastPlus = normalizedChord.LastIndexOf('+');
+        string key = lastPlus >= 0 && lastPlus + 1 < normalizedChord.Length
+            ? normalizedChord[(lastPlus + 1)..]
+            : normalizedChord;
+
         if (IsAltGrPrintableKey(key))
         {
             reason = $"'{normalizedChord}' conflicts with AltGr (Ctrl+Alt) printable character input on international keyboard layouts.";
@@ -371,13 +378,106 @@ public static class ShortcutRegistry
         return conflicts;
     }
 
+    private static readonly Dictionary<string, string> DefaultChordByAction =
+        Actions.ToDictionary(a => a.ActionId, a => NormalizeChord(a.DefaultChord), StringComparer.OrdinalIgnoreCase);
+
+    private static readonly Dictionary<(ShortcutScope Scope, string Chord), string> DefaultActionLookup = BuildLookupTable(null);
+
+    private const int MaxResolvedTableCacheEntries = 32;
+    private static readonly object CacheLock = new();
+    private static readonly LinkedList<ulong> CacheOrder = new();
+    private static readonly Dictionary<ulong, Dictionary<(ShortcutScope Scope, string Chord), string>> ResolvedTableCache = new();
+
+    public static void InvalidateResolutionCache()
+    {
+        lock (CacheLock)
+        {
+            ResolvedTableCache.Clear();
+            CacheOrder.Clear();
+        }
+    }
+
+    private static Dictionary<(ShortcutScope Scope, string Chord), string> BuildLookupTable(IReadOnlyDictionary<string, string>? bindings)
+    {
+        var map = new Dictionary<(ShortcutScope Scope, string Chord), string>(Actions.Count, ScopeChordComparer.Instance);
+        foreach (ShortcutActionDescriptor action in Actions)
+        {
+            string chord = GetChord(bindings, action.ActionId);
+            if (!string.IsNullOrEmpty(chord))
+                map.TryAdd((action.Scope, chord), action.ActionId);
+        }
+        return map;
+    }
+
+    private static ulong ComputeBindingsFingerprint(IReadOnlyDictionary<string, string> bindings)
+    {
+        // Zero-allocation O(N) pointer-identity fingerprint; detects any dictionary mutation immediately without string hashing
+        ulong acc = (ulong)(uint)bindings.Count * 1099511628211UL;
+        if (bindings is Dictionary<string, string> dict)
+        {
+            foreach (KeyValuePair<string, string> kv in dict)
+            {
+                uint hk = (uint)System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(kv.Key);
+                uint hv = kv.Value is null ? 0u : (uint)System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(kv.Value);
+                acc ^= (((ulong)hk << 32) | hv) * 1099511628211UL;
+            }
+            return acc;
+        }
+
+        foreach (KeyValuePair<string, string> kv in bindings)
+        {
+            uint hk = (uint)System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(kv.Key);
+            uint hv = kv.Value is null ? 0u : (uint)System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(kv.Value);
+            acc ^= (((ulong)hk << 32) | hv) * 1099511628211UL;
+        }
+        return acc;
+    }
+
+    private static Dictionary<(ShortcutScope Scope, string Chord), string> GetOrBuildLookup(IReadOnlyDictionary<string, string>? bindings)
+    {
+        if (bindings is null || bindings.Count == 0)
+            return DefaultActionLookup;
+
+        ulong key = ComputeBindingsFingerprint(bindings);
+        lock (CacheLock)
+        {
+            if (ResolvedTableCache.TryGetValue(key, out Dictionary<(ShortcutScope Scope, string Chord), string>? cached))
+                return cached;
+        }
+
+        Dictionary<(ShortcutScope Scope, string Chord), string> built = BuildLookupTable(bindings);
+        lock (CacheLock)
+        {
+            if (!ResolvedTableCache.ContainsKey(key))
+            {
+                if (ResolvedTableCache.Count >= MaxResolvedTableCacheEntries && CacheOrder.First is not null)
+                {
+                    ulong oldest = CacheOrder.First.Value;
+                    CacheOrder.RemoveFirst();
+                    ResolvedTableCache.Remove(oldest);
+                }
+                ResolvedTableCache[key] = built;
+                CacheOrder.AddLast(key);
+            }
+            return ResolvedTableCache[key];
+        }
+    }
+
+    private sealed class ScopeChordComparer : IEqualityComparer<(ShortcutScope Scope, string Chord)>
+    {
+        public static readonly ScopeChordComparer Instance = new();
+        public bool Equals((ShortcutScope Scope, string Chord) x, (ShortcutScope Scope, string Chord) y)
+            => x.Scope == y.Scope && StringComparer.OrdinalIgnoreCase.Equals(x.Chord, y.Chord);
+        public int GetHashCode((ShortcutScope Scope, string Chord) obj)
+            => HashCode.Combine(obj.Scope, StringComparer.OrdinalIgnoreCase.GetHashCode(obj.Chord));
+    }
+
     public static string GetChord(IReadOnlyDictionary<string, string>? bindings, string actionId)
     {
         if (bindings is not null && bindings.TryGetValue(actionId, out string? custom))
             return string.IsNullOrWhiteSpace(custom) ? string.Empty : NormalizeChord(custom);
 
-        ShortcutActionDescriptor? desc = Actions.FirstOrDefault(a => a.ActionId.Equals(actionId, StringComparison.OrdinalIgnoreCase));
-        return desc?.DefaultChord ?? string.Empty;
+        return DefaultChordByAction.TryGetValue(actionId, out string? def) ? def : string.Empty;
     }
 
     public static string? ResolveActionForChord(
@@ -398,30 +498,20 @@ public static class ShortcutRegistry
         if (isTextInputFocused && IsTextEditingChord(normalizedChord))
             return null;
 
+        Dictionary<(ShortcutScope Scope, string Chord), string> lookup = GetOrBuildLookup(bindings);
+
         // 1. Check active contextual scope first
-        foreach (ShortcutActionDescriptor action in Actions)
-        {
-            if (action.Scope != activeScope) continue;
-            string active = GetChord(bindings, action.ActionId);
-            if (!string.IsNullOrEmpty(active) && active.Equals(normalizedChord, StringComparison.OrdinalIgnoreCase))
-                return action.ActionId;
-        }
+        if (lookup.TryGetValue((activeScope, normalizedChord), out string? scopedAction))
+            return scopedAction;
 
         // 2. Modal scope strictly traps focus: never fall back to Global shortcuts behind a modal surface.
         if (activeScope == ShortcutScope.Modal)
             return null;
 
         // 3. Fall back to Global scope for non-modal scopes
-        if (activeScope != ShortcutScope.Global)
-        {
-            foreach (ShortcutActionDescriptor action in Actions)
-            {
-                if (action.Scope != ShortcutScope.Global) continue;
-                string active = GetChord(bindings, action.ActionId);
-                if (!string.IsNullOrEmpty(active) && active.Equals(normalizedChord, StringComparison.OrdinalIgnoreCase))
-                    return action.ActionId;
-            }
-        }
+        if (activeScope != ShortcutScope.Global &&
+            lookup.TryGetValue((ShortcutScope.Global, normalizedChord), out string? globalAction))
+            return globalAction;
 
         return null;
     }

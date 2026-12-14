@@ -25,12 +25,18 @@ public sealed record ProjectsPayload(
     bool NormalizedFromSingleObject,
     IReadOnlyList<object> Items);
 
+public sealed record LiveWindowContextInfo(
+    bool Available,
+    string Scope,
+    string Reason);
+
 public sealed record ProjectContextPayload(
     object Project,
     IReadOnlyList<ProjectActionSummary> Actions,
     UlvoProjectInspection? Runtime,
     IReadOnlyList<ToolAvailability> Tools,
-    string Note);
+    string Note,
+    LiveWindowContextInfo? LiveWindowContext = null);
 
 public sealed record GeneralContextPayload(
     string CurrentDirectory,
@@ -40,7 +46,8 @@ public sealed record GeneralContextPayload(
     UlvoStatusSummary Ulvo,
     IReadOnlyList<ToolAvailability> Tools,
     IReadOnlyList<SuggestionItem> Suggestions,
-    ErrorDetail? WsctlError = null);
+    ErrorDetail? WsctlError = null,
+    LiveWindowContextInfo? LiveWindowContext = null);
 
 public sealed record HealthPayload(
     string OverallStatus,
@@ -116,7 +123,9 @@ public sealed class CapabilityDispatcher
             [],
             formats,
             "capabilities --json",
-            ExecuteCapabilitiesAsync));
+            ExecuteCapabilitiesAsync,
+            CanonicalCommand: "workctl capabilities [--compact] --json",
+            Aliases: ["capabilities"]));
 
         reg.Register(new RegisteredCapability(
             "workctl.context",
@@ -127,7 +136,9 @@ public sealed class CapabilityDispatcher
             [],
             formats,
             "context --json",
-            ExecuteContextAsync));
+            ExecuteContextAsync,
+            CanonicalCommand: "workctl context [--project <id>] [--compact] --json",
+            Aliases: ["context"]));
 
         reg.Register(new RegisteredCapability(
             "wsctl.projects",
@@ -138,7 +149,9 @@ public sealed class CapabilityDispatcher
             [],
             formats,
             "projects --json",
-            ExecuteProjectsAsync));
+            ExecuteProjectsAsync,
+            CanonicalCommand: "workctl project list [--compact] --json",
+            Aliases: ["projects", "project list"]));
 
         reg.Register(new RegisteredCapability(
             "wsctl.project.inspect",
@@ -148,8 +161,10 @@ public sealed class CapabilityDispatcher
             RiskClassification.ReadOnly,
             ["project"],
             formats,
-            "context --project <id> --json",
-            ExecuteProjectInspectAsync));
+            "project inspect <project> --json",
+            ExecuteProjectInspectAsync,
+            CanonicalCommand: "workctl project inspect <project> [--compact] --json",
+            Aliases: ["project-inspect", "project inspect"]));
 
         reg.Register(new RegisteredCapability(
             "ulvo.runtimes",
@@ -538,12 +553,38 @@ public sealed class CapabilityDispatcher
     private Task<object?> ExecuteCapabilitiesAsync(CapabilityInvocationRequest req, CancellationToken ct)
     {
         IReadOnlyList<CapabilityInfo> caps = Registry.DescribeAll(Config, Git.IsGitAvailable());
+        string mode = PolicyMode == DispatcherPolicyMode.InteractivePhase2 && req.Caller == CallerSurface.HumanTui
+            ? "interactive_guarded"
+            : "read_only";
+
+        if (req.Compact)
+        {
+            var compactCaps = caps.Select(c =>
+            {
+                Registry.TryGet(c.Id, out RegisteredCapability? reg);
+                return new
+                {
+                    id = c.Id,
+                    cmd = reg?.CanonicalCommand ?? c.CliCommand,
+                    risk = c.Risk,
+                    avail = c.Availability
+                };
+            }).ToList();
+
+            return Task.FromResult<object?>(new
+            {
+                phase = 2,
+                mode,
+                compact = true,
+                total = compactCaps.Count,
+                capabilities = compactCaps
+            });
+        }
+
         return Task.FromResult<object?>(new
         {
             phase = 2,
-            mode = PolicyMode == DispatcherPolicyMode.InteractivePhase2 && req.Caller == CallerSurface.HumanTui
-                ? "interactive_guarded"
-                : "read_only",
+            mode,
             total = caps.Count,
             capabilities = caps
         });
@@ -568,7 +609,18 @@ public sealed class CapabilityDispatcher
         var items = new List<object>(bounded.Count);
         foreach (ProjectSummary p in bounded)
         {
-            if (req.Detailed)
+            if (req.Compact)
+            {
+                items.Add(new
+                {
+                    id = p.Id,
+                    name = p.Name,
+                    category = p.Category,
+                    accessible = p.Accessible,
+                    env = p.Environment
+                });
+            }
+            else if (req.Detailed)
             {
                 items.Add(p);
             }
@@ -599,6 +651,21 @@ public sealed class CapabilityDispatcher
         if (proj is null)
             throw new DispatchFailureException(3, lookupErr!);
 
+        if (req.Compact)
+        {
+            return new
+            {
+                id = proj.Id,
+                name = proj.Name,
+                path = proj.FullPath,
+                category = proj.Category,
+                status = proj.Status,
+                accessible = proj.Accessible,
+                environment = proj.Environment,
+                actions = proj.Actions.Select(a => a.Name).ToList()
+            };
+        }
+
         return proj;
     }
 
@@ -612,6 +679,16 @@ public sealed class CapabilityDispatcher
 
     private async Task<object?> ExecuteContextAsync(CapabilityInvocationRequest req, CancellationToken ct)
     {
+        var liveWindowCtx = req.Caller == CallerSurface.AgentCli
+            ? new LiveWindowContextInfo(
+                Available: false,
+                Scope: "standalone_cli",
+                Reason: "Standalone CLI execution; live terminal window/pane IPC is deferred to R5.2.")
+            : new LiveWindowContextInfo(
+                Available: true,
+                Scope: "in_process_host",
+                Reason: "Invoked inside WorkCtl host session.");
+
         IReadOnlyList<ToolAvailability> tools = ProbeRelevantTools();
 
         if (!string.IsNullOrWhiteSpace(req.ProjectId))
@@ -651,6 +728,26 @@ public sealed class CapabilityDispatcher
                     new ErrorDetail("PROJECT_DIR_MISSING", $"Project directory '{proj.FullPath}' does not exist on disk.", "wsctl"));
             }
 
+            if (req.Compact)
+            {
+                return new
+                {
+                    compact = true,
+                    liveWindowContext = liveWindowCtx,
+                    project = new
+                    {
+                        id = proj.Id,
+                        name = proj.Name,
+                        path = proj.FullPath,
+                        category = proj.Category,
+                        accessible = proj.Accessible,
+                        environment = proj.Environment
+                    },
+                    ulvoStatus = runtime.Status.ToString(),
+                    actionCount = proj.Actions.Count
+                };
+            }
+
             object projectView = req.Detailed
                 ? proj
                 : new
@@ -671,7 +768,8 @@ public sealed class CapabilityDispatcher
                 Actions: proj.Actions,
                 Runtime: runtime,
                 Tools: tools,
-                Note: "Read-only Phase 1 context: registered action execution is disabled.");
+                Note: "Read-only context: registered action execution is disabled.",
+                LiveWindowContext: liveWindowCtx);
         }
 
         // General workstation context (no --project specified): probe machine + WSCTL + ULVO concurrently.
@@ -683,10 +781,23 @@ public sealed class CapabilityDispatcher
         WsctlProjectsResult wsRes = wsctlTask.Result;
         UlvoStatusSummary ulvoRes = ulvoTask.Result;
 
-        string cwd = Environment.CurrentDirectory;
+        string cwd = !string.IsNullOrWhiteSpace(req.WorkingDirectory) ? req.WorkingDirectory : Environment.CurrentDirectory;
         ProjectSummary? detected = wsRes.Status == ProviderStatus.Available
             ? wsRes.Projects.FirstOrDefault(p => PathNormalizer.IsSameOrSubdirectory(cwd, p.FullPath))
             : null;
+
+        if (req.Compact)
+        {
+            return new
+            {
+                compact = true,
+                currentDirectory = cwd,
+                liveWindowContext = liveWindowCtx,
+                wsctlStatus = wsRes.Status.ToString(),
+                ulvoStatus = ulvoRes.Status.ToString(),
+                detectedProject = detected is null ? null : new { id = detected.Id, name = detected.Name, path = detected.FullPath }
+            };
+        }
 
         var sugContext = new SuggestionContext(
             req.CurrentScreen ?? "Home",
@@ -703,7 +814,8 @@ public sealed class CapabilityDispatcher
             Ulvo: ulvoRes,
             Tools: tools,
             Suggestions: suggestions,
-            WsctlError: wsRes.Error);
+            WsctlError: wsRes.Error,
+            LiveWindowContext: liveWindowCtx);
     }
 
     private async Task<object?> ExecuteRuntimesAsync(CapabilityInvocationRequest req, CancellationToken ct)

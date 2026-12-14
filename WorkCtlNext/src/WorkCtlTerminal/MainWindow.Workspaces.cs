@@ -30,6 +30,7 @@ public partial class MainWindow
     private void InitializeWorkspaceViewport()
     {
         WorkspaceViewport.ResolvePaneRuntime = ResolveOrCreatePaneRuntime;
+        WorkspaceViewport.LookupPaneRuntime = paneId => _paneRegistry.TryGet(paneId, out IPaneRuntime? rt) ? rt : null;
         WorkspaceViewport.PaneFocused += FocusPaneGroup;
         WorkspaceViewport.InternalTabSelected += SelectInternalTab;
         WorkspaceViewport.AddInternalTabRequested += AddInternalTabToGroup;
@@ -37,6 +38,7 @@ public partial class MainWindow
         WorkspaceViewport.ClosePaneRequested += paneId => RequestClosePane(paneId);
         WorkspaceViewport.ToggleMaximizeRequested += groupId => ToggleMaximizePane(groupId);
         WorkspaceViewport.SplitRatioChanged += OnViewportSplitRatioChanged;
+        WorkspaceViewport.SplitEqualizeRequested += OnViewportSplitEqualizeRequested;
     }
 
     private void OnViewportSplitRatioChanged(string splitNodeId, double newRatio)
@@ -47,9 +49,42 @@ public partial class MainWindow
             StatusText.Text = $"Split ratio updated ({newRatio * 100:F0}% / {(1.0 - newRatio) * 100:F0}%).";
     }
 
+    private void OnViewportSplitEqualizeRequested(string splitNodeId)
+    {
+        WorkspaceTabState? ws = _workspaceEngine.ActiveWorkspace;
+        if (ws is null) return;
+        if (_workspaceEngine.ResizeSplit(ws, splitNodeId, 0.5))
+        {
+            WorkspaceViewport.ForceResetStructureCache();
+            SyncActiveWorkspaceView(focusActivePane: false);
+            StatusText.Text = "Equalized split ratio (50% / 50%).";
+        }
+    }
+
+    private void ResizeActiveWorkspaceSplit(string direction)
+    {
+        WorkspaceTabState? ws = _workspaceEngine.ActiveWorkspace;
+        if (ws is null) return;
+        double axisPx = (direction.Equals("left", StringComparison.OrdinalIgnoreCase) || direction.Equals("right", StringComparison.OrdinalIgnoreCase))
+            ? WorkspaceViewport.ActualWidth
+            : WorkspaceViewport.ActualHeight;
+        WorkspaceOperationResult res = _workspaceEngine.ResizeActiveSplit(ws, direction, containerAxisPx: axisPx, stepDelta: 0.05);
+        if (res.Succeeded)
+        {
+            WorkspaceViewport.ForceResetStructureCache();
+            SyncActiveWorkspaceView(focusActivePane: false);
+            StatusText.Text = res.Message ?? $"Resized active split ({direction}).";
+        }
+        else if (!string.IsNullOrWhiteSpace(res.Message))
+        {
+            StatusText.Text = res.Message;
+        }
+    }
+
     private void FocusActivePane()
     {
-        if (_windowClosed || !IsActive || ConfirmDialogOverlay.Visibility == Visibility.Visible || _activeWorkspaceMenu?.IsOpen == true)
+        if (_windowClosed || !IsActive || ConfirmDialogOverlay.Visibility == Visibility.Visible ||
+            _activeWorkspaceMenu?.IsOpen == true || WorkspaceViewport.IsAddTabMenuOpen)
             return;
 
         IPaneRuntime? ResolveCurrentActiveRuntime()
@@ -70,7 +105,8 @@ public partial class MainWindow
             current.FocusContent();
             Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.ContextIdle, new Action(() =>
             {
-                if (_windowClosed || !IsActive || ConfirmDialogOverlay.Visibility == Visibility.Visible || _activeWorkspaceMenu?.IsOpen == true)
+                if (_windowClosed || !IsActive || ConfirmDialogOverlay.Visibility == Visibility.Visible ||
+                    _activeWorkspaceMenu?.IsOpen == true || WorkspaceViewport.IsAddTabMenuOpen)
                     return;
                 ResolveCurrentActiveRuntime()?.FocusContent();
             }));
@@ -79,26 +115,162 @@ public partial class MainWindow
         ActiveTerminalCanvas?.Focus();
     }
 
+    private static TerminalShellProfile ParseSavedShellProfile(string? profileId, TerminalShellProfile fallback)
+    {
+        if (string.IsNullOrWhiteSpace(profileId)) return fallback;
+        return profileId.Trim().ToLowerInvariant() switch
+        {
+            "powershell" or "powershell7" or "pwsh" or "ps7" => TerminalShellProfile.PowerShell,
+            "windowspowershell" or "winps" => TerminalShellProfile.WindowsPowerShell,
+            "cmd" => TerminalShellProfile.Cmd,
+            _ => fallback
+        };
+    }
+
     private IPaneRuntime ResolveOrCreatePaneRuntime(WorkspaceTabState ws, WorkspacePaneDescriptor pane)
     {
         if (_paneRegistry.TryGet(pane.PaneId, out IPaneRuntime? existing) && existing is not null)
             return existing;
         return pane.PaneType switch
         {
-            WorkspacePaneType.Terminal => CreateTerminalPaneRuntime(ws, pane, _effectiveSettings.Startup.ResolveShellProfile()),
+            WorkspacePaneType.Terminal => ResolveOrRecoverTerminalPaneRuntime(ws, pane),
             WorkspacePaneType.Files => CreateFilesPaneRuntime(ws, pane),
             WorkspacePaneType.Projects => CreateProjectsPaneRuntime(ws, pane),
             _ => CreatePlaceholderSurfaceRuntime(ws, pane)
         };
     }
 
-    private TerminalPaneRuntime CreateTerminalPaneRuntime(WorkspaceTabState ws, WorkspacePaneDescriptor pane, TerminalShellProfile profile)
+    private IPaneRuntime ResolveOrRecoverTerminalPaneRuntime(WorkspaceTabState ws, WorkspacePaneDescriptor pane)
+    {
+        TerminalShellProfile defaultProfile = _effectiveSettings.Startup.ResolveShellProfile();
+        bool hasSavedProfile = !string.IsNullOrWhiteSpace(pane.ShellProfileId) || !string.IsNullOrWhiteSpace(pane.ShellExecutable);
+        TerminalShellProfile requestedProfile = ParseSavedShellProfile(pane.ShellProfileId, defaultProfile);
+
+        ConPtyTerminalSession.ShellProfileResolutionResult shellRes = ConPtyTerminalSession.TryResolveShellProfile(
+            requestedProfile,
+            _config,
+            pane.ShellExecutable,
+            allowSilentFallback: !hasSavedProfile);
+
+        bool hasSavedDir = !string.IsNullOrWhiteSpace(pane.WorkingDirectory);
+        bool dirMissing = hasSavedDir && !Directory.Exists(pane.WorkingDirectory);
+
+        if (!shellRes.Resolved || shellRes.SavedExecutableRejected || dirMissing)
+        {
+            var issues = new List<string>();
+            if (!shellRes.Resolved || shellRes.SavedExecutableRejected)
+                issues.Add(shellRes.FallbackReason ?? $"Saved shell profile '{requestedProfile}' could not be validated.");
+            if (dirMissing)
+                issues.Add($"Saved directory does not exist: {pane.WorkingDirectory}");
+            return CreateRecoveryPaneRuntime(ws, pane, requestedProfile, string.Join("\n", issues));
+        }
+
+        return CreateTerminalPaneRuntime(ws, pane, shellRes.ResolvedProfile, shellRes.ResolvedExecutable);
+    }
+
+    private SurfacePaneRuntime CreateRecoveryPaneRuntime(
+        WorkspaceTabState ws,
+        WorkspacePaneDescriptor pane,
+        TerminalShellProfile requestedProfile,
+        string issueSummary)
+    {
+        string capturedWsId = ws.WorkspaceId;
+        string capturedPaneId = pane.PaneId;
+
+        var panel = new Border { Padding = new Thickness(20) };
+        panel.SetResourceReference(Border.BackgroundProperty, "SurfacePanelBrush");
+
+        var stack = new StackPanel
+        {
+            VerticalAlignment = VerticalAlignment.Center,
+            HorizontalAlignment = HorizontalAlignment.Center,
+            MaxWidth = 460
+        };
+
+        var title = new TextBlock
+        {
+            Text = "Saved Pane Needs Recovery",
+            FontSize = 14,
+            FontWeight = FontWeights.SemiBold,
+            Margin = new Thickness(0, 0, 0, 8)
+        };
+        title.SetResourceReference(TextBlock.ForegroundProperty, "AccentWarningBrush");
+
+        var body = new TextBlock
+        {
+            Text = $"{issueSummary}\n\nWorkCtl did not silently substitute an unverified shell or replay commands. Choose how to recover this pane:",
+            FontSize = 12,
+            TextWrapping = TextWrapping.Wrap,
+            Margin = new Thickness(0, 0, 0, 14)
+        };
+        body.SetResourceReference(TextBlock.ForegroundProperty, "TextSecondaryBrush");
+
+        var actions = new WrapPanel { Orientation = Orientation.Horizontal };
+
+        void RecoverWith(TerminalShellProfile chosenProfile, string? fallbackDir)
+        {
+            WorkspaceTabState? targetWs = _workspaceEngine.Workspaces.FirstOrDefault(w => string.Equals(w.WorkspaceId, capturedWsId, StringComparison.OrdinalIgnoreCase));
+            if (targetWs is null) return;
+            string safeDir = !string.IsNullOrWhiteSpace(fallbackDir) && Directory.Exists(fallbackDir)
+                ? fallbackDir
+                : ResolveWorkspaceRootForPane(capturedWsId);
+            _workspaceEngine.UpdatePaneMetadata(targetWs, capturedPaneId, workingDirectory: safeDir, shellProfileId: chosenProfile.ToString(), shellExecutable: null);
+            _paneRegistry.DisposePane(capturedPaneId);
+            (_, WorkspacePaneDescriptor? updatedPane) = _workspaceEngine.FindPaneById(targetWs, capturedPaneId);
+            if (updatedPane is not null)
+            {
+                CreateTerminalPaneRuntime(targetWs, updatedPane, chosenProfile);
+                WorkspaceViewport.ForceResetStructureCache();
+                SyncActiveWorkspaceView(focusActivePane: true);
+                StatusText.Text = $"Recovered pane with {chosenProfile} in {safeDir}.";
+            }
+        }
+
+        var btnWinPs = new Button { Content = "Launch Windows PowerShell", Margin = new Thickness(0, 0, 8, 8) };
+        AutomationProperties.SetName(btnWinPs, "Recover with Windows PowerShell");
+        btnWinPs.Click += (_, _) => RecoverWith(TerminalShellProfile.WindowsPowerShell, Directory.Exists(pane.WorkingDirectory) ? pane.WorkingDirectory : null);
+
+        var btnCmd = new Button { Content = "Launch CMD", Margin = new Thickness(0, 0, 8, 8) };
+        AutomationProperties.SetName(btnCmd, "Recover with CMD");
+        btnCmd.Click += (_, _) => RecoverWith(TerminalShellProfile.Cmd, Directory.Exists(pane.WorkingDirectory) ? pane.WorkingDirectory : null);
+
+        var btnRoot = new Button { Content = "Open in Workspace Root", Margin = new Thickness(0, 0, 8, 8) };
+        AutomationProperties.SetName(btnRoot, "Recover in Workspace Root");
+        btnRoot.Click += (_, _) => RecoverWith(
+            ConPtyTerminalSession.TryResolveShellProfile(requestedProfile, _config, allowSilentFallback: true).ResolvedProfile,
+            ResolveWorkspaceRootForPane(capturedWsId));
+
+        actions.Children.Add(btnWinPs);
+        actions.Children.Add(btnCmd);
+        actions.Children.Add(btnRoot);
+
+        stack.Children.Add(title);
+        stack.Children.Add(body);
+        stack.Children.Add(actions);
+        panel.Child = stack;
+
+        var runtime = new SurfacePaneRuntime(capturedPaneId, capturedWsId, WorkspacePaneType.Terminal, panel);
+        _paneRegistry.Register(runtime);
+        return runtime;
+    }
+
+    private TerminalPaneRuntime CreateTerminalPaneRuntime(WorkspaceTabState ws, WorkspacePaneDescriptor pane, TerminalShellProfile profile, string? validatedShellExe = null)
     {
         int numericTabId = _paneRegistry.AllocateNumericTabId();
         string sessionId = !string.IsNullOrWhiteSpace(pane.SessionId) ? pane.SessionId : $"term-{Guid.NewGuid():N}"[..13];
         string? startDir = ResolvePaneDirectory(ws, pane);
         var buffer = new VtTerminalBuffer(120, 32, _effectiveSettings.Terminal.ScrollbackCapacity);
-        var session = ConPtyTerminalSession.Start(profile, _config, startDir, 120, 32, onOutput: null, enableShellIntegration: profile != TerminalShellProfile.Cmd);
+        var session = ConPtyTerminalSession.Start(
+            profile,
+            _config,
+            startDir,
+            120,
+            32,
+            onOutput: null,
+            enableShellIntegration: profile != TerminalShellProfile.Cmd,
+            enableShortWcAlias: _effectiveSettings.Terminal.EnableShortWcAlias,
+            savedShellExecutable: validatedShellExe,
+            allowSilentFallback: true);
 
         var canvas = new TerminalCanvasControl
         {
@@ -106,7 +278,7 @@ public partial class MainWindow
             ConfirmMultilinePaste = _effectiveSettings.Terminal.ConfirmMultilinePaste,
             ConfirmPasteAsyncHandler = ShowDarkConfirmation
         };
-        bool hc = _effectiveSettings.Appearance.Theme.Equals("HighContrast", StringComparison.OrdinalIgnoreCase);
+        bool hc = IsEffectiveHighContrast(_effectiveSettings.Appearance);
         canvas.ApplyAppearance(_effectiveSettings.Appearance.FontFamily, _effectiveSettings.Appearance.FontSize, _effectiveSettings.Appearance.LineSpacingMultiplier, _effectiveSettings.Appearance.CursorShape, hc);
         canvas.Attach(buffer, session);
 
@@ -114,7 +286,7 @@ public partial class MainWindow
         string capturedPaneId = pane.PaneId;
 
         var runtime = new TerminalPaneRuntime(
-            capturedPaneId, capturedWorkspaceId, numericTabId, sessionId, profile, buffer, session, canvas,
+            capturedPaneId, capturedWorkspaceId, numericTabId, sessionId, session.Profile, buffer, session, canvas,
             onExited: code => Dispatcher.BeginInvoke(() =>
             {
                 if (_windowClosed || !_paneRegistry.TryGet(capturedPaneId, out _)) return;
@@ -124,7 +296,13 @@ public partial class MainWindow
             onStatus: msg => Dispatcher.BeginInvoke(() => { if (!_windowClosed) StatusText.Text = msg; }));
 
         _paneRegistry.Register(runtime);
-        _workspaceEngine.UpdatePaneMetadata(ws, capturedPaneId, title: runtime.Label);
+        _workspaceEngine.UpdatePaneMetadata(
+            ws,
+            capturedPaneId,
+            title: runtime.Label,
+            workingDirectory: startDir,
+            shellProfileId: session.Profile.ToString(),
+            shellExecutable: session.ShellExecutable);
         return runtime;
     }
 
@@ -247,15 +425,94 @@ public partial class MainWindow
         return _paneRegistry.GetTerminalsInWorkspace(workspaceId).FirstOrDefault(t => !t.Session.HasExited);
     }
 
-    private void NavigateWorkspaceTerminalToDirectory(string workspaceId, string dirPath)
+    private List<(WorkspaceActionTarget Target, string Label, string ShellProfile, string? Cwd, bool IsReady, string ReadinessSummary)> BuildWorkspaceActionTargets(string workspaceId, string dirPath)
     {
-        TerminalPaneRuntime? target = GetPreferredTerminalForWorkspace(workspaceId);
-        if (target is null)
+        var targets = new List<(WorkspaceActionTarget, string, string, string?, bool, string)>();
+        WorkspaceTabState? ws = _workspaceEngine.Workspaces.FirstOrDefault(w => string.Equals(w.WorkspaceId, workspaceId, StringComparison.OrdinalIgnoreCase));
+        foreach (TerminalPaneRuntime term in _paneRegistry.GetTerminalsInWorkspace(workspaceId))
         {
-            StatusText.Text = "Navigation unavailable: no active terminal pane in this workspace.";
+            if (term.Session.HasExited) continue;
+            ShellSessionEvaluation eval = EvaluateTerminalRuntime(term);
+            bool ready = eval.State == ShellSessionStateKind.IdleReady;
+            string readiness = ready ? "Ready" : eval.StatusTag;
+            var target = new WorkspaceActionTarget(
+                WindowId: _windowId,
+                WorkspaceId: workspaceId,
+                SourcePaneId: ws?.ActiveGroupId,
+                ProjectId: ws?.ProjectId,
+                SelectedPath: dirPath,
+                DestinationDirectory: dirPath,
+                TargetPaneId: term.PaneId,
+                TargetSessionId: term.SessionId);
+            targets.Add((target, term.Label, term.Profile.ToString(), term.CurrentWorkingDirectory, ready, readiness));
+        }
+        return targets;
+    }
+
+    private void ExecuteValidatedWorkspaceNavigation(WorkspaceActionTarget target, string label)
+    {
+        // Revalidate target existence, workspace membership, session identity, and live readiness immediately before insertion
+        TerminalPaneRuntime? live = !string.IsNullOrWhiteSpace(target.TargetPaneId)
+            ? _paneRegistry.GetTerminal(target.TargetPaneId)
+            : null;
+        if (live is null || live.Session.HasExited ||
+            !string.Equals(live.WorkspaceId, target.WorkspaceId, StringComparison.OrdinalIgnoreCase) ||
+            (!string.IsNullOrWhiteSpace(target.TargetSessionId) && !string.Equals(live.SessionId, target.TargetSessionId, StringComparison.OrdinalIgnoreCase)))
+        {
+            StatusText.Text = $"Navigation rejected: target '{label}' is no longer live in this workspace.";
             return;
         }
-        NavigateTerminalRuntimeToDirectory(target, dirPath);
+        NavigateTerminalRuntimeToDirectory(live, target.DestinationDirectory);
+    }
+
+    private void NavigateWorkspaceTerminalToDirectory(string workspaceId, string dirPath)
+    {
+        var targets = BuildWorkspaceActionTargets(workspaceId, dirPath);
+        if (targets.Count == 0)
+        {
+            StatusText.Text = "Navigation unavailable: no live terminal pane in this workspace.";
+            return;
+        }
+        if (targets.Count == 1)
+        {
+            ExecuteValidatedWorkspaceNavigation(targets[0].Target, targets[0].Label);
+            return;
+        }
+
+        // >1 live terminal in workspace: show explicit target selector with shell, CWD, and readiness
+        var menu = new ContextMenu();
+        menu.SetResourceReference(Control.BackgroundProperty, "SurfacePanelBrush");
+        menu.SetResourceReference(Control.ForegroundProperty, "TextPrimaryBrush");
+        menu.SetResourceReference(Control.BorderBrushProperty, "BorderSubtleBrush");
+
+        var headerItem = new MenuItem { Header = $"Select target terminal for CD -> {Path.GetFileName(dirPath)}", IsEnabled = false };
+        menu.Items.Add(headerItem);
+        menu.Items.Add(new Separator());
+
+        foreach (var entry in targets)
+        {
+            var captured = entry;
+            string shortCwd = string.IsNullOrWhiteSpace(entry.Cwd) ? "" : $" \u00B7 {entry.Cwd}";
+            string statusTag = entry.IsReady ? "Ready" : $"Blocked: {entry.ReadinessSummary}";
+            var mi = new MenuItem
+            {
+                Header = $"{entry.Label} ({entry.ShellProfile}){shortCwd} [{statusTag}]"
+            };
+            AutomationProperties.SetName(mi, $"Target {entry.Label} ({statusTag})");
+            mi.Click += (_, _) => ExecuteValidatedWorkspaceNavigation(captured.Target, captured.Label);
+            menu.Items.Add(mi);
+        }
+
+        menu.PlacementTarget = WorkspaceViewport;
+        menu.Placement = PlacementMode.MousePoint;
+        _activeWorkspaceMenu = menu;
+        menu.Closed += (_, _) =>
+        {
+            if (ReferenceEquals(_activeWorkspaceMenu, menu))
+                _activeWorkspaceMenu = null;
+        };
+        menu.IsOpen = true;
+        StatusText.Text = $"Choose which of the {targets.Count} workspace terminals should navigate to {dirPath}.";
     }
 
     private void OpenDirectoryInWorkspaceFilesPane(string workspaceId, string dirPath)
@@ -283,8 +540,21 @@ public partial class MainWindow
         WorkspaceTabState? ws = _workspaceEngine.Workspaces.FirstOrDefault(w => string.Equals(w.WorkspaceId, workspaceId, StringComparison.OrdinalIgnoreCase));
         if (ws is null) { OpenNewTab(_effectiveSettings.Startup.ResolveShellProfile(), dirPath); return; }
         WorkspaceOperationResult res = _workspaceEngine.SplitActiveGroup(ws, SplitOrientation.Vertical, WorkspacePaneType.Terminal, workingDirectory: dirPath);
-        if (res.Succeeded) { SyncActiveWorkspaceView(focusActivePane: true); StatusText.Text = $"Opened terminal pane in {dirPath}"; }
-        else OpenNewTab(_effectiveSettings.Startup.ResolveShellProfile(), dirPath);
+        if (res.Succeeded)
+        {
+            SyncActiveWorkspaceView(focusActivePane: true);
+            StatusText.Text = $"Opened terminal pane in {dirPath}";
+            return;
+        }
+
+        // Explain split limit before offering top-level workspace tab fallback
+        string reason = res.Message ?? $"Workspace '{ws.Name}' reached its split limit.";
+        StatusText.Text = reason;
+        ShowDarkConfirmation(
+            "Workspace Split Limit Reached",
+            $"{reason}\n\nOpen a new top-level workspace tab in '{dirPath}' instead?",
+            "Open New Tab",
+            () => OpenNewTab(_effectiveSettings.Startup.ResolveShellProfile(), dirPath));
     }
 
     private void OpenNewTab(TerminalShellProfile profile, string? cwd = null)
@@ -524,48 +794,167 @@ public partial class MainWindow
         Title = $"{runtime.Buffer.WindowTitle} \u00B7 {runtime.Label}";
     }
 
+    private void SyncLivePaneMetadataBeforeSave()
+    {
+        foreach (WorkspaceTabState ws in _workspaceEngine.Workspaces)
+        {
+            foreach (TerminalPaneRuntime term in _paneRegistry.GetTerminalsInWorkspace(ws.WorkspaceId))
+            {
+                _workspaceEngine.UpdatePaneMetadata(
+                    ws,
+                    term.PaneId,
+                    title: term.Label,
+                    workingDirectory: term.CurrentWorkingDirectory,
+                    shellProfileId: term.Profile.ToString(),
+                    shellExecutable: term.Session.ShellExecutable);
+            }
+        }
+    }
+
     private void SaveWorkspaceLayoutsToSettings(bool silent = false)
+        => SaveNamedWorkspaceLayout("Default", silent: silent, overwriteSameNameConflict: false);
+
+    private void SaveNamedWorkspaceLayout(string layoutName, bool silent = false, bool overwriteSameNameConflict = false)
     {
         if (_workspaceEngine.Workspaces.Count == 0) return;
-        WorkCtlSettings draft = _effectiveSettings.Clone();
-        draft.Layout.PersistLayoutMetadata = true;
-        draft.Layout.RestoreLayoutOnStartup = true;
-        draft.Layout.SavedWorkspaces = _workspaceEngine.Workspaces.Select(w => _workspaceEngine.ExportMetadata(w)).ToList();
+        SyncLivePaneMetadataBeforeSave();
+
         int activeIdx = 0;
         for (int i = 0; i < _workspaceEngine.Workspaces.Count; i++)
         {
             if (string.Equals(_workspaceEngine.Workspaces[i].WorkspaceId, _workspaceEngine.ActiveWorkspaceId, StringComparison.OrdinalIgnoreCase))
             { activeIdx = i; break; }
         }
-        draft.Layout.ActiveWorkspaceIndex = activeIdx;
 
-        SettingsSaveResult save = _settingsStore.Save(draft, _loadedSettingsRevision, forceOverwrite: false);
-        if (save.ConflictDetected)
+        var namedLayout = new PersistedNamedLayout
         {
-            SettingsLoadResult fresh = _settingsStore.Load();
-            WorkCtlSettings merged = fresh.Settings.Clone();
-            merged.Layout.PersistLayoutMetadata = true;
-            merged.Layout.RestoreLayoutOnStartup = true;
-            merged.Layout.SavedWorkspaces = draft.Layout.SavedWorkspaces;
-            merged.Layout.ActiveWorkspaceIndex = draft.Layout.ActiveWorkspaceIndex;
-            save = _settingsStore.Save(merged, fresh.Settings.Revision, forceOverwrite: false);
-            if (save.Succeeded) { _effectiveSettings = merged; _loadedSettingsRevision = save.SavedRevision; }
+            Name = layoutName,
+            Workspaces = _workspaceEngine.Workspaces.Select(w => _workspaceEngine.ExportMetadata(w)).ToList(),
+            ActiveWorkspaceIndex = activeIdx,
+            UpdatedUtc = DateTimeOffset.UtcNow,
+            SourceWindowId = _windowId
+        };
+
+        SettingsSaveResult save = _settingsStore.SaveNamedLayout(layoutName, namedLayout, _loadedSettingsRevision, overwriteSameNameConflict);
+        if (save.ConflictDetected && !overwriteSameNameConflict)
+        {
+            string capturedName = layoutName;
+            StatusText.Text = save.ErrorMessage ?? $"Layout '{layoutName}' was modified by another window.";
+            ShowDarkConfirmation(
+                "Named Layout Conflict",
+                $"{save.ErrorMessage}\n\nOverwrite '{layoutName}' with this window's current layout?",
+                "Overwrite Layout",
+                () =>
+                {
+                    SettingsLoadResult refreshed = _settingsStore.Load();
+                    _loadedSettingsRevision = refreshed.Settings.Revision;
+                    SaveNamedWorkspaceLayout(capturedName, silent: false, overwriteSameNameConflict: true);
+                });
+            return;
         }
-        else if (save.Succeeded) { _effectiveSettings = draft; _loadedSettingsRevision = save.SavedRevision; }
+
+        if (save.Succeeded)
+        {
+            SettingsLoadResult reloaded = _settingsStore.Load();
+            _effectiveSettings = reloaded.Settings;
+            _loadedSettingsRevision = reloaded.Settings.Revision;
+        }
 
         if (!silent)
             StatusText.Text = save.Succeeded
-                ? $"Saved {_workspaceEngine.Workspaces.Count} workspace layout(s) (rev {save.SavedRevision}; commands are never replayed)."
+                ? $"Saved named layout '{layoutName}' ({_workspaceEngine.Workspaces.Count} workspace(s), rev {save.SavedRevision}; startup restore unchanged; commands never replayed)."
                 : $"Could not save workspace layout: {save.ErrorMessage}";
+    }
+
+    private void RestoreNamedWorkspaceLayout(string layoutName)
+    {
+        SettingsLoadResult fresh = _settingsStore.Load();
+        _effectiveSettings = fresh.Settings;
+        _loadedSettingsRevision = fresh.Settings.Revision;
+
+        if (!_effectiveSettings.Layout.NamedLayouts.TryGetValue(layoutName, out PersistedNamedLayout? layout) ||
+            layout.Workspaces is not { Count: > 0 })
+        {
+            StatusText.Text = $"Named layout '{layoutName}' was not found or is empty.";
+            return;
+        }
+
+        int restoredCount = 0, fallbackCount = 0;
+        foreach (PersistedWorkspaceLayout persisted in layout.Workspaces.Take(12))
+        {
+            (_, bool usedFallback, _) = _workspaceEngine.RestoreFromPersistedMetadata(persisted);
+            restoredCount++;
+            if (usedFallback) fallbackCount++;
+        }
+
+        if (restoredCount > 0)
+        {
+            SyncActiveWorkspaceView(focusActivePane: true);
+            StatusText.Text = fallbackCount > 0
+                ? $"Restored named layout '{layoutName}' ({restoredCount} workspace(s), {fallbackCount} safe fallback)."
+                : $"Restored named layout '{layoutName}' ({restoredCount} workspace(s) with fresh sessions).";
+        }
+    }
+
+    private void ToggleRestoreLayoutOnStartup()
+    {
+        SettingsLoadResult fresh = _settingsStore.Load();
+        WorkCtlSettings updated = fresh.Settings.Clone();
+        bool nextState = !updated.Layout.RestoreWorkspaceLayoutOnStartup;
+        updated.Layout.RestoreWorkspaceLayoutOnStartup = nextState;
+        updated.Layout.RestoreLayoutOnStartup = nextState;
+        if (nextState && string.IsNullOrWhiteSpace(updated.Layout.StartupWorkspaceLayoutName))
+            updated.Layout.StartupWorkspaceLayoutName = updated.Layout.NamedLayouts.ContainsKey("Default")
+                ? "Default"
+                : updated.Layout.NamedLayouts.Keys.FirstOrDefault() ?? "Default";
+
+        SettingsSaveResult save = _settingsStore.Save(updated, fresh.Settings.Revision, forceOverwrite: false);
+        if (save.Succeeded)
+        {
+            _effectiveSettings = updated;
+            _loadedSettingsRevision = save.SavedRevision;
+            StatusText.Text = nextState
+                ? $"Restore layout on startup ENABLED (layout: '{updated.Layout.StartupWorkspaceLayoutName}')."
+                : "Restore layout on startup DISABLED.";
+        }
+        else
+        {
+            StatusText.Text = $"Could not update startup restore setting: {save.ErrorMessage}";
+        }
     }
 
     private bool TryRestoreSavedLayoutsOnStartup()
     {
-        if (!_restoreSavedLayoutOnStartup || !_effectiveSettings.Layout.RestoreLayoutOnStartup || _effectiveSettings.Layout.SavedWorkspaces is not { Count: > 0 })
+        bool restoreEnabled = _effectiveSettings.Layout.RestoreWorkspaceLayoutOnStartup || _effectiveSettings.Layout.RestoreLayoutOnStartup;
+        if (!_restoreSavedLayoutOnStartup || !restoreEnabled)
+            return false;
+
+        List<PersistedWorkspaceLayout>? toRestore = null;
+        int activeIdx = _effectiveSettings.Layout.ActiveWorkspaceIndex;
+        string? layoutLabel = null;
+
+        string targetName = !string.IsNullOrWhiteSpace(_effectiveSettings.Layout.StartupWorkspaceLayoutName)
+            ? _effectiveSettings.Layout.StartupWorkspaceLayoutName!
+            : "Default";
+
+        if (_effectiveSettings.Layout.NamedLayouts.TryGetValue(targetName, out PersistedNamedLayout? named) &&
+            named.Workspaces is { Count: > 0 })
+        {
+            toRestore = named.Workspaces;
+            activeIdx = named.ActiveWorkspaceIndex;
+            layoutLabel = named.Name;
+        }
+        else if (_effectiveSettings.Layout.SavedWorkspaces is { Count: > 0 })
+        {
+            toRestore = _effectiveSettings.Layout.SavedWorkspaces;
+            layoutLabel = "Legacy Saved";
+        }
+
+        if (toRestore is not { Count: > 0 })
             return false;
 
         int restoredCount = 0, fallbackCount = 0;
-        foreach (PersistedWorkspaceLayout persisted in _effectiveSettings.Layout.SavedWorkspaces.Take(12))
+        foreach (PersistedWorkspaceLayout persisted in toRestore.Take(12))
         {
             (_, bool usedFallback, _) = _workspaceEngine.RestoreFromPersistedMetadata(persisted);
             restoredCount++;
@@ -573,12 +962,12 @@ public partial class MainWindow
         }
         if (restoredCount == 0) return false;
 
-        int targetIdx = Math.Clamp(_effectiveSettings.Layout.ActiveWorkspaceIndex, 0, _workspaceEngine.Workspaces.Count - 1);
+        int targetIdx = Math.Clamp(activeIdx, 0, _workspaceEngine.Workspaces.Count - 1);
         _workspaceEngine.SelectWorkspace(_workspaceEngine.Workspaces[targetIdx].WorkspaceId);
         SyncActiveWorkspaceView(focusActivePane: true);
         StatusText.Text = fallbackCount > 0
-            ? $"Restored {restoredCount} workspace(s) ({fallbackCount} recovered with safe single-pane fallback)."
-            : $"Restored {restoredCount} saved workspace layout(s) with fresh sessions.";
+            ? $"Restored '{layoutLabel}' ({restoredCount} workspace(s), {fallbackCount} safe fallback)."
+            : $"Restored '{layoutLabel}' ({restoredCount} workspace(s) with fresh sessions).";
         return true;
     }
 
@@ -611,7 +1000,27 @@ public partial class MainWindow
         AddItem("Equalize Splits (Alt+Shift+B)", EqualizeActiveWorkspaceSplits, "Equalize Splits");
         menu.Items.Add(new Separator());
         AddItem("Duplicate Workspace Layout", DuplicateActiveWorkspaceLayout);
-        AddItem("Save Workspace Layout", () => SaveWorkspaceLayoutsToSettings(silent: false));
+        AddItem("Save Current Window Snapshot (Default)", () => SaveNamedWorkspaceLayout("Default", silent: false), "Save Workspace Layout");
+        string activeWsLayoutName = !string.IsNullOrWhiteSpace(_workspaceEngine.ActiveWorkspace?.ProjectId)
+            ? _workspaceEngine.ActiveWorkspace!.ProjectId!
+            : (!string.IsNullOrWhiteSpace(_workspaceEngine.ActiveWorkspace?.Name) ? _workspaceEngine.ActiveWorkspace!.Name : "Workspace");
+        AddItem($"Save Named Layout as '{activeWsLayoutName}'", () => SaveNamedWorkspaceLayout(activeWsLayoutName, silent: false), "Save Named Layout");
+
+        if (_effectiveSettings.Layout.NamedLayouts.Count > 0)
+        {
+            var restoreSub = new MenuItem { Header = "Restore Named Layout" };
+            foreach (string savedName in _effectiveSettings.Layout.NamedLayouts.Keys.OrderBy(k => k, StringComparer.OrdinalIgnoreCase))
+            {
+                string capturedName = savedName;
+                var subMi = new MenuItem { Header = savedName };
+                subMi.Click += (_, _) => RestoreNamedWorkspaceLayout(capturedName);
+                restoreSub.Items.Add(subMi);
+            }
+            menu.Items.Add(restoreSub);
+        }
+
+        bool restoreOnStart = _effectiveSettings.Layout.RestoreWorkspaceLayoutOnStartup || _effectiveSettings.Layout.RestoreLayoutOnStartup;
+        AddItem($"Restore Layout on Startup: {(restoreOnStart ? "ON" : "OFF")}", ToggleRestoreLayoutOnStartup, "Toggle Restore Layout on Startup");
         AddItem("New Window (Alt+Shift+N)", OpenNewIndependentWindow, "New Window");
 
         menu.PlacementTarget = BtnWorkspaceMenu;

@@ -49,12 +49,20 @@ public sealed class AgentCli
             lowerCmd = "tasks inspect";
             flagArgs = flagArgs[1..];
         }
+        else if (lowerCmd is "project" or "projects" && flagArgs.Length > 0 &&
+                 (string.Equals(flagArgs[0], "list", StringComparison.OrdinalIgnoreCase) ||
+                  string.Equals(flagArgs[0], "inspect", StringComparison.OrdinalIgnoreCase)))
+        {
+            lowerCmd = $"project {flagArgs[0].ToLowerInvariant()}";
+            flagArgs = flagArgs[1..];
+        }
 
         string capabilityId = lowerCmd switch
         {
             "capabilities" => "workctl.capabilities",
             "context" => "workctl.context",
-            "projects" => "wsctl.projects",
+            "projects" or "project list" => "wsctl.projects",
+            "project inspect" or "project-inspect" => "wsctl.project.inspect",
             "runtimes" => "ulvo.runtimes",
             "health" => "workctl.health",
             "suggest" => "workctl.suggest",
@@ -110,7 +118,8 @@ public sealed class AgentCli
             TargetPath: flags.TargetPath,
             WorkingDirectory: flags.WorkingDirectory ?? Environment.CurrentDirectory,
             Caller: CallerSurface.AgentCli,
-            Pid: flags.Pid);
+            Pid: flags.Pid,
+            Compact: flags.Compact);
 
         DispatchOutcome outcome = await _dispatcher.DispatchAsync(req, cancellationToken).ConfigureAwait(false);
         JsonSerializerOptions jsonOpts = flags.Pretty ? JsonDefaults.Readable : JsonDefaults.Compact;
@@ -154,6 +163,7 @@ public sealed class AgentCli
         string? targetPath = null;
         string? workingDir = null;
         bool detailed = false;
+        bool compact = false;
         bool pretty = false;
         bool verbose = false;
         bool includeEnvStatus = false;
@@ -168,6 +178,9 @@ public sealed class AgentCli
             {
                 case "--json":
                     break; // Explicit default machine format
+                case "--compact":
+                    compact = true;
+                    break;
                 case "--pretty":
                     pretty = true;
                     break;
@@ -251,42 +264,45 @@ public sealed class AgentCli
             }
         }
 
-        parsed = new ParsedFlags(projectId, category, tag, query, targetPath, workingDir, detailed, pretty, verbose, includeEnvStatus, includeProjects, limit, pid);
+        parsed = new ParsedFlags(projectId, category, tag, query, targetPath, workingDir, detailed, compact, pretty, verbose, includeEnvStatus, includeProjects, limit, pid);
         return true;
     }
 
     public static string BuildHelpText() => string.Join(Environment.NewLine,
     [
-        "workctl-next (Phase 2.1 — Command Shell, Navigation & Task Manager CLI)",
+        "workctl (R4.1 — Native Command System, Workstation Context & Task Manager CLI)",
         "",
         "Human TUI:",
-        "  workctl-next                  Launch interactive full-screen workstation shell inside current tab",
-        "  workctl-next tui              Explicit TUI launch",
+        "  workctl                       Launch interactive full-screen workstation shell inside current tab",
+        "  workctl tui                   Explicit TUI launch",
         "",
-        "Agent CLI (compact JSON on stdout, diagnostics on stderr, zero ANSI, strictly read-only):",
-        "  workctl-next --help",
-        "  workctl-next capabilities --json",
-        "  workctl-next context [--project <id>] [--detailed] [--include-env-status] --json",
-        "  workctl-next projects [--category <cat>] [--tag <tag>] [--detailed] [--limit <n>] --json",
-        "  workctl-next runtimes [--include-projects] [--limit <n>] --json",
-        "  workctl-next health --json",
-        "  workctl-next suggest [--query <text>] [--project <id>] [--limit <n>] --json",
-        "  workctl-next ls [--path <dir>] [--limit <n>] --json",
-        "  workctl-next stat --path <target> --json",
-        "  workctl-next preview --path <file> [--limit <lines>] --json",
-        "  workctl-next resolve --path <target> [--cwd <dir>] --json",
-        "  workctl-next tasks [--sort <cpu|mem|pid|name>] [--filter <text>] [--limit <n>] --json",
-        "  workctl-next tasks inspect --pid <pid> --json",
-        "  workctl-next processes [--limit <n>] --json",
-        "  workctl-next storage --json",
-        "  workctl-next network --json",
-        "  workctl-next git [--path <dir>] --json",
-        "  workctl-next packages [--query <text>] [--limit <n>] --json",
-        "  workctl-next utavo --json",
-        "  workctl-next guide [--query <text>] [--category <provider>] [--limit <n>] --json",
-        "  workctl-next assist-context [--path <file>] [--query <text>] [--cwd <dir>] [--limit <n>] --json",
+        "Canonical Native Commands (compact JSON on stdout, diagnostics on stderr, zero ANSI, read-only):",
+        "  workctl --help",
+        "  workctl capabilities --json",
+        "  workctl capabilities --compact --json",
+        "  workctl context [--project <id>] [--detailed] [--compact] [--include-env-status] --json",
+        "  workctl project list [--category <cat>] [--tag <tag>] [--detailed] [--compact] [--limit <n>] --json",
+        "  workctl project inspect <project> [--compact] --json",
+        "  workctl runtimes [--include-projects] [--limit <n>] --json",
+        "  workctl health --json",
+        "  workctl suggest [--query <text>] [--project <id>] [--limit <n>] --json",
+        "  workctl ls [--path <dir>] [--limit <n>] --json",
+        "  workctl stat --path <target> --json",
+        "  workctl preview --path <file> [--limit <lines>] --json",
+        "  workctl resolve --path <target> [--cwd <dir>] --json",
+        "  workctl tasks [--sort <cpu|mem|pid|name>] [--filter <text>] [--limit <n>] --json",
+        "  workctl tasks inspect --pid <pid> --json",
+        "  workctl processes [--limit <n>] --json",
+        "  workctl storage --json",
+        "  workctl network --json",
+        "  workctl git [--path <dir>] --json",
+        "  workctl packages [--query <text>] [--limit <n>] --json",
+        "  workctl utavo --json",
+        "  workctl guide [--query <text>] [--category <provider>] [--limit <n>] --json",
+        "  workctl assist-context [--path <file>] [--query <text>] [--cwd <dir>] [--limit <n>] --json",
         "",
-        "Flags: --json (default on CLI commands), --pretty, --verbose (stderr diagnostics)",
+        "Legacy Aliases (preserved): projects -> project list, project-inspect -> project inspect, workctl-next -> workctl",
+        "Flags: --json (default on CLI commands), --compact (minimal agent payload), --pretty, --verbose (stderr diagnostics)",
         "Exit codes: 0=ok, 1=error, 2=usage/policy, 3=not_found/ambiguous, 4=provider_unavailable, 5=timeout/cancelled"
     ]);
 
@@ -298,6 +314,7 @@ public sealed class AgentCli
         string? TargetPath,
         string? WorkingDirectory,
         bool Detailed,
+        bool Compact,
         bool Pretty,
         bool Verbose,
         bool IncludeEnvStatus,

@@ -79,9 +79,24 @@ public partial class MainWindow
         UpdateTopBarTooltips(s.Shortcuts);
     }
 
+    private static bool IsEffectiveHighContrast(AppearanceSettings a)
+        => a.Theme.Equals("HighContrast", StringComparison.OrdinalIgnoreCase) || SystemParameters.HighContrast;
+
+    private void OnSystemParametersChanged(object? sender, System.ComponentModel.PropertyChangedEventArgs e)
+    {
+        if (string.Equals(e.PropertyName, nameof(SystemParameters.HighContrast), StringComparison.Ordinal))
+        {
+            Dispatcher.BeginInvoke(() =>
+            {
+                if (!_windowClosed)
+                    ApplyThemeAndAppearancePreview(_effectiveSettings.Appearance);
+            });
+        }
+    }
+
     private void ApplyThemeAndAppearancePreview(AppearanceSettings a)
     {
-        bool hc = a.Theme.Equals("HighContrast", StringComparison.OrdinalIgnoreCase);
+        bool hc = IsEffectiveHighContrast(a);
 
         void SetBrush(string key, string hex)
         {
@@ -754,6 +769,17 @@ public partial class MainWindow
 
         AddSettingRow("Close Running Tab Confirmation", "Prompt before closing a tab with an active foreground command or child process.", "IMMEDIATE",
             MakeCheckBox("Confirm before closing a busy terminal tab", d.Startup.ConfirmCloseRunningTab, v => { d.Startup.ConfirmCloseRunningTab = v; MarkSettingsDirty(); }));
+
+        AddSettingRow("Restore Workspace Layout on Startup", "Restore your saved named workspace layout on startup with fresh sessions (commands are never replayed). Saving a layout never auto-enables this.", "NEXT LAUNCH",
+            MakeCheckBox("Restore saved named layout on startup", d.Layout.RestoreWorkspaceLayoutOnStartup, v =>
+            {
+                d.Layout.RestoreWorkspaceLayoutOnStartup = v;
+                d.Layout.RestoreLayoutOnStartup = v;
+                MarkSettingsDirty();
+            }));
+
+        AddSettingRow("Session Short Alias (wc)", "Opt-in session-scoped 'wc' alias for 'workctl' inside WorkCtl terminals (disabled by default; never shadows existing PATH commands).", "NEW TABS",
+            MakeCheckBox("Enable opt-in session-scoped 'wc' alias", d.Terminal.EnableShortWcAlias, v => { d.Terminal.EnableShortWcAlias = v; MarkSettingsDirty(); }));
 
         SettingsContentHost.Children.Add(MakeHelpText("Detected Shell Profiles (read-only verification):", "TextPrimaryBrush"));
         foreach ((TerminalShellProfile p, string label) in new[] {

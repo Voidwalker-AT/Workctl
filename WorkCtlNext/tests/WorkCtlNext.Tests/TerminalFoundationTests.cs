@@ -272,7 +272,9 @@ public sealed class TerminalFoundationTests
     public async Task AgentCli_GuideUtavoAndPackages_ReturnStructuredReadOnlyJson()
     {
         WorkctlPathsConfig cfg = WorkctlPathsConfig.FromEnvironment();
-        var dispatcher = new CapabilityDispatcher(cfg, new ProcessRunner());
+        // Deterministic stub runner so parallel unit tests never depend on external utavo.exe process startup latency
+        var stubRunner = new StubUtavoProcessRunner();
+        var dispatcher = new CapabilityDispatcher(cfg, stubRunner);
         CancellationToken ct = TestContext.Current.CancellationToken;
 
         // 1. Unified Command Guide
@@ -288,7 +290,7 @@ public sealed class TerminalFoundationTests
             Assert.True(doc.RootElement.GetProperty("data").GetProperty("returned").GetInt32() >= 3);
         }
 
-        // 2. Live UTAVO status (verifies real installed utavo.exe adapter)
+        // 2. Deterministic UTAVO adapter status (isolated from external process scheduling)
         if (UtavoProvider.ResolveUtavoExecutable() is not null)
         {
             using var utavoOut = new StringWriter();
@@ -312,6 +314,43 @@ public sealed class TerminalFoundationTests
         Assert.Contains("\"packages.list\"", capJson, StringComparison.Ordinal);
         Assert.Contains("\"utavo.status\"", capJson, StringComparison.Ordinal);
         Assert.Contains("\"workctl.guide\"", capJson, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    [Trait("Category", "LiveProvider")]
+    public async Task AgentCli_LiveUtavoProvider_ReturnsStructuredVersionWithBoundedTimeout()
+    {
+        if (UtavoProvider.ResolveUtavoExecutable() is null)
+            return;
+
+        WorkctlPathsConfig cfg = WorkctlPathsConfig.FromEnvironment();
+        var dispatcher = new CapabilityDispatcher(cfg, new ProcessRunner());
+        CancellationToken ct = TestContext.Current.CancellationToken;
+
+        using var utavoOut = new StringWriter();
+        using var utavoErr = new StringWriter();
+        var utavoCli = new AgentCli(dispatcher, utavoOut, utavoErr);
+        int utavoExit = await utavoCli.ExecuteAsync(["utavo", "--json"], ct);
+        Assert.Equal(0, utavoExit);
+        using JsonDocument doc = JsonDocument.Parse(utavoOut.ToString());
+        Assert.True(doc.RootElement.GetProperty("ok").GetBoolean());
+        Assert.Equal("utavo.status", doc.RootElement.GetProperty("capability").GetString());
+        Assert.False(string.IsNullOrWhiteSpace(doc.RootElement.GetProperty("data").GetProperty("version").GetString()));
+    }
+
+    private sealed class StubUtavoProcessRunner : IProcessRunner
+    {
+        public Task<SubprocessResult> RunAsync(
+            string executable,
+            IReadOnlyList<string> arguments,
+            string? workingDirectory,
+            TimeSpan timeout,
+            CancellationToken cancellationToken)
+        {
+            if (arguments.Contains("--version", StringComparer.OrdinalIgnoreCase))
+                return Task.FromResult(new SubprocessResult(0, "utavo 1.3.0-stub", "", 2, false, false, false));
+            return Task.FromResult(new SubprocessResult(0, "{\"status\":\"ok\",\"providers\":[\"ulvo\"]}", "", 2, false, false, false));
+        }
     }
 
     [Fact]

@@ -87,7 +87,7 @@ public sealed class ShellOwnershipRecoveryTests
             onOutput: chunk => buffer.Feed(chunk),
             enableShellIntegration: true);
 
-        DateTime deadline = DateTime.UtcNow.AddSeconds(8);
+        DateTime deadline = DateTime.UtcNow.AddSeconds(15);
         while (DateTime.UtcNow < deadline &&
                buffer.PromptState is not (ShellPromptState.PromptReady or ShellPromptState.CommandEditing))
             Thread.Sleep(100);

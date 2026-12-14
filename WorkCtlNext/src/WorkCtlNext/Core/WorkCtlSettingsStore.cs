@@ -400,6 +400,200 @@ public sealed class WorkCtlSettingsStore
         return false;
     }
 
+    public static bool TryValidateLayoutName(string? rawName, out string normalized, out string? error)
+    {
+        normalized = (rawName ?? string.Empty).Trim();
+        error = null;
+        if (string.IsNullOrWhiteSpace(normalized))
+        {
+            error = "Layout name cannot be empty.";
+            return false;
+        }
+        if (normalized.Length > WorkCtlNext.Workspaces.WorkspaceLayoutLimits.MaxLayoutNameLength)
+        {
+            error = $"Layout name cannot exceed {WorkCtlNext.Workspaces.WorkspaceLayoutLimits.MaxLayoutNameLength} characters.";
+            return false;
+        }
+        if (normalized.Any(c => char.IsControl(c)))
+        {
+            error = "Layout name cannot contain control characters.";
+            return false;
+        }
+        return true;
+    }
+
+    /// <summary>
+    /// Atomically saves a named workspace layout into settings.json under the cross-process lock,
+    /// preserving distinct named layouts saved by other WorkCtl windows and detecting same-name
+    /// concurrent edits without mutating RestoreWorkspaceLayoutOnStartup.
+    /// </summary>
+    public SettingsSaveResult SaveNamedLayout(
+        string layoutName,
+        WorkCtlNext.Workspaces.PersistedNamedLayout layout,
+        long expectedRevision,
+        bool overwriteSameNameConflict = false)
+    {
+        if (!TryValidateLayoutName(layoutName, out string cleanName, out string? nameError))
+        {
+            return new SettingsSaveResult(
+                Succeeded: false,
+                ConflictDetected: false,
+                SavedRevision: expectedRevision,
+                BackupPath: null,
+                ValidationErrors: [new SettingsValidationError("Layout.Name", nameError!)],
+                ErrorMessage: nameError);
+        }
+
+        return WithCrossProcessLock(() =>
+        {
+            if (!TryLoadUnsafeFromDisk(out WorkCtlSettings disk, out string? loadError))
+            {
+                return new SettingsSaveResult(
+                    Succeeded: false,
+                    ConflictDetected: false,
+                    SavedRevision: expectedRevision,
+                    BackupPath: null,
+                    ValidationErrors: [],
+                    ErrorMessage: $"Refusing to overwrite settings.json because existing settings could not be read safely: {loadError}");
+            }
+
+            long diskRev = disk.Revision;
+
+            if (disk.Layout.NamedLayouts.TryGetValue(cleanName, out WorkCtlNext.Workspaces.PersistedNamedLayout? existing)
+                && diskRev > expectedRevision
+                && !string.Equals(existing.SourceWindowId, layout.SourceWindowId, StringComparison.OrdinalIgnoreCase)
+                && !overwriteSameNameConflict)
+            {
+                return new SettingsSaveResult(
+                    Succeeded: false,
+                    ConflictDetected: true,
+                    SavedRevision: diskRev,
+                    BackupPath: null,
+                    ValidationErrors: [],
+                    ErrorMessage: $"Layout '{cleanName}' was modified by another window (revision {diskRev} > {expectedRevision}). Choose overwrite or save under a different name.");
+            }
+
+            if (!disk.Layout.NamedLayouts.ContainsKey(cleanName)
+                && disk.Layout.NamedLayouts.Count >= WorkCtlNext.Workspaces.WorkspaceLayoutLimits.MaxNamedLayouts)
+            {
+                return new SettingsSaveResult(
+                    Succeeded: false,
+                    ConflictDetected: false,
+                    SavedRevision: diskRev,
+                    BackupPath: null,
+                    ValidationErrors: [],
+                    ErrorMessage: $"Maximum named layout limit ({WorkCtlNext.Workspaces.WorkspaceLayoutLimits.MaxNamedLayouts}) reached.");
+            }
+
+            layout.Name = cleanName;
+            layout.UpdatedUtc = DateTimeOffset.UtcNow;
+            disk.Layout.NamedLayouts[cleanName] = layout;
+
+            // Preserve startup restore preference verbatim; never auto-enable on save
+            return SaveUnlocked(disk, expectedRevision: diskRev, forceOverwrite: true);
+        });
+    }
+
+    private bool TryLoadUnsafeFromDisk(out WorkCtlSettings settings, out string? error)
+    {
+        error = null;
+        if (!File.Exists(SettingsFilePath))
+        {
+            settings = WorkCtlSettings.CreateDefaults();
+            return true;
+        }
+        try
+        {
+            string raw = File.ReadAllText(SettingsFilePath, Encoding.UTF8);
+            WorkCtlSettings? parsed = JsonSerializer.Deserialize<WorkCtlSettings>(raw, SerializerOptions);
+            if (parsed is not null)
+            {
+                NormalizeMissingSubsections(parsed);
+                settings = parsed;
+                return true;
+            }
+            error = "settings.json deserialized to null.";
+        }
+        catch (Exception ex)
+        {
+            error = ex.Message;
+        }
+        settings = WorkCtlSettings.CreateDefaults();
+        return false;
+    }
+
+    private SettingsSaveResult SaveUnlocked(WorkCtlSettings settings, long expectedRevision, bool forceOverwrite)
+    {
+        NormalizeMissingSubsections(settings);
+        SettingsValidationResult validation = WorkCtlSettingsValidator.Validate(settings);
+        if (!validation.IsValid)
+        {
+            return new SettingsSaveResult(
+                Succeeded: false,
+                ConflictDetected: false,
+                SavedRevision: settings.Revision,
+                BackupPath: null,
+                ValidationErrors: validation.Errors,
+                ErrorMessage: "Settings validation failed.");
+        }
+
+        Directory.CreateDirectory(SettingsDirectory);
+        CleanupStaleTempFiles();
+
+        long diskRevision = File.Exists(SettingsFilePath) ? TryReadDiskRevision() : 0;
+        if (!forceOverwrite && expectedRevision >= 0 && diskRevision > expectedRevision)
+        {
+            return new SettingsSaveResult(
+                Succeeded: false,
+                ConflictDetected: true,
+                SavedRevision: diskRevision,
+                BackupPath: null,
+                ValidationErrors: [],
+                ErrorMessage: $"Settings were modified externally (disk revision {diskRevision} > expected {expectedRevision}).");
+        }
+
+        settings.Revision = Math.Max(diskRevision, settings.Revision) + 1;
+
+        string json = JsonSerializer.Serialize(settings, SerializerOptions);
+        string tempPath = Path.Combine(SettingsDirectory, $"settings.{Environment.ProcessId}.{Guid.NewGuid():N}.tmp");
+        string backupPath = BackupFilePath;
+
+        try
+        {
+            using (var fs = new FileStream(tempPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            using (var writer = new StreamWriter(fs, new UTF8Encoding(false)))
+            {
+                writer.Write(json);
+                writer.Flush();
+                fs.Flush(flushToDisk: true);
+            }
+
+            if (File.Exists(SettingsFilePath))
+                ReplaceWithBoundedRetry(tempPath, SettingsFilePath, backupPath);
+            else
+                File.Move(tempPath, SettingsFilePath);
+
+            return new SettingsSaveResult(
+                Succeeded: true,
+                ConflictDetected: false,
+                SavedRevision: settings.Revision,
+                BackupPath: File.Exists(backupPath) ? backupPath : null,
+                ValidationErrors: [],
+                ErrorMessage: null);
+        }
+        catch (Exception ex)
+        {
+            try { if (File.Exists(tempPath)) File.Delete(tempPath); } catch { }
+            return new SettingsSaveResult(
+                Succeeded: false,
+                ConflictDetected: false,
+                SavedRevision: diskRevision,
+                BackupPath: null,
+                ValidationErrors: [],
+                ErrorMessage: $"Failed to write settings atomically: {ex.Message}");
+        }
+    }
+
     private static void NormalizeMissingSubsections(WorkCtlSettings settings)
     {
         settings.Startup ??= new StartupSettings();
@@ -411,6 +605,29 @@ public sealed class WorkCtlSettingsStore
         settings.Performance ??= new PerformanceSettings();
         settings.Agent ??= new AgentSettings();
         settings.Workspace ??= new WorkspaceIntelligenceSettings();
+        settings.Observability ??= new ObservabilitySettings();
+        settings.Layout ??= new WorkspaceLayoutSettings();
+        settings.Layout.SavedWorkspaces ??= [];
+        settings.Layout.NamedLayouts = settings.Layout.NamedLayouts is null
+            ? new Dictionary<string, WorkCtlNext.Workspaces.PersistedNamedLayout>(StringComparer.OrdinalIgnoreCase)
+            : new Dictionary<string, WorkCtlNext.Workspaces.PersistedNamedLayout>(settings.Layout.NamedLayouts, StringComparer.OrdinalIgnoreCase);
+
+        // Backward-compatible migration: carry forward legacy RestoreLayoutOnStartup and SavedWorkspaces without discarding them
+        if (settings.Layout.RestoreLayoutOnStartup && !settings.Layout.RestoreWorkspaceLayoutOnStartup)
+            settings.Layout.RestoreWorkspaceLayoutOnStartup = true;
+
+        if (settings.Layout.SavedWorkspaces.Count > 0 && settings.Layout.NamedLayouts.Count == 0)
+        {
+            settings.Layout.NamedLayouts["Default"] = new WorkCtlNext.Workspaces.PersistedNamedLayout
+            {
+                Name = "Default",
+                Workspaces = [.. settings.Layout.SavedWorkspaces],
+                ActiveWorkspaceIndex = Math.Clamp(settings.Layout.ActiveWorkspaceIndex, 0, Math.Max(0, settings.Layout.SavedWorkspaces.Count - 1)),
+                UpdatedUtc = DateTimeOffset.UtcNow
+            };
+            if (settings.Layout.RestoreWorkspaceLayoutOnStartup && string.IsNullOrWhiteSpace(settings.Layout.StartupWorkspaceLayoutName))
+                settings.Layout.StartupWorkspaceLayoutName = "Default";
+        }
 
         settings.Shortcuts ??= ShortcutRegistry.CreateDefaultBindings();
         foreach (ShortcutActionDescriptor action in ShortcutRegistry.Actions)

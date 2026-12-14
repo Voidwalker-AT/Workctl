@@ -26,7 +26,10 @@ public static class GuideCatalog
     [
         // WorkCtl
         new("workctl.context", "workctl", "workctl context --json", "Return compact workstation, active project, git, and runtime context.", "workctl context --json", ["context", "machine", "agent"], "WorkCtl", "Agent & Context"),
-        new("workctl.projects", "workctl", "workctl projects --json", "List registered WSCTL workspace projects.", "workctl projects --json", ["projects", "wsctl"], "WorkCtl", "Projects"),
+        new("workctl.capabilities.compact", "workctl", "workctl capabilities --compact --json", "List registered WorkCtl capabilities in minimal agent-optimized JSON.", "workctl capabilities --compact --json", ["capabilities", "compact", "agent", "commands"], "WorkCtl", "Agent & Context"),
+        new("workctl.project.list", "workctl", "workctl project list --json", "List registered WSCTL workspace projects (canonical alias for projects).", "workctl project list --json", ["projects", "project", "list", "wsctl"], "WorkCtl", "Projects"),
+        new("workctl.project.inspect", "workctl", "workctl project inspect <project> --json", "Inspect a single registered WSCTL workspace project.", "workctl project inspect WorkCtlNext --json", ["project", "inspect", "wsctl"], "WorkCtl", "Projects"),
+        new("workctl.projects", "workctl", "workctl projects --json", "List registered WSCTL workspace projects (legacy alias).", "workctl projects --json", ["projects", "wsctl"], "WorkCtl", "Projects"),
         new("workctl.tasks", "workctl", "workctl tasks --json --limit 25", "List top running Windows processes by memory/CPU.", "workctl tasks --json --limit 20", ["tasks", "processes", "cpu", "ram", "memory"], "WorkCtl", "Machine"),
         new("workctl.tasks.inspect", "workctl", "workctl tasks inspect --pid <PID> --json", "Inspect process identity, parent/children, and impact preview.", "workctl tasks inspect --pid 1234 --json", ["tasks", "inspect", "kill", "pid"], "WorkCtl", "Machine"),
         new("workctl.packages", "workctl", "workctl packages --json", "List installed Scoop and WinGet packages with provider identity.", "workctl packages --query git --json", ["packages", "winget", "scoop"], "WorkCtl", "Packages"),

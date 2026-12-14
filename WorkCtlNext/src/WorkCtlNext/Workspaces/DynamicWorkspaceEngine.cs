@@ -236,7 +236,9 @@ public sealed class DynamicWorkspaceEngine
         string? title = null,
         string? projectId = null,
         string? workingDirectory = null,
-        bool clearProjectId = false)
+        bool clearProjectId = false,
+        string? shellProfileId = null,
+        string? shellExecutable = null)
     {
         foreach (PaneTabGroup group in EnumerateGroups(ws.Root))
         {
@@ -247,11 +249,73 @@ public sealed class DynamicWorkspaceEngine
             {
                 Title = string.IsNullOrWhiteSpace(title) ? cur.Title : title.Trim(),
                 ProjectId = clearProjectId ? null : (projectId ?? cur.ProjectId),
-                WorkingDirectory = workingDirectory ?? cur.WorkingDirectory
+                WorkingDirectory = workingDirectory ?? cur.WorkingDirectory,
+                ShellProfileId = shellProfileId ?? cur.ShellProfileId,
+                ShellExecutable = shellExecutable ?? cur.ShellExecutable
             };
             return true;
         }
         return false;
+    }
+
+    public const double KeyboardResizeStep = 0.05;
+
+    public WorkspaceOperationResult ResizeActiveSplit(
+        WorkspaceTabState ws,
+        string direction,
+        double containerAxisPx = 0,
+        double stepDelta = KeyboardResizeStep)
+    {
+        if (string.IsNullOrWhiteSpace(ws.ActiveGroupId) || !ws.Root.IsSplit)
+            return new WorkspaceOperationResult(false, null, ws.ActiveGroupId, "No active split to resize.");
+
+        List<(WorkspaceLayoutNode Node, bool CameFromFirst)> path = [];
+        if (!TryBuildPathToGroup(ws.Root, ws.ActiveGroupId, path))
+            return new WorkspaceOperationResult(false, null, ws.ActiveGroupId, "Active pane group not found.");
+
+        bool isHorizontalMove = direction.Equals("left", StringComparison.OrdinalIgnoreCase)
+            || direction.Equals("right", StringComparison.OrdinalIgnoreCase);
+        SplitOrientation targetOrientation = isHorizontalMove
+            ? SplitOrientation.Vertical   // side-by-side (vertical divider)
+            : SplitOrientation.Horizontal; // stacked (horizontal divider)
+
+        WorkspaceLayoutNode? targetSplit = null;
+        for (int i = path.Count - 1; i >= 0; i--)
+        {
+            if (path[i].Node.Orientation == targetOrientation)
+            {
+                targetSplit = path[i].Node;
+                break;
+            }
+        }
+        if (targetSplit is null)
+            return new WorkspaceOperationResult(false, null, ws.ActiveGroupId, $"No enclosing {targetOrientation.ToString().ToLowerInvariant()} split to resize.");
+
+        double signedDelta = (direction.Equals("left", StringComparison.OrdinalIgnoreCase) || direction.Equals("up", StringComparison.OrdinalIgnoreCase))
+            ? -Math.Abs(stepDelta)
+            : Math.Abs(stepDelta);
+
+        double minPx = targetOrientation == SplitOrientation.Vertical
+            ? WorkspaceLayoutLimits.MinPaneWidthPx
+            : WorkspaceLayoutLimits.MinPaneHeightPx;
+        double minRatio = containerAxisPx > 0
+            ? Math.Clamp(minPx / containerAxisPx, WorkspaceLayoutLimits.MinSplitRatio, 0.45)
+            : WorkspaceLayoutLimits.MinSplitRatio;
+        double maxRatio = 1.0 - minRatio;
+
+        double clamped = Math.Clamp(targetSplit.Ratio + signedDelta, minRatio, maxRatio);
+        if (Math.Abs(clamped - targetSplit.Ratio) < 0.001)
+            return new WorkspaceOperationResult(false, null, ws.ActiveGroupId, "Split is already at its minimum or maximum size.");
+
+        targetSplit.Ratio = clamped;
+        return new WorkspaceOperationResult(true, null, ws.ActiveGroupId,
+            $"Resized split to {(int)Math.Round(clamped * 100)}% / {(int)Math.Round((1.0 - clamped) * 100)}%.");
+    }
+
+    public static void EqualizeSplitNode(WorkspaceLayoutNode splitNode)
+    {
+        if (splitNode.IsSplit)
+            splitNode.Ratio = 0.5;
     }
 
     public WorkspaceOperationResult FocusDirection(WorkspaceTabState ws, string direction)
@@ -622,14 +686,49 @@ public sealed class DynamicWorkspaceEngine
     }
 
     /// <summary>
-    /// Switches between Wide and Compact adaptive layout modes without destroying or recreating live sessions.
+    /// Switches between Wide and Compact adaptive layout modes without destroying or recreating live sessions,
+    /// considering both viewport dimensions, split-tree leaf pressure, and 32 DIP hysteresis.
     /// </summary>
-    public WorkspaceAdaptiveMode UpdateAdaptiveMode(WorkspaceTabState ws, double viewportWidthPx)
+    public WorkspaceAdaptiveMode UpdateAdaptiveMode(WorkspaceTabState ws, double viewportWidthPx, double viewportHeightPx = 0)
     {
-        ws.AdaptiveMode = viewportWidthPx < WorkspaceLayoutLimits.CompactWidthThresholdPx
-            ? WorkspaceAdaptiveMode.Compact
-            : WorkspaceAdaptiveMode.Wide;
+        if (!ws.Root.IsSplit)
+        {
+            ws.AdaptiveMode = WorkspaceAdaptiveMode.Wide;
+            return ws.AdaptiveMode;
+        }
+
+        int horizontalLeaves = CountAxisLeaves(ws.Root, SplitOrientation.Vertical);
+        int verticalLeaves = CountAxisLeaves(ws.Root, SplitOrientation.Horizontal);
+
+        double requiredWidth = Math.Max(WorkspaceLayoutLimits.CompactWidthThresholdPx, horizontalLeaves * WorkspaceLayoutLimits.MinPaneWidthPx);
+        double requiredHeight = Math.Max(WorkspaceLayoutLimits.CompactHeightThresholdPx, verticalLeaves * WorkspaceLayoutLimits.MinPaneHeightPx);
+
+        bool tooNarrow = viewportWidthPx > 0 && viewportWidthPx < requiredWidth;
+        bool tooShort = viewportHeightPx > 0 && viewportHeightPx < requiredHeight;
+
+        if (ws.AdaptiveMode == WorkspaceAdaptiveMode.Wide)
+        {
+            if (tooNarrow || tooShort)
+                ws.AdaptiveMode = WorkspaceAdaptiveMode.Compact;
+        }
+        else
+        {
+            bool wideEnough = viewportWidthPx <= 0 || viewportWidthPx >= requiredWidth + WorkspaceLayoutLimits.CompactHysteresisPx;
+            bool tallEnough = viewportHeightPx <= 0 || viewportHeightPx >= requiredHeight + WorkspaceLayoutLimits.CompactHysteresisPx;
+            if (wideEnough && tallEnough)
+                ws.AdaptiveMode = WorkspaceAdaptiveMode.Wide;
+        }
+
         return ws.AdaptiveMode;
+    }
+
+    private static int CountAxisLeaves(WorkspaceLayoutNode? node, SplitOrientation axis)
+    {
+        if (node is null) return 0;
+        if (!node.IsSplit) return 1;
+        int first = CountAxisLeaves(node.First, axis);
+        int second = CountAxisLeaves(node.Second, axis);
+        return node.Orientation == axis ? first + second : Math.Max(first, second);
     }
 
     /// <summary>

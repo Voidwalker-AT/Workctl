@@ -21,8 +21,10 @@ E:\Workspace\Active\WorkCtlNext\src\WorkCtlNext\bin\Release\net10.0\workctl-next
 
 # Run Read-Only Agent CLI structured JSON queries (valid from any working directory, zero ANSI)
 E:\Workspace\Active\WorkCtlNext\src\WorkCtlNext\bin\Release\net10.0\workctl-next.exe --help
-E:\Workspace\Active\WorkCtlNext\src\WorkCtlNext\bin\Release\net10.0\workctl-next.exe capabilities --json
+E:\Workspace\Active\WorkCtlNext\src\WorkCtlNext\bin\Release\net10.0\workctl-next.exe capabilities --compact --json
 E:\Workspace\Active\WorkCtlNext\src\WorkCtlNext\bin\Release\net10.0\workctl-next.exe context --json
+E:\Workspace\Active\WorkCtlNext\src\WorkCtlNext\bin\Release\net10.0\workctl-next.exe project list --json
+E:\Workspace\Active\WorkCtlNext\src\WorkCtlNext\bin\Release\net10.0\workctl-next.exe project inspect WorkCtlNext --json
 E:\Workspace\Active\WorkCtlNext\src\WorkCtlNext\bin\Release\net10.0\workctl-next.exe projects --json
 E:\Workspace\Active\WorkCtlNext\src\WorkCtlNext\bin\Release\net10.0\workctl-next.exe runtimes --json
 E:\Workspace\Active\WorkCtlNext\src\WorkCtlNext\bin\Release\net10.0\workctl-next.exe utavo --json
@@ -34,7 +36,8 @@ E:\Workspace\Active\WorkCtlNext\src\WorkCtlNext\bin\Release\net10.0\workctl-next
 E:\Workspace\Active\WorkCtlNext\src\WorkCtlNext\bin\Release\net10.0\workctl-next.exe network --json
 E:\Workspace\Active\WorkCtlNext\src\WorkCtlNext\bin\Release\net10.0\workctl-next.exe git --path E:\Workspace --json
 
-# Run full verification suite (deterministic non-parallel execution)
+# Run full verification suite (both parallel and deterministic sequential execution)
+E:\Workspace\Active\WorkCtlNext\tests\WorkCtlNext.Tests\bin\Release\net10.0\WorkCtlNext.Tests.exe
 E:\Workspace\Active\WorkCtlNext\tests\WorkCtlNext.Tests\bin\Release\net10.0\WorkCtlNext.Tests.exe -parallel none
 ```
 

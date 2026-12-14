@@ -134,6 +134,10 @@ public partial class MainWindow : Window
             if (activeWs is null) return;
             foreach (TerminalPaneRuntime term in _paneRegistry.GetTerminalsInWorkspace(activeWs.WorkspaceId))
             {
+                // Suspend WPF redraw for hidden/inactive terminals while ConPTY continues draining output into VtTerminalBuffer
+                if (term.LifecycleState == PaneLifecycleState.Inactive)
+                    continue;
+
                 if (term.Dirty)
                 {
                     term.Dirty = false;
@@ -169,14 +173,21 @@ public partial class MainWindow : Window
         {
             UpdateAdaptiveOverlayLayout();
             if (_workspaceEngine.ActiveWorkspace is { } activeWs)
-                _workspaceEngine.UpdateAdaptiveMode(activeWs, ActualWidth);
+            {
+                WorkspaceAdaptiveMode prevMode = activeWs.AdaptiveMode;
+                WorkspaceAdaptiveMode nextMode = _workspaceEngine.UpdateAdaptiveMode(activeWs, ActualWidth, ActualHeight);
+                if (nextMode != prevMode)
+                    SyncActiveWorkspaceView(focusActivePane: false);
+            }
         };
+        SystemParameters.StaticPropertyChanged += OnSystemParametersChanged;
         SourceInitialized += (_, _) => EnableNativeDarkTitleBar();
         Deactivated += (_, _) => CancelShortcutCaptureIfActive();
         Closing += OnMainWindowClosing;
 
         Closed += (_, _) =>
         {
+            SystemParameters.StaticPropertyChanged -= OnSystemParametersChanged;
             CancelShortcutCaptureIfActive();
             _windowClosed = true;
             _renderTimer.Stop();
@@ -238,6 +249,8 @@ public partial class MainWindow : Window
         _pendingConfirmAction = null;
         _confirmPreviousFocus = null;
         ConfirmDialogOverlay.Visibility = Visibility.Collapsed;
+        if (string.Equals(StatusText.Text, "Action cancelled.", StringComparison.Ordinal))
+            StatusText.Text = string.Empty;
         _telemetryLogger.Emit("WorkCtlTerminal", TelemetryCategory.EssentialDiagnostics, DiagnosticSeverity.Info, "confirm_dialog.confirmed", "confirmed");
         action?.Invoke();
     }
@@ -265,17 +278,26 @@ public partial class MainWindow : Window
             border.SetResourceReference(Border.BorderBrushProperty, isActive ? "BorderFocusBrush" : "BorderSubtleBrush");
 
             var row = new StackPanel { Orientation = Orientation.Horizontal };
-            var selectBtn = new Button
+            var wsLabelBlock = new TextBlock
             {
-                Content = ws.Name,
-                Background = Brushes.Transparent,
-                BorderThickness = new Thickness(0),
+                Text = ws.Name,
+                MaxWidth = 150,
+                TextTrimming = TextTrimming.CharacterEllipsis,
                 FontSize = 11,
                 FontWeight = isActive ? FontWeights.SemiBold : FontWeights.Normal,
-                Padding = new Thickness(2, 1, 6, 1),
-                Cursor = Cursors.Hand
+                VerticalAlignment = VerticalAlignment.Center
             };
-            selectBtn.SetResourceReference(Control.ForegroundProperty, isActive ? "TextPrimaryBrush" : "TextSecondaryBrush");
+            wsLabelBlock.SetResourceReference(TextBlock.ForegroundProperty, isActive ? "TextPrimaryBrush" : "TextSecondaryBrush");
+
+            var selectBtn = new Button
+            {
+                Content = wsLabelBlock,
+                Background = Brushes.Transparent,
+                BorderThickness = new Thickness(0),
+                Padding = new Thickness(2, 1, 6, 1),
+                Cursor = Cursors.Hand,
+                ToolTip = ws.Name
+            };
             AutomationProperties.SetName(selectBtn, $"Workspace Tab {displayIndex}: {ws.Name}");
             string capturedWsId = ws.WorkspaceId;
             selectBtn.Click += (_, _) => ActivateWorkspace(capturedWsId);
@@ -541,6 +563,18 @@ public partial class MainWindow : Window
                 e.Handled = true;
                 return;
             }
+            // Route Escape to embedded Files pane inline action bars when active in a split workspace
+            if (_workspaceEngine.ActiveWorkspace is { } activeEscWs)
+            {
+                PaneTabGroup? escGroup = DynamicWorkspaceEngine.EnumerateGroups(activeEscWs.Root)
+                    .FirstOrDefault(g => string.Equals(g.GroupId, activeEscWs.ActiveGroupId, StringComparison.OrdinalIgnoreCase));
+                if (escGroup?.ActivePane is { PaneType: WorkspacePaneType.Files } filesPane &&
+                    _paneRegistry.GetSurface(filesPane.PaneId)?.FilesControl?.TryDismissInlineBar() == true)
+                {
+                    e.Handled = true;
+                    return;
+                }
+            }
         }
 
         if (e.Key == Key.F1)
@@ -632,6 +666,10 @@ public partial class MainWindow : Window
             case "workspace.focus_right": FocusPaneDirection("right"); e.Handled = true; return;
             case "workspace.focus_up": FocusPaneDirection("up"); e.Handled = true; return;
             case "workspace.focus_down": FocusPaneDirection("down"); e.Handled = true; return;
+            case "workspace.resize_left": ResizeActiveWorkspaceSplit("left"); e.Handled = true; return;
+            case "workspace.resize_right": ResizeActiveWorkspaceSplit("right"); e.Handled = true; return;
+            case "workspace.resize_up": ResizeActiveWorkspaceSplit("up"); e.Handled = true; return;
+            case "workspace.resize_down": ResizeActiveWorkspaceSplit("down"); e.Handled = true; return;
 
             // Contextual Module Actions (never bypass confirmation or safety guards)
             case "files.search":

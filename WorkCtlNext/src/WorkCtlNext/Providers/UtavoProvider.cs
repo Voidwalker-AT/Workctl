@@ -48,13 +48,13 @@ public sealed class UtavoProvider
             exe,
             ["--version"],
             workingDirectory: null,
-            timeout: TimeSpan.FromSeconds(5),
+            timeout: TimeSpan.FromSeconds(10),
             cancellationToken: cancellationToken).ConfigureAwait(false);
 
         if (verRes.TimedOut)
-            return new UtavoStatusResult(ProviderStatus.Timeout, exe, null, null, "utavo --version timed out.");
+            return new UtavoStatusResult(ProviderStatus.Timeout, exe, null, null, $"utavo --version timed out after 10s.{(string.IsNullOrWhiteSpace(verRes.Stderr) ? "" : " " + verRes.Stderr.Trim())}");
         if (verRes.StartFailed || verRes.ExitCode != 0)
-            return new UtavoStatusResult(ProviderStatus.Error, exe, null, null, $"utavo --version failed (exit {verRes.ExitCode}).");
+            return new UtavoStatusResult(ProviderStatus.Error, exe, null, null, $"utavo --version failed (exit {verRes.ExitCode}).{(string.IsNullOrWhiteSpace(verRes.Stderr) ? "" : " " + verRes.Stderr.Trim())}");
 
         string version = verRes.Stdout.Trim();
 
@@ -62,7 +62,7 @@ public sealed class UtavoProvider
             exe,
             ["info"],
             workingDirectory: null,
-            timeout: TimeSpan.FromSeconds(8),
+            timeout: TimeSpan.FromSeconds(12),
             cancellationToken: cancellationToken).ConfigureAwait(false);
 
         if (infoRes.TimedOut)

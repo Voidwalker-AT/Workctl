@@ -28,7 +28,8 @@ public sealed record CapabilityInvocationRequest(
     CallerSurface Caller = CallerSurface.HumanTui,
     int? Pid = null,
     ProcessIdentityToken? ExpectedProcessIdentity = null,
-    bool ForceTerminate = false);
+    bool ForceTerminate = false,
+    bool Compact = false);
 
 public sealed record RegisteredCapability(
     string Id,
@@ -39,7 +40,9 @@ public sealed record RegisteredCapability(
     IReadOnlyList<string> RequiredArguments,
     IReadOnlyList<string> OutputFormats,
     string CliCommand,
-    CapabilityExecutorAsync Executor);
+    CapabilityExecutorAsync Executor,
+    string? CanonicalCommand = null,
+    IReadOnlyList<string>? Aliases = null);
 
 /// <summary>
 /// Single in-process capability catalog shared identically by both Human TUI and Agent CLI.

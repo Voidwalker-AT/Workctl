@@ -85,6 +85,10 @@ public sealed class TerminalSettings
     public int ScrollbackCapacity { get; set; } = 2000;
     public bool CopyOnSelect { get; set; }
     public bool ConfirmMultilinePaste { get; set; } = true;
+    /// <summary>
+    /// Opt-in session-scoped 'wc' shorthand alias inside WorkCtl shells. Disabled by default to avoid shadowing POSIX wc.
+    /// </summary>
+    public bool EnableShortWcAlias { get; set; }
 
     [JsonExtensionData]
     public Dictionary<string, JsonElement>? UnknownFields { get; set; }
@@ -525,6 +529,8 @@ public sealed class WorkspaceLayoutSettings
 {
     public bool PersistLayoutMetadata { get; set; } = true;
     public bool RestoreLayoutOnStartup { get; set; }
+    public bool RestoreWorkspaceLayoutOnStartup { get; set; }
+    public string? StartupWorkspaceLayoutName { get; set; }
     public bool DefaultCodingWorkspaceEnabled { get; set; } = true;
     public int MaxSplitDepth { get; set; } = 4;
     public int MaxPanesPerWorkspace { get; set; } = 12;
@@ -533,6 +539,7 @@ public sealed class WorkspaceLayoutSettings
     public long VisualPreviewMaxBytes { get; set; } = 5 * 1024 * 1024;
     public List<PersistedWorkspaceLayout> SavedWorkspaces { get; set; } = [];
     public int ActiveWorkspaceIndex { get; set; }
+    public Dictionary<string, PersistedNamedLayout> NamedLayouts { get; set; } = new(StringComparer.OrdinalIgnoreCase);
 
     [JsonExtensionData]
     public Dictionary<string, JsonElement>? UnknownFields { get; set; }

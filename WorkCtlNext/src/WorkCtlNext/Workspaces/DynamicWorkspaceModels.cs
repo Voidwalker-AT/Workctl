@@ -49,6 +49,10 @@ public static class WorkspaceLayoutLimits
     public const double MinPaneWidthPx = 220.0;
     public const double MinPaneHeightPx = 140.0;
     public const double CompactWidthThresholdPx = 920.0;
+    public const double CompactHeightThresholdPx = 360.0;
+    public const double CompactHysteresisPx = 32.0;
+    public const int MaxNamedLayouts = 32;
+    public const int MaxLayoutNameLength = 64;
 }
 
 public sealed record WorkspacePaneDescriptor(
@@ -59,7 +63,9 @@ public sealed record WorkspacePaneDescriptor(
     string? WorkingDirectory = null,
     string? SessionId = null,
     bool IsSessionSpawned = false,
-    DateTimeOffset? CreatedUtc = null);
+    DateTimeOffset? CreatedUtc = null,
+    string? ShellProfileId = null,
+    string? ShellExecutable = null);
 
 /// <summary>
 /// Single-level internal tab group inside a layout leaf. Arbitrary recursive tab nesting is disallowed.
@@ -127,3 +133,30 @@ public sealed class PersistedWorkspaceLayout
     public WorkspaceLayoutNode? Root { get; set; }
     public string? ActiveGroupId { get; set; }
 }
+
+/// <summary>
+/// Named workspace layout collection persisted independently per layout name to prevent
+/// multi-window saves from clobbering each other.
+/// </summary>
+public sealed class PersistedNamedLayout
+{
+    public string Name { get; set; } = "Default";
+    public List<PersistedWorkspaceLayout> Workspaces { get; set; } = [];
+    public int ActiveWorkspaceIndex { get; set; }
+    public DateTimeOffset UpdatedUtc { get; set; } = DateTimeOffset.UtcNow;
+    public string? SourceWindowId { get; set; }
+}
+
+/// <summary>
+/// Explicit, immutable target identity for Files and Projects workspace actions
+/// (CD in Shell, Open Terminal Here) so actions never silently target an unrelated pane.
+/// </summary>
+public sealed record WorkspaceActionTarget(
+    string WindowId,
+    string WorkspaceId,
+    string? SourcePaneId,
+    string? ProjectId,
+    string? SelectedPath,
+    string DestinationDirectory,
+    string? TargetPaneId = null,
+    string? TargetSessionId = null);
