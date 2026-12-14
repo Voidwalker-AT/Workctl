@@ -31,6 +31,335 @@ public sealed class DynamicWorkspaceEngine
         _workspaces.FirstOrDefault(w => string.Equals(w.WorkspaceId, ActiveWorkspaceId, StringComparison.OrdinalIgnoreCase))
         ?? _workspaces.FirstOrDefault();
 
+    public bool SelectWorkspace(string workspaceId)
+    {
+        WorkspaceTabState? ws = _workspaces.FirstOrDefault(w => string.Equals(w.WorkspaceId, workspaceId, StringComparison.OrdinalIgnoreCase));
+        if (ws is null)
+            return false;
+        ActiveWorkspaceId = ws.WorkspaceId;
+        return true;
+    }
+
+    public bool RenameWorkspace(string workspaceId, string newName)
+    {
+        if (string.IsNullOrWhiteSpace(newName))
+            return false;
+        WorkspaceTabState? ws = _workspaces.FirstOrDefault(w => string.Equals(w.WorkspaceId, workspaceId, StringComparison.OrdinalIgnoreCase));
+        if (ws is null)
+            return false;
+        ws.Name = newName.Trim();
+        return true;
+    }
+
+    public WorkspaceTabState CreatePresetWorkspace(
+        WorkspacePresetKind preset,
+        string? projectId = null,
+        string? workingDirectory = null,
+        string? name = null)
+    {
+        PaneTabGroup MakeGroup(params (WorkspacePaneType Type, string Title)[] items)
+        {
+            var g = new PaneTabGroup();
+            foreach ((WorkspacePaneType type, string title) in items)
+            {
+                g.Tabs.Add(new WorkspacePaneDescriptor(
+                    PaneId: NewPaneId(),
+                    PaneType: type,
+                    Title: title,
+                    ProjectId: projectId,
+                    WorkingDirectory: workingDirectory,
+                    SessionId: null,
+                    IsSessionSpawned: false,
+                    CreatedUtc: DateTimeOffset.UtcNow));
+            }
+            g.ActivePaneId = g.Tabs[0].PaneId;
+            return g;
+        }
+
+        if (preset == WorkspacePresetKind.DefaultTerminal)
+        {
+            return CreateWorkspaceTab(
+                name: string.IsNullOrWhiteSpace(name) ? "Terminal" : name.Trim(),
+                initialPaneType: WorkspacePaneType.Terminal,
+                projectId: projectId,
+                workingDirectory: workingDirectory);
+        }
+
+        WorkspaceLayoutNode root;
+        string activeGroupId;
+        string defaultTitle;
+
+        switch (preset)
+        {
+            case WorkspacePresetKind.DualTerminal:
+            {
+                PaneTabGroup left = MakeGroup((WorkspacePaneType.Terminal, "Terminal 1"));
+                PaneTabGroup right = MakeGroup((WorkspacePaneType.Terminal, "Terminal 2"));
+                root = WorkspaceLayoutNode.CreateSplit(
+                    SplitOrientation.Vertical,
+                    WorkspaceLayoutNode.CreateLeaf(left),
+                    WorkspaceLayoutNode.CreateLeaf(right),
+                    ratio: 0.5);
+                activeGroupId = left.GroupId;
+                defaultTitle = "Dual Terminal";
+                break;
+            }
+            case WorkspacePresetKind.Development:
+            {
+                PaneTabGroup left = MakeGroup((WorkspacePaneType.Files, "Files"));
+                PaneTabGroup right = MakeGroup((WorkspacePaneType.Terminal, "Terminal"));
+                root = WorkspaceLayoutNode.CreateSplit(
+                    SplitOrientation.Vertical,
+                    WorkspaceLayoutNode.CreateLeaf(left),
+                    WorkspaceLayoutNode.CreateLeaf(right),
+                    ratio: 0.34);
+                activeGroupId = right.GroupId;
+                defaultTitle = string.IsNullOrWhiteSpace(projectId) ? "Development" : projectId;
+                break;
+            }
+            case WorkspacePresetKind.ProjectWorkspace:
+            {
+                PaneTabGroup left = MakeGroup((WorkspacePaneType.Projects, "Projects"), (WorkspacePaneType.Files, "Files"));
+                PaneTabGroup right = MakeGroup((WorkspacePaneType.Terminal, "Terminal"));
+                root = WorkspaceLayoutNode.CreateSplit(
+                    SplitOrientation.Vertical,
+                    WorkspaceLayoutNode.CreateLeaf(left),
+                    WorkspaceLayoutNode.CreateLeaf(right),
+                    ratio: 0.36);
+                activeGroupId = right.GroupId;
+                defaultTitle = string.IsNullOrWhiteSpace(projectId) ? "Project Workspace" : projectId;
+                break;
+            }
+            default:
+                return CreateWorkspaceTab(name ?? "Terminal", WorkspacePaneType.Terminal, projectId, workingDirectory);
+        }
+
+        var ws = new WorkspaceTabState
+        {
+            Name = string.IsNullOrWhiteSpace(name) ? defaultTitle : name.Trim(),
+            ProjectId = projectId,
+            PresetName = preset.ToString(),
+            Root = root,
+            ActiveGroupId = activeGroupId
+        };
+
+        _workspaces.Add(ws);
+        ActiveWorkspaceId = ws.WorkspaceId;
+        Emit("workspace.preset_created", "ok", new Dictionary<string, string>
+        {
+            ["workspace_id"] = ws.WorkspaceId,
+            ["preset"] = preset.ToString(),
+            ["pane_count"] = CountPanes(ws.Root).ToString()
+        });
+        return ws;
+    }
+
+    /// <summary>
+    /// Duplicates workspace layout structure ONLY with fresh Node/Group/Pane identities.
+    /// Never duplicates live sessions, process handles, terminal history, or commands to replay.
+    /// </summary>
+    public WorkspaceTabState? DuplicateWorkspaceLayout(string workspaceId, string? newName = null)
+    {
+        WorkspaceTabState? source = _workspaces.FirstOrDefault(w => string.Equals(w.WorkspaceId, workspaceId, StringComparison.OrdinalIgnoreCase));
+        if (source is null)
+            return null;
+
+        var groupIdMap = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        WorkspaceLayoutNode clonedRoot = CloneNodeWithFreshIds(source.Root, groupIdMap);
+        string activeGroup = groupIdMap.TryGetValue(source.ActiveGroupId, out string? mappedGroup)
+            ? mappedGroup
+            : EnumerateGroups(clonedRoot).First().GroupId;
+
+        var copy = new WorkspaceTabState
+        {
+            Name = string.IsNullOrWhiteSpace(newName) ? $"{source.Name} (Copy)" : newName.Trim(),
+            ProjectId = source.ProjectId,
+            PresetName = source.PresetName,
+            Root = clonedRoot,
+            ActiveGroupId = activeGroup,
+            MaximizedPaneId = null,
+            AdaptiveMode = source.AdaptiveMode
+        };
+
+        _workspaces.Add(copy);
+        ActiveWorkspaceId = copy.WorkspaceId;
+        Emit("workspace.duplicated", "ok", new Dictionary<string, string>
+        {
+            ["source_workspace_id"] = source.WorkspaceId,
+            ["workspace_id"] = copy.WorkspaceId,
+            ["pane_count"] = CountPanes(copy.Root).ToString()
+        });
+        return copy;
+    }
+
+    public WorkspaceOperationResult SwitchInternalTabRelative(WorkspaceTabState ws, string groupId, int delta)
+    {
+        PaneTabGroup? group = EnumerateGroups(ws.Root).FirstOrDefault(g => string.Equals(g.GroupId, groupId, StringComparison.OrdinalIgnoreCase));
+        if (group is null || group.Tabs.Count == 0)
+            return new WorkspaceOperationResult(false, null, null, "Target tab group not found.");
+
+        int idx = group.Tabs.FindIndex(t => string.Equals(t.PaneId, group.ActivePaneId, StringComparison.OrdinalIgnoreCase));
+        if (idx < 0) idx = 0;
+        int nextIdx = ((idx + delta) % group.Tabs.Count + group.Tabs.Count) % group.Tabs.Count;
+        string targetPaneId = group.Tabs[nextIdx].PaneId;
+        group.ActivePaneId = targetPaneId;
+        ws.ActiveGroupId = group.GroupId;
+        return new WorkspaceOperationResult(true, targetPaneId, group.GroupId);
+    }
+
+    public void EqualizeSplits(WorkspaceTabState ws)
+    {
+        static void Reset(WorkspaceLayoutNode? node)
+        {
+            if (node is null || !node.IsSplit) return;
+            node.Ratio = 0.5;
+            Reset(node.First);
+            Reset(node.Second);
+        }
+        Reset(ws.Root);
+    }
+
+    public (PaneTabGroup? Group, WorkspacePaneDescriptor? Pane) FindPaneById(WorkspaceTabState ws, string paneId)
+    {
+        foreach (PaneTabGroup group in EnumerateGroups(ws.Root))
+        {
+            WorkspacePaneDescriptor? pane = group.Tabs.FirstOrDefault(t => string.Equals(t.PaneId, paneId, StringComparison.OrdinalIgnoreCase));
+            if (pane is not null)
+                return (group, pane);
+        }
+        return (null, null);
+    }
+
+    public bool UpdatePaneMetadata(
+        WorkspaceTabState ws,
+        string paneId,
+        string? title = null,
+        string? projectId = null,
+        string? workingDirectory = null,
+        bool clearProjectId = false)
+    {
+        foreach (PaneTabGroup group in EnumerateGroups(ws.Root))
+        {
+            int idx = group.Tabs.FindIndex(t => string.Equals(t.PaneId, paneId, StringComparison.OrdinalIgnoreCase));
+            if (idx < 0) continue;
+            WorkspacePaneDescriptor cur = group.Tabs[idx];
+            group.Tabs[idx] = cur with
+            {
+                Title = string.IsNullOrWhiteSpace(title) ? cur.Title : title.Trim(),
+                ProjectId = clearProjectId ? null : (projectId ?? cur.ProjectId),
+                WorkingDirectory = workingDirectory ?? cur.WorkingDirectory
+            };
+            return true;
+        }
+        return false;
+    }
+
+    public WorkspaceOperationResult FocusDirection(WorkspaceTabState ws, string direction)
+    {
+        List<PaneTabGroup> groups = EnumerateGroups(ws.Root).ToList();
+        if (groups.Count <= 1)
+            return FocusRelativeGroup(ws, 0);
+
+        bool moveForward = direction.Equals("right", StringComparison.OrdinalIgnoreCase)
+            || direction.Equals("down", StringComparison.OrdinalIgnoreCase);
+        SplitOrientation desiredOrientation = (direction.Equals("left", StringComparison.OrdinalIgnoreCase) || direction.Equals("right", StringComparison.OrdinalIgnoreCase))
+            ? SplitOrientation.Vertical
+            : SplitOrientation.Horizontal;
+
+        List<(WorkspaceLayoutNode Node, bool CameFromFirst)> path = [];
+        if (TryBuildPathToGroup(ws.Root, ws.ActiveGroupId, path))
+        {
+            for (int i = path.Count - 1; i >= 0; i--)
+            {
+                (WorkspaceLayoutNode splitNode, bool cameFromFirst) = path[i];
+                if (splitNode.Orientation != desiredOrientation) continue;
+                if (moveForward && cameFromFirst && splitNode.Second is not null)
+                {
+                    PaneTabGroup? target = EnumerateGroups(splitNode.Second).FirstOrDefault();
+                    if (target is not null)
+                    {
+                        ws.ActiveGroupId = target.GroupId;
+                        return new WorkspaceOperationResult(true, target.ActivePane?.PaneId, target.GroupId);
+                    }
+                }
+                else if (!moveForward && !cameFromFirst && splitNode.First is not null)
+                {
+                    PaneTabGroup? target = EnumerateGroups(splitNode.First).LastOrDefault();
+                    if (target is not null)
+                    {
+                        ws.ActiveGroupId = target.GroupId;
+                        return new WorkspaceOperationResult(true, target.ActivePane?.PaneId, target.GroupId);
+                    }
+                }
+            }
+        }
+
+        return FocusRelativeGroup(ws, moveForward ? 1 : -1);
+    }
+
+    private static bool TryBuildPathToGroup(WorkspaceLayoutNode? node, string groupId, List<(WorkspaceLayoutNode Node, bool CameFromFirst)> path)
+    {
+        if (node is null) return false;
+        if (!node.IsSplit)
+            return string.Equals(node.TabGroup?.GroupId, groupId, StringComparison.OrdinalIgnoreCase);
+
+        path.Add((node, true));
+        if (TryBuildPathToGroup(node.First, groupId, path))
+            return true;
+        path.RemoveAt(path.Count - 1);
+
+        path.Add((node, false));
+        if (TryBuildPathToGroup(node.Second, groupId, path))
+            return true;
+        path.RemoveAt(path.Count - 1);
+        return false;
+    }
+
+    private static WorkspaceLayoutNode CloneNodeWithFreshIds(WorkspaceLayoutNode source, Dictionary<string, string> groupIdMap)
+    {
+        if (source.IsSplit)
+        {
+            return new WorkspaceLayoutNode
+            {
+                IsSplit = true,
+                Orientation = source.Orientation,
+                Ratio = source.Ratio,
+                First = source.First is not null ? CloneNodeWithFreshIds(source.First, groupIdMap) : null,
+                Second = source.Second is not null ? CloneNodeWithFreshIds(source.Second, groupIdMap) : null
+            };
+        }
+
+        PaneTabGroup? group = null;
+        if (source.TabGroup is not null)
+        {
+            var newGroup = new PaneTabGroup();
+            groupIdMap[source.TabGroup.GroupId] = newGroup.GroupId;
+            string? mappedActivePaneId = null;
+            foreach (WorkspacePaneDescriptor tab in source.TabGroup.Tabs)
+            {
+                string freshPaneId = NewPaneId();
+                if (string.Equals(tab.PaneId, source.TabGroup.ActivePaneId, StringComparison.OrdinalIgnoreCase))
+                    mappedActivePaneId = freshPaneId;
+
+                newGroup.Tabs.Add(tab with
+                {
+                    PaneId = freshPaneId,
+                    SessionId = null,
+                    IsSessionSpawned = false,
+                    CreatedUtc = DateTimeOffset.UtcNow
+                });
+            }
+            newGroup.ActivePaneId = mappedActivePaneId ?? newGroup.Tabs.FirstOrDefault()?.PaneId;
+            group = newGroup;
+        }
+
+        return new WorkspaceLayoutNode
+        {
+            IsSplit = false,
+            TabGroup = group
+        };
+    }
+
     public WorkspaceTabState CreateWorkspaceTab(
         string name = "Terminal",
         WorkspacePaneType initialPaneType = WorkspacePaneType.Terminal,

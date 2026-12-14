@@ -54,6 +54,9 @@ public partial class ProjectsSurfaceControl : UserControl, IManagementSurfaceCon
     private ProjectCardModel? _selectedProject;
     private bool _disposed;
 
+    public string? ScopedProjectId { get; set; }
+    public bool PropagateSelectionToSharedContext { get; set; }
+
     public ProjectsSurfaceControl(
         SharedWorkspaceContextService workspaceContext,
         WorkCtlTelemetryLogger telemetry)
@@ -76,6 +79,7 @@ public partial class ProjectsSurfaceControl : UserControl, IManagementSurfaceCon
     public event Action<string, string>? AskAssistantRequested;
     public event Action<string>? CopyTextRequested;
     public event Action<string>? StatusMessageRequested;
+    public event Action<ProjectCardModel>? ProjectSelected;
 
     public void ConfigureHostCallbacks(
         Func<WorkspaceIntelligenceSettings?> getWorkspaceSettings,
@@ -102,6 +106,13 @@ public partial class ProjectsSurfaceControl : UserControl, IManagementSurfaceCon
     {
         if (_disposed) return;
         _disposed = true;
+        OpenInFilesRequested = null;
+        NavigateShellRequested = null;
+        OpenTerminalHereRequested = null;
+        AskAssistantRequested = null;
+        CopyTextRequested = null;
+        StatusMessageRequested = null;
+        ProjectSelected = null;
         _contextGate.Dispose();
         _inspectGate.Dispose();
     }
@@ -166,10 +177,13 @@ public partial class ProjectsSurfaceControl : UserControl, IManagementSurfaceCon
         _allProjects = ctx.Projects.ToList();
         ApplyFilter();
 
-        if (ctx.ActiveProject is not null)
+        string? preferredProjectId = !string.IsNullOrWhiteSpace(ScopedProjectId)
+            ? ScopedProjectId
+            : (PropagateSelectionToSharedContext ? ctx.ActiveProject?.ProjectId : _selectedProject?.ProjectId);
+        if (!string.IsNullOrWhiteSpace(preferredProjectId))
         {
             ProjectRowViewModel? match = ProjectsList.Items.OfType<ProjectRowViewModel>()
-                .FirstOrDefault(r => string.Equals(r.Model.ProjectId, ctx.ActiveProject.ProjectId, StringComparison.OrdinalIgnoreCase));
+                .FirstOrDefault(r => string.Equals(r.Model.ProjectId, preferredProjectId, StringComparison.OrdinalIgnoreCase));
             if (match is not null)
                 ProjectsList.SelectedItem = match;
         }
@@ -229,7 +243,10 @@ public partial class ProjectsSurfaceControl : UserControl, IManagementSurfaceCon
     {
         if (_disposed) return;
         _selectedProject = proj;
-        _workspaceContext.SelectProject(proj.ProjectId);
+        ScopedProjectId = proj.ProjectId;
+        ProjectSelected?.Invoke(proj);
+        if (PropagateSelectionToSharedContext)
+            _workspaceContext.SelectProject(proj.ProjectId);
 
         _telemetry.Emit(
             "ProjectsSurfaceControl",

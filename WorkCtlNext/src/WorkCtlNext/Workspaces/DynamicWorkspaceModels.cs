@@ -7,12 +7,22 @@ public enum WorkspacePaneType
 {
     Terminal,
     Files,
+    Projects,
     Assistant,
     Guide,
     Output,
     Verification,
     VisualPreview,
     Diagnostics
+}
+
+[JsonConverter(typeof(JsonStringEnumConverter))]
+public enum WorkspacePresetKind
+{
+    DefaultTerminal,
+    Development,
+    DualTerminal,
+    ProjectWorkspace
 }
 
 [JsonConverter(typeof(JsonStringEnumConverter))]
@@ -36,6 +46,8 @@ public static class WorkspaceLayoutLimits
     public const int MaxTabsPerGroup = 8;
     public const double MinSplitRatio = 0.15;
     public const double MaxSplitRatio = 0.85;
+    public const double MinPaneWidthPx = 220.0;
+    public const double MinPaneHeightPx = 140.0;
     public const double CompactWidthThresholdPx = 920.0;
 }
 

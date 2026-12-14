@@ -1,0 +1,613 @@
+using System.Text;
+using System.Windows;
+using System.Windows.Automation;
+using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
+using System.Windows.Input;
+using System.Windows.Media;
+using System.Windows.Shapes;
+using WorkCtlNext.Workspaces;
+
+namespace WorkCtlTerminal.Workspaces;
+
+/// <summary>
+/// Native WPF recursive Grid + GridSplitter renderer for DynamicWorkspaceEngine.
+/// Implements Quiet Graphite Contextual Chrome Emergence (0px chrome for a single default
+/// terminal; compact 28px split header and one-level internal tab strip for split or
+/// multi-tab workspaces) and preserves live IPaneRuntime controls across focus changes,
+/// internal tab switches, splitter drags, and maximize/restore transitions.
+/// </summary>
+public sealed class WorkspaceViewportControl : Grid
+{
+    private sealed class GroupChromeHost
+    {
+        public required string GroupId { get; init; }
+        public required int PaneIndex { get; set; }
+        public required Border OuterBorder { get; init; }
+        public required Border HeaderBorder { get; init; }
+        public required StackPanel TabsPanel { get; init; }
+        public required Button MaximizeButton { get; init; }
+        public required Button MaximizedPillButton { get; init; }
+        public required ContentControl BodyHost { get; init; }
+        public string? MountedPaneId { get; set; }
+    }
+
+    private readonly Dictionary<string, GroupChromeHost> _groupHosts = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ContentControl _bareSingleHost = new() { Focusable = false };
+    private string? _lastStructureKey;
+    private string? _bareMountedPaneId;
+
+    public int StructuralRebuildCount { get; private set; }
+    public Func<WorkspaceTabState, WorkspacePaneDescriptor, IPaneRuntime>? ResolvePaneRuntime { get; set; }
+
+    public event Action<string>? PaneFocused;
+    public event Action<string, string>? InternalTabSelected;
+    public event Action<string, WorkspacePaneType>? AddInternalTabRequested;
+    public event Action<string, SplitOrientation>? SplitPaneRequested;
+    public event Action<string>? ClosePaneRequested;
+    public event Action<string>? ToggleMaximizeRequested;
+    public event Action<string, double>? SplitRatioChanged;
+
+    public WorkspaceViewportControl()
+    {
+        SnapsToDevicePixels = true;
+        UseLayoutRounding = true;
+        SetResourceReference(BackgroundProperty, "SurfaceTerminalBrush");
+    }
+
+    public void SyncFromWorkspace(WorkspaceTabState? ws, bool focusActivePane = false)
+    {
+        if (ws is null)
+        {
+            ClearVisualTree();
+            return;
+        }
+
+        bool isBareSingleTerminal = !ws.Root.IsSplit
+            && string.IsNullOrWhiteSpace(ws.MaximizedPaneId)
+            && ws.Root.TabGroup is { Tabs.Count: 1 } singleGroup
+            && singleGroup.Tabs[0].PaneType == WorkspacePaneType.Terminal;
+
+        string structureKey = ComputeStructureKey(ws, isBareSingleTerminal);
+        if (string.Equals(structureKey, _lastStructureKey, StringComparison.Ordinal))
+        {
+            if (isBareSingleTerminal)
+            {
+                MountBareSingleTerminal(ws, focusActivePane);
+            }
+            else
+            {
+                UpdateGroupHostsInPlace(ws, focusActivePane);
+            }
+            return;
+        }
+
+        // Structural layout changed (split, close, maximize/restore, or workspace switch):
+        // Detach live pane visuals first so they are reused without recreating sessions.
+        DetachMountedVisuals();
+        Children.Clear();
+        _groupHosts.Clear();
+        _bareMountedPaneId = null;
+        _lastStructureKey = structureKey;
+        StructuralRebuildCount++;
+
+        if (isBareSingleTerminal)
+        {
+            Children.Add(_bareSingleHost);
+            MountBareSingleTerminal(ws, focusActivePane);
+            return;
+        }
+
+        if (!string.IsNullOrWhiteSpace(ws.MaximizedPaneId))
+        {
+            PaneTabGroup? maxGroup = DynamicWorkspaceEngine.EnumerateGroups(ws.Root)
+                .FirstOrDefault(g => g.Tabs.Any(t => string.Equals(t.PaneId, ws.MaximizedPaneId, StringComparison.OrdinalIgnoreCase)));
+            if (maxGroup is not null)
+            {
+                GroupChromeHost host = CreateGroupChromeHost(ws, maxGroup, paneIndex: 1, isMaximizedView: true);
+                _groupHosts[maxGroup.GroupId] = host;
+                Children.Add(host.OuterBorder);
+                UpdateGroupHostsInPlace(ws, focusActivePane);
+                return;
+            }
+        }
+
+        int paneCounter = 0;
+        int splitCounter = 0;
+        UIElement rootElement = BuildNodeVisual(ws, ws.Root, ref paneCounter, ref splitCounter);
+        Children.Add(rootElement);
+        UpdateGroupHostsInPlace(ws, focusActivePane);
+    }
+
+    public void ForceResetStructureCache()
+    {
+        _lastStructureKey = null;
+    }
+
+    private void ClearVisualTree()
+    {
+        DetachMountedVisuals();
+        Children.Clear();
+        _groupHosts.Clear();
+        _bareMountedPaneId = null;
+        _lastStructureKey = null;
+    }
+
+    private void DetachMountedVisuals()
+    {
+        if (_bareSingleHost.Content is FrameworkElement bareEl)
+        {
+            WpfReparentingHelper.DetachFromVisualParent(bareEl);
+            _bareSingleHost.Content = null;
+        }
+        foreach (GroupChromeHost host in _groupHosts.Values)
+        {
+            if (host.BodyHost.Content is FrameworkElement el)
+            {
+                WpfReparentingHelper.DetachFromVisualParent(el);
+                host.BodyHost.Content = null;
+            }
+            host.MountedPaneId = null;
+        }
+    }
+
+    private void MountBareSingleTerminal(WorkspaceTabState ws, bool focusActivePane)
+    {
+        WorkspacePaneDescriptor? pane = ws.Root.TabGroup?.ActivePane;
+        if (pane is null || ResolvePaneRuntime is null) return;
+
+        IPaneRuntime runtime = ResolvePaneRuntime(ws, pane);
+        if (!string.Equals(_bareMountedPaneId, pane.PaneId, StringComparison.OrdinalIgnoreCase) ||
+            !ReferenceEquals(_bareSingleHost.Content, runtime.VisualRoot))
+        {
+            WpfReparentingHelper.DetachFromVisualParent(runtime.VisualRoot);
+            _bareSingleHost.Content = runtime.VisualRoot;
+            _bareMountedPaneId = pane.PaneId;
+            runtime.LifecycleState = PaneLifecycleState.Active;
+        }
+
+        if (focusActivePane)
+            runtime.FocusContent();
+    }
+
+    private UIElement BuildNodeVisual(WorkspaceTabState ws, WorkspaceLayoutNode node, ref int paneCounter, ref int splitCounter)
+    {
+        if (!node.IsSplit)
+        {
+            paneCounter++;
+            PaneTabGroup group = node.TabGroup ?? new PaneTabGroup();
+            GroupChromeHost host = CreateGroupChromeHost(ws, group, paneCounter, isMaximizedView: false);
+            _groupHosts[group.GroupId] = host;
+            return host.OuterBorder;
+        }
+
+        splitCounter++;
+        int currentSplitIndex = splitCounter;
+        double ratio = Math.Clamp(node.Ratio, WorkspaceLayoutLimits.MinSplitRatio, WorkspaceLayoutLimits.MaxSplitRatio);
+        string nodeId = node.NodeId;
+
+        var grid = new Grid { SnapsToDevicePixels = true };
+        UIElement firstVisual = BuildNodeVisual(ws, node.First!, ref paneCounter, ref splitCounter);
+        UIElement secondVisual = BuildNodeVisual(ws, node.Second!, ref paneCounter, ref splitCounter);
+
+        if (node.Orientation == SplitOrientation.Vertical)
+        {
+            // Side-by-side columns
+            grid.ColumnDefinitions.Add(new ColumnDefinition
+            {
+                Width = new GridLength(ratio, GridUnitType.Star),
+                MinWidth = WorkspaceLayoutLimits.MinPaneWidthPx
+            });
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(4) });
+            grid.ColumnDefinitions.Add(new ColumnDefinition
+            {
+                Width = new GridLength(1.0 - ratio, GridUnitType.Star),
+                MinWidth = WorkspaceLayoutLimits.MinPaneWidthPx
+            });
+
+            Grid.SetColumn(firstVisual, 0);
+            Grid.SetColumn(secondVisual, 2);
+
+            var splitter = CreateSplitter(isVerticalBar: true, currentSplitIndex);
+            Grid.SetColumn(splitter, 1);
+            splitter.DragCompleted += (_, _) =>
+            {
+                double total = grid.ColumnDefinitions[0].ActualWidth + grid.ColumnDefinitions[2].ActualWidth;
+                if (total > 10)
+                {
+                    double nextRatio = Math.Clamp(grid.ColumnDefinitions[0].ActualWidth / total, WorkspaceLayoutLimits.MinSplitRatio, WorkspaceLayoutLimits.MaxSplitRatio);
+                    grid.ColumnDefinitions[0].Width = new GridLength(nextRatio, GridUnitType.Star);
+                    grid.ColumnDefinitions[2].Width = new GridLength(1.0 - nextRatio, GridUnitType.Star);
+                    SplitRatioChanged?.Invoke(nodeId, nextRatio);
+                }
+            };
+
+            grid.Children.Add(firstVisual);
+            grid.Children.Add(splitter);
+            grid.Children.Add(secondVisual);
+        }
+        else
+        {
+            // Top / bottom rows
+            grid.RowDefinitions.Add(new RowDefinition
+            {
+                Height = new GridLength(ratio, GridUnitType.Star),
+                MinHeight = WorkspaceLayoutLimits.MinPaneHeightPx
+            });
+            grid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(4) });
+            grid.RowDefinitions.Add(new RowDefinition
+            {
+                Height = new GridLength(1.0 - ratio, GridUnitType.Star),
+                MinHeight = WorkspaceLayoutLimits.MinPaneHeightPx
+            });
+
+            Grid.SetRow(firstVisual, 0);
+            Grid.SetRow(secondVisual, 2);
+
+            var splitter = CreateSplitter(isVerticalBar: false, currentSplitIndex);
+            Grid.SetRow(splitter, 1);
+            splitter.DragCompleted += (_, _) =>
+            {
+                double total = grid.RowDefinitions[0].ActualHeight + grid.RowDefinitions[2].ActualHeight;
+                if (total > 10)
+                {
+                    double nextRatio = Math.Clamp(grid.RowDefinitions[0].ActualHeight / total, WorkspaceLayoutLimits.MinSplitRatio, WorkspaceLayoutLimits.MaxSplitRatio);
+                    grid.RowDefinitions[0].Height = new GridLength(nextRatio, GridUnitType.Star);
+                    grid.RowDefinitions[2].Height = new GridLength(1.0 - nextRatio, GridUnitType.Star);
+                    SplitRatioChanged?.Invoke(nodeId, nextRatio);
+                }
+            };
+
+            grid.Children.Add(firstVisual);
+            grid.Children.Add(splitter);
+            grid.Children.Add(secondVisual);
+        }
+
+        return grid;
+    }
+
+    private static GridSplitter CreateSplitter(bool isVerticalBar, int splitIndex)
+    {
+        var splitter = new GridSplitter
+        {
+            HorizontalAlignment = HorizontalAlignment.Stretch,
+            VerticalAlignment = VerticalAlignment.Stretch,
+            ResizeDirection = isVerticalBar ? GridResizeDirection.Columns : GridResizeDirection.Rows,
+            ResizeBehavior = GridResizeBehavior.PreviousAndNext,
+            ShowsPreview = false,
+            Cursor = isVerticalBar ? Cursors.SizeWE : Cursors.SizeNS,
+            Background = Brushes.Transparent,
+            Focusable = false
+        };
+        AutomationProperties.SetName(splitter, $"Pane Splitter {splitIndex}");
+
+        // 4px hit target with 1px centered Quiet Graphite hairline
+        var template = new ControlTemplate(typeof(GridSplitter));
+        var rootGrid = new FrameworkElementFactory(typeof(Grid));
+        rootGrid.SetValue(BackgroundProperty, Brushes.Transparent);
+
+        var hairline = new FrameworkElementFactory(typeof(Border));
+        hairline.SetResourceReference(Border.BackgroundProperty, "BorderSubtleBrush");
+        if (isVerticalBar)
+        {
+            hairline.SetValue(WidthProperty, 1.0);
+            hairline.SetValue(HorizontalAlignmentProperty, HorizontalAlignment.Center);
+            hairline.SetValue(VerticalAlignmentProperty, VerticalAlignment.Stretch);
+        }
+        else
+        {
+            hairline.SetValue(HeightProperty, 1.0);
+            hairline.SetValue(VerticalAlignmentProperty, VerticalAlignment.Center);
+            hairline.SetValue(HorizontalAlignmentProperty, HorizontalAlignment.Stretch);
+        }
+        rootGrid.AppendChild(hairline);
+        template.VisualTree = rootGrid;
+        splitter.Template = template;
+        return splitter;
+    }
+
+    private GroupChromeHost CreateGroupChromeHost(WorkspaceTabState ws, PaneTabGroup group, int paneIndex, bool isMaximizedView)
+    {
+        string groupId = group.GroupId;
+
+        var outerBorder = new Border
+        {
+            BorderThickness = new Thickness(1),
+            SnapsToDevicePixels = true
+        };
+        outerBorder.SetResourceReference(Border.BackgroundProperty, "SurfaceTerminalBrush");
+        outerBorder.SetResourceReference(Border.BorderBrushProperty, "BorderSubtleBrush");
+        AutomationProperties.SetName(outerBorder, $"Workspace Pane {paneIndex}");
+
+        outerBorder.PreviewMouseDown += (_, _) => PaneFocused?.Invoke(groupId);
+
+        var dock = new DockPanel { LastChildFill = true };
+
+        // 28px Quiet Graphite pane header
+        var headerBorder = new Border
+        {
+            Height = 28,
+            BorderThickness = new Thickness(0, 0, 0, 1),
+            Padding = new Thickness(4, 0, 4, 0)
+        };
+        headerBorder.SetResourceReference(Border.BackgroundProperty, "SurfaceNavBrush");
+        headerBorder.SetResourceReference(Border.BorderBrushProperty, "BorderSubtleBrush");
+        DockPanel.SetDock(headerBorder, Dock.Top);
+
+        var headerDock = new DockPanel { LastChildFill = true };
+
+        // Right-side compact action buttons
+        var actionsPanel = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            VerticalAlignment = VerticalAlignment.Center
+        };
+        DockPanel.SetDock(actionsPanel, Dock.Right);
+
+        var maximizedPill = new Button
+        {
+            Content = "Maximized - Restore",
+            FontSize = 10,
+            Padding = new Thickness(6, 1, 6, 1),
+            Margin = new Thickness(2, 0, 4, 0),
+            Visibility = isMaximizedView ? Visibility.Visible : Visibility.Collapsed,
+            ToolTip = "Restore Split Layout (Alt+Shift+Z)",
+            Focusable = false
+        };
+        AutomationProperties.SetName(maximizedPill, "Maximized - Restore");
+        maximizedPill.Click += (_, _) => ToggleMaximizeRequested?.Invoke(groupId);
+        actionsPanel.Children.Add(maximizedPill);
+
+        Button btnAddTab = MakeHeaderIconButton(
+            "+",
+            $"Add Internal Tab (Pane {paneIndex})",
+            "Add Internal Tab (Alt+Shift+T)",
+            (sender, _) => OpenAddInternalTabMenu(sender as Button, groupId));
+        actionsPanel.Children.Add(btnAddTab);
+
+        Button btnSplitRight = MakeHeaderIconButton(
+            "\u2502",
+            $"Split Pane Right (Pane {paneIndex})",
+            "Split Pane Right (Alt+Shift+V)",
+            (_, _) => SplitPaneRequested?.Invoke(groupId, SplitOrientation.Vertical));
+        actionsPanel.Children.Add(btnSplitRight);
+
+        Button btnSplitDown = MakeHeaderIconButton(
+            "\u2500",
+            $"Split Pane Down (Pane {paneIndex})",
+            "Split Pane Down (Alt+Shift+H)",
+            (_, _) => SplitPaneRequested?.Invoke(groupId, SplitOrientation.Horizontal));
+        actionsPanel.Children.Add(btnSplitDown);
+
+        Button btnMaximize = MakeHeaderIconButton(
+            isMaximizedView ? "\u29C9" : "\u25A1",
+            isMaximizedView ? $"Restore Pane (Pane {paneIndex})" : $"Maximize Pane (Pane {paneIndex})",
+            "Toggle Maximize Pane (Alt+Shift+Z)",
+            (_, _) => ToggleMaximizeRequested?.Invoke(groupId));
+        actionsPanel.Children.Add(btnMaximize);
+
+        Button btnClose = MakeHeaderIconButton(
+            "\u00D7",
+            $"Close Pane (Pane {paneIndex})",
+            "Close Active Pane (Alt+Shift+W)",
+            (_, _) =>
+            {
+                string? activePaneId = group.ActivePane?.PaneId;
+                if (!string.IsNullOrWhiteSpace(activePaneId))
+                    ClosePaneRequested?.Invoke(activePaneId);
+            });
+        actionsPanel.Children.Add(btnClose);
+
+        // Left-side internal tab strip
+        var tabsScroll = new ScrollViewer
+        {
+            HorizontalScrollBarVisibility = ScrollBarVisibility.Hidden,
+            VerticalScrollBarVisibility = ScrollBarVisibility.Disabled
+        };
+        var tabsPanel = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            VerticalAlignment = VerticalAlignment.Center
+        };
+        tabsScroll.Content = tabsPanel;
+
+        headerDock.Children.Add(actionsPanel);
+        headerDock.Children.Add(tabsScroll);
+        headerBorder.Child = headerDock;
+
+        var bodyHost = new ContentControl { Focusable = false };
+
+        dock.Children.Add(headerBorder);
+        dock.Children.Add(bodyHost);
+        outerBorder.Child = dock;
+
+        return new GroupChromeHost
+        {
+            GroupId = groupId,
+            PaneIndex = paneIndex,
+            OuterBorder = outerBorder,
+            HeaderBorder = headerBorder,
+            TabsPanel = tabsPanel,
+            MaximizeButton = btnMaximize,
+            MaximizedPillButton = maximizedPill,
+            BodyHost = bodyHost
+        };
+    }
+
+    private void OpenAddInternalTabMenu(Button? anchor, string groupId)
+    {
+        var menu = new ContextMenu();
+        menu.SetResourceReference(Control.BackgroundProperty, "SurfacePanelBrush");
+        menu.SetResourceReference(Control.ForegroundProperty, "TextPrimaryBrush");
+        menu.SetResourceReference(Control.BorderBrushProperty, "BorderSubtleBrush");
+
+        void AddItem(string header, WorkspacePaneType paneType)
+        {
+            var mi = new MenuItem { Header = header };
+            AutomationProperties.SetName(mi, header);
+            mi.Click += (_, _) => AddInternalTabRequested?.Invoke(groupId, paneType);
+            menu.Items.Add(mi);
+        }
+
+        AddItem("New Terminal Tab", WorkspacePaneType.Terminal);
+        AddItem("New Files Tab", WorkspacePaneType.Files);
+        AddItem("New Projects Tab", WorkspacePaneType.Projects);
+
+        if (anchor is not null)
+        {
+            menu.PlacementTarget = anchor;
+            menu.Placement = PlacementMode.Bottom;
+        }
+        menu.IsOpen = true;
+    }
+
+    private void UpdateGroupHostsInPlace(WorkspaceTabState ws, bool focusActivePane)
+    {
+        bool isMaximized = !string.IsNullOrWhiteSpace(ws.MaximizedPaneId);
+        List<PaneTabGroup> groups = DynamicWorkspaceEngine.EnumerateGroups(ws.Root).ToList();
+
+        for (int i = 0; i < groups.Count; i++)
+        {
+            PaneTabGroup group = groups[i];
+            if (!_groupHosts.TryGetValue(group.GroupId, out GroupChromeHost? host))
+                continue;
+
+            int paneIdx = isMaximized ? 1 : (i + 1);
+            host.PaneIndex = paneIdx;
+            bool isActiveGroup = string.Equals(ws.ActiveGroupId, group.GroupId, StringComparison.OrdinalIgnoreCase);
+
+            host.OuterBorder.SetResourceReference(Border.BorderBrushProperty, isActiveGroup ? "BorderFocusBrush" : "BorderSubtleBrush");
+            AutomationProperties.SetName(host.HeaderBorder, isActiveGroup ? "Active Pane Header" : $"Pane {paneIdx} Header");
+            host.MaximizedPillButton.Visibility = isMaximized ? Visibility.Visible : Visibility.Collapsed;
+            host.MaximizeButton.Content = isMaximized ? "\u29C9" : "\u25A1";
+            AutomationProperties.SetName(host.MaximizeButton, isMaximized ? $"Restore Pane (Pane {paneIdx})" : $"Maximize Pane (Pane {paneIdx})");
+
+            // Rebuild compact internal tab strip pills (lightweight)
+            host.TabsPanel.Children.Clear();
+            string? activePaneId = group.ActivePane?.PaneId;
+
+            for (int t = 0; t < group.Tabs.Count; t++)
+            {
+                WorkspacePaneDescriptor tab = group.Tabs[t];
+                bool isTabActive = string.Equals(tab.PaneId, activePaneId, StringComparison.OrdinalIgnoreCase);
+                string capturedGroupId = group.GroupId;
+                string capturedPaneId = tab.PaneId;
+
+                var tabBorder = new Border
+                {
+                    BorderThickness = new Thickness(0, 0, 0, isTabActive ? 2 : 0),
+                    CornerRadius = new CornerRadius(3, 3, 0, 0),
+                    Margin = new Thickness(0, 2, 3, 0),
+                    Padding = new Thickness(6, 1, 4, 1)
+                };
+                tabBorder.SetResourceReference(Border.BackgroundProperty, isTabActive ? "SurfaceControlBrush" : "SurfaceNavBrush");
+                tabBorder.SetResourceReference(Border.BorderBrushProperty, isActiveGroup ? "TextPrimaryBrush" : "BorderFocusBrush");
+
+                var tabRow = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+
+                var selectBtn = new Button
+                {
+                    Content = tab.Title,
+                    Background = Brushes.Transparent,
+                    BorderThickness = new Thickness(0),
+                    FontSize = 11,
+                    FontWeight = isTabActive ? FontWeights.SemiBold : FontWeights.Normal,
+                    Padding = new Thickness(2, 1, 4, 1),
+                    Cursor = Cursors.Hand,
+                    Focusable = false
+                };
+                selectBtn.SetResourceReference(Control.ForegroundProperty, isTabActive ? "TextPrimaryBrush" : "TextSecondaryBrush");
+                AutomationProperties.SetName(selectBtn, $"Pane {paneIdx} Tab {t + 1}: {tab.Title}");
+                selectBtn.Click += (_, _) => InternalTabSelected?.Invoke(capturedGroupId, capturedPaneId);
+                tabRow.Children.Add(selectBtn);
+
+                if (group.Tabs.Count > 1)
+                {
+                    var closeTabBtn = new Button
+                    {
+                        Content = "\u00D7",
+                        Background = Brushes.Transparent,
+                        BorderThickness = new Thickness(0),
+                        FontSize = 11,
+                        Padding = new Thickness(2, 0, 2, 0),
+                        Cursor = Cursors.Hand,
+                        ToolTip = $"Close {tab.Title}",
+                        Focusable = false
+                    };
+                    closeTabBtn.SetResourceReference(Control.ForegroundProperty, "TextMutedBrush");
+                    AutomationProperties.SetName(closeTabBtn, $"Close Pane {paneIdx} Tab {t + 1}");
+                    closeTabBtn.Click += (_, _) => ClosePaneRequested?.Invoke(capturedPaneId);
+                    tabRow.Children.Add(closeTabBtn);
+                }
+
+                tabBorder.Child = tabRow;
+                host.TabsPanel.Children.Add(tabBorder);
+            }
+
+            // Mount or preserve active pane runtime visual WITHOUT recreating sessions
+            WorkspacePaneDescriptor? activePane = group.ActivePane;
+            if (activePane is not null && ResolvePaneRuntime is not null)
+            {
+                IPaneRuntime runtime = ResolvePaneRuntime(ws, activePane);
+                if (!string.Equals(host.MountedPaneId, activePane.PaneId, StringComparison.OrdinalIgnoreCase) ||
+                    !ReferenceEquals(host.BodyHost.Content, runtime.VisualRoot))
+                {
+                    WpfReparentingHelper.DetachFromVisualParent(runtime.VisualRoot);
+                    host.BodyHost.Content = runtime.VisualRoot;
+                    host.MountedPaneId = activePane.PaneId;
+                }
+                runtime.LifecycleState = isActiveGroup ? PaneLifecycleState.Active : PaneLifecycleState.Inactive;
+                if (focusActivePane && isActiveGroup)
+                    runtime.FocusContent();
+            }
+        }
+    }
+
+    private static Button MakeHeaderIconButton(string glyph, string automationName, string tooltip, RoutedEventHandler onClick)
+    {
+        var btn = new Button
+        {
+            Content = glyph,
+            Background = Brushes.Transparent,
+            BorderBrush = Brushes.Transparent,
+            BorderThickness = new Thickness(0),
+            FontSize = 11,
+            Padding = new Thickness(5, 1, 5, 1),
+            Margin = new Thickness(1, 0, 1, 0),
+            Cursor = Cursors.Hand,
+            ToolTip = tooltip,
+            Focusable = false
+        };
+        btn.SetResourceReference(Control.ForegroundProperty, "TextSecondaryBrush");
+        AutomationProperties.SetName(btn, automationName);
+        btn.Click += onClick;
+        return btn;
+    }
+
+    private static string ComputeStructureKey(WorkspaceTabState ws, bool isBareSingleTerminal)
+    {
+        var sb = new StringBuilder();
+        sb.Append(ws.WorkspaceId).Append('|')
+          .Append(isBareSingleTerminal ? "BARE" : "CHROME").Append('|')
+          .Append(ws.MaximizedPaneId ?? string.Empty).Append('|');
+        AppendNodeSkeleton(ws.Root, sb);
+        return sb.ToString();
+    }
+
+    private static void AppendNodeSkeleton(WorkspaceLayoutNode? node, StringBuilder sb)
+    {
+        if (node is null) { sb.Append("N;"); return; }
+        if (node.IsSplit)
+        {
+            sb.Append(node.Orientation == SplitOrientation.Vertical ? "V(" : "H(")
+              .Append(node.NodeId).Append(':');
+            AppendNodeSkeleton(node.First, sb);
+            AppendNodeSkeleton(node.Second, sb);
+            sb.Append(");");
+        }
+        else
+        {
+            sb.Append("L(").Append(node.TabGroup?.GroupId ?? string.Empty).Append(");");
+        }
+    }
+}

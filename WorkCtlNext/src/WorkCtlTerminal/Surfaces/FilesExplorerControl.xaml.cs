@@ -111,9 +111,14 @@ public partial class FilesExplorerControl : UserControl, IManagementSurfaceConte
     private bool _isCompactWidth;
     private bool _suppressHiddenEvent;
     private bool _mutationInFlight;
-    private bool _disposed;
+    private int _disposedState;
+    private Task? _activeMutationTask;
+    private bool _disposed => Volatile.Read(ref _disposedState) != 0;
     private PendingInlineAction _pendingAction = PendingInlineAction.None;
     private List<string> _pendingTargets = [];
+
+    public bool IsMutationInFlight => _mutationInFlight;
+    public Task ActiveMutationTask => _activeMutationTask ?? Task.CompletedTask;
 
     public FilesExplorerControl(
         FileSystemService fsService,
@@ -204,11 +209,19 @@ public partial class FilesExplorerControl : UserControl, IManagementSurfaceConte
 
     public void Dispose()
     {
-        if (_disposed) return;
-        _disposed = true;
+        if (Interlocked.Exchange(ref _disposedState, 1) != 0) return;
         _workspaceContext.ContextChanged -= OnWorkspaceContextChanged;
+        NavigateShellRequested = null;
+        OpenTerminalHereRequested = null;
+        AskAssistantRequested = null;
+        StatusMessageRequested = null;
+        CopyTextRequested = null;
+        DirectoryChanged = null;
         _gate.Dispose();
-        _mutationLock.Dispose();
+        // Do not call _mutationLock.Dispose() while an in-flight filesystem mutation may still be
+        // executing on its immutable snapshot; SemaphoreSlim without AvailableWaitHandle allocates
+        // no OS kernel handle, so letting the active mutation complete and release cleanly avoids
+        // ObjectDisposedException and prevents abandoning an active filesystem operation.
     }
 
     public void FocusFilter()
@@ -336,9 +349,16 @@ public partial class FilesExplorerControl : UserControl, IManagementSurfaceConte
         StatusMessageRequested?.Invoke($"Cut {selected.Count} item(s) to Files clipboard.");
     }
 
-    public void PasteIntoCurrent() => _ = PasteIntoCurrentAsync();
+    public void PasteIntoCurrent() => _activeMutationTask = PasteIntoCurrentAsync();
 
-    private async Task PasteIntoCurrentAsync()
+    public Task PasteIntoCurrentAsync()
+    {
+        Task task = PasteIntoCurrentCoreAsync();
+        _activeMutationTask = task;
+        return task;
+    }
+
+    private async Task PasteIntoCurrentCoreAsync()
     {
         if (_disposed || _mutationInFlight) return;
         if (_selection.ClipboardPaths.Count == 0 || _selection.ClipboardMode == SurfaceClipboardMode.None)
@@ -353,6 +373,12 @@ public partial class FilesExplorerControl : UserControl, IManagementSurfaceConte
 
         if (!await _mutationLock.WaitAsync(0).ConfigureAwait(true))
             return;
+
+        if (_disposed)
+        {
+            _mutationLock.Release();
+            return;
+        }
 
         _mutationInFlight = true;
         UpdateToolbarEnablement();
@@ -949,14 +975,21 @@ public partial class FilesExplorerControl : UserControl, IManagementSurfaceConte
 
     private void OnInlineInputKeyDown(object sender, KeyEventArgs e)
     {
-        if (e.Key == Key.Enter) { _ = ExecuteInlineActionAsync(); e.Handled = true; }
+        if (e.Key == Key.Enter) { _activeMutationTask = ExecuteInlineActionAsync(); e.Handled = true; }
         else if (e.Key == Key.Escape) { HideInlineAction(); e.Handled = true; }
     }
 
-    private void OnInlineConfirmClick(object sender, RoutedEventArgs e) => _ = ExecuteInlineActionAsync();
+    private void OnInlineConfirmClick(object sender, RoutedEventArgs e) => _activeMutationTask = ExecuteInlineActionAsync();
     private void OnInlineCancelClick(object sender, RoutedEventArgs e) => HideInlineAction();
 
-    private async Task ExecuteInlineActionAsync()
+    public Task ExecuteInlineActionAsync()
+    {
+        Task task = ExecuteInlineActionCoreAsync();
+        _activeMutationTask = task;
+        return task;
+    }
+
+    private async Task ExecuteInlineActionCoreAsync()
     {
         if (_disposed || _mutationInFlight || _pendingAction == PendingInlineAction.None)
             return;
@@ -969,6 +1002,12 @@ public partial class FilesExplorerControl : UserControl, IManagementSurfaceConte
 
         if (!await _mutationLock.WaitAsync(0).ConfigureAwait(true))
             return;
+
+        if (_disposed)
+        {
+            _mutationLock.Release();
+            return;
+        }
 
         _mutationInFlight = true;
         BtnInlineConfirm.IsEnabled = false;

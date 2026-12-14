@@ -11,23 +11,16 @@ using WorkCtlNext.Core;
 using WorkCtlNext.Observability;
 using WorkCtlNext.Providers;
 using WorkCtlNext.TerminalEngine;
+using System.Windows.Automation;
 using WorkCtlNext.Workspace;
+using WorkCtlNext.Workspaces;
 using WorkCtlTerminal.Surfaces;
+using WorkCtlTerminal.Workspaces;
 
 namespace WorkCtlTerminal;
 
 public partial class MainWindow : Window
 {
-    private sealed class TerminalTabSession
-    {
-        public required int Id { get; init; }
-        public required TerminalShellProfile Profile { get; init; }
-        public required VtTerminalBuffer Buffer { get; init; }
-        public required ConPtyTerminalSession Session { get; init; }
-        public volatile bool Dirty;
-        public string Label => $"{Profile switch { TerminalShellProfile.PowerShell => "PS7", TerminalShellProfile.WindowsPowerShell => "WinPS", _ => "CMD" }} #{Id}";
-    }
-
     private sealed record DrawerItem(string Display, object Payload);
 
     private readonly WorkctlPathsConfig _config;
@@ -52,9 +45,6 @@ public partial class MainWindow : Window
     private readonly DispatcherTimer _renderTimer;
     private readonly string? _initialCwd;
 
-    private readonly List<TerminalTabSession> _tabs = [];
-    private TerminalTabSession? _activeTab;
-    private int _nextTabId = 1;
     private volatile bool _windowClosed;
 
     private string? _activeModule;
@@ -72,39 +62,32 @@ public partial class MainWindow : Window
     private string? _lastAssistantQuery;
     private string? _assistantContextFile;
 
-    public MainWindow(TerminalShellProfile initialProfile, string? initialCwd = null, string? explicitSettingsPath = null)
+    public MainWindow(AppServices services, TerminalShellProfile initialProfile, string? initialCwd = null, bool restoreSavedLayout = true)
     {
         InitializeComponent();
 
-        _settingsStore = new WorkCtlSettingsStore(explicitSettingsPath);
-        _config = WorkctlPathsConfig.FromEnvironment();
-        _runner = new ProcessRunner();
-        _telemetryProvider = new WindowsTelemetryProvider(_config);
-        _terminationService = new ProcessTerminationService(_telemetryProvider);
-        _wsctlProvider = new WsctlProvider(_runner, _config);
-        _ulvoProvider = new UlvoProvider(_runner, _config);
-        _utavoProvider = new UtavoProvider(_runner);
-        _packageProvider = new PackageProvider(_runner, _config);
-        _fileSystemService = new FileSystemService(_config);
-        _assistantService = new WorkCtlAssistantService(new LocalOpenAiCompatibleLlmClient());
+        _windowId = services.NextWindowId();
+        _restoreSavedLayoutOnStartup = restoreSavedLayout;
+        _settingsStore = services.SettingsStore;
+        _config = services.Config;
+        _runner = services.Runner;
+        _telemetryProvider = services.TelemetryProvider;
+        _terminationService = services.TerminationService;
+        _wsctlProvider = services.WsctlProvider;
+        _ulvoProvider = services.UlvoProvider;
+        _utavoProvider = services.UtavoProvider;
+        _packageProvider = services.PackageProvider;
+        _fileSystemService = services.FileSystemService;
+        _assistantService = services.AssistantService;
+        _telemetryLogger = services.TelemetryLogger;
+        _workspaceKnowledgeService = services.WorkspaceKnowledgeService;
+        _gitProvider = services.GitProvider;
+        _sharedWorkspaceContext = services.SharedWorkspaceContext;
+        _learningStore = services.LearningStore;
 
-        string? isolatedRoot = !string.IsNullOrWhiteSpace(explicitSettingsPath)
-            ? Path.GetDirectoryName(Path.GetFullPath(explicitSettingsPath))
-            : null;
-        string? explicitLogDir = !string.IsNullOrWhiteSpace(isolatedRoot) ? Path.Combine(isolatedRoot, "logs") : null;
-        string? explicitIndexPath = !string.IsNullOrWhiteSpace(isolatedRoot) ? Path.Combine(isolatedRoot, "workspace_index.json") : null;
-        string? explicitLearningPath = !string.IsNullOrWhiteSpace(isolatedRoot) ? Path.Combine(isolatedRoot, "local_learning_events.json") : null;
-        _telemetryLogger = new WorkCtlTelemetryLogger(explicitLogDirectory: explicitLogDir);
-        _workspaceKnowledgeService = new WorkspaceKnowledgeService(new WorkspaceKnowledgeIndexStore(explicitIndexPath), _telemetryLogger);
-        _gitProvider = new GitProvider(_config, _runner);
-        _sharedWorkspaceContext = new SharedWorkspaceContextService(
-            _workspaceKnowledgeService,
-            _wsctlProvider,
-            _ulvoProvider,
-            _utavoProvider,
-            _gitProvider,
-            _telemetryLogger);
-        _learningStore = new LocalLearningStore(enabled: false, storagePath: explicitLearningPath);
+        _workspaceEngine = new DynamicWorkspaceEngine(_telemetryLogger);
+        _paneRegistry = new PaneRuntimeRegistry(_windowId);
+        InitializeWorkspaceViewport();
 
         _initialCwd = initialCwd;
         _currentFileBrowserDir = !string.IsNullOrWhiteSpace(initialCwd) && Directory.Exists(initialCwd)
@@ -114,7 +97,7 @@ public partial class MainWindow : Window
         _filesSurface = new FilesExplorerControl(_fileSystemService, _sharedWorkspaceContext, _telemetryLogger);
         _filesSurface.ConfigureHostCallbacks(
             getWorkspaceRoot: () => Directory.Exists(_config.WorkspaceRoot) ? _config.WorkspaceRoot : _currentFileBrowserDir,
-            getTerminalCwd: () => _activeTab?.Buffer.CurrentWorkingDirectory,
+            getTerminalCwd: () => _activeTerminalRuntime?.CurrentWorkingDirectory,
             getShowHiddenDefault: () => _effectiveSettings.Modules.FilesShowHidden,
             getDirsFirstDefault: () => _effectiveSettings.Modules.FilesDirectoriesFirst,
             getWorkspaceSettings: () => _effectiveSettings.Workspace);
@@ -139,29 +122,28 @@ public partial class MainWindow : Window
         };
         _projectsSurface.NavigateShellRequested += dir => { NavigateShellToDirectory(dir); CloseOverlay(); };
         _projectsSurface.OpenTerminalHereRequested += dir => { OpenNewTab(_effectiveSettings.Startup.ResolveShellProfile(), dir); CloseOverlay(); };
+        Activated += (_, _) => FocusActivePane();
         _projectsSurface.AskAssistantRequested += (q, path) => ToggleAssistantOverlay(q, path);
         _projectsSurface.CopyTextRequested += SafeCopyToClipboard;
         _projectsSurface.StatusMessageRequested += msg => StatusText.Text = msg;
 
-        TerminalCanvas.StatusNotification += msg => Dispatcher.BeginInvoke(() =>
-        {
-            if (!_windowClosed) StatusText.Text = msg;
-        });
-        TerminalCanvas.ConfirmPasteAsyncHandler = ShowDarkConfirmation;
-
-        _renderTimer = new DispatcherTimer(DispatcherPriority.Render)
-        {
-            Interval = TimeSpan.FromMilliseconds(16)
-        };
+        _renderTimer = new DispatcherTimer(DispatcherPriority.Render) { Interval = TimeSpan.FromMilliseconds(16) };
         _renderTimer.Tick += (_, _) =>
         {
-            TerminalTabSession? tab = _activeTab;
-            if (tab is not null && tab.Dirty)
+            WorkspaceTabState? activeWs = _workspaceEngine.ActiveWorkspace;
+            if (activeWs is null) return;
+            foreach (TerminalPaneRuntime term in _paneRegistry.GetTerminalsInWorkspace(activeWs.WorkspaceId))
             {
-                tab.Dirty = false;
-                TerminalCanvas.RefreshDisplay();
-                Title = $"{tab.Buffer.WindowTitle} — {tab.Label}";
-                UpdateProfileFooter(tab);
+                if (term.Dirty)
+                {
+                    term.Dirty = false;
+                    term.Canvas.RefreshDisplay();
+                    if (ReferenceEquals(term, _activeTerminalRuntime))
+                    {
+                        Title = $"{term.Buffer.WindowTitle} \u00B7 {term.Label}";
+                        UpdateProfileFooter(term);
+                    }
+                }
             }
         };
 
@@ -169,41 +151,43 @@ public partial class MainWindow : Window
         {
             InitializeSettingsOnStartup();
             UpdateAdaptiveOverlayLayout();
-            string? launchCwd = _initialCwd ?? ResolveDefaultStartingDirectory();
-            TerminalShellProfile launchProfile = initialProfile == TerminalShellProfile.PowerShell
-                ? _effectiveSettings.Startup.ResolveShellProfile()
-                : initialProfile;
-            OpenNewTab(launchProfile, launchCwd);
+            if (!TryRestoreSavedLayoutsOnStartup())
+            {
+                string? launchCwd = _initialCwd ?? ResolveDefaultStartingDirectory();
+                TerminalShellProfile launchProfile = initialProfile == TerminalShellProfile.PowerShell
+                    ? _effectiveSettings.Startup.ResolveShellProfile()
+                    : initialProfile;
+                OpenNewTab(launchProfile, launchCwd);
+            }
             _renderTimer.Start();
-            TerminalCanvas.Focus();
-            // F-01: Initialize project registration authority independently of opening the Projects surface.
+            FocusActivePane();
             string authorityRoot = Directory.Exists(_config.WorkspaceRoot) ? _config.WorkspaceRoot : _currentFileBrowserDir;
             _ = _sharedWorkspaceContext.EnsureAuthorityReadyAsync(_effectiveSettings.Workspace, authorityRoot);
         };
 
-        SizeChanged += (_, _) => UpdateAdaptiveOverlayLayout();
+        SizeChanged += (_, _) =>
+        {
+            UpdateAdaptiveOverlayLayout();
+            if (_workspaceEngine.ActiveWorkspace is { } activeWs)
+                _workspaceEngine.UpdateAdaptiveMode(activeWs, ActualWidth);
+        };
         SourceInitialized += (_, _) => EnableNativeDarkTitleBar();
         Deactivated += (_, _) => CancelShortcutCaptureIfActive();
+        Closing += OnMainWindowClosing;
 
         Closed += (_, _) =>
         {
             CancelShortcutCaptureIfActive();
             _windowClosed = true;
             _renderTimer.Stop();
-            _telemetryLogger.Emit("WorkCtlTerminal", TelemetryCategory.EssentialDiagnostics, DiagnosticSeverity.Info, "window.closed", "ok");
+            _telemetryLogger.Emit("WorkCtlTerminal", TelemetryCategory.EssentialDiagnostics, DiagnosticSeverity.Info, "window.closed", "ok", metadata: new Dictionary<string, string> { ["window_id"] = _windowId });
             _filesSurface.Dispose();
             _projectsSurface.Dispose();
-            _sharedWorkspaceContext.Dispose();
-            _telemetryLogger.Dispose();
+            _paneRegistry.Dispose();
+            _activeTerminalRuntime = null;
             _drawerGate.Dispose();
             _assistantGate.Dispose();
             _settingsGate.Dispose();
-            foreach (TerminalTabSession tab in _tabs.ToArray())
-            {
-                tab.Session.Dispose();
-            }
-            _tabs.Clear();
-            _activeTab = null;
         };
 
         PreviewKeyDown += OnWindowPreviewKeyDown;
@@ -219,103 +203,6 @@ public partial class MainWindow : Window
             "Inherit" => Environment.CurrentDirectory,
             _ => Directory.Exists(_config.WorkspaceRoot) ? _config.WorkspaceRoot : Environment.CurrentDirectory
         };
-    }
-
-    private void OpenNewTab(TerminalShellProfile profile, string? cwd = null)
-    {
-        var buffer = new VtTerminalBuffer(120, 32, _effectiveSettings.Terminal.ScrollbackCapacity);
-        int tabId = _nextTabId++;
-        TerminalTabSession? tabRef = null;
-
-        var session = ConPtyTerminalSession.Start(
-            profile,
-            _config,
-            cwd ?? _activeTab?.Buffer.CurrentWorkingDirectory ?? _initialCwd,
-            120,
-            32,
-            onOutput: chunk =>
-            {
-                buffer.Feed(chunk);
-                if (tabRef is not null) tabRef.Dirty = true;
-            },
-            enableShellIntegration: profile != TerminalShellProfile.Cmd);
-
-        tabRef = new TerminalTabSession
-        {
-            Id = tabId,
-            Profile = profile,
-            Buffer = buffer,
-            Session = session,
-            Dirty = true
-        };
-
-        session.Exited += code =>
-        {
-            Dispatcher.BeginInvoke(() =>
-            {
-                if (_windowClosed || !_tabs.Contains(tabRef))
-                    return;
-                StatusText.Text = $"{tabRef.Label} exited (code {code}).";
-                CloseTab(tabRef);
-            });
-        };
-
-        _tabs.Add(tabRef);
-        ActivateTab(tabRef);
-    }
-
-    private void ActivateTab(TerminalTabSession tab)
-    {
-        _activeTab = tab;
-        tab.Dirty = true;
-        TerminalCanvas.Attach(tab.Buffer, tab.Session);
-        RebuildTabStrip();
-        UpdateProfileFooter(tab);
-        RevalidateAssistantInsertUi();
-        StatusText.Text = $"Active tab: {tab.Label} ({Path.GetFileName(tab.Session.ShellExecutable)}) · PID {tab.Session.ProcessId}";
-        TerminalCanvas.Focus();
-    }
-
-    private void CloseTab(TerminalTabSession tab, bool bypassRunningConfirm = false)
-    {
-        if (!bypassRunningConfirm &&
-            _effectiveSettings.Startup.ConfirmCloseRunningTab &&
-            !tab.Session.HasExited)
-        {
-            ShellSessionEvaluation eval = EvaluateTabSession(tab);
-            if (eval.ShouldConfirmTabClose)
-            {
-                TerminalTabSession captured = tab;
-                _telemetryLogger.Emit("WorkCtlTerminal", TelemetryCategory.EssentialDiagnostics, DiagnosticSeverity.Info, "tab.close_confirm_prompted", "prompted");
-                ShowDarkConfirmation(
-                    "Confirm Close Running Tab",
-                    $"{tab.Label} appears to have a running command or active child process.\n\nClose this tab anyway?",
-                    "Close Tab",
-                    () => CloseTab(captured, bypassRunningConfirm: true));
-                return;
-            }
-        }
-
-        if (!_tabs.Remove(tab)) return;
-        tab.Session.Dispose();
-        _telemetryLogger.Emit("WorkCtlTerminal", TelemetryCategory.EssentialDiagnostics, DiagnosticSeverity.Info, "tab.closed", "ok");
-
-        if (_tabs.Count == 0)
-        {
-            _activeTab = null;
-            Close();
-            return;
-        }
-
-        if (_activeTab == tab)
-        {
-            ActivateTab(_tabs[^1]);
-        }
-        else
-        {
-            RebuildTabStrip();
-            RevalidateAssistantInsertUi();
-        }
     }
 
     private IInputElement? _confirmPreviousFocus;
@@ -342,7 +229,7 @@ public partial class MainWindow : Window
         if (prev is UIElement { IsVisible: true, IsEnabled: true } uiEl && !ReferenceEquals(uiEl, BtnConfirmCancel) && !ReferenceEquals(uiEl, BtnConfirmProceed))
             uiEl.Focus();
         else
-            TerminalCanvas.Focus();
+            FocusActivePane();
     }
 
     private void OnConfirmDialogProceed(object sender, RoutedEventArgs e)
@@ -358,9 +245,15 @@ public partial class MainWindow : Window
     private void RebuildTabStrip()
     {
         TabStripPanel.Children.Clear();
-        foreach (TerminalTabSession tab in _tabs)
+        IReadOnlyList<WorkspaceTabState> workspaces = _workspaceEngine.Workspaces;
+        string? activeWsId = _workspaceEngine.ActiveWorkspaceId;
+
+        for (int i = 0; i < workspaces.Count; i++)
         {
-            bool isActive = tab == _activeTab;
+            WorkspaceTabState ws = workspaces[i];
+            bool isActive = string.Equals(ws.WorkspaceId, activeWsId, StringComparison.OrdinalIgnoreCase);
+            int displayIndex = i + 1;
+
             var border = new Border
             {
                 BorderThickness = new Thickness(1),
@@ -374,7 +267,7 @@ public partial class MainWindow : Window
             var row = new StackPanel { Orientation = Orientation.Horizontal };
             var selectBtn = new Button
             {
-                Content = tab.Label,
+                Content = ws.Name,
                 Background = Brushes.Transparent,
                 BorderThickness = new Thickness(0),
                 FontSize = 11,
@@ -383,21 +276,23 @@ public partial class MainWindow : Window
                 Cursor = Cursors.Hand
             };
             selectBtn.SetResourceReference(Control.ForegroundProperty, isActive ? "TextPrimaryBrush" : "TextSecondaryBrush");
-            TerminalTabSession captured = tab;
-            selectBtn.Click += (_, _) => ActivateTab(captured);
+            AutomationProperties.SetName(selectBtn, $"Workspace Tab {displayIndex}: {ws.Name}");
+            string capturedWsId = ws.WorkspaceId;
+            selectBtn.Click += (_, _) => ActivateWorkspace(capturedWsId);
 
             var closeBtn = new Button
             {
-                Content = "×",
+                Content = "\u00D7",
                 Background = Brushes.Transparent,
                 BorderThickness = new Thickness(0),
                 FontSize = 12,
                 Padding = new Thickness(3, 0, 3, 0),
                 Cursor = Cursors.Hand,
-                ToolTip = $"Close {tab.Label}"
+                ToolTip = $"Close {ws.Name}"
             };
             closeBtn.SetResourceReference(Control.ForegroundProperty, "TextMutedBrush");
-            closeBtn.Click += (_, _) => CloseTab(captured);
+            AutomationProperties.SetName(closeBtn, $"Close Workspace Tab {displayIndex}");
+            closeBtn.Click += (_, _) => RequestCloseWorkspace(capturedWsId);
 
             row.Children.Add(selectBtn);
             row.Children.Add(closeBtn);
@@ -406,49 +301,48 @@ public partial class MainWindow : Window
         }
     }
 
-    private void UpdateProfileFooter(TerminalTabSession tab)
+    private void UpdateProfileFooter(TerminalPaneRuntime term)
     {
-        string rawCwd = !string.IsNullOrWhiteSpace(tab.Buffer.CurrentWorkingDirectory)
-            ? tab.Buffer.CurrentWorkingDirectory!
-            : tab.Session.InitialWorkingDirectory;
-        string cwdPart = !string.IsNullOrWhiteSpace(rawCwd) ? $" · {rawCwd}" : string.Empty;
-        string stateTag = tab.Session.HasExited
+        string rawCwd = !string.IsNullOrWhiteSpace(term.Buffer.CurrentWorkingDirectory)
+            ? term.Buffer.CurrentWorkingDirectory!
+            : term.Session.InitialWorkingDirectory;
+        string cwdPart = !string.IsNullOrWhiteSpace(rawCwd) ? $" \u00B7 {rawCwd}" : string.Empty;
+        string stateTag = term.Session.HasExited
             ? "Exited"
-            : (tab.Buffer.IsAlternateScreen || tab.Buffer.PromptState == ShellPromptState.AlternateScreen)
+            : (term.Buffer.IsAlternateScreen || term.Buffer.PromptState == ShellPromptState.AlternateScreen)
                 ? "AltScreen"
-                : tab.Buffer.PromptState == ShellPromptState.CommandRunning
+                : term.Buffer.PromptState == ShellPromptState.CommandRunning
                     ? "Running"
                     : "Ready";
-        TxtProfileInfo.Text = $"{tab.Label}{cwdPart} · {stateTag}";
-        TxtProfileInfo.ToolTip = $"{tab.Label} · PID {tab.Session.ProcessId}\nExecutable: {tab.Session.ShellExecutable}\nShortcuts: Ctrl+Shift+A AI · Ctrl+Shift+F Find · Ctrl+Shift+K Palette · Ctrl+, Settings";
+        TxtProfileInfo.Text = $"{term.Label}{cwdPart} \u00B7 {stateTag}";
+        TxtProfileInfo.ToolTip = $"{term.Label} \u00B7 PID {term.Session.ProcessId}\nExecutable: {term.Session.ShellExecutable}\nShortcuts: Alt+Shift+V/H Split \u00B7 Alt+Shift+Z Maximize \u00B7 Ctrl+Shift+K Palette \u00B7 Ctrl+, Settings";
     }
 
-    private ShellSessionEvaluation EvaluateTabSession(TerminalTabSession tab)
+    private ShellSessionEvaluation EvaluateTerminalRuntime(TerminalPaneRuntime term)
     {
-        IReadOnlyList<ProcessEntrySnapshot> snapshot = tab.Session.HasExited
+        IReadOnlyList<ProcessEntrySnapshot> snapshot = term.Session.HasExited
             ? Array.Empty<ProcessEntrySnapshot>()
             : (_telemetryProvider.GetProcesses(resolveOwners: false).AllProcesses ?? Array.Empty<ProcessEntrySnapshot>());
 
         return ShellSessionStateEvaluator.EvaluateSession(
-            tabId: tab.Id,
-            launcherPid: tab.Session.ProcessId,
-            launcherCreationTimeUtcTicks: tab.Session.ProcessCreationTimeUtcTicks,
-            profile: tab.Profile,
-            launchedExecutablePath: tab.Session.ShellExecutable,
-            workingDirectory: tab.Buffer.CurrentWorkingDirectory ?? tab.Session.InitialWorkingDirectory,
-            promptState: tab.Buffer.PromptState,
-            isAlternateScreen: tab.Buffer.IsAlternateScreen,
-            sessionExited: tab.Session.HasExited,
-            hasPartiallyTypedInput: tab.Buffer.HasPartiallyTypedInput,
-            isMultilinePrompt: tab.Buffer.IsMultilinePrompt,
+            tabId: term.NumericTabId,
+            launcherPid: term.Session.ProcessId,
+            launcherCreationTimeUtcTicks: term.Session.ProcessCreationTimeUtcTicks,
+            profile: term.Profile,
+            launchedExecutablePath: term.Session.ShellExecutable,
+            workingDirectory: term.Buffer.CurrentWorkingDirectory ?? term.Session.InitialWorkingDirectory,
+            promptState: term.Buffer.PromptState,
+            isAlternateScreen: term.Buffer.IsAlternateScreen,
+            sessionExited: term.Session.HasExited,
+            hasPartiallyTypedInput: term.Buffer.HasPartiallyTypedInput,
+            isMultilinePrompt: term.Buffer.IsMultilinePrompt,
             processSnapshot: snapshot);
     }
 
     private ShellReadinessSnapshot? BuildActiveShellReadinessSnapshot()
     {
-        TerminalTabSession? tab = _activeTab;
-        if (tab is null) return null;
-        return EvaluateTabSession(tab).ReadinessSnapshot;
+        TerminalPaneRuntime? term = _activeTerminalRuntime;
+        return term is null ? null : EvaluateTerminalRuntime(term).ReadinessSnapshot;
     }
 
     private ShellActionDecision EvaluateActiveShellAction(
@@ -489,17 +383,17 @@ public partial class MainWindow : Window
             expectedProfile,
             expectedWorkingDirectory);
 
-        if (!decision.Allowed || decision.SanitizedCommand is null || _activeTab is null)
+        if (!decision.Allowed || decision.SanitizedCommand is null || _activeTerminalRuntime is null)
         {
             StatusText.Text = decision.Reason;
             return false;
         }
 
         // Strictly NEVER append Enter (\r / \n) on insertion.
-        _activeTab.Session.WriteInput(decision.SanitizedCommand);
-        _learningStore.RecordSelection(decision.SanitizedCommand, contextKind, _activeTab.Buffer.CurrentWorkingDirectory, accepted: true);
+        _activeTerminalRuntime.Session.WriteInput(decision.SanitizedCommand);
+        _learningStore.RecordSelection(decision.SanitizedCommand, contextKind, _activeTerminalRuntime.Buffer.CurrentWorkingDirectory, accepted: true);
         StatusText.Text = "Inserted command into shell prompt (not executed — review and press Enter).";
-        TerminalCanvas.Focus();
+        FocusActivePane();
         return true;
     }
 
@@ -526,16 +420,18 @@ public partial class MainWindow : Window
 
     private void SelectTabByIndex(int zeroBasedIndex)
     {
-        if (zeroBasedIndex >= 0 && zeroBasedIndex < _tabs.Count)
-            ActivateTab(_tabs[zeroBasedIndex]);
+        if (zeroBasedIndex >= 0 && zeroBasedIndex < _workspaceEngine.Workspaces.Count)
+            ActivateWorkspace(_workspaceEngine.Workspaces[zeroBasedIndex].WorkspaceId);
     }
 
     private void CycleTab(int delta)
     {
-        if (_tabs.Count <= 1 || _activeTab is null) return;
-        int cur = _tabs.IndexOf(_activeTab);
-        int next = (cur + delta + _tabs.Count) % _tabs.Count;
-        ActivateTab(_tabs[next]);
+        IReadOnlyList<WorkspaceTabState> list = _workspaceEngine.Workspaces;
+        if (list.Count <= 1 || _workspaceEngine.ActiveWorkspace is null) return;
+        int cur = 0;
+        for (int i = 0; i < list.Count; i++)
+            if (string.Equals(list[i].WorkspaceId, _workspaceEngine.ActiveWorkspace.WorkspaceId, StringComparison.OrdinalIgnoreCase)) { cur = i; break; }
+        ActivateWorkspace(list[(cur + delta + list.Count) % list.Count].WorkspaceId);
     }
 
     private void OnWindowPreviewKeyDown(object sender, KeyEventArgs e)
@@ -690,7 +586,7 @@ public partial class MainWindow : Window
                 CloseOverlay();
                 CloseAssistantOverlay();
                 CloseShortcutReference();
-                TerminalCanvas.Focus();
+                FocusActivePane();
                 e.Handled = true;
                 return;
             case "open.assistant": ToggleAssistantOverlay(); e.Handled = true; return;
@@ -702,7 +598,7 @@ public partial class MainWindow : Window
             case "terminal.new_tab": OpenNewTab(_effectiveSettings.Startup.ResolveShellProfile(), ResolveDefaultStartingDirectory()); e.Handled = true; return;
             case "terminal.profile_picker": OpenProfilePickerMenu(); e.Handled = true; return;
             case "terminal.close_tab":
-                if (_activeTab is not null) CloseTab(_activeTab);
+                if (_workspaceEngine.ActiveWorkspace is { } curWs) RequestCloseWorkspace(curWs.WorkspaceId);
                 e.Handled = true;
                 return;
             case "terminal.next_tab": CycleTab(1); e.Handled = true; return;
@@ -712,11 +608,30 @@ public partial class MainWindow : Window
             case "terminal.tab_3": SelectTabByIndex(2); e.Handled = true; return;
             case "terminal.tab_4": SelectTabByIndex(3); e.Handled = true; return;
             case "terminal.find": OpenSearchBar(); e.Handled = true; return;
-            case "terminal.copy": TerminalCanvas.CopySelectionOrVisibleToClipboard(); e.Handled = true; return;
-            case "terminal.paste": TerminalCanvas.PasteFromClipboard(); e.Handled = true; return;
-            case "terminal.zoom_in": TerminalCanvas.AdjustFontSize(1.0); e.Handled = true; return;
-            case "terminal.zoom_out": TerminalCanvas.AdjustFontSize(-1.0); e.Handled = true; return;
-            case "terminal.zoom_reset": TerminalCanvas.ResetFontSize(); e.Handled = true; return;
+            case "terminal.copy": ActiveTerminalCanvas?.CopySelectionOrVisibleToClipboard(); e.Handled = true; return;
+            case "terminal.paste": ActiveTerminalCanvas?.PasteFromClipboard(); e.Handled = true; return;
+            case "terminal.zoom_in": ActiveTerminalCanvas?.AdjustFontSize(1.0); e.Handled = true; return;
+            case "terminal.zoom_out": ActiveTerminalCanvas?.AdjustFontSize(-1.0); e.Handled = true; return;
+            case "terminal.zoom_reset": ActiveTerminalCanvas?.ResetFontSize(); e.Handled = true; return;
+            case "workspace.split_right": SplitActivePane(SplitOrientation.Vertical); e.Handled = true; return;
+            case "workspace.split_down": SplitActivePane(SplitOrientation.Horizontal); e.Handled = true; return;
+            case "workspace.new_internal_tab":
+                if (_workspaceEngine.ActiveWorkspace is { } wsNewInt) AddInternalTabToGroup(wsNewInt.ActiveGroupId, WorkspacePaneType.Terminal);
+                e.Handled = true;
+                return;
+            case "workspace.next_internal_tab": CycleInternalTab(1); e.Handled = true; return;
+            case "workspace.prev_internal_tab": CycleInternalTab(-1); e.Handled = true; return;
+            case "workspace.close_internal_tab": RequestCloseActivePane(); e.Handled = true; return;
+            case "workspace.close_pane": RequestCloseActivePane(); e.Handled = true; return;
+            case "workspace.toggle_maximize": ToggleMaximizePane(); e.Handled = true; return;
+            case "workspace.equalize_splits": EqualizeActiveWorkspaceSplits(); e.Handled = true; return;
+            case "workspace.preset_picker": OpenWorkspacePresetMenu(); e.Handled = true; return;
+            case "workspace.coding_preset": OpenCodingWorkspacePreset(); e.Handled = true; return;
+            case "window.new": OpenNewIndependentWindow(); e.Handled = true; return;
+            case "workspace.focus_left": FocusPaneDirection("left"); e.Handled = true; return;
+            case "workspace.focus_right": FocusPaneDirection("right"); e.Handled = true; return;
+            case "workspace.focus_up": FocusPaneDirection("up"); e.Handled = true; return;
+            case "workspace.focus_down": FocusPaneDirection("down"); e.Handled = true; return;
 
             // Contextual Module Actions (never bypass confirmation or safety guards)
             case "files.search":
@@ -808,9 +723,9 @@ public partial class MainWindow : Window
     private void CloseSearchBar()
     {
         SearchBar.Visibility = Visibility.Collapsed;
-        TerminalCanvas.SearchHighlightQuery = null;
+        if (ActiveTerminalCanvas is not null) ActiveTerminalCanvas.SearchHighlightQuery = null;
         SearchStatus.Text = string.Empty;
-        TerminalCanvas.Focus();
+        FocusActivePane();
     }
 
     private void OnCloseSearch(object sender, RoutedEventArgs e) => CloseSearchBar();
@@ -848,15 +763,15 @@ public partial class MainWindow : Window
         string q = SearchInput.Text;
         if (string.IsNullOrEmpty(q))
         {
-            TerminalCanvas.SearchHighlightQuery = null;
+            if (ActiveTerminalCanvas is not null) ActiveTerminalCanvas.SearchHighlightQuery = null;
             SearchStatus.Text = string.Empty;
             return;
         }
-        bool found = TerminalCanvas.ScrollToSearchMatch(q, _searchSkipMatches);
+        bool found = ActiveTerminalCanvas is not null && ActiveTerminalCanvas.ScrollToSearchMatch(q, _searchSkipMatches);
         if (!found && wrapOnMiss && _searchSkipMatches > 0)
         {
             _searchSkipMatches = 0;
-            found = TerminalCanvas.ScrollToSearchMatch(q, 0);
+            found = ActiveTerminalCanvas is not null && ActiveTerminalCanvas.ScrollToSearchMatch(q, 0);
         }
         SearchStatus.Text = found ? $"Match #{_searchSkipMatches + 1}" : "No match";
         _telemetryLogger.Emit(
@@ -898,7 +813,7 @@ public partial class MainWindow : Window
     {
         _assistantGate.CancelCurrent();
         AssistantOverlay.Visibility = Visibility.Collapsed;
-        TerminalCanvas.Focus();
+        FocusActivePane();
     }
 
     private void OnAssistantInputKeyDown(object sender, KeyEventArgs e)
@@ -928,7 +843,7 @@ public partial class MainWindow : Window
             return;
 
         AssistantRequestContext? reqCtx = _lastAssistantResponse.RequestContext;
-        bool targetTabOpen = reqCtx is not null && _tabs.Any(t => t.Id == reqCtx.TabId && !t.Session.HasExited);
+        bool targetTabOpen = reqCtx is not null && _paneRegistry.GetAllTerminals().Any(t => t.NumericTabId == reqCtx.TabId && !t.Session.HasExited);
         ShellReadinessSnapshot? currentSnap = BuildActiveShellReadinessSnapshot();
         ContextRevalidationResult reval = AssistantContextValidator.RevalidateForInsertion(
             reqCtx,
@@ -993,7 +908,7 @@ public partial class MainWindow : Window
         TxtAssistantExplanation.Visibility = Visibility.Collapsed;
         TxtAssistantInsertGuard.Text = string.Empty;
 
-        TerminalTabSession? boundTab = _activeTab;
+        TerminalPaneRuntime? boundTab = _activeTerminalRuntime;
         TerminalShellProfile profile = boundTab?.Profile ?? TerminalShellProfile.PowerShell;
         string cwd = boundTab?.Buffer.CurrentWorkingDirectory ?? boundTab?.Session.InitialWorkingDirectory ?? _currentFileBrowserDir;
         bool settingsAllowsLlm = !_effectiveSettings.Assistant.Mode.Equals("DeterministicOnly", StringComparison.OrdinalIgnoreCase);
@@ -1039,7 +954,7 @@ public partial class MainWindow : Window
 
                 var reqCtx = new AssistantRequestContext(
                     RequestId: Guid.NewGuid().ToString("N")[..12],
-                    TabId: boundTab?.Id ?? -1,
+                    TabId: boundTab?.NumericTabId ?? -1,
                     SessionPid: boundTab?.Session.ProcessId ?? -1,
                     ShellProfile: profile,
                     WorkingDirectory: cwd,
@@ -1153,7 +1068,7 @@ public partial class MainWindow : Window
             return;
 
         AssistantRequestContext? reqCtx = _lastAssistantResponse.RequestContext;
-        bool targetTabOpen = reqCtx is not null && _tabs.Any(t => t.Id == reqCtx.TabId && !t.Session.HasExited);
+        bool targetTabOpen = reqCtx is not null && _paneRegistry.GetAllTerminals().Any(t => t.NumericTabId == reqCtx.TabId && !t.Session.HasExited);
         ShellReadinessSnapshot? currentSnap = BuildActiveShellReadinessSnapshot();
         ContextRevalidationResult reval = AssistantContextValidator.RevalidateForInsertion(
             reqCtx,
@@ -1206,7 +1121,7 @@ public partial class MainWindow : Window
         OverlayHeaderActions.Children.Clear();
         _activeModule = null;
         _forceKillArmed = false;
-        TerminalCanvas.Focus();
+        FocusActivePane();
     }
 
     private bool BeginSurfaceHost(IManagementSurfaceContent surface, string subtitle)
@@ -1361,43 +1276,33 @@ public partial class MainWindow : Window
 
     private void NavigateShellToDirectory(string dirPath)
     {
-        TerminalTabSession? targetTab = _activeTab;
-        if (targetTab is null || targetTab.Session.HasExited)
-        {
-            StatusText.Text = "Navigation unavailable: no active shell session.";
-            return;
-        }
+        if (_activeTerminalRuntime is null) { StatusText.Text = "Navigation unavailable: no active shell session."; return; }
+        NavigateTerminalRuntimeToDirectory(_activeTerminalRuntime, dirPath);
+    }
 
-        ShellActionDecision decision = EvaluateActiveShellAction(
-            ShellActionKind.DirectoryNavigation,
-            dirPath,
-            expectedTabId: targetTab.Id,
-            expectedSessionPid: targetTab.Session.ProcessId,
-            expectedProfile: targetTab.Profile);
+    private void NavigateTerminalRuntimeToDirectory(TerminalPaneRuntime targetTab, string dirPath)
+    {
+        if (targetTab.Session.HasExited) { StatusText.Text = "Navigation unavailable: shell session exited."; return; }
+        ShellReadinessSnapshot snap = EvaluateTerminalRuntime(targetTab).ReadinessSnapshot;
+        ShellActionDecision decision = ConPtyTerminalSession.EvaluateShellAction(
+            ShellActionKind.DirectoryNavigation, dirPath, snap,
+            expectedTabId: targetTab.NumericTabId, expectedSessionPid: targetTab.Session.ProcessId, expectedProfile: targetTab.Profile);
 
         if (!decision.Allowed || decision.SanitizedCommand is null)
         {
             if (!string.IsNullOrWhiteSpace(decision.CopyFallbackCommand))
-            {
-                SafeCopyToClipboard(decision.CopyFallbackCommand);
-                StatusText.Text = $"{decision.Reason} Copied safe command to clipboard instead.";
-            }
-            else
-            {
-                StatusText.Text = decision.Reason;
-            }
+            { SafeCopyToClipboard(decision.CopyFallbackCommand); StatusText.Text = $"{decision.Reason} Copied safe command to clipboard instead."; }
+            else StatusText.Text = decision.Reason;
             return;
         }
 
         targetTab.Session.WriteInput(decision.SanitizedCommand + "\r");
-        TerminalCanvas.Focus();
+        targetTab.FocusContent();
         StatusText.Text = $"Navigation requested to {dirPath}...";
-
-        // Confirm actual CWD change via OSC 9;9 / OSC 7 reported working directory rather than assuming success.
         _ = ConfirmNavigationAsync(targetTab, dirPath);
     }
 
-    private async Task ConfirmNavigationAsync(TerminalTabSession tab, string expectedDir)
+    private async Task ConfirmNavigationAsync(TerminalPaneRuntime tab, string expectedDir)
     {
         for (int i = 0; i < 12; i++)
         {
@@ -1405,32 +1310,16 @@ public partial class MainWindow : Window
             if (_windowClosed) return;
             if (tab.Session.HasExited)
             {
-                _ = Dispatcher.BeginInvoke(() =>
-                {
-                    if (!_windowClosed && _activeTab == tab)
-                        StatusText.Text = "Navigation unavailable: shell session exited.";
-                });
+                _ = Dispatcher.BeginInvoke(() => { if (!_windowClosed && ReferenceEquals(_activeTerminalRuntime, tab)) StatusText.Text = "Navigation unavailable: shell session exited."; });
                 return;
             }
             if (ConPtyTerminalSession.PathsEqual(tab.Buffer.CurrentWorkingDirectory, expectedDir))
             {
-                _ = Dispatcher.BeginInvoke(() =>
-                {
-                    if (!_windowClosed && _activeTab == tab)
-                        StatusText.Text = $"Navigation confirmed: {expectedDir}";
-                });
+                _ = Dispatcher.BeginInvoke(() => { if (!_windowClosed && ReferenceEquals(_activeTerminalRuntime, tab)) StatusText.Text = $"Navigation confirmed: {expectedDir}"; });
                 return;
             }
         }
-
-        _ = Dispatcher.BeginInvoke(() =>
-        {
-            if (!_windowClosed && _activeTab == tab)
-            {
-                string actual = tab.Buffer.CurrentWorkingDirectory ?? "unknown";
-                StatusText.Text = $"Navigation unconfirmed (reported CWD: {actual}).";
-            }
-        });
+        _ = Dispatcher.BeginInvoke(() => { if (!_windowClosed && ReferenceEquals(_activeTerminalRuntime, tab)) StatusText.Text = $"Navigation unconfirmed (reported CWD: {tab.Buffer.CurrentWorkingDirectory ?? "unknown"})."; });
     }
 
     private Button MakeDrawerButton(string label, RoutedEventHandler onClick, uint bgRgb = 0x1C1C1C, uint fgRgb = 0xE6E6E6)
@@ -1521,7 +1410,7 @@ public partial class MainWindow : Window
 
         string targetDir = !string.IsNullOrWhiteSpace(_currentFileBrowserDir) && Directory.Exists(_currentFileBrowserDir)
             ? _currentFileBrowserDir
-            : (_activeTab?.Buffer.CurrentWorkingDirectory ?? _config.WorkspaceRoot);
+            : (_activeTerminalRuntime?.Buffer.CurrentWorkingDirectory ?? _config.WorkspaceRoot);
         string authorityRoot = Directory.Exists(_config.WorkspaceRoot) ? _config.WorkspaceRoot : targetDir;
         _ = _sharedWorkspaceContext.EnsureAuthorityReadyAsync(_effectiveSettings.Workspace, authorityRoot);
         _filesSurface.InitializeDirectory(targetDir);
@@ -1647,10 +1536,20 @@ public partial class MainWindow : Window
             new("[TERMINAL]     New Windows PowerShell 5.1 Tab", (Action)(() => OpenNewTab(TerminalShellProfile.WindowsPowerShell))),
             new("[TERMINAL]     New CMD Tab", (Action)(() => OpenNewTab(TerminalShellProfile.Cmd))),
             new($"[TERMINAL]     Find in Terminal ({Chord("terminal.find")})", (Action)OpenSearchBar),
-            new($"[TERMINAL]     Copy Terminal Selection / Buffer ({Chord("terminal.copy")})", (Action)(() => TerminalCanvas.CopySelectionOrVisibleToClipboard())),
-            new($"[TERMINAL]     Zoom In Font ({Chord("terminal.zoom_in")})", (Action)(() => TerminalCanvas.AdjustFontSize(1.0))),
-            new($"[TERMINAL]     Zoom Out Font ({Chord("terminal.zoom_out")})", (Action)(() => TerminalCanvas.AdjustFontSize(-1.0))),
-            new($"[TERMINAL]     Reset Font Size ({Chord("terminal.zoom_reset")})", (Action)(() => TerminalCanvas.ResetFontSize())),
+            new($"[TERMINAL]     Copy Terminal Selection / Buffer ({Chord("terminal.copy")})", (Action)(() => ActiveTerminalCanvas?.CopySelectionOrVisibleToClipboard())),
+            new($"[TERMINAL]     Zoom In Font ({Chord("terminal.zoom_in")})", (Action)(() => ActiveTerminalCanvas?.AdjustFontSize(1.0))),
+            new($"[TERMINAL]     Zoom Out Font ({Chord("terminal.zoom_out")})", (Action)(() => ActiveTerminalCanvas?.AdjustFontSize(-1.0))),
+            new($"[TERMINAL]     Reset Font Size ({Chord("terminal.zoom_reset")})", (Action)(() => ActiveTerminalCanvas?.ResetFontSize())),
+            new($"[WORKSPACE]    Split Pane Right ({Chord("workspace.split_right")})", (Action)(() => SplitActivePane(SplitOrientation.Vertical))),
+            new($"[WORKSPACE]    Split Pane Down ({Chord("workspace.split_down")})", (Action)(() => SplitActivePane(SplitOrientation.Horizontal))),
+            new($"[WORKSPACE]    Toggle Maximize Pane ({Chord("workspace.toggle_maximize")})", (Action)(() => ToggleMaximizePane())),
+            new($"[WORKSPACE]    Equalize Split Ratios ({Chord("workspace.equalize_splits")})", (Action)EqualizeActiveWorkspaceSplits),
+            new("[WORKSPACE]    Preset: Dual Terminal", (Action)(() => OpenPresetWorkspace(WorkspacePresetKind.DualTerminal))),
+            new("[WORKSPACE]    Preset: Development (Files + Terminal)", (Action)(() => OpenPresetWorkspace(WorkspacePresetKind.Development))),
+            new("[WORKSPACE]    Preset: Project Workspace (Projects/Files + Terminal)", (Action)(() => OpenPresetWorkspace(WorkspacePresetKind.ProjectWorkspace))),
+            new("[WORKSPACE]    Duplicate Workspace Layout", (Action)DuplicateActiveWorkspaceLayout),
+            new("[WORKSPACE]    Save Workspace Layout", (Action)(() => SaveWorkspaceLayoutsToSettings(silent: false))),
+            new($"[WORKSPACE]    New Independent Window ({Chord("window.new")})", (Action)OpenNewIndependentWindow),
 
             // MACHINE
             new($"[MACHINE]      Open Task Manager Drawer ({Chord("open.tasks")})", (Action)ToggleTasksOverlay),
@@ -1684,7 +1583,7 @@ public partial class MainWindow : Window
     private void CloseCommandPalette()
     {
         CommandPaletteOverlay.Visibility = Visibility.Collapsed;
-        TerminalCanvas.Focus();
+        FocusActivePane();
     }
 
     private void OnClosePalette(object sender, RoutedEventArgs e) => CloseCommandPalette();

@@ -49,6 +49,8 @@ public sealed class TerminalCanvasControl : FrameworkElement
     private string? _searchHighlightQuery;
     private double _lastRenderElapsedMs;
     private long _renderSampleCount;
+    private readonly System.Windows.Threading.DispatcherTimer _resizeDebounceTimer;
+    private bool _resizePending;
 
     public bool CopyOnSelect { get; set; }
     public bool ConfirmMultilinePaste { get; set; } = true;
@@ -81,7 +83,31 @@ public sealed class TerminalCanvasControl : FrameworkElement
         _blockCursorBrush = new SolidColorBrush(Color.FromArgb(0x66, 0xE8, 0xE8, 0xE8));
         _blockCursorBrush.Freeze();
 
+        _resizeDebounceTimer = new System.Windows.Threading.DispatcherTimer(System.Windows.Threading.DispatcherPriority.Background)
+        {
+            Interval = TimeSpan.FromMilliseconds(50)
+        };
+        _resizeDebounceTimer.Tick += (_, _) =>
+        {
+            _resizeDebounceTimer.Stop();
+            if (!_resizePending) return;
+            _resizePending = false;
+            SyncSizeToConPty();
+            InvalidateVisual();
+        };
+
         MeasureCellMetrics();
+    }
+
+    public void Detach()
+    {
+        _resizeDebounceTimer.Stop();
+        _resizePending = false;
+        _buffer = null;
+        _session = null;
+        _forwardedMouseButton = null;
+        _lastMouseMotionCell = null;
+        ClearSelection();
     }
 
     protected override void OnDpiChanged(DpiScale oldDpi, DpiScale newDpi)
@@ -266,13 +292,24 @@ public sealed class TerminalCanvasControl : FrameworkElement
     protected override void OnRenderSizeChanged(SizeChangedInfo sizeInfo)
     {
         base.OnRenderSizeChanged(sizeInfo);
-        SyncSizeToConPty();
+        if (_buffer is null || _session is null || _session.HasExited)
+            return;
+        _resizePending = true;
+        _resizeDebounceTimer.Stop();
+        _resizeDebounceTimer.Start();
         InvalidateVisual();
+    }
+
+    public void FlushPendingResize()
+    {
+        _resizeDebounceTimer.Stop();
+        _resizePending = false;
+        SyncSizeToConPty();
     }
 
     private void SyncSizeToConPty()
     {
-        if (_buffer is null || _session is null || ActualWidth < 80 || ActualHeight < 40)
+        if (_buffer is null || _session is null || _session.HasExited || ActualWidth < 80 || ActualHeight < 40)
             return;
 
         short cols = (short)Math.Clamp((int)((ActualWidth - 16) / _cellWidth), 30, 300);

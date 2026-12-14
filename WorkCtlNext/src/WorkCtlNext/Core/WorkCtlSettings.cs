@@ -2,6 +2,7 @@ using System.Text.Json;
 using System.Text.Json.Serialization;
 using WorkCtlNext.Assistant;
 using WorkCtlNext.TerminalEngine;
+using WorkCtlNext.Workspaces;
 
 namespace WorkCtlNext.Core;
 
@@ -530,6 +531,8 @@ public sealed class WorkspaceLayoutSettings
     public int MaxTabsPerGroup { get; set; } = 8;
     public bool VisualPreviewEnabled { get; set; } = true;
     public long VisualPreviewMaxBytes { get; set; } = 5 * 1024 * 1024;
+    public List<PersistedWorkspaceLayout> SavedWorkspaces { get; set; } = [];
+    public int ActiveWorkspaceIndex { get; set; }
 
     [JsonExtensionData]
     public Dictionary<string, JsonElement>? UnknownFields { get; set; }

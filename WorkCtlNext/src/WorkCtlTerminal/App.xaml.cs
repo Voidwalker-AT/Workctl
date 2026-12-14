@@ -6,6 +6,21 @@ namespace WorkCtlTerminal;
 
 public partial class App : Application
 {
+    public AppServices Services { get; private set; } = null!;
+
+    public MainWindow OpenNewWindow(TerminalShellProfile profile = TerminalShellProfile.PowerShell, string? initialCwd = null, bool restoreSavedLayout = false)
+    {
+        var win = new MainWindow(Services, profile, initialCwd, restoreSavedLayout);
+        win.Show();
+        return win;
+    }
+
+    protected override void OnExit(ExitEventArgs e)
+    {
+        Services?.Dispose();
+        base.OnExit(e);
+    }
+
     protected override void OnStartup(StartupEventArgs e)
     {
         base.OnStartup(e);
@@ -65,7 +80,8 @@ public partial class App : Application
             }
         }
 
-        var win = new MainWindow(profile, initialCwd, validatedSettingsPath);
+        Services = new AppServices(validatedSettingsPath);
+        var win = new MainWindow(Services, profile, initialCwd, restoreSavedLayout: true);
         MainWindow = win;
         win.Show();
     }

@@ -71,6 +71,7 @@ public sealed class ConPtyTerminalSession : IDisposable
     private const uint WaitObject0 = 0x00000000;
 
     private readonly object _writeLock = new();
+    private readonly object _ptyHandleLock = new();
     private readonly CancellationTokenSource _readCts = new();
     private nint _hPc;
     private nint _hProcess;
@@ -625,13 +626,16 @@ public sealed class ConPtyTerminalSession : IDisposable
 
     public bool Resize(short cols, short rows)
     {
-        if (_disposed || _hPc == nint.Zero)
-            return false;
         short safeCols = Math.Max((short)20, cols);
         short safeRows = Math.Max((short)5, rows);
-        Columns = safeCols;
-        Rows = safeRows;
-        return ResizePseudoConsole(_hPc, new COORD { X = safeCols, Y = safeRows }) == 0;
+        lock (_ptyHandleLock)
+        {
+            if (_disposed || _hPc == nint.Zero)
+                return false;
+            Columns = safeCols;
+            Rows = safeRows;
+            return ResizePseudoConsole(_hPc, new COORD { X = safeCols, Y = safeRows }) == 0;
+        }
     }
 
     public bool WaitForExit(int timeoutMs)
@@ -651,15 +655,20 @@ public sealed class ConPtyTerminalSession : IDisposable
 
     public void Dispose()
     {
-        if (_disposed) return;
-        _disposed = true;
+        nint hPcToClose;
+        lock (_ptyHandleLock)
+        {
+            if (_disposed) return;
+            _disposed = true;
+            hPcToClose = _hPc;
+            _hPc = nint.Zero;
+        }
 
         try { _readCts.Cancel(); } catch { }
 
-        if (_hPc != nint.Zero)
+        if (hPcToClose != nint.Zero)
         {
-            ClosePseudoConsole(_hPc);
-            _hPc = nint.Zero;
+            ClosePseudoConsole(hPcToClose);
         }
 
         lock (_writeLock)

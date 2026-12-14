@@ -60,8 +60,11 @@ public partial class MainWindow
     {
         ApplyThemeAndAppearancePreview(s.Appearance);
 
-        TerminalCanvas.CopyOnSelect = s.Terminal.CopyOnSelect;
-        TerminalCanvas.ConfirmMultilinePaste = s.Terminal.ConfirmMultilinePaste;
+        foreach (WorkCtlTerminal.Workspaces.TerminalPaneRuntime term in _paneRegistry.GetAllTerminals())
+        {
+            term.Canvas.CopyOnSelect = s.Terminal.CopyOnSelect;
+            term.Canvas.ConfirmMultilinePaste = s.Terminal.ConfirmMultilinePaste;
+        }
 
         _taskSortMode = s.Modules.TaskManagerDefaultSort;
         _learningStore.Enabled = s.Learning.Enabled;
@@ -145,7 +148,10 @@ public partial class MainWindow
             SetBrush("AccentAiBrush", neutral);
         }
 
-        TerminalCanvas.ApplyAppearance(a.FontFamily, a.FontSize, a.LineSpacingMultiplier, a.CursorShape, hc);
+        foreach (WorkCtlTerminal.Workspaces.TerminalPaneRuntime term in _paneRegistry.GetAllTerminals())
+        {
+            term.Canvas.ApplyAppearance(a.FontFamily, a.FontSize, a.LineSpacingMultiplier, a.CursorShape, hc);
+        }
     }
 
     private void ApplyModuleVisibilitySettings(ModulesSettings m)
@@ -299,7 +305,7 @@ public partial class MainWindow
     private void CloseShortcutReference()
     {
         ShortcutRefOverlay.Visibility = Visibility.Collapsed;
-        TerminalCanvas.Focus();
+        FocusActivePane();
     }
 
     private void PopulateShortcutReference(string? filter)
@@ -369,7 +375,7 @@ public partial class MainWindow
         // Revert any live Appearance preview immediately!
         ApplyEffectiveSettings(_effectiveSettings);
         SettingsOverlay.Visibility = Visibility.Collapsed;
-        TerminalCanvas.Focus();
+        FocusActivePane();
         StatusText.Text = "Settings closed — active shell session preserved.";
     }
 
@@ -549,7 +555,7 @@ public partial class MainWindow
         {
             _settingsGate.CancelCurrent();
             SettingsOverlay.Visibility = Visibility.Collapsed;
-            TerminalCanvas.Focus();
+            FocusActivePane();
         }
     }
 
@@ -847,9 +853,9 @@ public partial class MainWindow
         AddSettingRow("Multiline Paste Confirmation", "Prompt before sending multiline clipboard text to the active shell (default: On).", "IMMEDIATE",
             MakeCheckBox("Confirm before pasting multiple lines", d.Terminal.ConfirmMultilinePaste, v => { d.Terminal.ConfirmMultilinePaste = v; MarkSettingsDirty(); }));
 
-        string activeInt = _activeTab is null
+        string activeInt = _activeTerminalRuntime is null
             ? "No active tab"
-            : $"{_activeTab.Label}: {(_activeTab.Buffer.HasShellIntegration ? "Verified (OSC 133 active)" : (_activeTab.Profile == TerminalShellProfile.Cmd ? "Unsupported (CMD fail-closed COPY fallback)" : "Unverified / Waiting for prompt"))}";
+            : $"{_activeTerminalRuntime.Label}: {(_activeTerminalRuntime.Buffer.HasShellIntegration ? "Verified (OSC 133 active)" : (_activeTerminalRuntime.Profile == TerminalShellProfile.Cmd ? "Unsupported (CMD fail-closed COPY fallback)" : "Unverified / Waiting for prompt"))}";
         SettingsContentHost.Children.Add(MakeHelpText($"Active Shell Integration Status: {activeInt}", "TextPrimaryBrush"));
     }
 
@@ -1045,7 +1051,7 @@ public partial class MainWindow
             MakeTextBox(d.Assistant.ContextBudgetChars.ToString(), 100, v => { if (int.TryParse(v, out int n)) { d.Assistant.ContextBudgetChars = n; MarkSettingsDirty(); } }));
 
         // Bounded Context Preview
-        string previewCtx = $"Shell: {_activeTab?.Profile.ToString() ?? d.Startup.DefaultShell} | CWD: {_activeTab?.Buffer.CurrentWorkingDirectory ?? _currentFileBrowserDir} | Secret files (.env, .pem, .key, id_rsa) excluded.";
+        string previewCtx = $"Shell: {_activeTerminalRuntime?.Profile.ToString() ?? d.Startup.DefaultShell} | CWD: {_activeTerminalRuntime?.Buffer.CurrentWorkingDirectory ?? _currentFileBrowserDir} | Secret files (.env, .pem, .key, id_rsa) excluded.";
         SettingsContentHost.Children.Add(MakeHelpText($"Bounded Context Preview: {previewCtx}"));
     }
 
@@ -1071,7 +1077,7 @@ public partial class MainWindow
 
         using Process proc = Process.GetCurrentProcess();
         double wsMb = proc.WorkingSet64 / (1024.0 * 1024.0);
-        SettingsContentHost.Children.Add(MakeHelpText($"• Application Working Set: {wsMb:F1} MB  |  Active Terminal Sessions: {_tabs.Count}  |  Scrollback Budget: {d.Terminal.ScrollbackCapacity} lines/tab  |  Packages Cache TTL: {d.Modules.PackagesCacheTtlSeconds}s", "TextPrimaryBrush"));
+        SettingsContentHost.Children.Add(MakeHelpText($"• Application Working Set: {wsMb:F1} MB  |  Active Terminal Sessions: {_paneRegistry.GetAllTerminals().Count}  |  Scrollback Budget: {d.Terminal.ScrollbackCapacity} lines/tab  |  Packages Cache TTL: {d.Modules.PackagesCacheTtlSeconds}s", "TextPrimaryBrush"));
 
         AddSettingRow("Reduced Background Activity", "Reduces UI render cadence from 60 Hz (16 ms) to 30 Hz (33 ms) to lower idle wakeups.", "IMMEDIATE",
             MakeCheckBox("Enable reduced background activity", d.Performance.ReducedBackgroundActivity, v => { d.Performance.ReducedBackgroundActivity = v; MarkSettingsDirty(); }));
@@ -1122,7 +1128,7 @@ public partial class MainWindow
         var actions = new WrapPanel { Margin = new Thickness(0, 6, 0, 12) };
         actions.Children.Add(MakeDrawerButton("Copy Redacted Diagnostics", (_, _) =>
         {
-            string diag = $"WorkCtl Diagnostics (Redacted)\nRuntime: .NET {Environment.Version}\nTheme: {d.Appearance.Theme}\nDefaultShell: {d.Startup.DefaultShell}\nAssistantMode: {d.Assistant.Mode}\nActiveTabs: {_tabs.Count}\nSettingsRevision: {_loadedSettingsRevision}";
+            string diag = $"WorkCtl Diagnostics (Redacted)\nRuntime: .NET {Environment.Version}\nTheme: {d.Appearance.Theme}\nDefaultShell: {d.Startup.DefaultShell}\nAssistantMode: {d.Assistant.Mode}\nActiveTabs: {_paneRegistry.GetAllTerminals().Count}\nSettingsRevision: {_loadedSettingsRevision}";
             SafeCopyToClipboard(diag);
         }));
         actions.Children.Add(MakeDrawerButton("Open Settings Folder", (_, _) =>
