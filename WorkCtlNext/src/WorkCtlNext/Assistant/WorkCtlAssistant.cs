@@ -852,6 +852,13 @@ public static class DeterministicWorkCtlAdvisor
             return FileRunAdvisor.AdviseHowToRun(".env", context);
         }
 
+        // Operation-level application / CLI launch & package-install intent resolution
+        // (prevents "how to run/start/open workctl/ulvo/utavo/wsctl/pwsh/cmd" from colliding with unrelated GuideCatalog entries)
+        if (TryResolveOperationLaunchIntent(q, context, out AssistantResponse? launchResp) && launchResp is not null)
+        {
+            return launchResp;
+        }
+
         // Grounded Workspace Intelligence lookup when a live/cached WorkspaceIndexSnapshot is provided
         if (workspaceIndex is not null && TryAnswerFromWorkspaceIndex(q, context, workspaceIndex, out AssistantResponse? wsResp) && wsResp is not null)
         {
@@ -950,6 +957,217 @@ public static class DeterministicWorkCtlAdvisor
             Evidence: [$"intent:{intent.ToString().ToLowerInvariant()}"],
             Uncertainty: "No high-confidence match in the verified Knowledge Center.",
             AnswerSource: "ClarificationRequested");
+    }
+
+    private static bool TryResolveOperationLaunchIntent(
+        string query,
+        WorkstationContextSnapshot context,
+        out AssistantResponse? response)
+    {
+        response = null;
+        string lower = query.ToLowerInvariant();
+
+        bool isInstallQuery = lower.Contains("install", StringComparison.Ordinal) &&
+                              !lower.Contains("winget install", StringComparison.Ordinal) &&
+                              !lower.Contains("scoop install", StringComparison.Ordinal) &&
+                              !lower.Contains("uninstall", StringComparison.Ordinal);
+
+        if (isInstallQuery &&
+            (lower.Contains("something", StringComparison.Ordinal) ||
+             lower.Contains("a package", StringComparison.Ordinal) ||
+             lower.Contains("an app", StringComparison.Ordinal) ||
+             lower.Contains("software", StringComparison.Ordinal) ||
+             Regex.IsMatch(lower, @"\bhow\s+(?:do\s+i|to)\s+install\b")))
+        {
+            response = new AssistantResponse(
+                Answer: "To install software on Windows, search first with WinGet (`winget search <name>`) or Scoop (`scoop search <name>`), then install the verified package ID with `winget install --id <PackageId>` or `scoop install <app>`. You can also browse packages safely in the WorkCtl Packages drawer (Ctrl+Shift+U).",
+                SuggestedCommand: null,
+                Shell: context.ShellProfile,
+                WorkingDirectory: context.WorkingDirectory,
+                Provider: "packages",
+                Prerequisites: ["winget or scoop"],
+                Risk: "ReadOnly",
+                Explanation: "Clarifies WinGet vs Scoop without inventing an unverified package identifier.",
+                Evidence: ["intent:package_install_guidance"],
+                AnswerSource: "DeterministicGuidance");
+            return true;
+        }
+
+        if (Regex.IsMatch(lower, @"(?:^|\s)\.env\b") &&
+            (lower.Contains("what is", StringComparison.Ordinal) || lower.Contains("explain", StringComparison.Ordinal)))
+        {
+            response = new AssistantResponse(
+                Answer: "A `.env` file stores local environment variables and secrets (such as API keys or database URLs). Never commit `.env` to Git or print its values into logs or AI prompts; inspect only key names if needed (`Get-Content .env | ForEach-Object { ($_ -split '=')[0] }`).",
+                SuggestedCommand: null,
+                Shell: context.ShellProfile,
+                WorkingDirectory: context.WorkingDirectory,
+                Provider: "filesystem",
+                Prerequisites: [],
+                Risk: "ReadOnly",
+                Explanation: "Explains .env files safely without exposing secret values.",
+                Evidence: ["intent:explain_dotenv_safe"],
+                AnswerSource: "DeterministicGuidance");
+            return true;
+        }
+
+        bool hasLaunchVerb = Regex.IsMatch(
+            lower,
+            @"\b(run|start|launch|open|command\s+to\s+run|command\s+to\s+start|command\s+to\s+launch|command\s+to\s+open)\b");
+
+        if (!hasLaunchVerb)
+            return false;
+
+        // Avoid intercepting specific subcommand/workflow queries like "run utavo dogfood" or "run ulvo check"
+        bool hasSpecificSubcommand =
+            lower.Contains("doctor", StringComparison.Ordinal) ||
+            lower.Contains("dogfood", StringComparison.Ordinal) ||
+            lower.Contains("inspect", StringComparison.Ordinal) ||
+            lower.Contains("check", StringComparison.Ordinal) ||
+            lower.Contains("audit", StringComparison.Ordinal) ||
+            lower.Contains("test", StringComparison.Ordinal) ||
+            lower.Contains("assist-context", StringComparison.Ordinal) ||
+            lower.Contains("workspace-context", StringComparison.Ordinal);
+
+        if (hasSpecificSubcommand)
+            return false;
+
+        if (Regex.IsMatch(lower, @"\bworkctl\b"))
+        {
+            bool wantsCli = lower.Contains("cli", StringComparison.Ordinal) ||
+                            lower.Contains("agent", StringComparison.Ordinal) ||
+                            lower.Contains("json", StringComparison.Ordinal);
+            bool wantsTerminal = lower.Contains("terminal", StringComparison.Ordinal) ||
+                                 lower.Contains("gui", StringComparison.Ordinal) ||
+                                 lower.Contains("app", StringComparison.Ordinal) ||
+                                 lower.Contains("desktop", StringComparison.Ordinal);
+
+            if (wantsCli && !wantsTerminal)
+            {
+                response = new AssistantResponse(
+                    Answer: "Run the WorkCtl structured CLI with `workctl capabilities --json` (or `workctl-next --help` when invoking the built executable directly).",
+                    SuggestedCommand: "workctl capabilities --json",
+                    Shell: context.ShellProfile,
+                    WorkingDirectory: context.WorkingDirectory,
+                    Provider: "workctl",
+                    Prerequisites: ["workctl or workctl-next on PATH (or built under src/WorkCtlNext)"],
+                    Risk: "ReadOnly",
+                    Explanation: "Operation-level launch intent resolved to the WorkCtl CLI entry point rather than an internal context dump.",
+                    Evidence: ["intent:launch_workctl_cli"],
+                    AnswerSource: "VerifiedCommand");
+                return true;
+            }
+
+            if (wantsTerminal)
+            {
+                response = new AssistantResponse(
+                    Answer: "Launch the WorkCtl native desktop terminal with `workctl-terminal` (or `dotnet run --project src/WorkCtlTerminal/WorkCtlTerminal.csproj` from the WorkCtlNext repository).",
+                    SuggestedCommand: "workctl-terminal",
+                    Shell: context.ShellProfile,
+                    WorkingDirectory: context.WorkingDirectory,
+                    Provider: "workctl",
+                    Prerequisites: ["workctl-terminal built or on PATH"],
+                    Risk: "Execution",
+                    Explanation: "Operation-level launch intent resolved to the WorkCtl desktop terminal executable.",
+                    Evidence: ["intent:launch_workctl_terminal"],
+                    AnswerSource: "VerifiedCommand");
+                return true;
+            }
+
+            response = new AssistantResponse(
+                Answer: "Launch the WorkCtl desktop terminal with `workctl-terminal` (or `dotnet run --project src/WorkCtlTerminal/WorkCtlTerminal.csproj` from source). For the structured CLI instead, run `workctl --help` (or `workctl-next --help`).",
+                SuggestedCommand: "workctl-terminal",
+                Shell: context.ShellProfile,
+                WorkingDirectory: context.WorkingDirectory,
+                Provider: "workctl",
+                Prerequisites: ["workctl-terminal built or on PATH"],
+                Risk: "Execution",
+                Explanation: "Operation-level launch intent distinguishes the WorkCtl desktop terminal from the WorkCtl CLI without falling back to `workctl assist-context --json`.",
+                Evidence: ["intent:launch_workctl"],
+                AnswerSource: "VerifiedCommand");
+            return true;
+        }
+
+        if (Regex.IsMatch(lower, @"\bulvo\b"))
+        {
+            response = new AssistantResponse(
+                Answer: "Run ULVO from the terminal with `ulvo --help` to see all commands, `ulvo ls` to list managed environments, or `ulvo inspect . --json` to inspect the current project's runtime binding.",
+                SuggestedCommand: "ulvo --help",
+                Shell: context.ShellProfile,
+                WorkingDirectory: context.WorkingDirectory,
+                Provider: "ulvo",
+                Prerequisites: ["ulvo installed on PATH"],
+                Risk: "ReadOnly",
+                Explanation: "Operation-level launch intent resolved to the ULVO CLI entry point.",
+                Evidence: ["intent:launch_ulvo"],
+                AnswerSource: "VerifiedCommand");
+            return true;
+        }
+
+        if (Regex.IsMatch(lower, @"\butavo\b"))
+        {
+            response = new AssistantResponse(
+                Answer: "Run UTAVO from the terminal with `utavo --help` to inspect commands, or `utavo doctor --json` to check local verification readiness.",
+                SuggestedCommand: "utavo --help",
+                Shell: context.ShellProfile,
+                WorkingDirectory: context.WorkingDirectory,
+                Provider: "utavo",
+                Prerequisites: ["utavo installed on PATH"],
+                Risk: "ReadOnly",
+                Explanation: "Operation-level launch intent resolved to the UTAVO CLI entry point.",
+                Evidence: ["intent:launch_utavo"],
+                AnswerSource: "VerifiedCommand");
+            return true;
+        }
+
+        if (Regex.IsMatch(lower, @"\bwsctl\b"))
+        {
+            response = new AssistantResponse(
+                Answer: "Run WSCTL from the terminal with `wsctl status` to inspect registered workspace status, or `wsctl list` to list managed projects.",
+                SuggestedCommand: "wsctl status",
+                Shell: context.ShellProfile,
+                WorkingDirectory: context.WorkingDirectory,
+                Provider: "wsctl",
+                Prerequisites: ["wsctl installed on PATH"],
+                Risk: "ReadOnly",
+                Explanation: "Operation-level launch intent resolved to the WSCTL workspace controller CLI.",
+                Evidence: ["intent:launch_wsctl"],
+                AnswerSource: "VerifiedCommand");
+            return true;
+        }
+
+        if (Regex.IsMatch(lower, @"\b(powershell\s*7|pwsh)\b"))
+        {
+            response = new AssistantResponse(
+                Answer: "Start PowerShell 7 in the terminal with `pwsh`, or open a new PowerShell 7 tab directly in WorkCtl using the profile picker (Ctrl+Shift+O).",
+                SuggestedCommand: "pwsh",
+                Shell: context.ShellProfile,
+                WorkingDirectory: context.WorkingDirectory,
+                Provider: "shell",
+                Prerequisites: ["PowerShell 7 (pwsh) installed"],
+                Risk: "Execution",
+                Explanation: "Operation-level launch intent resolved to the PowerShell 7 shell executable.",
+                Evidence: ["intent:launch_pwsh"],
+                AnswerSource: "VerifiedCommand");
+            return true;
+        }
+
+        if (Regex.IsMatch(lower, @"\b(cmd|command\s+prompt)\b"))
+        {
+            response = new AssistantResponse(
+                Answer: "Start Windows Command Prompt with `cmd`, or open a new CMD tab directly in WorkCtl using the profile picker (Ctrl+Shift+O).",
+                SuggestedCommand: "cmd",
+                Shell: context.ShellProfile,
+                WorkingDirectory: context.WorkingDirectory,
+                Provider: "shell",
+                Prerequisites: ["Windows Command Prompt (cmd.exe)"],
+                Risk: "Execution",
+                Explanation: "Operation-level launch intent resolved to the Windows CMD shell executable.",
+                Evidence: ["intent:launch_cmd"],
+                AnswerSource: "VerifiedCommand");
+            return true;
+        }
+
+        return false;
     }
 
     private static bool TryAnswerFromWorkspaceIndex(
@@ -1629,11 +1847,12 @@ public sealed class WorkCtlAssistantService
         WorkstationContextSnapshot context,
         bool useLocalLlm = true,
         CancellationToken cancellationToken = default,
-        AssistantRequestContext? requestContext = null)
+        AssistantRequestContext? requestContext = null,
+        WorkspaceIndexSnapshot? workspaceIndex = null)
     {
         // Always run deterministic safety & baseline first so unsafe/injection requests are refused immediately
         // and verified deterministic commands are never degraded by a small local LLM.
-        AssistantResponse deterministic = DeterministicWorkCtlAdvisor.Answer(query, context) with
+        AssistantResponse deterministic = DeterministicWorkCtlAdvisor.Answer(query, context, workspaceIndex) with
         {
             RequestContext = requestContext
         };

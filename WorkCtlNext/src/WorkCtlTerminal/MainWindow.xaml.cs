@@ -8,8 +8,10 @@ using System.Windows.Media;
 using System.Windows.Threading;
 using WorkCtlNext.Assistant;
 using WorkCtlNext.Core;
+using WorkCtlNext.Observability;
 using WorkCtlNext.Providers;
 using WorkCtlNext.TerminalEngine;
+using WorkCtlNext.Workspace;
 
 namespace WorkCtlTerminal;
 
@@ -37,7 +39,9 @@ public partial class MainWindow : Window
     private readonly PackageProvider _packageProvider;
     private readonly FileSystemService _fileSystemService;
     private readonly WorkCtlAssistantService _assistantService;
-    private readonly LocalLearningStore _learningStore = new(enabled: false);
+    private readonly WorkCtlTelemetryLogger _telemetryLogger;
+    private readonly WorkspaceKnowledgeService _workspaceKnowledgeService;
+    private readonly LocalLearningStore _learningStore;
     private readonly AsyncRequestGate _drawerGate = new();
     private readonly AsyncRequestGate _assistantGate = new();
     private readonly DispatcherTimer _renderTimer;
@@ -51,6 +55,9 @@ public partial class MainWindow : Window
     private string? _activeModule;
     private List<DrawerItem> _allDrawerItems = [];
     private List<DrawerItem> _filteredDrawerItems = [];
+    private List<DrawerItem> _paletteAllItems = [];
+    private List<DrawerItem> _paletteFilteredItems = [];
+    private Action? _pendingConfirmAction;
     private IReadOnlyList<ProcessEntrySnapshot> _lastAllProcesses = [];
     private string _currentFileBrowserDir;
     private string _taskSortMode = "mem";
@@ -75,12 +82,27 @@ public partial class MainWindow : Window
         _packageProvider = new PackageProvider(_runner, _config);
         _fileSystemService = new FileSystemService(_config);
         _assistantService = new WorkCtlAssistantService(new LocalOpenAiCompatibleLlmClient());
+
+        string? isolatedRoot = !string.IsNullOrWhiteSpace(explicitSettingsPath)
+            ? Path.GetDirectoryName(Path.GetFullPath(explicitSettingsPath))
+            : null;
+        string? explicitLogDir = !string.IsNullOrWhiteSpace(isolatedRoot) ? Path.Combine(isolatedRoot, "logs") : null;
+        string? explicitIndexPath = !string.IsNullOrWhiteSpace(isolatedRoot) ? Path.Combine(isolatedRoot, "workspace_index.json") : null;
+        string? explicitLearningPath = !string.IsNullOrWhiteSpace(isolatedRoot) ? Path.Combine(isolatedRoot, "local_learning_events.json") : null;
+        _telemetryLogger = new WorkCtlTelemetryLogger(explicitLogDirectory: explicitLogDir);
+        _workspaceKnowledgeService = new WorkspaceKnowledgeService(new WorkspaceKnowledgeIndexStore(explicitIndexPath), _telemetryLogger);
+        _learningStore = new LocalLearningStore(enabled: false, storagePath: explicitLearningPath);
+
         _initialCwd = initialCwd;
         _currentFileBrowserDir = !string.IsNullOrWhiteSpace(initialCwd) && Directory.Exists(initialCwd)
             ? initialCwd
             : (Directory.Exists(_config.WorkspaceRoot) ? _config.WorkspaceRoot : Environment.CurrentDirectory);
 
-        TerminalCanvas.StatusNotification += msg => Dispatcher.Invoke(() => StatusText.Text = msg);
+        TerminalCanvas.StatusNotification += msg => Dispatcher.BeginInvoke(() =>
+        {
+            if (!_windowClosed) StatusText.Text = msg;
+        });
+        TerminalCanvas.ConfirmPasteAsyncHandler = ShowDarkConfirmation;
 
         _renderTimer = new DispatcherTimer(DispatcherPriority.Render)
         {
@@ -120,6 +142,8 @@ public partial class MainWindow : Window
             CancelShortcutCaptureIfActive();
             _windowClosed = true;
             _renderTimer.Stop();
+            _telemetryLogger.Emit("WorkCtlTerminal", TelemetryCategory.EssentialDiagnostics, DiagnosticSeverity.Info, "window.closed", "ok");
+            _telemetryLogger.Dispose();
             _drawerGate.Dispose();
             _assistantGate.Dispose();
             _settingsGate.Dispose();
@@ -210,19 +234,20 @@ public partial class MainWindow : Window
             ShellSessionEvaluation eval = EvaluateTabSession(tab);
             if (eval.ShouldConfirmTabClose)
             {
-                MessageBoxResult res = MessageBox.Show(
-                    $"{tab.Label} appears to have a running command or active child process.\n\nClose this tab anyway?",
+                TerminalTabSession captured = tab;
+                _telemetryLogger.Emit("WorkCtlTerminal", TelemetryCategory.EssentialDiagnostics, DiagnosticSeverity.Info, "tab.close_confirm_prompted", "prompted");
+                ShowDarkConfirmation(
                     "Confirm Close Running Tab",
-                    MessageBoxButton.YesNo,
-                    MessageBoxImage.Warning,
-                    MessageBoxResult.No);
-                if (res != MessageBoxResult.Yes)
-                    return;
+                    $"{tab.Label} appears to have a running command or active child process.\n\nClose this tab anyway?",
+                    "Close Tab",
+                    () => CloseTab(captured, bypassRunningConfirm: true));
+                return;
             }
         }
 
         if (!_tabs.Remove(tab)) return;
         tab.Session.Dispose();
+        _telemetryLogger.Emit("WorkCtlTerminal", TelemetryCategory.EssentialDiagnostics, DiagnosticSeverity.Info, "tab.closed", "ok");
 
         if (_tabs.Count == 0)
         {
@@ -242,6 +267,34 @@ public partial class MainWindow : Window
         }
     }
 
+    private void ShowDarkConfirmation(string title, string message, string proceedLabel, Action onProceed)
+    {
+        _pendingConfirmAction = onProceed;
+        TxtConfirmTitle.Text = title;
+        TxtConfirmMessage.Text = message;
+        BtnConfirmProceed.Content = proceedLabel;
+        ConfirmDialogOverlay.Visibility = Visibility.Visible;
+        BtnConfirmCancel.Focus();
+    }
+
+    private void OnConfirmDialogCancel(object sender, RoutedEventArgs e)
+    {
+        _pendingConfirmAction = null;
+        ConfirmDialogOverlay.Visibility = Visibility.Collapsed;
+        _telemetryLogger.Emit("WorkCtlTerminal", TelemetryCategory.EssentialDiagnostics, DiagnosticSeverity.Info, "confirm_dialog.cancelled", "cancelled");
+        StatusText.Text = "Action cancelled.";
+        TerminalCanvas.Focus();
+    }
+
+    private void OnConfirmDialogProceed(object sender, RoutedEventArgs e)
+    {
+        Action? action = _pendingConfirmAction;
+        _pendingConfirmAction = null;
+        ConfirmDialogOverlay.Visibility = Visibility.Collapsed;
+        _telemetryLogger.Emit("WorkCtlTerminal", TelemetryCategory.EssentialDiagnostics, DiagnosticSeverity.Info, "confirm_dialog.confirmed", "confirmed");
+        action?.Invoke();
+    }
+
     private void RebuildTabStrip()
     {
         TabStripPanel.Children.Clear();
@@ -250,12 +303,12 @@ public partial class MainWindow : Window
             bool isActive = tab == _activeTab;
             var border = new Border
             {
-                Background = new SolidColorBrush(isActive ? Color.FromRgb(0x1E, 0x1E, 0x1E) : Color.FromRgb(0x11, 0x11, 0x11)),
-                BorderBrush = new SolidColorBrush(isActive ? Color.FromRgb(0xE6, 0xE6, 0xE6) : Color.FromRgb(0x2A, 0x2A, 0x2A)),
+                Background = new SolidColorBrush(isActive ? Color.FromRgb(0x24, 0x26, 0x28) : Color.FromRgb(0x18, 0x19, 0x1B)),
+                BorderBrush = new SolidColorBrush(isActive ? Color.FromRgb(0x3D, 0x41, 0x47) : Color.FromRgb(0x26, 0x28, 0x2C)),
                 BorderThickness = new Thickness(1),
-                CornerRadius = new CornerRadius(2),
+                CornerRadius = new CornerRadius(4),
                 Margin = new Thickness(0, 4, 4, 4),
-                Padding = new Thickness(6, 1, 4, 1)
+                Padding = new Thickness(8, 2, 4, 2)
             };
 
             var row = new StackPanel { Orientation = Orientation.Horizontal };
@@ -264,8 +317,9 @@ public partial class MainWindow : Window
                 Content = tab.Label,
                 Background = Brushes.Transparent,
                 BorderThickness = new Thickness(0),
-                Foreground = new SolidColorBrush(isActive ? Color.FromRgb(0xFF, 0xFF, 0xFF) : Color.FromRgb(0x88, 0x88, 0x88)),
+                Foreground = new SolidColorBrush(isActive ? Color.FromRgb(0xE8, 0xE8, 0xE8) : Color.FromRgb(0xA6, 0xA8, 0xAD)),
                 FontSize = 11,
+                FontWeight = isActive ? FontWeights.SemiBold : FontWeights.Normal,
                 Padding = new Thickness(2, 1, 6, 1),
                 Cursor = Cursors.Hand
             };
@@ -277,7 +331,7 @@ public partial class MainWindow : Window
                 Content = "×",
                 Background = Brushes.Transparent,
                 BorderThickness = new Thickness(0),
-                Foreground = new SolidColorBrush(Color.FromRgb(0x88, 0x88, 0x88)),
+                Foreground = new SolidColorBrush(Color.FromRgb(0x75, 0x78, 0x80)),
                 FontSize = 12,
                 Padding = new Thickness(3, 0, 3, 0),
                 Cursor = Cursors.Hand,
@@ -389,6 +443,8 @@ public partial class MainWindow : Window
 
     private ShortcutScope GetActiveShortcutScope()
     {
+        if (ConfirmDialogOverlay.Visibility == Visibility.Visible) return ShortcutScope.Modal;
+        if (CommandPaletteOverlay.Visibility == Visibility.Visible) return ShortcutScope.Modal;
         if (ShortcutRefOverlay.Visibility == Visibility.Visible) return ShortcutScope.Modal;
         if (SettingsOverlay.Visibility == Visibility.Visible) return ShortcutScope.Settings;
         if (AssistantOverlay.Visibility == Visibility.Visible) return ShortcutScope.Assistant;
@@ -453,6 +509,18 @@ public partial class MainWindow : Window
 
         if (e.Key == Key.Escape)
         {
+            if (ConfirmDialogOverlay.Visibility == Visibility.Visible)
+            {
+                OnConfirmDialogCancel(this, new RoutedEventArgs());
+                e.Handled = true;
+                return;
+            }
+            if (CommandPaletteOverlay.Visibility == Visibility.Visible)
+            {
+                CloseCommandPalette();
+                e.Handled = true;
+                return;
+            }
             if (ShortcutRefOverlay.Visibility == Visibility.Visible)
             {
                 CloseShortcutReference();
@@ -483,6 +551,20 @@ public partial class MainWindow : Window
                 e.Handled = true;
                 return;
             }
+        }
+
+        // Strict modal trap: while ConfirmDialogOverlay is open, block F1 and all global shortcuts
+        if (ConfirmDialogOverlay.Visibility == Visibility.Visible)
+        {
+            Key modalKey = e.Key == Key.System ? e.SystemKey : e.Key;
+            if (modalKey is Key.F1 or Key.Tab or Key.Enter or Key.Space)
+            {
+                if (modalKey == Key.F1) e.Handled = true;
+                return;
+            }
+            if ((Keyboard.Modifiers & (ModifierKeys.Control | ModifierKeys.Alt)) != 0 || modalKey is >= Key.F1 and <= Key.F12)
+                e.Handled = true;
+            return;
         }
 
         if (e.Key == Key.F1)
@@ -841,8 +923,36 @@ public partial class MainWindow : Window
                     ProjectId: owningProj?.Id,
                     RuntimeBinding: runtimeBinding);
 
+                WorkspaceIndexSnapshot? wsSnap = null;
+                try
+                {
+                    WorkspaceSnapshotResult snapRes = _workspaceKnowledgeService.GetOrReconcileSnapshot(
+                        _effectiveSettings.Workspace,
+                        fallbackWorkspaceRoot: _config.WorkspaceRoot,
+                        targetPathForLiveCheck: cwd,
+                        allowStale: true,
+                        cancellationToken: ct);
+                    wsSnap = snapRes.Snapshot;
+                }
+                catch
+                {
+                }
+
                 WorkstationContextSnapshot ctx = WorkstationContextBuilder.Build(profile, cwd, contextFile, owningProj, ulvoRuntime: ulvoRuntime);
-                return await _assistantService.AskAsync(query, ctx, useLocalLlm: useLlm, cancellationToken: ct, requestContext: reqCtx).ConfigureAwait(false);
+                AssistantResponse result = await _assistantService.AskAsync(
+                    query,
+                    ctx,
+                    useLocalLlm: useLlm,
+                    cancellationToken: ct,
+                    requestContext: reqCtx,
+                    workspaceIndex: wsSnap).ConfigureAwait(false);
+                _telemetryLogger.Emit(
+                    "WorkCtlTerminal",
+                    TelemetryCategory.EssentialDiagnostics,
+                    DiagnosticSeverity.Info,
+                    "assistant.query_completed",
+                    result.Refused ? "refused" : "ok");
+                return result;
             }, ct);
         }
         catch (OperationCanceledException)
@@ -1414,18 +1524,20 @@ public partial class MainWindow : Window
         PopulateDrawerItems(items);
     }
 
-    // --- 6. Command Palette (Grouped by Functional Responsibility — Working Features Only) ---
+    // --- 6. Command Palette (Centered Floating Overlay — Working Features Only) ---
     private void ToggleCommandPalette()
     {
-        if (!BeginModule("palette", "Command Palette", "Grouped by module — type to filter actions and press Enter."))
+        if (CommandPaletteOverlay.Visibility == Visibility.Visible)
+        {
+            CloseCommandPalette();
             return;
+        }
 
-        ApplyModuleCategoryHeader("PALETTE", "AccentNeutralBrush", "Application · Terminal · Machine · Files · Dev · Packages · AI");
         LocalLearningStats learnStats = _learningStore.GetStats();
         IReadOnlyDictionary<string, string> sc = _effectiveSettings.Shortcuts;
         string Chord(string id) => ShortcutRegistry.GetChord(sc, id);
-        var items = new List<DrawerItem>
-        {
+        _paletteAllItems =
+        [
             // APPLICATION
             new($"[APPLICATION]  Open Settings ({Chord("open.settings")})", (Action)(() => ToggleSettingsOverlay())),
             new($"[APPLICATION]  Keyboard Shortcut Quick Reference ({Chord("open.shortcut_reference")})", (Action)ToggleShortcutReference),
@@ -1463,8 +1575,76 @@ public partial class MainWindow : Window
 
             // REFERENCE
             new($"[REFERENCE]    Open Unified Command Guide ({Chord("open.guide")} / F1)", (Action)ToggleGuideOverlay)
-        };
-        PopulateDrawerItems(items);
+        ];
+
+        PaletteFilterBox.Text = string.Empty;
+        ApplyPaletteFilter();
+        CommandPaletteOverlay.Visibility = Visibility.Visible;
+        PaletteFilterBox.Focus();
+        _telemetryLogger.Emit("WorkCtlTerminal", TelemetryCategory.EssentialDiagnostics, DiagnosticSeverity.Info, "palette.opened", "ok");
+    }
+
+    private void CloseCommandPalette()
+    {
+        CommandPaletteOverlay.Visibility = Visibility.Collapsed;
+        TerminalCanvas.Focus();
+    }
+
+    private void OnClosePalette(object sender, RoutedEventArgs e) => CloseCommandPalette();
+
+    private void OnPaletteBackdropMouseDown(object sender, MouseButtonEventArgs e)
+    {
+        if (ReferenceEquals(e.OriginalSource, CommandPaletteOverlay))
+            CloseCommandPalette();
+    }
+
+    private void OnPaletteFilterChanged(object sender, TextChangedEventArgs e) => ApplyPaletteFilter();
+
+    private void ApplyPaletteFilter()
+    {
+        string filter = PaletteFilterBox.Text.Trim();
+        _paletteFilteredItems = string.IsNullOrWhiteSpace(filter)
+            ? _paletteAllItems.ToList()
+            : _paletteAllItems.Where(i => i.Display.Contains(filter, StringComparison.OrdinalIgnoreCase)).ToList();
+
+        PaletteList.ItemsSource = _paletteFilteredItems.Select(i => i.Display).ToList();
+        if (_paletteFilteredItems.Count > 0)
+            PaletteList.SelectedIndex = 0;
+    }
+
+    private void OnPaletteFilterKeyDown(object sender, KeyEventArgs e)
+    {
+        if (e.Key == Key.Down && PaletteList.Items.Count > 0)
+        {
+            PaletteList.SelectedIndex = Math.Min(PaletteList.Items.Count - 1, Math.Max(0, PaletteList.SelectedIndex + 1));
+            PaletteList.ScrollIntoView(PaletteList.SelectedItem);
+            e.Handled = true;
+        }
+        else if (e.Key == Key.Up && PaletteList.Items.Count > 0)
+        {
+            PaletteList.SelectedIndex = Math.Max(0, PaletteList.SelectedIndex - 1);
+            PaletteList.ScrollIntoView(PaletteList.SelectedItem);
+            e.Handled = true;
+        }
+        else if (e.Key == Key.Enter)
+        {
+            ExecuteSelectedPaletteItem();
+            e.Handled = true;
+        }
+    }
+
+    private void OnPaletteItemDoubleClick(object sender, MouseButtonEventArgs e) => ExecuteSelectedPaletteItem();
+
+    private void ExecuteSelectedPaletteItem()
+    {
+        int idx = PaletteList.SelectedIndex;
+        if (idx < 0 || idx >= _paletteFilteredItems.Count)
+            return;
+
+        DrawerItem item = _paletteFilteredItems[idx];
+        CloseCommandPalette();
+        if (item.Payload is Action act)
+            act();
     }
 
     private void ToggleLocalLearning()

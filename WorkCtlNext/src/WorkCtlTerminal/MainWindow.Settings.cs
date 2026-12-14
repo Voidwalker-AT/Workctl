@@ -23,8 +23,8 @@ public partial class MainWindow
         new("appearance", "APPEARANCE", "Appearance & Accessibility", "AccentNeutralBrush"),
         new("terminal", "TERMINAL & KEYS", "Terminal I/O", "AccentNeutralBrush"),
         new("shortcuts", "TERMINAL & KEYS", "Keyboard Shortcuts", "AccentNeutralBrush"),
-        new("modules", "TOOLS", "Workstation Modules", "AccentFilesBrush"),
-        new("integrations", "TOOLS", "Integrations", "AccentDevelopmentBrush"),
+        new("modules", "TOOLS & INTEGRATIONS", "Workstation Modules", "AccentFilesBrush"),
+        new("integrations", "TOOLS & INTEGRATIONS", "Integrations", "AccentDevelopmentBrush"),
         new("assistant", "ASSISTANT & PRIVACY", "AI Assistant", "AccentAiBrush"),
         new("learning", "ASSISTANT & PRIVACY", "Learning & Completion", "AccentAiBrush"),
         new("security", "ASSISTANT & PRIVACY", "Security & Privacy", "AccentWarningBrush"),
@@ -101,13 +101,21 @@ public partial class MainWindow
         }
         else
         {
-            SetBrush("SurfaceBgBrush", "#0A0A0A");
-            SetBrush("SurfaceSecondaryBrush", "#141414");
-            SetBrush("SurfaceElevatedBrush", "#1C1C1C");
-            SetBrush("SurfaceSelectionBrush", "#262626");
-            SetBrush("TextPrimaryBrush", "#EDEDED");
-            SetBrush("TextSecondaryBrush", "#929292");
-            SetBrush("BorderSubtleBrush", "#303030");
+            SetBrush("SurfaceWindowBrush", "#101112");
+            SetBrush("SurfaceTerminalBrush", "#101112");
+            SetBrush("SurfaceBgBrush", "#101112");
+            SetBrush("SurfaceNavBrush", "#18191B");
+            SetBrush("SurfaceSecondaryBrush", "#18191B");
+            SetBrush("SurfacePanelBrush", "#1D1E20");
+            SetBrush("SurfaceElevatedBrush", "#1D1E20");
+            SetBrush("SurfaceControlBrush", "#242628");
+            SetBrush("SurfaceHoverBrush", "#2B2D30");
+            SetBrush("SurfaceSelectedBrush", "#303338");
+            SetBrush("SurfaceSelectionBrush", "#303338");
+            SetBrush("TextPrimaryBrush", "#E8E8E8");
+            SetBrush("TextSecondaryBrush", "#A6A8AD");
+            SetBrush("TextMutedBrush", "#7E828A");
+            SetBrush("BorderSubtleBrush", "#2B2D30");
         }
 
         if (a.CategoryAccentsEnabled)
@@ -331,18 +339,16 @@ public partial class MainWindow
         SettingsSearchBox.Focus();
     }
 
-    private void CancelAndCloseSettings()
+    private void CancelAndCloseSettings(bool forceDiscard = false)
     {
-        if (_settingsDirty)
+        if (!forceDiscard && _settingsDirty)
         {
-            MessageBoxResult res = MessageBox.Show(
-                "You have unsaved Settings changes. Discard changes and restore previous appearance?",
+            ShowDarkConfirmation(
                 "Unsaved Settings",
-                MessageBoxButton.YesNo,
-                MessageBoxImage.Question,
-                MessageBoxResult.No);
-            if (res != MessageBoxResult.Yes)
-                return;
+                "You have unsaved Settings changes. Discard changes and restore previous appearance?",
+                "Discard",
+                () => CancelAndCloseSettings(forceDiscard: true));
+            return;
         }
 
         _capturingShortcutActionId = null;
@@ -447,17 +453,25 @@ public partial class MainWindow
         SettingsSaveResult save = _settingsStore.Save(_settingsDraft, _loadedSettingsRevision, forceOverwrite: false);
         if (save.ConflictDetected)
         {
-            MessageBoxResult overwrite = MessageBox.Show(
-                $"{save.ErrorMessage}\n\nOverwrite disk settings with your current draft?",
+            ShowDarkConfirmation(
                 "Settings Conflict Detected",
-                MessageBoxButton.YesNo,
-                MessageBoxImage.Warning,
-                MessageBoxResult.No);
-            if (overwrite != MessageBoxResult.Yes)
-                return;
-            save = _settingsStore.Save(_settingsDraft, _loadedSettingsRevision, forceOverwrite: true);
+                $"{save.ErrorMessage}\n\nOverwrite disk settings with your current draft?",
+                "Overwrite",
+                () =>
+                {
+                    if (_settingsDraft is null) return;
+                    SettingsSaveResult forced = _settingsStore.Save(_settingsDraft, _loadedSettingsRevision, forceOverwrite: true);
+                    CompleteSettingsSave(forced, closeAfterSave);
+                });
+            return;
         }
 
+        CompleteSettingsSave(save, closeAfterSave);
+    }
+
+    private void CompleteSettingsSave(SettingsSaveResult save, bool closeAfterSave)
+    {
+        if (_settingsDraft is null) return;
         if (!save.Succeeded)
         {
             TxtSettingsValidationMessage.Text = save.ErrorMessage ?? "Settings save failed.";
@@ -504,17 +518,16 @@ public partial class MainWindow
     private void OnSettingsRestoreAll(object sender, RoutedEventArgs e)
     {
         if (_settingsDraft is null) return;
-        MessageBoxResult res = MessageBox.Show(
-            "Restore all WorkCtl settings to their factory defaults? Click Save to persist.",
+        ShowDarkConfirmation(
             "Restore All Defaults",
-            MessageBoxButton.YesNo,
-            MessageBoxImage.Warning,
-            MessageBoxResult.No);
-        if (res != MessageBoxResult.Yes) return;
-
-        _settingsDraft = WorkCtlSettings.CreateDefaults();
-        MarkSettingsDirty(previewAppearance: true);
-        RenderSettingsPage(_activeSettingsCategoryId, SettingsSearchBox.Text);
+            "Restore all WorkCtl settings to their factory defaults? Click Save to persist.",
+            "Restore Defaults",
+            () =>
+            {
+                _settingsDraft = WorkCtlSettings.CreateDefaults();
+                MarkSettingsDirty(previewAppearance: true);
+                RenderSettingsPage(_activeSettingsCategoryId, SettingsSearchBox.Text);
+            });
     }
 
     // --- Page Rendering Helpers ---

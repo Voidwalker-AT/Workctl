@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Globalization;
 using System.Text;
 using System.Windows;
@@ -27,6 +28,8 @@ public sealed class TerminalCanvasControl : FrameworkElement
     private readonly Dictionary<uint, SolidColorBrush> _brushCache = new();
     private SolidColorBrush _selectionBrush;
     private readonly SolidColorBrush _searchMatchBrush;
+    private readonly SolidColorBrush _blockCursorBrush;
+    private readonly WheelScrollAccumulator _wheelAccumulator = new();
     private double _cellWidth = 8.4;
     private double _cellHeight = 18.0;
     private int _scrollOffset;
@@ -41,9 +44,15 @@ public sealed class TerminalCanvasControl : FrameworkElement
     private int _selEndCol;
 
     private string? _searchHighlightQuery;
+    private double _lastRenderElapsedMs;
+    private long _renderSampleCount;
 
     public bool CopyOnSelect { get; set; }
     public bool ConfirmMultilinePaste { get; set; } = true;
+    public Func<string, string, string, bool>? ConfirmPasteHandler { get; set; }
+    public Action<string, string, string, Action>? ConfirmPasteAsyncHandler { get; set; }
+    public double LastRenderElapsedMs => _lastRenderElapsedMs;
+    public long RenderSampleCount => _renderSampleCount;
 
     public event Action<string>? StatusNotification;
 
@@ -62,10 +71,12 @@ public sealed class TerminalCanvasControl : FrameworkElement
         Focusable = true;
         FocusVisualStyle = null;
 
-        _selectionBrush = new SolidColorBrush(Color.FromArgb(0x55, 0xD4, 0xD4, 0xD4));
+        _selectionBrush = new SolidColorBrush(Color.FromArgb(0x66, 0x30, 0x33, 0x38));
         _selectionBrush.Freeze();
         _searchMatchBrush = new SolidColorBrush(Color.FromArgb(0x70, 0xB8, 0x9C, 0x48));
         _searchMatchBrush.Freeze();
+        _blockCursorBrush = new SolidColorBrush(Color.FromArgb(0x66, 0xE8, 0xE8, 0xE8));
+        _blockCursorBrush.Freeze();
 
         MeasureCellMetrics();
     }
@@ -201,28 +212,50 @@ public sealed class TerminalCanvasControl : FrameworkElement
                     if (ConfirmMultilinePaste && (clip.Contains('\n') || clip.Contains('\r')))
                     {
                         int lineCount = clip.Replace("\r\n", "\n", StringComparison.Ordinal).Split('\n').Length;
-                        MessageBoxResult choice = MessageBox.Show(
-                            $"Clipboard contains {lineCount} lines. Multiline paste may immediately execute commands in the active shell.\n\nPaste anyway?",
-                            "Confirm Multiline Paste",
-                            MessageBoxButton.YesNo,
-                            MessageBoxImage.Warning,
-                            MessageBoxResult.No);
-                        if (choice != MessageBoxResult.Yes)
+                        string msg = $"Clipboard contains {lineCount} lines. Multiline paste may immediately execute commands in the active shell.\n\nPaste anyway?";
+                        if (ConfirmPasteAsyncHandler is not null)
+                        {
+                            string capturedClip = clip;
+                            ConPtyTerminalSession capturedSession = _session;
+                            ConfirmPasteAsyncHandler("Confirm Multiline Paste", msg, "Paste", () => WritePastePayload(capturedClip, capturedSession));
+                            return;
+                        }
+                        bool confirmed = ConfirmPasteHandler is not null
+                            ? ConfirmPasteHandler("Confirm Multiline Paste", msg, "Paste")
+                            : MessageBox.Show(
+                                msg,
+                                "Confirm Multiline Paste",
+                                MessageBoxButton.YesNo,
+                                MessageBoxImage.Warning,
+                                MessageBoxResult.No) == MessageBoxResult.Yes;
+                        if (!confirmed)
                         {
                             StatusNotification?.Invoke("Multiline paste cancelled.");
                             return;
                         }
                     }
 
-                    _scrollOffset = 0;
-                    ClearSelection();
-                    _session.WriteInput(clip.Replace("\r\n", "\r", StringComparison.Ordinal));
+                    WritePastePayload(clip, _session);
                 }
             }
         }
         catch
         {
         }
+    }
+
+    private void WritePastePayload(string clip, ConPtyTerminalSession expectedSession)
+    {
+        if (_session is null || !ReferenceEquals(_session, expectedSession) || _session.HasExited)
+        {
+            StatusNotification?.Invoke("Paste aborted — target shell session changed or exited.");
+            return;
+        }
+        _scrollOffset = 0;
+        ClearSelection();
+        bool bracketed = _buffer?.BracketedPasteMode ?? false;
+        string payload = TerminalInputEncoder.FormatPastePayload(clip, bracketed);
+        _session.WriteInput(payload);
     }
 
     protected override void OnRenderSizeChanged(SizeChangedInfo sizeInfo)
@@ -257,13 +290,52 @@ public sealed class TerminalCanvasControl : FrameworkElement
         return (r, c);
     }
 
+    private static TerminalKeyModifiers GetCurrentTerminalModifiers()
+    {
+        TerminalKeyModifiers m = TerminalKeyModifiers.None;
+        if ((Keyboard.Modifiers & ModifierKeys.Shift) != 0) m |= TerminalKeyModifiers.Shift;
+        if ((Keyboard.Modifiers & ModifierKeys.Alt) != 0) m |= TerminalKeyModifiers.Alt;
+        if ((Keyboard.Modifiers & ModifierKeys.Control) != 0) m |= TerminalKeyModifiers.Control;
+        return m;
+    }
+
+    private bool ShouldForwardMouseToApp()
+        => _buffer is not null &&
+           _session is not null &&
+           !_session.HasExited &&
+           _buffer.MouseTrackingMode != TerminalMouseTrackingMode.None &&
+           _buffer.SgrMouseMode &&
+           (Keyboard.Modifiers & ModifierKeys.Shift) == 0;
+
     protected override void OnMouseDown(MouseButtonEventArgs e)
     {
         base.OnMouseDown(e);
         Focus();
+
+        if (ShouldForwardMouseToApp() && _buffer is not null && _session is not null)
+        {
+            (int r, int c) = HitTestCell(e.GetPosition(this));
+            TerminalMouseButton? btn = e.ChangedButton switch
+            {
+                MouseButton.Left => TerminalMouseButton.Left,
+                MouseButton.Middle => TerminalMouseButton.Middle,
+                MouseButton.Right => TerminalMouseButton.Right,
+                _ => null
+            };
+            if (btn.HasValue)
+            {
+                _session.WriteInput(TerminalInputEncoder.EncodeSgrMouse(btn.Value, c, r, isRelease: false, GetCurrentTerminalModifiers()));
+                e.Handled = true;
+                return;
+            }
+        }
+
         if (e.ChangedButton == MouseButton.Right)
         {
-            PasteFromClipboard();
+            if (_hasSelection)
+                CopySelectionOrVisibleToClipboard();
+            else
+                PasteFromClipboard();
             e.Handled = true;
             return;
         }
@@ -271,6 +343,30 @@ public sealed class TerminalCanvasControl : FrameworkElement
         if (e.ChangedButton == MouseButton.Left && _buffer is not null)
         {
             (int r, int c) = HitTestCell(e.GetPosition(this));
+            if (e.ClickCount >= 3)
+            {
+                // Triple-click selects the entire visible row
+                _isSelecting = false;
+                _selStartRow = r;
+                _selStartCol = 0;
+                _selEndRow = r;
+                _selEndCol = Math.Max(0, _buffer.Columns - 1);
+                _hasSelection = true;
+                if (CopyOnSelect) CopySelectionOrVisibleToClipboard();
+                else InvalidateVisual();
+                e.Handled = true;
+                return;
+            }
+            if (e.ClickCount == 2)
+            {
+                // Double-click selects word boundaries around clicked cell
+                SelectWordAt(r, c);
+                if (CopyOnSelect && _hasSelection) CopySelectionOrVisibleToClipboard();
+                else InvalidateVisual();
+                e.Handled = true;
+                return;
+            }
+
             _isSelecting = true;
             _hasSelection = false;
             _selStartRow = r;
@@ -281,6 +377,30 @@ public sealed class TerminalCanvasControl : FrameworkElement
             InvalidateVisual();
             e.Handled = true;
         }
+    }
+
+    private void SelectWordAt(int row, int col)
+    {
+        if (_buffer is null) return;
+        var (grid, _, _, _, _) = _buffer.Snapshot(_scrollOffset);
+        int rows = grid.GetLength(0);
+        int cols = grid.GetLength(1);
+        if (row < 0 || row >= rows || col < 0 || col >= cols) return;
+
+        static bool IsWordChar(char ch) => char.IsLetterOrDigit(ch) || ch is '_' or '-' or '.' or '/' or '\\' or ':';
+        int start = col;
+        int end = col;
+        if (IsWordChar(grid[row, col].Char))
+        {
+            while (start > 0 && IsWordChar(grid[row, start - 1].Char)) start--;
+            while (end < cols - 1 && IsWordChar(grid[row, end + 1].Char)) end++;
+        }
+        _isSelecting = false;
+        _selStartRow = row;
+        _selStartCol = start;
+        _selEndRow = row;
+        _selEndCol = end;
+        _hasSelection = end >= start;
     }
 
     protected override void OnMouseMove(MouseEventArgs e)
@@ -299,6 +419,25 @@ public sealed class TerminalCanvasControl : FrameworkElement
     protected override void OnMouseUp(MouseButtonEventArgs e)
     {
         base.OnMouseUp(e);
+
+        if (!_isSelecting && ShouldForwardMouseToApp() && _buffer is not null && _session is not null)
+        {
+            (int r, int c) = HitTestCell(e.GetPosition(this));
+            TerminalMouseButton? btn = e.ChangedButton switch
+            {
+                MouseButton.Left => TerminalMouseButton.Left,
+                MouseButton.Middle => TerminalMouseButton.Middle,
+                MouseButton.Right => TerminalMouseButton.Right,
+                _ => null
+            };
+            if (btn.HasValue)
+            {
+                _session.WriteInput(TerminalInputEncoder.EncodeSgrMouse(btn.Value, c, r, isRelease: true, GetCurrentTerminalModifiers()));
+                e.Handled = true;
+                return;
+            }
+        }
+
         if (_isSelecting && e.ChangedButton == MouseButton.Left)
         {
             _isSelecting = false;
@@ -315,8 +454,49 @@ public sealed class TerminalCanvasControl : FrameworkElement
     {
         base.OnMouseWheel(e);
         if (_buffer is null) return;
-        int deltaLines = e.Delta > 0 ? 3 : -3;
-        _scrollOffset = Math.Clamp(_scrollOffset + deltaLines, 0, _buffer.ScrollbackCount);
+
+        // Ctrl+Wheel adjusts terminal font size smoothly
+        if ((Keyboard.Modifiers & ModifierKeys.Control) != 0)
+        {
+            AdjustFontSize(e.Delta > 0 ? 1.0 : -1.0);
+            e.Handled = true;
+            return;
+        }
+
+        int lines = _wheelAccumulator.ConsumeDelta(e.Delta);
+        if (lines == 0)
+        {
+            e.Handled = true;
+            return;
+        }
+
+        if (ShouldForwardMouseToApp() && _session is not null)
+        {
+            (int r, int c) = HitTestCell(e.GetPosition(this));
+            TerminalMouseButton btn = lines > 0 ? TerminalMouseButton.WheelUp : TerminalMouseButton.WheelDown;
+            int count = Math.Min(Math.Abs(lines), 6);
+            TerminalKeyModifiers mods = GetCurrentTerminalModifiers();
+            for (int i = 0; i < count; i++)
+                _session.WriteInput(TerminalInputEncoder.EncodeSgrMouse(btn, c, r, isRelease: false, mods));
+            e.Handled = true;
+            return;
+        }
+
+        if (_buffer.IsAlternateScreen && _session is not null && !_session.HasExited)
+        {
+            // Alternate screen without mouse reporting (e.g. less / man): send Up/Down cursor keys
+            string keySeq = TerminalInputEncoder.EncodeSpecialKey(
+                lines > 0 ? TerminalKeyCode.Up : TerminalKeyCode.Down,
+                TerminalKeyModifiers.None,
+                _buffer.ApplicationCursorKeys) ?? (lines > 0 ? "\x1b[A" : "\x1b[B");
+            int count = Math.Min(Math.Abs(lines), 6);
+            for (int i = 0; i < count; i++)
+                _session.WriteInput(keySeq);
+            e.Handled = true;
+            return;
+        }
+
+        _scrollOffset = Math.Clamp(_scrollOffset + lines, 0, _buffer.ScrollbackCount);
         InvalidateVisual();
         e.Handled = true;
     }
@@ -329,6 +509,10 @@ public sealed class TerminalCanvasControl : FrameworkElement
 
         // Ignore Ctrl+Shift shortcuts handled in KeyDown
         if ((Keyboard.Modifiers & (ModifierKeys.Control | ModifierKeys.Shift)) == (ModifierKeys.Control | ModifierKeys.Shift))
+            return;
+
+        // Ignore Alt-prefixed text chords when Alt is pressed without Ctrl (handled in OnKeyDown)
+        if ((Keyboard.Modifiers & ModifierKeys.Alt) != 0 && (Keyboard.Modifiers & ModifierKeys.Control) == 0)
             return;
 
         // Filter control characters (< 0x20 or 0x7f) which are handled deterministically in OnKeyDown
@@ -353,63 +537,58 @@ public sealed class TerminalCanvasControl : FrameworkElement
         if (_session is null || _session.HasExited)
             return;
 
+        Key effectiveKey = e.Key == Key.System ? e.SystemKey : e.Key;
         bool ctrl = (Keyboard.Modifiers & ModifierKeys.Control) != 0;
         bool shift = (Keyboard.Modifiers & ModifierKeys.Shift) != 0;
+        bool alt = (Keyboard.Modifiers & ModifierKeys.Alt) != 0;
+        TerminalKeyModifiers mods = GetCurrentTerminalModifiers();
 
-        if (ctrl && shift && e.Key == Key.C)
+        if (ctrl && shift && !alt && effectiveKey == Key.C)
         {
             CopySelectionOrVisibleToClipboard();
             e.Handled = true;
             return;
         }
-        if (ctrl && shift && e.Key == Key.V)
+        if (ctrl && shift && !alt && effectiveKey == Key.V)
         {
             PasteFromClipboard();
             e.Handled = true;
             return;
         }
 
-        if (ctrl && !shift)
+        if (ctrl && !shift && !alt)
         {
-            if (e.Key is Key.OemPlus or Key.Add)
+            if (effectiveKey is Key.OemPlus or Key.Add)
             {
                 AdjustFontSize(1.0);
                 e.Handled = true;
                 return;
             }
-            if (e.Key is Key.OemMinus or Key.Subtract)
+            if (effectiveKey is Key.OemMinus or Key.Subtract)
             {
                 AdjustFontSize(-1.0);
                 e.Handled = true;
                 return;
             }
-            if (e.Key is Key.D0 or Key.NumPad0)
+            if (effectiveKey is Key.D0 or Key.NumPad0)
             {
                 ResetFontSize();
                 e.Handled = true;
                 return;
             }
-            if (e.Key >= Key.A && e.Key <= Key.Z)
-            {
-                byte ctrlByte = (byte)(e.Key - Key.A + 1);
-                _scrollOffset = 0;
-                ClearSelection();
-                _session.WriteBytes([ctrlByte]);
-                e.Handled = true;
-                return;
-            }
         }
 
-        if (shift && !ctrl && _buffer is not null)
+        // Scrollback navigation via Shift+PageUp / Shift+PageDown (when not in alternate screen)
+        if (shift && !ctrl && !alt && _buffer is not null && !_buffer.IsAlternateScreen)
         {
-            if (e.Key == Key.PageUp)
+            if (effectiveKey == Key.PageUp)
             {
                 _scrollOffset = Math.Clamp(_scrollOffset + Math.Max(1, _buffer.Rows - 2), 0, _buffer.ScrollbackCount);
                 InvalidateVisual();
                 e.Handled = true;
                 return;
             }
-            if (e.Key == Key.PageDown)
+            if (effectiveKey == Key.PageDown)
             {
                 _scrollOffset = Math.Clamp(_scrollOffset - Math.Max(1, _buffer.Rows - 2), 0, _buffer.ScrollbackCount);
                 InvalidateVisual();
@@ -418,35 +597,70 @@ public sealed class TerminalCanvasControl : FrameworkElement
             }
         }
 
-        string? seq = e.Key switch
+        // Ctrl+Letter or Alt+Letter chords
+        if (effectiveKey >= Key.A && effectiveKey <= Key.Z && (ctrl || alt))
         {
-            Key.Enter => "\r",
-            Key.Back => "\x7f",
-            Key.Tab => "\t",
-            Key.Escape => "\x1b",
-            Key.Up => "\x1b[A",
-            Key.Down => "\x1b[B",
-            Key.Right => "\x1b[C",
-            Key.Left => "\x1b[D",
-            Key.Home => "\x1b[H",
-            Key.End => "\x1b[F",
-            Key.Delete => "\x1b[3~",
-            Key.PageUp => "\x1b[5~",
-            Key.PageDown => "\x1b[6~",
-            _ => null
+            char letter = (char)('A' + (effectiveKey - Key.A));
+            string? chord = TerminalInputEncoder.EncodeLetterChord(letter, mods);
+            if (chord is not null)
+            {
+                _scrollOffset = 0;
+                ClearSelection();
+                _session.WriteInput(chord);
+                e.Handled = true;
+                return;
+            }
+        }
+
+        TerminalKeyCode code = effectiveKey switch
+        {
+            Key.Enter => TerminalKeyCode.Enter,
+            Key.Back => TerminalKeyCode.Backspace,
+            Key.Tab => TerminalKeyCode.Tab,
+            Key.Escape => TerminalKeyCode.Escape,
+            Key.Space => TerminalKeyCode.Space,
+            Key.Up => TerminalKeyCode.Up,
+            Key.Down => TerminalKeyCode.Down,
+            Key.Right => TerminalKeyCode.Right,
+            Key.Left => TerminalKeyCode.Left,
+            Key.Home => TerminalKeyCode.Home,
+            Key.End => TerminalKeyCode.End,
+            Key.Insert => TerminalKeyCode.Insert,
+            Key.Delete => TerminalKeyCode.Delete,
+            Key.PageUp => TerminalKeyCode.PageUp,
+            Key.PageDown => TerminalKeyCode.PageDown,
+            Key.F1 => TerminalKeyCode.F1,
+            Key.F2 => TerminalKeyCode.F2,
+            Key.F3 => TerminalKeyCode.F3,
+            Key.F4 => TerminalKeyCode.F4,
+            Key.F5 => TerminalKeyCode.F5,
+            Key.F6 => TerminalKeyCode.F6,
+            Key.F7 => TerminalKeyCode.F7,
+            Key.F8 => TerminalKeyCode.F8,
+            Key.F9 => TerminalKeyCode.F9,
+            Key.F10 => TerminalKeyCode.F10,
+            Key.F11 => TerminalKeyCode.F11,
+            Key.F12 => TerminalKeyCode.F12,
+            _ => TerminalKeyCode.None
         };
 
-        if (seq is not null)
+        if (code != TerminalKeyCode.None)
         {
-            _scrollOffset = 0;
-            ClearSelection();
-            _session.WriteInput(seq);
-            e.Handled = true;
+            bool appCursor = _buffer?.ApplicationCursorKeys ?? false;
+            string? seq = TerminalInputEncoder.EncodeSpecialKey(code, mods, appCursor);
+            if (seq is not null)
+            {
+                _scrollOffset = 0;
+                ClearSelection();
+                _session.WriteInput(seq);
+                e.Handled = true;
+            }
         }
     }
 
     protected override void OnRender(DrawingContext dc)
     {
+        var sw = Stopwatch.StartNew();
         dc.DrawRectangle(GetBrush(_canvasBgRgb), null, new Rect(0, 0, ActualWidth, ActualHeight));
         if (_buffer is null) return;
 
@@ -557,10 +771,14 @@ public sealed class TerminalCanvasControl : FrameworkElement
                 _ => new Rect(cx, cy + _cellHeight - 3, _cellWidth, 3)
             };
             Brush cursorBrush = _cursorShape == "Block"
-                ? new SolidColorBrush(Color.FromArgb(0x66, 0xE8, 0xE8, 0xE8))
+                ? _blockCursorBrush
                 : GetBrush(0xE8E8E8);
             dc.DrawRectangle(cursorBrush, null, cursorRect);
         }
+
+        sw.Stop();
+        _lastRenderElapsedMs = sw.Elapsed.TotalMilliseconds;
+        _renderSampleCount++;
     }
 
     private void MeasureCellMetrics()

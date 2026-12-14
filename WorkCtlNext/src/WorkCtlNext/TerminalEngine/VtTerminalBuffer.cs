@@ -13,14 +13,22 @@ public enum ShellPromptState
     AlternateScreen = 4
 }
 
+public enum TerminalMouseTrackingMode
+{
+    None = 0,
+    Click = 1000,
+    ButtonMotion = 1002,
+    AnyMotion = 1003
+}
+
 /// <summary>
 /// Thread-safe VT100/ANSI screen buffer with scrollback ring, SGR 16/256/TrueColor support,
 /// cursor movement, erase sequences, OSC title/CWD/133 shell-integration parsing, and clean resize.
 /// </summary>
 public sealed class VtTerminalBuffer
 {
-    public const uint DefaultFg = 0xF2F2F2;
-    public const uint DefaultBg = 0x0A0A0A;
+    public const uint DefaultFg = 0xE8E8E8;
+    public const uint DefaultBg = 0x101112;
     public const int DefaultMaxScrollbackLines = 2000;
     private readonly int _maxScrollbackLines;
 
@@ -50,6 +58,10 @@ public sealed class VtTerminalBuffer
     private bool _currentReverse;
     private bool _cursorVisible = true;
     private bool _isAlternateScreen;
+    private bool _applicationCursorKeys;
+    private bool _bracketedPasteMode;
+    private TerminalMouseTrackingMode _mouseTrackingMode = TerminalMouseTrackingMode.None;
+    private bool _sgrMouseMode;
     private string _windowTitle = "WorkCtl Terminal";
     private string? _currentWorkingDirectory;
     private ShellPromptState _promptState = ShellPromptState.Unknown;
@@ -84,6 +96,10 @@ public sealed class VtTerminalBuffer
     public string? CurrentWorkingDirectory { get { lock (_lock) return _currentWorkingDirectory; } }
     public bool CursorVisible { get { lock (_lock) return _cursorVisible; } }
     public bool IsAlternateScreen { get { lock (_lock) return _isAlternateScreen; } }
+    public bool ApplicationCursorKeys { get { lock (_lock) return _applicationCursorKeys; } }
+    public bool BracketedPasteMode { get { lock (_lock) return _bracketedPasteMode; } }
+    public TerminalMouseTrackingMode MouseTrackingMode { get { lock (_lock) return _mouseTrackingMode; } }
+    public bool SgrMouseMode { get { lock (_lock) return _sgrMouseMode; } }
     public ShellPromptState PromptState { get { lock (_lock) return _isAlternateScreen ? ShellPromptState.AlternateScreen : _promptState; } }
     public int? LastCommandExitCode { get { lock (_lock) return _lastCommandExitCode; } }
     public bool HasShellIntegration { get { lock (_lock) return _osc133Seen; } }
@@ -573,6 +589,10 @@ public sealed class VtTerminalBuffer
         _cursorX = 0;
         _cursorY = 0;
         _cursorVisible = true;
+        _applicationCursorKeys = false;
+        _bracketedPasteMode = false;
+        _mouseTrackingMode = TerminalMouseTrackingMode.None;
+        _sgrMouseMode = false;
         ResetAttributes();
         ClearGrid();
     }
@@ -673,8 +693,21 @@ public sealed class VtTerminalBuffer
                 bool enable = finalChar == 'h';
                 foreach (int mode in nums)
                 {
-                    if (mode == 25)
+                    if (mode == 1)
+                        _applicationCursorKeys = enable;
+                    else if (mode == 25)
                         _cursorVisible = enable;
+                    else if (mode == 2004)
+                        _bracketedPasteMode = enable;
+                    else if (mode == 1006)
+                        _sgrMouseMode = enable;
+                    else if (mode is 1000 or 1002 or 1003)
+                    {
+                        if (enable)
+                            _mouseTrackingMode = (TerminalMouseTrackingMode)mode;
+                        else if ((int)_mouseTrackingMode == mode)
+                            _mouseTrackingMode = TerminalMouseTrackingMode.None;
+                    }
                     else if (mode is 1049 or 1047 or 47)
                     {
                         if (enable) EnterAlternateScreen();
