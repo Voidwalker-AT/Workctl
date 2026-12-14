@@ -267,8 +267,11 @@ public partial class MainWindow : Window
         }
     }
 
+    private IInputElement? _confirmPreviousFocus;
+
     private void ShowDarkConfirmation(string title, string message, string proceedLabel, Action onProceed)
     {
+        _confirmPreviousFocus = Keyboard.FocusedElement;
         _pendingConfirmAction = onProceed;
         TxtConfirmTitle.Text = title;
         TxtConfirmMessage.Text = message;
@@ -283,13 +286,19 @@ public partial class MainWindow : Window
         ConfirmDialogOverlay.Visibility = Visibility.Collapsed;
         _telemetryLogger.Emit("WorkCtlTerminal", TelemetryCategory.EssentialDiagnostics, DiagnosticSeverity.Info, "confirm_dialog.cancelled", "cancelled");
         StatusText.Text = "Action cancelled.";
-        TerminalCanvas.Focus();
+        IInputElement? prev = _confirmPreviousFocus;
+        _confirmPreviousFocus = null;
+        if (prev is UIElement { IsVisible: true, IsEnabled: true } uiEl && !ReferenceEquals(uiEl, BtnConfirmCancel) && !ReferenceEquals(uiEl, BtnConfirmProceed))
+            uiEl.Focus();
+        else
+            TerminalCanvas.Focus();
     }
 
     private void OnConfirmDialogProceed(object sender, RoutedEventArgs e)
     {
         Action? action = _pendingConfirmAction;
         _pendingConfirmAction = null;
+        _confirmPreviousFocus = null;
         ConfirmDialogOverlay.Visibility = Visibility.Collapsed;
         _telemetryLogger.Emit("WorkCtlTerminal", TelemetryCategory.EssentialDiagnostics, DiagnosticSeverity.Info, "confirm_dialog.confirmed", "confirmed");
         action?.Invoke();
@@ -303,13 +312,13 @@ public partial class MainWindow : Window
             bool isActive = tab == _activeTab;
             var border = new Border
             {
-                Background = new SolidColorBrush(isActive ? Color.FromRgb(0x24, 0x26, 0x28) : Color.FromRgb(0x18, 0x19, 0x1B)),
-                BorderBrush = new SolidColorBrush(isActive ? Color.FromRgb(0x3D, 0x41, 0x47) : Color.FromRgb(0x26, 0x28, 0x2C)),
                 BorderThickness = new Thickness(1),
                 CornerRadius = new CornerRadius(4),
                 Margin = new Thickness(0, 4, 4, 4),
                 Padding = new Thickness(8, 2, 4, 2)
             };
+            border.SetResourceReference(Border.BackgroundProperty, isActive ? "SurfaceControlBrush" : "SurfaceNavBrush");
+            border.SetResourceReference(Border.BorderBrushProperty, isActive ? "BorderFocusBrush" : "BorderSubtleBrush");
 
             var row = new StackPanel { Orientation = Orientation.Horizontal };
             var selectBtn = new Button
@@ -317,12 +326,12 @@ public partial class MainWindow : Window
                 Content = tab.Label,
                 Background = Brushes.Transparent,
                 BorderThickness = new Thickness(0),
-                Foreground = new SolidColorBrush(isActive ? Color.FromRgb(0xE8, 0xE8, 0xE8) : Color.FromRgb(0xA6, 0xA8, 0xAD)),
                 FontSize = 11,
                 FontWeight = isActive ? FontWeights.SemiBold : FontWeights.Normal,
                 Padding = new Thickness(2, 1, 6, 1),
                 Cursor = Cursors.Hand
             };
+            selectBtn.SetResourceReference(Control.ForegroundProperty, isActive ? "TextPrimaryBrush" : "TextSecondaryBrush");
             TerminalTabSession captured = tab;
             selectBtn.Click += (_, _) => ActivateTab(captured);
 
@@ -331,12 +340,12 @@ public partial class MainWindow : Window
                 Content = "×",
                 Background = Brushes.Transparent,
                 BorderThickness = new Thickness(0),
-                Foreground = new SolidColorBrush(Color.FromRgb(0x75, 0x78, 0x80)),
                 FontSize = 12,
                 Padding = new Thickness(3, 0, 3, 0),
                 Cursor = Cursors.Hand,
                 ToolTip = $"Close {tab.Label}"
             };
+            closeBtn.SetResourceReference(Control.ForegroundProperty, "TextMutedBrush");
             closeBtn.Click += (_, _) => CloseTab(captured);
 
             row.Children.Add(selectBtn);
@@ -348,17 +357,19 @@ public partial class MainWindow : Window
 
     private void UpdateProfileFooter(TerminalTabSession tab)
     {
-        string cwdPart = !string.IsNullOrWhiteSpace(tab.Buffer.CurrentWorkingDirectory)
-            ? $" · {tab.Buffer.CurrentWorkingDirectory}"
-            : string.Empty;
-        string stateTag = tab.Buffer.PromptState switch
-        {
-            ShellPromptState.PromptReady or ShellPromptState.CommandEditing => "Ready",
-            ShellPromptState.CommandRunning => "Running",
-            ShellPromptState.AlternateScreen => "AltScreen",
-            _ => "Unverified"
-        };
-        TxtProfileInfo.Text = $"{tab.Label} [{stateTag}] · PID {tab.Session.ProcessId}{cwdPart} | Ctrl+Shift+A AI | Ctrl+Shift+F Find | Ctrl+Shift+K Palette";
+        string rawCwd = !string.IsNullOrWhiteSpace(tab.Buffer.CurrentWorkingDirectory)
+            ? tab.Buffer.CurrentWorkingDirectory!
+            : tab.Session.InitialWorkingDirectory;
+        string cwdPart = !string.IsNullOrWhiteSpace(rawCwd) ? $" · {rawCwd}" : string.Empty;
+        string stateTag = tab.Session.HasExited
+            ? "Exited"
+            : (tab.Buffer.IsAlternateScreen || tab.Buffer.PromptState == ShellPromptState.AlternateScreen)
+                ? "AltScreen"
+                : tab.Buffer.PromptState == ShellPromptState.CommandRunning
+                    ? "Running"
+                    : "Ready";
+        TxtProfileInfo.Text = $"{tab.Label}{cwdPart} · {stateTag}";
+        TxtProfileInfo.ToolTip = $"{tab.Label} · PID {tab.Session.ProcessId}\nExecutable: {tab.Session.ShellExecutable}\nShortcuts: Ctrl+Shift+A AI · Ctrl+Shift+F Find · Ctrl+Shift+K Palette · Ctrl+, Settings";
     }
 
     private ShellSessionEvaluation EvaluateTabSession(TerminalTabSession tab)
@@ -507,14 +518,41 @@ public partial class MainWindow : Window
             return;
         }
 
-        if (e.Key == Key.Escape)
+        // Strict modal trap: while ConfirmDialogOverlay is open, enforce ModalKeyboardPolicy
+        // before any global or overlay shortcut dispatch.
+        if (ConfirmDialogOverlay.Visibility == Visibility.Visible)
         {
-            if (ConfirmDialogOverlay.Visibility == Visibility.Visible)
+            Key modalKey = e.Key == Key.System ? e.SystemKey : e.Key;
+            bool isModOnly = modalKey is Key.LeftCtrl or Key.RightCtrl or Key.LeftShift or Key.RightShift or Key.LeftAlt or Key.RightAlt or Key.LWin or Key.RWin;
+            TerminalKeyCode mapped = modalKey switch
+            {
+                Key.Escape => TerminalKeyCode.Escape,
+                Key.Tab => TerminalKeyCode.Tab,
+                Key.Enter or Key.Return => TerminalKeyCode.Enter,
+                Key.Space => TerminalKeyCode.Space,
+                _ => TerminalKeyCode.None
+            };
+            ModalKeyAction decision = ModalKeyboardPolicy.Evaluate(
+                mapped,
+                ctrl: (Keyboard.Modifiers & ModifierKeys.Control) != 0,
+                alt: (Keyboard.Modifiers & ModifierKeys.Alt) != 0,
+                shift: (Keyboard.Modifiers & ModifierKeys.Shift) != 0,
+                isModifierOnlyKey: isModOnly);
+
+            if (decision == ModalKeyAction.CancelDialog)
             {
                 OnConfirmDialogCancel(this, new RoutedEventArgs());
                 e.Handled = true;
-                return;
             }
+            else if (decision == ModalKeyAction.Block)
+            {
+                e.Handled = true;
+            }
+            return;
+        }
+
+        if (e.Key == Key.Escape)
+        {
             if (CommandPaletteOverlay.Visibility == Visibility.Visible)
             {
                 CloseCommandPalette();
@@ -551,20 +589,6 @@ public partial class MainWindow : Window
                 e.Handled = true;
                 return;
             }
-        }
-
-        // Strict modal trap: while ConfirmDialogOverlay is open, block F1 and all global shortcuts
-        if (ConfirmDialogOverlay.Visibility == Visibility.Visible)
-        {
-            Key modalKey = e.Key == Key.System ? e.SystemKey : e.Key;
-            if (modalKey is Key.F1 or Key.Tab or Key.Enter or Key.Space)
-            {
-                if (modalKey == Key.F1) e.Handled = true;
-                return;
-            }
-            if ((Keyboard.Modifiers & (ModifierKeys.Control | ModifierKeys.Alt)) != 0 || modalKey is >= Key.F1 and <= Key.F12)
-                e.Handled = true;
-            return;
         }
 
         if (e.Key == Key.F1)
@@ -741,6 +765,12 @@ public partial class MainWindow : Window
             found = TerminalCanvas.ScrollToSearchMatch(q, 0);
         }
         SearchStatus.Text = found ? $"Match #{_searchSkipMatches + 1}" : "No match";
+        _telemetryLogger.Emit(
+            "WorkCtlTerminal",
+            TelemetryCategory.EssentialDiagnostics,
+            DiagnosticSeverity.Info,
+            "search.executed",
+            found ? "found" : "no_match");
     }
 
     // --- Collapsible AI Assistant Drawer (Ctrl+Shift+A) ---
@@ -951,7 +981,7 @@ public partial class MainWindow : Window
                     TelemetryCategory.EssentialDiagnostics,
                     DiagnosticSeverity.Info,
                     "assistant.query_completed",
-                    result.Refused ? "refused" : "ok");
+                    result.Refused ? "refused" : (result.EnrichmentValidationOutcome ?? "ok"));
                 return result;
             }, ct);
         }
@@ -971,8 +1001,12 @@ public partial class MainWindow : Window
             : resp.AnswerSource switch
             {
                 "VerifiedCommand" => ("[VERIFIED COMMAND · DETERMINISTIC]", "AccentSuccessBrush"),
+                "GroundedWorkspaceKnowledge" => ("[GROUNDED WORKSPACE KNOWLEDGE]", "AccentSuccessBrush"),
+                "GroundedArchitecture" => ("[GROUNDED ARCHITECTURE]", "AccentSuccessBrush"),
                 "AiAssistedExplanation" => ("[VERIFIED COMMAND · AI-ASSISTED EXPLANATION]", "AccentAiBrush"),
                 "UnverifiedAiSuggestion" => ("[UNVERIFIED AI SUGGESTION · REVIEW CAREFULLY]", "AccentWarningBrush"),
+                "ModelGeneratedExplanation" => ("[MODEL-GENERATED EXPLANATION · UNVERIFIED]", "AccentWarningBrush"),
+                "ClarificationRequested" => ("[CLARIFICATION NEEDED]", "TextSecondaryBrush"),
                 _ => ("[DETERMINISTIC GUIDANCE]", "TextSecondaryBrush")
             };
         TxtAssistantSourceBadge.Text = badgeText;
@@ -1000,6 +1034,7 @@ public partial class MainWindow : Window
         var detailLines = new List<string>
         {
             $"Source: {resp.AnswerSource} (Backend: {resp.BackendUsed})",
+            $"Provenance: Fact={resp.FactSource ?? resp.AnswerSource} · Explanation={resp.ExplanationSource ?? "Deterministic"} · Validation={resp.EnrichmentValidationOutcome ?? "None"}",
             $"Explanation: {resp.Explanation}",
             $"Evidence: {string.Join(", ", resp.Evidence)}"
         };

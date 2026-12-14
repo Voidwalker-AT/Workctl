@@ -8,6 +8,7 @@ using System.Windows.Media;
 using Microsoft.Win32;
 using WorkCtlNext.Assistant;
 using WorkCtlNext.Core;
+using WorkCtlNext.Observability;
 using WorkCtlNext.Providers;
 using WorkCtlNext.TerminalEngine;
 
@@ -19,18 +20,18 @@ public partial class MainWindow
 
     private static readonly SettingsCategoryItem[] AllSettingsCategories =
     [
-        new("startup", "STARTUP & PROFILES", "Startup & Profiles", "AccentNeutralBrush"),
-        new("appearance", "APPEARANCE", "Appearance & Accessibility", "AccentNeutralBrush"),
-        new("terminal", "TERMINAL & KEYS", "Terminal I/O", "AccentNeutralBrush"),
-        new("shortcuts", "TERMINAL & KEYS", "Keyboard Shortcuts", "AccentNeutralBrush"),
-        new("modules", "TOOLS & INTEGRATIONS", "Workstation Modules", "AccentFilesBrush"),
+        new("startup", "GENERAL", "Startup & Profiles", "AccentNeutralBrush"),
+        new("appearance", "APPEARANCE", "Theme & Font", "AccentNeutralBrush"),
+        new("terminal", "TERMINAL", "Behavior & I/O", "AccentNeutralBrush"),
+        new("shortcuts", "SHORTCUTS", "Keybindings", "AccentNeutralBrush"),
+        new("assistant", "AI ASSISTANT", "Local Model", "AccentAiBrush"),
+        new("learning", "AI ASSISTANT", "Learning", "AccentAiBrush"),
+        new("security", "AI ASSISTANT", "Privacy & Safety", "AccentWarningBrush"),
+        new("modules", "TOOLS & INTEGRATIONS", "Modules", "AccentFilesBrush"),
         new("integrations", "TOOLS & INTEGRATIONS", "Integrations", "AccentDevelopmentBrush"),
-        new("assistant", "ASSISTANT & PRIVACY", "AI Assistant", "AccentAiBrush"),
-        new("learning", "ASSISTANT & PRIVACY", "Learning & Completion", "AccentAiBrush"),
-        new("security", "ASSISTANT & PRIVACY", "Security & Privacy", "AccentWarningBrush"),
-        new("performance", "ADVANCED", "Performance", "AccentPackagesBrush"),
-        new("agent", "ADVANCED", "Agent Interface", "AccentDevelopmentBrush"),
-        new("diagnostics", "ADVANCED", "Diagnostics & About", "AccentNeutralBrush")
+        new("performance", "TOOLS & INTEGRATIONS", "Performance", "AccentPackagesBrush"),
+        new("agent", "TOOLS & INTEGRATIONS", "Agent CLI", "AccentDevelopmentBrush"),
+        new("diagnostics", "TOOLS & INTEGRATIONS", "Diagnostics", "AccentNeutralBrush")
     ];
 
     private string? _capturingShortcutActionId;
@@ -91,13 +92,22 @@ public partial class MainWindow
 
         if (hc)
         {
+            SetBrush("SurfaceWindowBrush", "#000000");
+            SetBrush("SurfaceTerminalBrush", "#000000");
             SetBrush("SurfaceBgBrush", "#000000");
-            SetBrush("SurfaceSecondaryBrush", "#0A0A0A");
-            SetBrush("SurfaceElevatedBrush", "#141414");
-            SetBrush("SurfaceSelectionBrush", "#2B2B2B");
+            SetBrush("SurfaceNavBrush", "#080808");
+            SetBrush("SurfaceSecondaryBrush", "#080808");
+            SetBrush("SurfacePanelBrush", "#121212");
+            SetBrush("SurfaceElevatedBrush", "#121212");
+            SetBrush("SurfaceControlBrush", "#1E1E1E");
+            SetBrush("SurfaceHoverBrush", "#2E2E2E");
+            SetBrush("SurfaceSelectedBrush", "#3A3A3A");
+            SetBrush("SurfaceSelectionBrush", "#3A3A3A");
             SetBrush("TextPrimaryBrush", "#FFFFFF");
-            SetBrush("TextSecondaryBrush", "#D0D0D0");
-            SetBrush("BorderSubtleBrush", "#666666");
+            SetBrush("TextSecondaryBrush", "#E0E0E0");
+            SetBrush("TextMutedBrush", "#BDBDBD");
+            SetBrush("BorderSubtleBrush", "#8C8C8C");
+            SetBrush("BorderFocusBrush", "#FFFFFF");
         }
         else
         {
@@ -116,6 +126,7 @@ public partial class MainWindow
             SetBrush("TextSecondaryBrush", "#A6A8AD");
             SetBrush("TextMutedBrush", "#7E828A");
             SetBrush("BorderSubtleBrush", "#2B2D30");
+            SetBrush("BorderFocusBrush", "#5C626B");
         }
 
         if (a.CategoryAccentsEnabled)
@@ -376,7 +387,17 @@ public partial class MainWindow
         _settingsDirty = true;
         UpdateDirtyIndicator();
         if (previewAppearance && _settingsDraft is not null)
+        {
             ApplyThemeAndAppearancePreview(_settingsDraft.Appearance);
+            _telemetryLogger.Emit(
+                "WorkCtlTerminal",
+                TelemetryCategory.EssentialDiagnostics,
+                DiagnosticSeverity.Info,
+                "settings.theme_preview",
+                _settingsDraft.Appearance.Theme.Equals("HighContrast", StringComparison.OrdinalIgnoreCase)
+                    ? "high_contrast"
+                    : "quiet_graphite");
+        }
     }
 
     private void UpdateDirtyIndicator()
@@ -395,19 +416,54 @@ public partial class MainWindow
             : AllSettingsCategories.Where(c => matchedIds.Contains(c.Id)).ToList();
 
         SettingsCategoryList.Items.Clear();
-        int selectIdx = 0;
-        for (int i = 0; i < _visibleSettingsCategories.Count; i++)
+        ListBoxItem? itemToSelect = null;
+        string? lastGroup = null;
+
+        foreach (SettingsCategoryItem cat in _visibleSettingsCategories)
         {
-            SettingsCategoryItem cat = _visibleSettingsCategories[i];
-            SettingsCategoryList.Items.Add($"{cat.Group}  ·  {cat.Title}");
-            if (cat.Id.Equals(_activeSettingsCategoryId, StringComparison.OrdinalIgnoreCase))
-                selectIdx = i;
+            if (!string.Equals(lastGroup, cat.Group, StringComparison.Ordinal))
+            {
+                var header = new ListBoxItem
+                {
+                    Content = new TextBlock
+                    {
+                        Text = cat.Group,
+                        FontSize = 10,
+                        FontWeight = FontWeights.SemiBold,
+                        Foreground = SemanticBrush("TextMutedBrush"),
+                        Margin = new Thickness(4, lastGroup is null ? 2 : 10, 4, 2)
+                    },
+                    IsEnabled = false,
+                    Focusable = false,
+                    IsHitTestVisible = false,
+                    Padding = new Thickness(4, 2, 4, 2),
+                    Background = Brushes.Transparent
+                };
+                SettingsCategoryList.Items.Add(header);
+                lastGroup = cat.Group;
+            }
+
+            var pageItem = new ListBoxItem
+            {
+                Content = cat.Title,
+                Tag = cat.Id,
+                Padding = new Thickness(14, 6, 8, 6),
+                FontSize = 12
+            };
+            System.Windows.Automation.AutomationProperties.SetName(pageItem, $"{cat.Group}: {cat.Title}");
+            SettingsCategoryList.Items.Add(pageItem);
+
+            if (itemToSelect is null || cat.Id.Equals(_activeSettingsCategoryId, StringComparison.OrdinalIgnoreCase))
+            {
+                if (cat.Id.Equals(_activeSettingsCategoryId, StringComparison.OrdinalIgnoreCase) || itemToSelect is null)
+                    itemToSelect = pageItem;
+            }
         }
 
-        if (_visibleSettingsCategories.Count > 0)
+        if (itemToSelect is not null && itemToSelect.Tag is string selectedId)
         {
-            SettingsCategoryList.SelectedIndex = selectIdx;
-            _activeSettingsCategoryId = _visibleSettingsCategories[selectIdx].Id;
+            SettingsCategoryList.SelectedItem = itemToSelect;
+            _activeSettingsCategoryId = selectedId;
             RenderSettingsPage(_activeSettingsCategoryId, searchQuery);
         }
         else
@@ -425,9 +481,9 @@ public partial class MainWindow
 
     private void OnSettingsCategoryChanged(object sender, SelectionChangedEventArgs e)
     {
-        int idx = SettingsCategoryList.SelectedIndex;
-        if (idx < 0 || idx >= _visibleSettingsCategories.Count) return;
-        _activeSettingsCategoryId = _visibleSettingsCategories[idx].Id;
+        if (SettingsCategoryList.SelectedItem is not ListBoxItem { Tag: string catId })
+            return;
+        _activeSettingsCategoryId = catId;
         RenderSettingsPage(_activeSettingsCategoryId, SettingsSearchBox.Text);
     }
 
@@ -474,6 +530,7 @@ public partial class MainWindow
         if (_settingsDraft is null) return;
         if (!save.Succeeded)
         {
+            _telemetryLogger.Emit("WorkCtlTerminal", TelemetryCategory.EssentialDiagnostics, DiagnosticSeverity.Warning, "settings.saved", "failed");
             TxtSettingsValidationMessage.Text = save.ErrorMessage ?? "Settings save failed.";
             SettingsValidationBanner.Visibility = Visibility.Visible;
             return;
@@ -485,6 +542,7 @@ public partial class MainWindow
         _settingsDirty = false;
         ApplyEffectiveSettings(_effectiveSettings);
         UpdateDirtyIndicator();
+        _telemetryLogger.Emit("WorkCtlTerminal", TelemetryCategory.EssentialDiagnostics, DiagnosticSeverity.Info, "settings.saved", "ok");
         StatusText.Text = $"Settings saved (rev {save.SavedRevision}) to {_settingsStore.SettingsFilePath}";
 
         if (closeAfterSave)

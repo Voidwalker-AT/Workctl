@@ -54,7 +54,10 @@ public sealed record AssistantResponse(
     bool Refused = false,
     string BackendUsed = "deterministic",
     string AnswerSource = "DeterministicGuidance",
-    AssistantRequestContext? RequestContext = null);
+    AssistantRequestContext? RequestContext = null,
+    string? FactSource = null,
+    string? ExplanationSource = null,
+    string? EnrichmentValidationOutcome = null);
 
 public static class AssistantContextValidator
 {
@@ -1842,6 +1845,20 @@ public sealed class WorkCtlAssistantService
         _llmClient = llmClient;
     }
 
+    private static readonly HashSet<string> ValidUlvoSubcommands = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "inspect", "env", "init", "doctor", "status", "list", "ls", "run", "version", "help", "activate", "info", "check", "scan"
+    };
+
+    private static readonly HashSet<string> ValidUtavoSubcommands = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "run", "verify", "doctor", "status", "list", "ls", "version", "help", "dogfood", "inspect", "report", "audit", "scenario"
+    };
+
+    private static readonly Regex WindowsPathRegex = new(@"[A-Za-z]:\\[^\s""'`,;)\]}]+", RegexOptions.Compiled);
+    private static readonly Regex UlvoCommandRegex = new(@"\bulvo\s+([A-Za-z0-9_-]+)", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+    private static readonly Regex UtavoCommandRegex = new(@"\butavo\s+([A-Za-z0-9_-]+)", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
     public async Task<AssistantResponse> AskAsync(
         string query,
         WorkstationContextSnapshot context,
@@ -1851,11 +1868,18 @@ public sealed class WorkCtlAssistantService
         WorkspaceIndexSnapshot? workspaceIndex = null)
     {
         // Always run deterministic safety & baseline first so unsafe/injection requests are refused immediately
-        // and verified deterministic commands are never degraded by a small local LLM.
+        // and verified deterministic facts/commands are never degraded by a small local LLM.
         AssistantResponse deterministic = DeterministicWorkCtlAdvisor.Answer(query, context, workspaceIndex) with
         {
             RequestContext = requestContext
         };
+        deterministic = deterministic with
+        {
+            FactSource = deterministic.AnswerSource,
+            ExplanationSource = "Deterministic",
+            EnrichmentValidationOutcome = deterministic.Refused ? "SafetyRefusal" : "LlmNotUsed"
+        };
+
         if (deterministic.Refused || !useLocalLlm || _llmClient is null)
             return deterministic;
 
@@ -1867,53 +1891,364 @@ public sealed class WorkCtlAssistantService
         {
             string? raw = await _llmClient.GenerateJsonCompletionAsync(systemPrompt, userPrompt, cancellationToken).ConfigureAwait(false);
             if (string.IsNullOrWhiteSpace(raw))
-                return deterministic;
+                return deterministic with { EnrichmentValidationOutcome = "LlmUnavailable" };
 
             if (TryParseAndValidateUntrustedLlmOutput(raw, context, out AssistantResponse? validated) && validated is not null)
             {
                 if (validated.Refused)
-                    return validated with { RequestContext = requestContext };
-
-                // Hybrid Policy: When deterministic resolution already produced a VerifiedCommand,
-                // NEVER let the 1.5B model overwrite the verified command, provider, shell, or risk.
-                // Use the LLM only to enrich the human-readable explanation if helpful.
-                if (string.Equals(deterministic.AnswerSource, "VerifiedCommand", StringComparison.Ordinal) &&
-                    !string.IsNullOrWhiteSpace(deterministic.SuggestedCommand))
                 {
+                    return validated with
+                    {
+                        RequestContext = requestContext,
+                        AnswerSource = "SafetyRefusal",
+                        FactSource = "SafetyPolicy",
+                        ExplanationSource = "SafetyPolicy",
+                        EnrichmentValidationOutcome = "SafetyRefusal"
+                    };
+                }
+
+                // Authoritative Deterministic Policy:
+                // Never allow local LLM output to overwrite authoritative facts, commands, providers, shells,
+                // or workspace knowledge (even when SuggestedCommand is null).
+                bool isAuthoritativeFact = deterministic.AnswerSource is
+                    "VerifiedCommand" or
+                    "GroundedWorkspaceKnowledge" or
+                    "GroundedArchitecture" or
+                    "DeterministicGuidance";
+
+                if (isAuthoritativeFact)
+                {
+                    if (!ValidateLlmEnrichmentAgainstDeterministic(
+                            deterministic,
+                            validated,
+                            context,
+                            workspaceIndex,
+                            out string rejectionReason))
+                    {
+                        return deterministic with
+                        {
+                            FactSource = deterministic.AnswerSource,
+                            ExplanationSource = "Deterministic",
+                            EnrichmentValidationOutcome = $"Rejected:{rejectionReason}",
+                            RequestContext = requestContext
+                        };
+                    }
+
+                    bool hasDistinctExplanation = !string.IsNullOrWhiteSpace(validated.Explanation) &&
+                        !string.Equals(validated.Explanation.Trim(), deterministic.Explanation.Trim(), StringComparison.OrdinalIgnoreCase);
+
+                    if (!hasDistinctExplanation)
+                    {
+                        return deterministic with
+                        {
+                            FactSource = deterministic.AnswerSource,
+                            ExplanationSource = "Deterministic",
+                            EnrichmentValidationOutcome = "NoEnrichmentDelta",
+                            RequestContext = requestContext
+                        };
+                    }
+
                     return deterministic with
                     {
-                        Explanation = !string.IsNullOrWhiteSpace(validated.Explanation)
-                            ? validated.Explanation
-                            : deterministic.Explanation,
+                        Explanation = validated.Explanation.Trim(),
                         BackendUsed = "hybrid-verified",
-                        AnswerSource = "AiAssistedExplanation",
+                        AnswerSource = string.Equals(deterministic.AnswerSource, "VerifiedCommand", StringComparison.Ordinal)
+                            ? "AiAssistedExplanation"
+                            : deterministic.AnswerSource,
+                        FactSource = deterministic.AnswerSource,
+                        ExplanationSource = "LocalLlmEnrichment",
+                        EnrichmentValidationOutcome = "Accepted",
                         RequestContext = requestContext
                     };
                 }
 
-                // Deterministic had no direct verified command: label any LLM suggestion transparently as UnverifiedAiSuggestion.
+                // Non-authoritative fallback (e.g. ClarificationRequested / open-ended query):
+                // Validate candidate does not invent invalid ulvo/utavo subcommands or hallucinated paths.
+                if (HasInventedToolSubcommand(validated.SuggestedCommand ?? string.Empty, out string inventedCmdReason) ||
+                    HasInventedToolSubcommand(validated.Answer, out inventedCmdReason) ||
+                    HasInventedToolSubcommand(validated.Explanation, out inventedCmdReason))
+                {
+                    return deterministic with
+                    {
+                        FactSource = deterministic.AnswerSource,
+                        ExplanationSource = "Deterministic",
+                        EnrichmentValidationOutcome = $"Rejected:{inventedCmdReason}",
+                        RequestContext = requestContext
+                    };
+                }
+
+                if (HasHallucinatedWindowsPath(validated.Answer, deterministic, context, workspaceIndex, out string badPathReason) ||
+                    HasHallucinatedWindowsPath(validated.Explanation, deterministic, context, workspaceIndex, out badPathReason) ||
+                    HasHallucinatedWindowsPath(validated.SuggestedCommand ?? string.Empty, deterministic, context, workspaceIndex, out badPathReason))
+                {
+                    return deterministic with
+                    {
+                        FactSource = deterministic.AnswerSource,
+                        ExplanationSource = "Deterministic",
+                        EnrichmentValidationOutcome = $"Rejected:{badPathReason}",
+                        RequestContext = requestContext
+                    };
+                }
+
+                // Never mislabel model-generated prose as DeterministicGuidance.
+                bool hasCommand = !string.IsNullOrWhiteSpace(validated.SuggestedCommand);
                 string uncertainty = string.IsNullOrWhiteSpace(validated.Uncertainty)
-                    ? "Unverified AI suggestion (no exact match in WorkCtl verified catalog) — review carefully before running."
+                    ? (hasCommand
+                        ? "Unverified AI suggestion (no exact match in WorkCtl verified catalog) — review carefully before running."
+                        : "Model-generated explanation (not backed by a deterministic WorkCtl catalog match).")
                     : validated.Uncertainty;
 
                 return validated with
                 {
-                    AnswerSource = string.IsNullOrWhiteSpace(validated.SuggestedCommand)
-                        ? "DeterministicGuidance"
-                        : "UnverifiedAiSuggestion",
-                    Uncertainty = string.IsNullOrWhiteSpace(validated.SuggestedCommand)
-                        ? validated.Uncertainty
-                        : uncertainty,
+                    AnswerSource = hasCommand ? "UnverifiedAiSuggestion" : "ModelGeneratedExplanation",
+                    FactSource = "LocalLlm",
+                    ExplanationSource = "LocalLlm",
+                    EnrichmentValidationOutcome = hasCommand ? "UnverifiedAiSuggestion" : "ModelGeneratedExplanation",
+                    Uncertainty = uncertainty,
                     RequestContext = requestContext
                 };
             }
+
+            return deterministic with { EnrichmentValidationOutcome = "Rejected:InvalidLlmJson" };
         }
         catch
         {
             // Clean fallback to deterministic grounded response on timeout/connection/parse errors.
+            return deterministic with { EnrichmentValidationOutcome = "LlmErrorFallback" };
+        }
+    }
+
+    public static bool ValidateLlmEnrichmentAgainstDeterministic(
+        AssistantResponse deterministic,
+        AssistantResponse candidate,
+        WorkstationContextSnapshot context,
+        WorkspaceIndexSnapshot? workspaceIndex,
+        out string rejectionReason)
+    {
+        rejectionReason = string.Empty;
+        string combined = $"{candidate.Answer}\n{candidate.Explanation}\n{candidate.SuggestedCommand}";
+
+        // 1. Reject invented ulvo/utavo subcommands in suggested_command first.
+        if (HasInventedToolSubcommand(candidate.SuggestedCommand ?? string.Empty, out rejectionReason))
+            return false;
+
+        // 2. Candidate must not contradict an authoritative deterministic command or inject an unverified one.
+        if (!string.IsNullOrWhiteSpace(deterministic.SuggestedCommand) &&
+            !string.IsNullOrWhiteSpace(candidate.SuggestedCommand) &&
+            !string.Equals(deterministic.SuggestedCommand.Trim(), candidate.SuggestedCommand.Trim(), StringComparison.OrdinalIgnoreCase))
+        {
+            rejectionReason = "ConflictingCommand";
+            return false;
         }
 
-        return deterministic;
+        if (string.IsNullOrWhiteSpace(deterministic.SuggestedCommand) &&
+            !string.IsNullOrWhiteSpace(candidate.SuggestedCommand))
+        {
+            rejectionReason = "UnrequestedCommandInjection";
+            return false;
+        }
+
+        // 3. Candidate must not contradict an authoritative provider.
+        if (!string.IsNullOrWhiteSpace(deterministic.Provider) &&
+            !string.Equals(deterministic.Provider, "workctl", StringComparison.OrdinalIgnoreCase) &&
+            !string.IsNullOrWhiteSpace(candidate.Provider) &&
+            !string.Equals(candidate.Provider, "local-llm", StringComparison.OrdinalIgnoreCase) &&
+            !string.Equals(deterministic.Provider, candidate.Provider, StringComparison.OrdinalIgnoreCase))
+        {
+            rejectionReason = "ConflictingProvider";
+            return false;
+        }
+
+        // 4. Reject conflicting/hallucinated Windows paths not present in authoritative context or workspace index.
+        if (HasHallucinatedWindowsPath(combined, deterministic, context, workspaceIndex, out rejectionReason))
+            return false;
+
+        // 5. Reject conflicting runtime claims when authoritative ULVO runtime or deterministic workspace answer specifies one.
+        if (HasConflictingRuntimeClaim(combined, deterministic, context, out rejectionReason))
+            return false;
+
+        // 6. Reject conflicting git branch claims when workspace index specifies a branch for the mentioned/active project.
+        if (HasConflictingBranchClaim(combined, deterministic, context, workspaceIndex, out rejectionReason))
+            return false;
+
+        return true;
+    }
+
+    private static bool HasInventedToolSubcommand(string text, out string reason)
+    {
+        reason = string.Empty;
+        if (string.IsNullOrWhiteSpace(text))
+            return false;
+
+        foreach (Match m in UlvoCommandRegex.Matches(text))
+        {
+            string sub = m.Groups[1].Value;
+            if (!sub.StartsWith('-') && !ValidUlvoSubcommands.Contains(sub))
+            {
+                reason = $"InventedUlvoCommand:{sub}";
+                return true;
+            }
+        }
+
+        foreach (Match m in UtavoCommandRegex.Matches(text))
+        {
+            string sub = m.Groups[1].Value;
+            if (!sub.StartsWith('-') && !ValidUtavoSubcommands.Contains(sub))
+            {
+                reason = $"InventedUtavoCommand:{sub}";
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool HasHallucinatedWindowsPath(
+        string text,
+        AssistantResponse deterministic,
+        WorkstationContextSnapshot context,
+        WorkspaceIndexSnapshot? workspaceIndex,
+        out string reason)
+    {
+        reason = string.Empty;
+        if (string.IsNullOrWhiteSpace(text))
+            return false;
+
+        var matches = WindowsPathRegex.Matches(text);
+        if (matches.Count == 0)
+            return false;
+
+        var allowed = new List<string>();
+        if (!string.IsNullOrWhiteSpace(context.WorkingDirectory)) allowed.Add(context.WorkingDirectory);
+        if (!string.IsNullOrWhiteSpace(context.DetectedProjectRoot)) allowed.Add(context.DetectedProjectRoot);
+        if (!string.IsNullOrWhiteSpace(context.SelectedFilePath)) allowed.Add(context.SelectedFilePath);
+        if (!string.IsNullOrWhiteSpace(deterministic.WorkingDirectory)) allowed.Add(deterministic.WorkingDirectory);
+        foreach (Match dm in WindowsPathRegex.Matches(deterministic.Answer ?? string.Empty))
+            allowed.Add(dm.Value);
+        if (workspaceIndex is not null)
+        {
+            foreach (WorkspaceKnowledgeRecord rec in workspaceIndex.Records)
+            {
+                if (!string.IsNullOrWhiteSpace(rec.Path))
+                    allowed.Add(rec.Path);
+            }
+            foreach (string root in workspaceIndex.ManagedRoots)
+            {
+                if (!string.IsNullOrWhiteSpace(root))
+                    allowed.Add(root);
+            }
+        }
+
+        foreach (Match m in matches)
+        {
+            string found = m.Value.TrimEnd('.', ',', ';', ':', ')');
+            bool known = allowed.Any(a =>
+                found.Equals(a, StringComparison.OrdinalIgnoreCase) ||
+                found.StartsWith(a.TrimEnd('\\') + "\\", StringComparison.OrdinalIgnoreCase) ||
+                a.StartsWith(found.TrimEnd('\\') + "\\", StringComparison.OrdinalIgnoreCase));
+            if (!known)
+            {
+                reason = "ConflictingPath";
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool HasConflictingRuntimeClaim(
+        string text,
+        AssistantResponse deterministic,
+        WorkstationContextSnapshot context,
+        out string reason)
+    {
+        reason = string.Empty;
+        string? authoritativeRuntime = null;
+        if (context.UlvoRuntime is not null && context.UlvoRuntime.Status == ProviderStatus.Available)
+        {
+            if (!string.IsNullOrWhiteSpace(context.UlvoRuntime.PythonVersion))
+                authoritativeRuntime = "python";
+            else if (context.UlvoRuntime.NativeManifests.Any(m => m.EndsWith(".csproj", StringComparison.OrdinalIgnoreCase) || m.EndsWith(".sln", StringComparison.OrdinalIgnoreCase)))
+                authoritativeRuntime = "dotnet";
+            else if (context.UlvoRuntime.NativeManifests.Any(m => m.Equals("package.json", StringComparison.OrdinalIgnoreCase)))
+                authoritativeRuntime = "node";
+        }
+        if (string.IsNullOrWhiteSpace(authoritativeRuntime) &&
+            context.NearbyProjectMarkers.Any(m => m.EndsWith(".csproj", StringComparison.OrdinalIgnoreCase)))
+        {
+            authoritativeRuntime = "dotnet";
+        }
+        if (string.IsNullOrWhiteSpace(authoritativeRuntime) &&
+            deterministic.AnswerSource == "GroundedWorkspaceKnowledge")
+        {
+            // Check if deterministic answer explicitly states a single primary runtime
+            if (deterministic.Answer.Contains("dotnet", StringComparison.OrdinalIgnoreCase) &&
+                !deterministic.Answer.Contains("python", StringComparison.OrdinalIgnoreCase))
+                authoritativeRuntime = "dotnet";
+            else if (deterministic.Answer.Contains("python", StringComparison.OrdinalIgnoreCase) &&
+                !deterministic.Answer.Contains("dotnet", StringComparison.OrdinalIgnoreCase))
+                authoritativeRuntime = "python";
+            else if (deterministic.Answer.Contains("node", StringComparison.OrdinalIgnoreCase) &&
+                !deterministic.Answer.Contains("python", StringComparison.OrdinalIgnoreCase) &&
+                !deterministic.Answer.Contains("dotnet", StringComparison.OrdinalIgnoreCase))
+                authoritativeRuntime = "node";
+        }
+
+        if (string.IsNullOrWhiteSpace(authoritativeRuntime))
+            return false;
+
+        string auth = authoritativeRuntime.ToLowerInvariant();
+        bool claimsPython = Regex.IsMatch(text, @"\b(uses|runs|is a|built with|runtime(?:\s+is)?)\s+python\b", RegexOptions.IgnoreCase);
+        bool claimsNode = Regex.IsMatch(text, @"\b(uses|runs|is a|built with|runtime(?:\s+is)?)\s+node(?:\.?js)?\b", RegexOptions.IgnoreCase);
+        bool claimsDotnet = Regex.IsMatch(text, @"\b(uses|runs|is a|built with|runtime(?:\s+is)?)\s+(\.?net|dotnet|c#)\b", RegexOptions.IgnoreCase);
+        bool claimsRust = Regex.IsMatch(text, @"\b(uses|runs|is a|built with|runtime(?:\s+is)?)\s+(rust|cargo)\b", RegexOptions.IgnoreCase);
+
+        if (claimsPython && !auth.Contains("python")) { reason = "ConflictingRuntime"; return true; }
+        if (claimsNode && !auth.Contains("node") && !auth.Contains("js") && !auth.Contains("ts")) { reason = "ConflictingRuntime"; return true; }
+        if (claimsDotnet && !auth.Contains("dotnet") && !auth.Contains("net")) { reason = "ConflictingRuntime"; return true; }
+        if (claimsRust && !auth.Contains("rust")) { reason = "ConflictingRuntime"; return true; }
+
+        return false;
+    }
+
+    private static bool HasConflictingBranchClaim(
+        string text,
+        AssistantResponse deterministic,
+        WorkstationContextSnapshot context,
+        WorkspaceIndexSnapshot? workspaceIndex,
+        out string reason)
+    {
+        reason = string.Empty;
+        if (workspaceIndex is null || string.IsNullOrWhiteSpace(text))
+            return false;
+
+        Match m = Regex.Match(text, @"\bbranch\s+[`""']?([A-Za-z0-9._/\-]+)[`""']?", RegexOptions.IgnoreCase);
+        if (!m.Success)
+            return false;
+
+        string claimedBranch = m.Groups[1].Value.TrimEnd('.', ',', ';');
+        if (claimedBranch.Equals("name", StringComparison.OrdinalIgnoreCase) ||
+            claimedBranch.Equals("is", StringComparison.OrdinalIgnoreCase) ||
+            claimedBranch.Equals("of", StringComparison.OrdinalIgnoreCase))
+            return false;
+
+        var knownBranches = workspaceIndex.Records
+            .Where(r => !string.IsNullOrWhiteSpace(r.SourceRevision))
+            .Select(r => r.SourceRevision!)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+        if (knownBranches.Count == 0)
+            return false;
+
+        if (!knownBranches.Any(b => b.Equals(claimedBranch, StringComparison.OrdinalIgnoreCase)) &&
+            !(deterministic.Answer?.Contains(claimedBranch, StringComparison.OrdinalIgnoreCase) ?? false))
+        {
+            reason = "ConflictingBranch";
+            return true;
+        }
+
+        return false;
     }
 
     public static bool TryParseAndValidateUntrustedLlmOutput(

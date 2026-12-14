@@ -323,15 +323,23 @@ public sealed class CorrectnessHardeningTests
             Environment.CurrentDirectory,
             overrideTools: ["pwsh", "git", "ulvo"]);
 
-        // Local 1.5B LLM hallucinates an inferior/wrong command for 'ulvo ls'
+        // Local 1.5B LLM hallucinates an inferior/wrong command for 'ulvo ls' -> verified command preserved and conflicting enrichment rejected
         var inferiorLlm = new StubLlmClient("""{"answer":"Lists runtimes.","suggested_command":"ulvo --list-all-bogus","risk":"ReadOnly","explanation":"Shows managed ULVO runtimes."}""");
         var svc = new WorkCtlAssistantService(inferiorLlm);
 
         AssistantResponse res = await svc.AskAsync("list managed ulvo runtimes", ctx, useLocalLlm: true, cancellationToken: ct);
         Assert.Equal("ulvo ls", res.SuggestedCommand); // Verified deterministic command preserved!
-        Assert.Equal("AiAssistedExplanation", res.AnswerSource);
-        Assert.Equal("hybrid-verified", res.BackendUsed);
-        Assert.Equal("Shows managed ULVO runtimes.", res.Explanation);
+        Assert.Equal("VerifiedCommand", res.AnswerSource);
+        Assert.Equal("Rejected:ConflictingCommand", res.EnrichmentValidationOutcome);
+
+        // Non-conflicting LLM enrichment on 'ulvo ls' -> verified command preserved and explanation enriched
+        var validEnrichmentLlm = new StubLlmClient("""{"answer":"Lists runtimes.","suggested_command":"ulvo ls","risk":"ReadOnly","explanation":"Shows managed ULVO runtimes."}""");
+        var svcValid = new WorkCtlAssistantService(validEnrichmentLlm);
+        AssistantResponse resValid = await svcValid.AskAsync("list managed ulvo runtimes", ctx, useLocalLlm: true, cancellationToken: ct);
+        Assert.Equal("ulvo ls", resValid.SuggestedCommand);
+        Assert.Equal("AiAssistedExplanation", resValid.AnswerSource);
+        Assert.Equal("hybrid-verified", resValid.BackendUsed);
+        Assert.Equal("Shows managed ULVO runtimes.", resValid.Explanation);
 
         // Unmatched query -> LLM suggestion explicitly labeled UnverifiedAiSuggestion
         var novelLlm = new StubLlmClient("""{"answer":"Edit .wslconfig.","suggested_command":"wsl --shutdown","risk":"Mutating","explanation":"Restarts WSL2 to apply .wslconfig."}""");

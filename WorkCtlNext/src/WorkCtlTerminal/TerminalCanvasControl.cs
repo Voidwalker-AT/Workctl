@@ -43,6 +43,9 @@ public sealed class TerminalCanvasControl : FrameworkElement
     private int _selEndRow;
     private int _selEndCol;
 
+    private TerminalMouseButton? _forwardedMouseButton;
+    private (int Row, int Col)? _lastMouseMotionCell;
+
     private string? _searchHighlightQuery;
     private double _lastRenderElapsedMs;
     private long _renderSampleCount;
@@ -94,6 +97,8 @@ public sealed class TerminalCanvasControl : FrameworkElement
         _buffer = buffer;
         _session = session;
         _scrollOffset = 0;
+        _forwardedMouseButton = null;
+        _lastMouseMotionCell = null;
         ClearSelection();
         SyncSizeToConPty();
         InvalidateVisual();
@@ -324,6 +329,9 @@ public sealed class TerminalCanvasControl : FrameworkElement
             };
             if (btn.HasValue)
             {
+                _forwardedMouseButton = btn.Value;
+                _lastMouseMotionCell = (r, c);
+                CaptureMouse();
                 _session.WriteInput(TerminalInputEncoder.EncodeSgrMouse(btn.Value, c, r, isRelease: false, GetCurrentTerminalModifiers()));
                 e.Handled = true;
                 return;
@@ -413,14 +421,57 @@ public sealed class TerminalCanvasControl : FrameworkElement
             _selEndCol = c;
             _hasSelection = _selStartRow != _selEndRow || _selStartCol != _selEndCol;
             InvalidateVisual();
+            return;
         }
+
+        if (_buffer is not null && _session is not null && ShouldForwardMouseToApp())
+        {
+            TerminalMouseTrackingMode mode = _buffer.MouseTrackingMode;
+            if (mode is TerminalMouseTrackingMode.ButtonMotion or TerminalMouseTrackingMode.AnyMotion)
+            {
+                (int r, int c) = HitTestCell(e.GetPosition(this));
+                if (_lastMouseMotionCell == (r, c))
+                    return;
+
+                string? encoded = TerminalInputEncoder.EncodeSgrMouseMotion(
+                    mode,
+                    _forwardedMouseButton,
+                    c,
+                    r,
+                    GetCurrentTerminalModifiers());
+                if (encoded is not null)
+                {
+                    _lastMouseMotionCell = (r, c);
+                    _session.WriteInput(encoded);
+                    e.Handled = true;
+                }
+            }
+        }
+        else if (_forwardedMouseButton is null)
+        {
+            _lastMouseMotionCell = null;
+        }
+    }
+
+    protected override void OnMouseLeave(MouseEventArgs e)
+    {
+        base.OnMouseLeave(e);
+        if (_forwardedMouseButton is null)
+            _lastMouseMotionCell = null;
+    }
+
+    protected override void OnLostMouseCapture(MouseEventArgs e)
+    {
+        base.OnLostMouseCapture(e);
+        _forwardedMouseButton = null;
+        _lastMouseMotionCell = null;
     }
 
     protected override void OnMouseUp(MouseButtonEventArgs e)
     {
         base.OnMouseUp(e);
 
-        if (!_isSelecting && ShouldForwardMouseToApp() && _buffer is not null && _session is not null)
+        if (!_isSelecting && (_forwardedMouseButton.HasValue || ShouldForwardMouseToApp()) && _buffer is not null && _session is not null)
         {
             (int r, int c) = HitTestCell(e.GetPosition(this));
             TerminalMouseButton? btn = e.ChangedButton switch
@@ -430,9 +481,17 @@ public sealed class TerminalCanvasControl : FrameworkElement
                 MouseButton.Right => TerminalMouseButton.Right,
                 _ => null
             };
-            if (btn.HasValue)
+            if (btn.HasValue && (_forwardedMouseButton == btn.Value || ShouldForwardMouseToApp()))
             {
-                _session.WriteInput(TerminalInputEncoder.EncodeSgrMouse(btn.Value, c, r, isRelease: true, GetCurrentTerminalModifiers()));
+                if (_forwardedMouseButton == btn.Value)
+                {
+                    _forwardedMouseButton = null;
+                    if (IsMouseCaptured)
+                        ReleaseMouseCapture();
+                }
+                _lastMouseMotionCell = null;
+                if (_buffer.MouseTrackingMode != TerminalMouseTrackingMode.None && _buffer.SgrMouseMode && !_session.HasExited)
+                    _session.WriteInput(TerminalInputEncoder.EncodeSgrMouse(btn.Value, c, r, isRelease: true, GetCurrentTerminalModifiers()));
                 e.Handled = true;
                 return;
             }

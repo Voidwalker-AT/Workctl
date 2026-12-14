@@ -46,6 +46,7 @@ public enum TerminalMouseButton
     Left = 0,
     Middle = 1,
     Right = 2,
+    None = 3,
     WheelUp = 64,
     WheelDown = 65
 }
@@ -227,23 +228,47 @@ public static class TerminalInputEncoder
     /// <summary>
     /// Encodes an SGR (mode 1006) mouse event when the foreground TUI application has requested it.
     /// Coordinates are 0-based cell indices and are converted to 1-based VT coordinates.
+    /// When isMotion is true, sets the xterm motion flag (bit 32) and emits suffix 'M'.
     /// </summary>
     public static string EncodeSgrMouse(
         TerminalMouseButton button,
         int zeroBasedCol,
         int zeroBasedRow,
         bool isRelease,
-        TerminalKeyModifiers modifiers = TerminalKeyModifiers.None)
+        TerminalKeyModifiers modifiers = TerminalKeyModifiers.None,
+        bool isMotion = false)
     {
         int cb = (int)button;
         if ((modifiers & TerminalKeyModifiers.Shift) != 0) cb |= 4;
         if ((modifiers & TerminalKeyModifiers.Alt) != 0) cb |= 8;
         if ((modifiers & TerminalKeyModifiers.Control) != 0) cb |= 16;
+        if (isMotion) cb |= 32;
 
         int col1 = Math.Max(1, zeroBasedCol + 1);
         int row1 = Math.Max(1, zeroBasedRow + 1);
-        char suffix = isRelease ? 'm' : 'M';
+        char suffix = isMotion ? 'M' : (isRelease ? 'm' : 'M');
         return $"\x1b[<{cb};{col1};{row1}{suffix}";
+    }
+
+    /// <summary>
+    /// Encodes SGR mouse motion for ?1002 (button-drag motion) and ?1003 (any-event hover motion).
+    /// Returns null when motion reporting is inactive (?1000 or None) or when ?1002 has no pressed button.
+    /// </summary>
+    public static string? EncodeSgrMouseMotion(
+        TerminalMouseTrackingMode trackingMode,
+        TerminalMouseButton? pressedButton,
+        int zeroBasedCol,
+        int zeroBasedRow,
+        TerminalKeyModifiers modifiers = TerminalKeyModifiers.None)
+    {
+        return trackingMode switch
+        {
+            TerminalMouseTrackingMode.ButtonMotion when pressedButton.HasValue
+                => EncodeSgrMouse(pressedButton.Value, zeroBasedCol, zeroBasedRow, isRelease: false, modifiers, isMotion: true),
+            TerminalMouseTrackingMode.AnyMotion
+                => EncodeSgrMouse(pressedButton ?? TerminalMouseButton.None, zeroBasedCol, zeroBasedRow, isRelease: false, modifiers, isMotion: true),
+            _ => null
+        };
     }
 
     private static string EncodeCursorKey(char code, int modParam, bool appMode)
@@ -291,4 +316,50 @@ public sealed class WheelScrollAccumulator
     }
 
     public void Reset() => _accumulatedDelta = 0;
+}
+
+public enum ModalKeyAction
+{
+    Block = 0,
+    CancelDialog = 1,
+    AllowDialogNavigation = 2,
+    AllowDialogActivation = 3,
+    AllowSystemCommand = 4,
+    IgnoreModifierOnly = 5
+}
+
+/// <summary>
+/// Pure modal keyboard isolation policy used by ConfirmDialogOverlay to prevent
+/// modifier-chord escapes (Ctrl+Tab, Ctrl+Enter, Alt+Enter, Ctrl+Space, F1-F12)
+/// while preserving standard dialog Tab/Shift+Tab/Enter/Space/Escape and OS Alt+Space/Alt+Tab.
+/// </summary>
+public static class ModalKeyboardPolicy
+{
+    public static ModalKeyAction Evaluate(
+        TerminalKeyCode key,
+        bool ctrl,
+        bool alt,
+        bool shift,
+        bool isModifierOnlyKey = false)
+    {
+        if (isModifierOnlyKey)
+            return ModalKeyAction.IgnoreModifierOnly;
+
+        if (key == TerminalKeyCode.Escape && !ctrl && !alt)
+            return ModalKeyAction.CancelDialog;
+
+        // Preserve legitimate Windows OS shortcuts without firing app shortcuts.
+        if (alt && !ctrl && key is TerminalKeyCode.Space or TerminalKeyCode.Tab)
+            return ModalKeyAction.AllowSystemCommand;
+
+        // Strict modifier guard for dialog navigation & activation.
+        if (key == TerminalKeyCode.Tab && !ctrl && !alt)
+            return ModalKeyAction.AllowDialogNavigation;
+
+        if (key is TerminalKeyCode.Enter or TerminalKeyCode.Space && !ctrl && !alt && !shift)
+            return ModalKeyAction.AllowDialogActivation;
+
+        // Block everything else (Ctrl+Tab, Ctrl+Enter, Alt+Enter, Ctrl+Space, F1-F12, app shortcuts, typing).
+        return ModalKeyAction.Block;
+    }
 }
