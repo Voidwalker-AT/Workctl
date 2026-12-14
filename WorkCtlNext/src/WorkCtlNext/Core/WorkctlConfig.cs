@@ -1,3 +1,5 @@
+using WorkCtlNext.TerminalEngine;
+
 namespace WorkCtlNext.Core;
 
 public sealed record WorkctlPathsConfig(
@@ -33,6 +35,7 @@ public sealed record WorkctlPathsConfig(
             ProcessRunner.FindExecutableOnPath("pwsh", [scoopPwsh])
             ?? ProcessRunner.FindExecutableOnPath("powershell", [@"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"])
             ?? string.Empty);
+        pwshExe = ShellSessionStateEvaluator.ResolveScoopShimExecutable(pwshExe);
         string ulvoExe = EnvOrDefault("WORKCTL_NEXT_ULVO_EXE",
             ProcessRunner.FindExecutableOnPath("ulvo", [scoopUlvoShim, scoopUlvoCurrent, DefaultUlvoFallbackExe]) ?? string.Empty);
 

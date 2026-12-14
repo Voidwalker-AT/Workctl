@@ -178,6 +178,8 @@ public partial class MainWindow : Window
         {
             Dispatcher.BeginInvoke(() =>
             {
+                if (_windowClosed || !_tabs.Contains(tabRef))
+                    return;
                 StatusText.Text = $"{tabRef.Label} exited (code {code}).";
                 CloseTab(tabRef);
             });
@@ -203,17 +205,20 @@ public partial class MainWindow : Window
     {
         if (!bypassRunningConfirm &&
             _effectiveSettings.Startup.ConfirmCloseRunningTab &&
-            !tab.Session.HasExited &&
-            (tab.Buffer.PromptState == ShellPromptState.CommandRunning || HasActiveShellChild(tab)))
+            !tab.Session.HasExited)
         {
-            MessageBoxResult res = MessageBox.Show(
-                $"{tab.Label} appears to have a running command or active child process.\n\nClose this tab anyway?",
-                "Confirm Close Running Tab",
-                MessageBoxButton.YesNo,
-                MessageBoxImage.Warning,
-                MessageBoxResult.No);
-            if (res != MessageBoxResult.Yes)
-                return;
+            ShellSessionEvaluation eval = EvaluateTabSession(tab);
+            if (eval.ShouldConfirmTabClose)
+            {
+                MessageBoxResult res = MessageBox.Show(
+                    $"{tab.Label} appears to have a running command or active child process.\n\nClose this tab anyway?",
+                    "Confirm Close Running Tab",
+                    MessageBoxButton.YesNo,
+                    MessageBoxImage.Warning,
+                    MessageBoxResult.No);
+                if (res != MessageBoxResult.Yes)
+                    return;
+            }
         }
 
         if (!_tabs.Remove(tab)) return;
@@ -302,28 +307,32 @@ public partial class MainWindow : Window
         TxtProfileInfo.Text = $"{tab.Label} [{stateTag}] · PID {tab.Session.ProcessId}{cwdPart} | Ctrl+Shift+A AI | Ctrl+Shift+F Find | Ctrl+Shift+K Palette";
     }
 
-    private bool HasActiveShellChild(TerminalTabSession tab)
+    private ShellSessionEvaluation EvaluateTabSession(TerminalTabSession tab)
     {
-        ProcessDetailedInspection? procInfo = _telemetryProvider.InspectProcess(tab.Session.ProcessId);
-        return procInfo is not null && procInfo.VerifiedChildren.Count > 0;
+        IReadOnlyList<ProcessEntrySnapshot> snapshot = tab.Session.HasExited
+            ? Array.Empty<ProcessEntrySnapshot>()
+            : (_telemetryProvider.GetProcesses(resolveOwners: false).AllProcesses ?? Array.Empty<ProcessEntrySnapshot>());
+
+        return ShellSessionStateEvaluator.EvaluateSession(
+            tabId: tab.Id,
+            launcherPid: tab.Session.ProcessId,
+            launcherCreationTimeUtcTicks: tab.Session.ProcessCreationTimeUtcTicks,
+            profile: tab.Profile,
+            launchedExecutablePath: tab.Session.ShellExecutable,
+            workingDirectory: tab.Buffer.CurrentWorkingDirectory ?? tab.Session.InitialWorkingDirectory,
+            promptState: tab.Buffer.PromptState,
+            isAlternateScreen: tab.Buffer.IsAlternateScreen,
+            sessionExited: tab.Session.HasExited,
+            hasPartiallyTypedInput: tab.Buffer.HasPartiallyTypedInput,
+            isMultilinePrompt: tab.Buffer.IsMultilinePrompt,
+            processSnapshot: snapshot);
     }
 
     private ShellReadinessSnapshot? BuildActiveShellReadinessSnapshot()
     {
         TerminalTabSession? tab = _activeTab;
         if (tab is null) return null;
-
-        return new ShellReadinessSnapshot(
-            TabId: tab.Id,
-            SessionPid: tab.Session.ProcessId,
-            Profile: tab.Profile,
-            WorkingDirectory: tab.Buffer.CurrentWorkingDirectory ?? tab.Session.InitialWorkingDirectory,
-            PromptState: tab.Buffer.PromptState,
-            IsAlternateScreen: tab.Buffer.IsAlternateScreen,
-            HasActiveChildProcess: HasActiveShellChild(tab),
-            SessionExited: tab.Session.HasExited,
-            HasPartiallyTypedInput: tab.Buffer.HasPartiallyTypedInput,
-            IsMultilinePrompt: tab.Buffer.IsMultilinePrompt);
+        return EvaluateTabSession(tab).ReadinessSnapshot;
     }
 
     private ShellActionDecision EvaluateActiveShellAction(

@@ -44,7 +44,8 @@ public sealed record ShellReadinessSnapshot(
     bool HasActiveChildProcess,
     bool SessionExited,
     bool HasPartiallyTypedInput = false,
-    bool IsMultilinePrompt = false);
+    bool IsMultilinePrompt = false,
+    int? InteractiveShellPid = null);
 
 public sealed record ShellActionDecision(
     bool Allowed,
@@ -85,6 +86,7 @@ public sealed class ConPtyTerminalSession : IDisposable
     private int _exitCode = -1;
 
     public int ProcessId { get; private set; }
+    public long ProcessCreationTimeUtcTicks { get; private set; }
     public TerminalShellProfile Profile { get; }
     public string ShellExecutable { get; }
     public string InitialWorkingDirectory { get; }
@@ -415,8 +417,9 @@ public sealed class ConPtyTerminalSession : IDisposable
         }
         else
         {
-            exe = !string.IsNullOrWhiteSpace(config.PwshExecutable) && File.Exists(config.PwshExecutable)
-                ? config.PwshExecutable
+            string resolvedPwsh = ShellSessionStateEvaluator.ResolveScoopShimExecutable(config.PwshExecutable);
+            exe = !string.IsNullOrWhiteSpace(resolvedPwsh) && File.Exists(resolvedPwsh)
+                ? resolvedPwsh
                 : "powershell.exe";
         }
 
@@ -529,6 +532,8 @@ public sealed class ConPtyTerminalSession : IDisposable
             _hProcess = pi.hProcess;
             _hThread = pi.hThread;
             ProcessId = (int)pi.dwProcessId;
+            if (Win32ProcessInterop.TryQueryProcessMetadata(ProcessId, includeOwner: false, out long createdTicks, out _, out _, out _))
+                ProcessCreationTimeUtcTicks = createdTicks;
         }
         catch
         {
@@ -753,6 +758,8 @@ public sealed class ConPtyTerminalSession : IDisposable
                     // Session-scoped OSC 133 + OSC 9;9 prompt wrapper; never touches user's global PowerShell profile.
                     const string initScript = """
                         try {
+                            [Console]::InputEncoding = [System.Text.UTF8Encoding]::new($false)
+                            [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
                             $script:__workctlOrigPrompt = $function:prompt
                             function global:prompt {
                                 $ec = if ($global:LASTEXITCODE -is [int]) { $global:LASTEXITCODE } elseif ($?) { 0 } else { 1 }
