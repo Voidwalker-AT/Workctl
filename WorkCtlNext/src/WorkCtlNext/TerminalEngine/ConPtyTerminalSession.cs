@@ -74,8 +74,8 @@ public sealed class ConPtyTerminalSession : IDisposable
     private readonly object _ptyHandleLock = new();
     private readonly CancellationTokenSource _readCts = new();
     private nint _hPc;
-    private nint _hProcess;
-    private nint _hThread;
+    private SafeProcessHandle? _hProcess;
+    private SafeProcessHandle? _hThread;
     private SafeFileHandle? _inputWrite;
     private SafeFileHandle? _outputRead;
     private FileStream? _inputStream;
@@ -956,8 +956,8 @@ public sealed class ConPtyTerminalSession : IDisposable
                 throw new Win32Exception(Marshal.GetLastWin32Error(), $"CreateProcessW failed for '{commandLine}'.");
             }
 
-            _hProcess = pi.hProcess;
-            _hThread = pi.hThread;
+            _hProcess = pi.hProcess != nint.Zero ? new SafeProcessHandle(pi.hProcess, ownsHandle: true) : null;
+            _hThread = pi.hThread != nint.Zero ? new SafeProcessHandle(pi.hThread, ownsHandle: true) : null;
             ProcessId = (int)pi.dwProcessId;
             if (Win32ProcessInterop.TryQueryProcessMetadata(ProcessId, includeOwner: false, out long createdTicks, out _, out _, out _))
                 ProcessCreationTimeUtcTicks = createdTicks;
@@ -976,6 +976,24 @@ public sealed class ConPtyTerminalSession : IDisposable
         }
 
         _readLoopTask = Task.Run(ReadOutputLoopAsync);
+    }
+
+    private SafeProcessHandle? TryAcquireProcessHandle(out bool addedRef)
+    {
+        addedRef = false;
+        SafeProcessHandle? proc = Volatile.Read(ref _hProcess);
+        if (proc is null || proc.IsInvalid || proc.IsClosed)
+            return null;
+        try
+        {
+            proc.DangerousAddRef(ref addedRef);
+            return addedRef ? proc : null;
+        }
+        catch (ObjectDisposedException)
+        {
+            addedRef = false;
+            return null;
+        }
     }
 
     private async Task ReadOutputLoopAsync()
@@ -1010,11 +1028,21 @@ public sealed class ConPtyTerminalSession : IDisposable
         }
         finally
         {
-            if (_hProcess != nint.Zero)
+            SafeProcessHandle? proc = TryAcquireProcessHandle(out bool addedRef);
+            if (proc is not null)
             {
-                WaitForSingleObject(_hProcess, 1000);
-                if (GetExitCodeProcess(_hProcess, out uint code))
-                    _exitCode = unchecked((int)code);
+                try
+                {
+                    nint handle = proc.DangerousGetHandle();
+                    WaitForSingleObject(handle, 1000);
+                    if (GetExitCodeProcess(handle, out uint code))
+                        _exitCode = unchecked((int)code);
+                }
+                finally
+                {
+                    if (addedRef)
+                        proc.DangerousRelease();
+                }
             }
             _exited = true;
             Exited?.Invoke(_exitCode);
@@ -1066,17 +1094,27 @@ public sealed class ConPtyTerminalSession : IDisposable
 
     public bool WaitForExit(int timeoutMs)
     {
-        if (_hProcess == nint.Zero)
+        SafeProcessHandle? proc = TryAcquireProcessHandle(out bool addedRef);
+        if (proc is null)
             return true;
-        uint res = WaitForSingleObject(_hProcess, (uint)Math.Max(0, timeoutMs));
-        if (res == WaitObject0)
+        try
         {
-            if (GetExitCodeProcess(_hProcess, out uint code))
-                _exitCode = unchecked((int)code);
-            _exited = true;
-            return true;
+            nint handle = proc.DangerousGetHandle();
+            uint res = WaitForSingleObject(handle, (uint)Math.Max(0, timeoutMs));
+            if (res == WaitObject0)
+            {
+                if (GetExitCodeProcess(handle, out uint code))
+                    _exitCode = unchecked((int)code);
+                _exited = true;
+                return true;
+            }
+            return false;
         }
-        return false;
+        finally
+        {
+            if (addedRef)
+                proc.DangerousRelease();
+        }
     }
 
     public void Dispose()
@@ -1113,29 +1151,49 @@ public sealed class ConPtyTerminalSession : IDisposable
         try { _outputRead?.Dispose(); } catch { }
         _outputRead = null;
 
-        if (_hProcess != nint.Zero)
+        // Atomically take ownership of the ref-counted process/thread handles so concurrent
+        // ReadOutputLoopAsync / WaitForExit callers that already called DangerousAddRef()
+        // keep the OS handle alive until they call DangerousRelease().
+        SafeProcessHandle? proc = Interlocked.Exchange(ref _hProcess, null);
+        if (proc is not null)
         {
-            if (WaitForSingleObject(_hProcess, 500) != WaitObject0)
+            bool addedRef = false;
+            try
             {
-                try
+                if (!proc.IsInvalid && !proc.IsClosed)
                 {
-                    using Process p = Process.GetProcessById(ProcessId);
-                    p.Kill(entireProcessTree: true);
-                }
-                catch
-                {
-                    TerminateProcess(_hProcess, 1);
+                    proc.DangerousAddRef(ref addedRef);
+                    if (addedRef)
+                    {
+                        nint handle = proc.DangerousGetHandle();
+                        if (WaitForSingleObject(handle, 500) != WaitObject0)
+                        {
+                            try
+                            {
+                                using Process p = Process.GetProcessById(ProcessId);
+                                p.Kill(entireProcessTree: true);
+                            }
+                            catch
+                            {
+                                TerminateProcess(handle, 1);
+                            }
+                        }
+                    }
                 }
             }
-            CloseHandle(_hProcess);
-            _hProcess = nint.Zero;
+            catch (ObjectDisposedException)
+            {
+            }
+            finally
+            {
+                if (addedRef)
+                    proc.DangerousRelease();
+                proc.Dispose();
+            }
         }
 
-        if (_hThread != nint.Zero)
-        {
-            CloseHandle(_hThread);
-            _hThread = nint.Zero;
-        }
+        SafeProcessHandle? thread = Interlocked.Exchange(ref _hThread, null);
+        thread?.Dispose();
 
         if (!string.IsNullOrWhiteSpace(_sessionShimDir))
         {

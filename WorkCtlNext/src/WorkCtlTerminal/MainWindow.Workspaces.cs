@@ -88,6 +88,8 @@ public partial class MainWindow
             _activeWorkspaceMenu?.IsOpen == true || WorkspaceViewport.IsAddTabMenuOpen)
             return;
 
+        _focusReleasedToChrome = false;
+
         IPaneRuntime? ResolveCurrentActiveRuntime()
         {
             WorkspaceTabState? ws = _workspaceEngine.ActiveWorkspace;
@@ -875,6 +877,13 @@ public partial class MainWindow
             expectedLayoutRevision: expectedLayoutRev,
             authorizedOverwriteRevision: authorizedOverwriteRevision);
 
+        if (save.IsBusy)
+        {
+            if (!silent)
+                StatusText.Text = save.ErrorMessage ?? $"Settings file is busy; retry saving layout '{layoutName}' shortly.";
+            return;
+        }
+
         if (save.ConflictDetected && !overwriteSameNameConflict)
         {
             string capturedName = layoutName;
@@ -887,6 +896,11 @@ public partial class MainWindow
                 () =>
                 {
                     SettingsLoadResult refreshed = _settingsStore.Load();
+                    if (refreshed.IsBusy)
+                    {
+                        StatusText.Text = "Settings file is busy; retry overwriting the layout shortly.";
+                        return;
+                    }
                     _loadedSettingsRevision = refreshed.Settings.Revision;
                     SaveNamedWorkspaceLayout(capturedName, silent: false, overwriteSameNameConflict: true, authorizedOverwriteRevision: conflictingDiskRev);
                 });
@@ -896,9 +910,13 @@ public partial class MainWindow
         if (save.Succeeded)
         {
             SettingsLoadResult reloaded = _settingsStore.Load();
-            _effectiveSettings = reloaded.Settings;
-            _loadedSettingsRevision = reloaded.Settings.Revision;
-            RefreshShortcutLookupSnapshot();
+            if (!reloaded.IsBusy)
+            {
+                _effectiveSettings = reloaded.Settings;
+                _loadedSettingsRevision = reloaded.Settings.Revision;
+                RefreshShortcutLookupSnapshot();
+                UpdateTopBarTooltips(_effectiveSettings.Shortcuts);
+            }
             // F-01: Update ONLY the saved layout's tracked revision; never silently advance unrelated layouts.
             _namedLayoutRevisionTracker.RecordSavedLayout(layoutName, save.SavedLayoutRevision);
         }
@@ -912,9 +930,15 @@ public partial class MainWindow
     private void RestoreNamedWorkspaceLayout(string layoutName)
     {
         SettingsLoadResult fresh = _settingsStore.Load();
+        if (fresh.IsBusy)
+        {
+            StatusText.Text = $"Settings file is busy; retry restoring layout '{layoutName}' shortly.";
+            return;
+        }
         _effectiveSettings = fresh.Settings;
         _loadedSettingsRevision = fresh.Settings.Revision;
         RefreshShortcutLookupSnapshot();
+        UpdateTopBarTooltips(_effectiveSettings.Shortcuts);
 
         if (!_effectiveSettings.Layout.NamedLayouts.TryGetValue(layoutName, out PersistedNamedLayout? layout) ||
             layout.Workspaces is not { Count: > 0 })

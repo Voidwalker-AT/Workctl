@@ -6,6 +6,11 @@ public readonly record struct TerminalCell(char Char, uint ForegroundRgb, uint B
 
 public readonly record struct TerminalBufferPoint(long LineSeqId, int Column);
 
+public readonly record struct TerminalSelectionAnchor(
+    TerminalBufferPoint Point,
+    bool IsAlternateScreen,
+    long BufferGeneration);
+
 public sealed record TerminalSelectionRange(
     TerminalBufferPoint Start,
     TerminalBufferPoint End,
@@ -331,6 +336,77 @@ public sealed class VtTerminalBuffer
                 IsAlternateScreen: _isAlternateScreen,
                 BufferGeneration: _bufferGeneration,
                 IsSelectAll: true);
+        }
+    }
+
+    public TerminalSelectionAnchor? CreateSelectionAnchorFromViewport(
+        int row,
+        int col,
+        int scrollOffsetFromBottom = 0)
+    {
+        lock (_lock)
+        {
+            if (_rows <= 0 || _cols <= 0)
+                return null;
+
+            int effectiveScrollback = _isAlternateScreen ? 0 : _scrollback.Count;
+            int offset = Math.Clamp(scrollOffsetFromBottom, 0, effectiveScrollback);
+            int totalLines = effectiveScrollback + _rows;
+            int viewportTopIdx = Math.Max(0, totalLines - _rows - offset);
+            long baseSeq = _isAlternateScreen ? 0 : _baseSeqId;
+
+            int r = Math.Clamp(row, 0, _rows - 1);
+            int c = Math.Clamp(col, 0, _cols - 1);
+
+            return new TerminalSelectionAnchor(
+                Point: new TerminalBufferPoint(baseSeq + viewportTopIdx + r, c),
+                IsAlternateScreen: _isAlternateScreen,
+                BufferGeneration: _bufferGeneration);
+        }
+    }
+
+    public TerminalSelectionRange? CreateSelectionFromAnchor(
+        TerminalSelectionAnchor anchor,
+        int endRow,
+        int endCol,
+        int scrollOffsetFromBottom = 0)
+    {
+        lock (_lock)
+        {
+            if (_rows <= 0 || _cols <= 0)
+                return null;
+            if (anchor.IsAlternateScreen != _isAlternateScreen || anchor.BufferGeneration != _bufferGeneration)
+                return null;
+
+            int effectiveScrollback = _isAlternateScreen ? 0 : _scrollback.Count;
+            long oldest = _isAlternateScreen ? 0 : _baseSeqId;
+            long newest = oldest + effectiveScrollback + _rows - 1;
+            if (anchor.Point.LineSeqId < oldest || anchor.Point.LineSeqId > newest)
+                return null;
+
+            int offset = Math.Clamp(scrollOffsetFromBottom, 0, effectiveScrollback);
+            int totalLines = effectiveScrollback + _rows;
+            int viewportTopIdx = Math.Max(0, totalLines - _rows - offset);
+
+            int er = Math.Clamp(endRow, 0, _rows - 1);
+            int ec = Math.Clamp(endCol, 0, _cols - 1);
+            int sc = Math.Clamp(anchor.Point.Column, 0, _cols - 1);
+
+            long startSeq = anchor.Point.LineSeqId;
+            long endSeq = oldest + viewportTopIdx + er;
+
+            if (startSeq > endSeq || (startSeq == endSeq && sc > ec))
+            {
+                (startSeq, endSeq) = (endSeq, startSeq);
+                (sc, ec) = (ec, sc);
+            }
+
+            return new TerminalSelectionRange(
+                Start: new TerminalBufferPoint(startSeq, sc),
+                End: new TerminalBufferPoint(endSeq, ec),
+                IsAlternateScreen: _isAlternateScreen,
+                BufferGeneration: _bufferGeneration,
+                IsSelectAll: false);
         }
     }
 
@@ -1018,7 +1094,12 @@ public sealed class VtTerminalBuffer
                 else if (p0 == 3)
                 {
                     ClearGrid();
-                    if (!_isAlternateScreen) _scrollback.Clear();
+                    if (!_isAlternateScreen)
+                    {
+                        _scrollback.Clear();
+                        _scrollbackSoftWrapped.Clear();
+                        _bufferGeneration++;
+                    }
                 }
                 else if (p0 == 0) ClearFromCursorToEnd();
                 else if (p0 == 1) ClearFromStartToCursor();

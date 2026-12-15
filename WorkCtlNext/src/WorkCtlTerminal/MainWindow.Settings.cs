@@ -184,13 +184,24 @@ public partial class MainWindow
         _ = m;
     }
 
+    private static string FormatLabelWithChord(string baseLabel, IReadOnlyDictionary<string, string> shortcuts, string actionId)
+    {
+        string chord = ShortcutRegistry.GetChord(shortcuts, actionId);
+        return string.IsNullOrEmpty(chord) ? baseLabel : $"{baseLabel} ({chord})";
+    }
+
     private void UpdateTopBarTooltips(IReadOnlyDictionary<string, string> shortcuts)
     {
-        BtnNewDefaultTab.ToolTip = $"New Default Shell Tab ({ShortcutRegistry.GetChord(shortcuts, "terminal.new_tab")})";
-        BtnProfilePicker.ToolTip = $"Shell Profile Picker ({ShortcutRegistry.GetChord(shortcuts, "terminal.profile_picker")})";
-        BtnToolsMenu.ToolTip = $"Workstation Tools & Modules ({ShortcutRegistry.GetChord(shortcuts, "open.tools")})";
-        BtnShortcutsRef.ToolTip = $"Keyboard Shortcut Quick Reference ({ShortcutRegistry.GetChord(shortcuts, "open.shortcut_reference")})";
-        BtnTopSettings.ToolTip = $"Open Settings ({ShortcutRegistry.GetChord(shortcuts, "open.settings")})";
+        BtnNewDefaultTab.ToolTip = FormatLabelWithChord("New Default Shell Tab", shortcuts, "terminal.new_tab");
+        BtnProfilePicker.ToolTip = FormatLabelWithChord("Shell Profile Picker", shortcuts, "terminal.profile_picker");
+        BtnWorkspaceMenu.ToolTip = FormatLabelWithChord("Workspace & Preset Menu", shortcuts, "workspace.preset_picker");
+        BtnToolsMenu.ToolTip = FormatLabelWithChord("Workstation Tools & Modules", shortcuts, "open.tools");
+        BtnShortcutsRef.ToolTip = FormatLabelWithChord("Keyboard Shortcut Quick Reference", shortcuts, "open.shortcut_reference");
+        BtnTopSettings.ToolTip = FormatLabelWithChord("Open Settings", shortcuts, "open.settings");
+        if (_activeTerminalRuntime is { } activeTerm)
+            UpdateProfileFooter(activeTerm);
+        if (ShortcutRefOverlay.Visibility == Visibility.Visible)
+            PopulateShortcutReference(ShortcutRefSearchBox.Text);
     }
 
     private void UpdateAdaptiveOverlayLayout()
@@ -333,8 +344,14 @@ public partial class MainWindow
 
     private void ReleaseFocusToWorkCtlChrome()
     {
+        _focusReleasedToChrome = true;
         BtnToolsMenu.Focus();
-        StatusText.Text = $"Focus released to WorkCtl chrome (active shell unchanged). Press {ShortcutRegistry.GetChord(_effectiveSettings.Shortcuts, "terminal.focus")} to return focus to terminal.";
+        Keyboard.Focus(BtnToolsMenu);
+        string focusChord = ShortcutRegistry.GetChord(_effectiveSettings.Shortcuts, "terminal.focus");
+        string returnHint = string.IsNullOrEmpty(focusChord)
+            ? "Click the terminal to return focus."
+            : $"Press {focusChord} to return focus to terminal.";
+        StatusText.Text = $"Focus released to WorkCtl chrome (active shell unchanged). {returnHint}";
     }
 
     private void PopulateShortcutReference(string? filter)
@@ -549,6 +566,14 @@ public partial class MainWindow
         }
 
         SettingsSaveResult save = _settingsStore.Save(_settingsDraft, _loadedSettingsRevision, forceOverwrite: false);
+        if (save.IsBusy)
+        {
+            _telemetryLogger.Emit("WorkCtlTerminal", TelemetryCategory.EssentialDiagnostics, DiagnosticSeverity.Warning, "settings.saved", "busy");
+            TxtSettingsValidationMessage.Text = save.ErrorMessage ?? "Settings file is currently locked by another WorkCtl process. Your pending changes were preserved — retry saving shortly.";
+            SettingsValidationBanner.Visibility = Visibility.Visible;
+            StatusText.Text = "Settings file busy; pending edits preserved — retry Save.";
+            return;
+        }
         if (save.ConflictDetected)
         {
             ShowDarkConfirmation(
@@ -916,34 +941,64 @@ public partial class MainWindow
         ShortcutMigrationPreview migration = ShortcutRegistry.PreviewR5Migration(d);
         if (migration.MigrationAvailable && !d.ShortcutMigrationDismissed)
         {
+            bool hasConflicts = migration.Conflicts is { Count: > 0 };
             var migBorder = new Border
             {
                 Padding = new Thickness(10),
                 Margin = new Thickness(0, 0, 0, 10),
                 CornerRadius = new CornerRadius(4),
                 Background = SemanticBrush("SurfaceSecondaryBrush"),
-                BorderBrush = SemanticBrush("AccentWarningBrush"),
+                BorderBrush = SemanticBrush(hasConflicts ? "AccentErrorBrush" : "AccentWarningBrush"),
                 BorderThickness = new Thickness(1)
             };
             var migStack = new StackPanel();
             migStack.Children.Add(new TextBlock
             {
-                Text = $"R5.1 Recommended Keyboard Defaults Available ({migration.ProposedUpdates.Count} update(s))",
+                Text = hasConflicts
+                    ? $"R5 Recommended Keyboard Defaults — {migration.Conflicts!.Count} Conflict(s) Detected"
+                    : $"R5 Recommended Keyboard Defaults Available ({migration.ProposedUpdates.Count} update(s))",
                 FontSize = 12,
                 FontWeight = FontWeights.SemiBold,
-                Foreground = SemanticBrush("AccentWarningBrush")
+                Foreground = SemanticBrush(hasConflicts ? "AccentErrorBrush" : "AccentWarningBrush")
             });
-            migStack.Children.Add(MakeHelpText("Your existing R4 bindings have been preserved. Adopting R5.1 defaults aligns WorkCtl with Windows Terminal conventions (Ctrl+Shift+T new tab, Ctrl+Shift+A select all, Ctrl+Shift+I assistant, Ctrl+Shift+Space escape hatch) while keeping your custom overrides."));
-            var migButtons = new WrapPanel();
-            migButtons.Children.Add(MakeDrawerButton("Adopt R5.1 Defaults (Preserve Custom)", (_, _) =>
+            migStack.Children.Add(MakeHelpText(hasConflicts
+                ? "Adopting R5 defaults would collide with one or more of your custom bindings. No bindings were changed. Choose how to proceed:"
+                : "Your existing R4 bindings have been preserved. Adopting R5 defaults aligns WorkCtl with Windows Terminal conventions (Ctrl+Shift+T new tab, Ctrl+Shift+A select all, Ctrl+Shift+I assistant, Ctrl+Shift+Space escape hatch) while keeping your custom overrides."));
+
+            if (hasConflicts && migration.Conflicts is not null)
             {
-                ShortcutRegistry.ApplyR5RecommendedDefaults(d, overwriteUserCustomOverrides: false);
-                MarkSettingsDirty();
-                RenderSettingsPage("shortcuts", searchQuery);
-            }));
+                string conflictSummary = string.Join("; ", migration.Conflicts.Select(c => $"{c.ActionId} ({c.Chord}): {c.Reason}"));
+                migStack.Children.Add(MakeHelpText(conflictSummary, "AccentErrorBrush"));
+            }
+
+            var migButtons = new WrapPanel();
+            if (!hasConflicts)
+            {
+                migButtons.Children.Add(MakeDrawerButton("Adopt R5 Defaults (Preserve Custom)", (_, _) =>
+                {
+                    ShortcutMigrationPreview applied = ShortcutRegistry.ApplyR5RecommendedDefaults(d, ShortcutMigrationResolution.AdoptNonConflictingOnly);
+                    if (applied.Applied)
+                    {
+                        MarkSettingsDirty();
+                        RenderSettingsPage("shortcuts", searchQuery);
+                    }
+                }));
+            }
+            else
+            {
+                migButtons.Children.Add(MakeDrawerButton("Adopt & Overwrite Conflicting Custom", (_, _) =>
+                {
+                    ShortcutMigrationPreview applied = ShortcutRegistry.ApplyR5RecommendedDefaults(d, ShortcutMigrationResolution.AdoptAndOverwriteConflictingCustom);
+                    if (applied.Applied)
+                    {
+                        MarkSettingsDirty();
+                        RenderSettingsPage("shortcuts", searchQuery);
+                    }
+                }));
+            }
             migButtons.Children.Add(MakeDrawerButton("Keep Legacy R4 Bindings", (_, _) =>
             {
-                d.ShortcutMigrationDismissed = true;
+                ShortcutRegistry.ApplyR5RecommendedDefaults(d, ShortcutMigrationResolution.KeepLegacy);
                 MarkSettingsDirty();
                 RenderSettingsPage("shortcuts", searchQuery);
             }));
@@ -953,7 +1008,7 @@ public partial class MainWindow
         }
 
         var topActions = new WrapPanel { Margin = new Thickness(0, 0, 0, 8) };
-        topActions.Children.Add(MakeDrawerButton($"Open Quick Reference ({ShortcutRegistry.GetChord(d.Shortcuts, "open.shortcut_reference")})", (_, _) => { CancelAndCloseSettings(); ToggleShortcutReference(); }));
+        topActions.Children.Add(MakeDrawerButton(FormatLabelWithChord("Open Quick Reference", d.Shortcuts, "open.shortcut_reference"), (_, _) => { CancelAndCloseSettings(); ToggleShortcutReference(); }));
         topActions.Children.Add(MakeDrawerButton("Restore All Shortcut Defaults", (_, _) =>
         {
             ShowDarkConfirmation(

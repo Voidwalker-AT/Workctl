@@ -47,11 +47,19 @@ public partial class MainWindow : Window
 
     private volatile bool _windowClosed;
 
+    private sealed record CommandPaletteItem(string Category, string Label, string Shortcut, string SearchAliases, Action Execute)
+    {
+        public Visibility HasShortcutVisibility => string.IsNullOrWhiteSpace(Shortcut) ? Visibility.Collapsed : Visibility.Visible;
+    }
+
     private string? _activeModule;
     private List<DrawerItem> _allDrawerItems = [];
     private List<DrawerItem> _filteredDrawerItems = [];
-    private List<DrawerItem> _paletteAllItems = [];
-    private List<DrawerItem> _paletteFilteredItems = [];
+    private List<CommandPaletteItem> _paletteAllItems = [];
+    private List<CommandPaletteItem> _paletteFilteredItems = [];
+    private bool _focusReleasedToChrome;
+    private long _safeCopyGeneration;
+    private CancellationTokenSource? _safeCopyCts;
     private Action? _pendingConfirmAction;
     private IReadOnlyList<ProcessEntrySnapshot> _lastAllProcesses = [];
     private string _currentFileBrowserDir;
@@ -338,7 +346,20 @@ public partial class MainWindow : Window
                     ? "Running"
                     : "Ready";
         TxtProfileInfo.Text = $"{term.Label}{cwdPart} \u00B7 {stateTag}";
-        TxtProfileInfo.ToolTip = $"{term.Label} \u00B7 PID {term.Session.ProcessId}\nExecutable: {term.Session.ShellExecutable}\nShortcuts: Alt+Shift+V/H Split \u00B7 Alt+Shift+Z Maximize \u00B7 Ctrl+Shift+K Palette \u00B7 Ctrl+, Settings";
+        IReadOnlyDictionary<string, string> sc = _effectiveSettings.Shortcuts;
+        var shortcutParts = new List<string>(5);
+        string splitV = ShortcutRegistry.GetChord(sc, "workspace.split_right");
+        string splitH = ShortcutRegistry.GetChord(sc, "workspace.split_down");
+        if (!string.IsNullOrEmpty(splitV) || !string.IsNullOrEmpty(splitH))
+            shortcutParts.Add($"{(string.IsNullOrEmpty(splitV) ? "-" : splitV)}/{(string.IsNullOrEmpty(splitH) ? "-" : splitH)} Split");
+        string maxChord = ShortcutRegistry.GetChord(sc, "workspace.toggle_maximize");
+        if (!string.IsNullOrEmpty(maxChord)) shortcutParts.Add($"{maxChord} Maximize");
+        string palChord = ShortcutRegistry.GetChord(sc, "open.palette");
+        if (!string.IsNullOrEmpty(palChord)) shortcutParts.Add($"{palChord} Palette");
+        string setChord = ShortcutRegistry.GetChord(sc, "open.settings");
+        if (!string.IsNullOrEmpty(setChord)) shortcutParts.Add($"{setChord} Settings");
+        string shortcutLine = shortcutParts.Count > 0 ? $"\nShortcuts: {string.Join(" \u00B7 ", shortcutParts)}" : string.Empty;
+        TxtProfileInfo.ToolTip = $"{term.Label} \u00B7 PID {term.Session.ProcessId}\nExecutable: {term.Session.ShellExecutable}{shortcutLine}";
     }
 
     private ShellSessionEvaluation EvaluateTerminalRuntime(TerminalPaneRuntime term)
@@ -610,7 +631,7 @@ public partial class MainWindow : Window
         if (actionId is null)
             return;
 
-        if (activeScope == ShortcutScope.Terminal && ActiveTerminalCanvas is { } activeCanvas)
+        if (activeScope == ShortcutScope.Terminal && ActiveTerminalCanvas is { } activeCanvas && IsTerminalKeyboardFocusOwned(activeCanvas))
         {
             var termState = new TerminalRoutingState(
                 IsAlternateScreen: activeCanvas.IsAlternateScreenActive,
@@ -1565,6 +1586,15 @@ public partial class MainWindow : Window
         PopulateDrawerItems(items);
     }
 
+    private bool IsTerminalKeyboardFocusOwned(TerminalCanvasControl activeCanvas)
+    {
+        if (activeCanvas.IsKeyboardFocusWithin)
+            _focusReleasedToChrome = false;
+        return !_focusReleasedToChrome
+            && activeCanvas.IsKeyboardFocusWithin
+            && SearchBar.Visibility != Visibility.Visible;
+    }
+
     // --- 6. Command Palette (Centered Floating Overlay — Working Features Only) ---
     private void ToggleCommandPalette()
     {
@@ -1580,60 +1610,71 @@ public partial class MainWindow : Window
         _paletteAllItems =
         [
             // APPLICATION
-            new($"[APPLICATION]  Open Settings ({Chord("open.settings")})", (Action)(() => ToggleSettingsOverlay())),
-            new($"[APPLICATION]  Keyboard Shortcut Quick Reference ({Chord("open.shortcut_reference")})", (Action)ToggleShortcutReference),
-            new($"[APPLICATION]  Open Tools Menu ({Chord("open.tools")})", (Action)OpenToolsMenu),
-            new($"[APPLICATION]  Open Shell Profile Picker ({Chord("terminal.profile_picker")})", (Action)OpenProfilePickerMenu),
+            new("APPLICATION", "Open Settings", Chord("open.settings"), "preferences config options", () => ToggleSettingsOverlay()),
+            new("APPLICATION", "Keyboard Shortcut Reference", Chord("open.shortcut_reference"), "keybindings hotkeys cheatsheet", ToggleShortcutReference),
+            new("APPLICATION", "Open Tools Menu", Chord("open.tools"), "modules drawer menu", OpenToolsMenu),
+            new("APPLICATION", "Shell Profile Picker", Chord("terminal.profile_picker"), "pwsh powershell cmd", OpenProfilePickerMenu),
 
             // TERMINAL
-            new($"[TERMINAL]     New Default Shell Tab ({Chord("terminal.new_tab")})", (Action)(() => OpenNewTab(_effectiveSettings.Startup.ResolveShellProfile(), ResolveDefaultStartingDirectory()))),
-            new("[TERMINAL]     New PowerShell 7 Tab", (Action)(() => OpenNewTab(TerminalShellProfile.PowerShell))),
-            new("[TERMINAL]     New Windows PowerShell 5.1 Tab", (Action)(() => OpenNewTab(TerminalShellProfile.WindowsPowerShell))),
-            new("[TERMINAL]     New CMD Tab", (Action)(() => OpenNewTab(TerminalShellProfile.Cmd))),
-            new($"[TERMINAL]     Find in Terminal ({Chord("terminal.find")})", (Action)OpenSearchBar),
-            new($"[TERMINAL]     Select All Terminal Output ({Chord("terminal.select_all")})", (Action)(() => ActiveTerminalCanvas?.SelectAll())),
-            new($"[TERMINAL]     Copy Selected Terminal Text ({Chord("terminal.copy")})", (Action)(() => ActiveTerminalCanvas?.CopySelectionToClipboard())),
-            new($"[TERMINAL]     Release Focus to WorkCtl ({Chord("terminal.release_focus_to_workctl")})", (Action)ReleaseFocusToWorkCtlChrome),
-            new($"[TERMINAL]     Zoom In Font ({Chord("terminal.zoom_in")})", (Action)(() => ActiveTerminalCanvas?.AdjustFontSize(1.0))),
-            new($"[TERMINAL]     Zoom Out Font ({Chord("terminal.zoom_out")})", (Action)(() => ActiveTerminalCanvas?.AdjustFontSize(-1.0))),
-            new($"[TERMINAL]     Reset Font Size ({Chord("terminal.zoom_reset")})", (Action)(() => ActiveTerminalCanvas?.ResetFontSize())),
-            new($"[WORKSPACE]    Split Pane Right ({Chord("workspace.split_right")})", (Action)(() => SplitActivePane(SplitOrientation.Vertical))),
-            new($"[WORKSPACE]    Split Pane Down ({Chord("workspace.split_down")})", (Action)(() => SplitActivePane(SplitOrientation.Horizontal))),
-            new($"[WORKSPACE]    Toggle Maximize Pane ({Chord("workspace.toggle_maximize")})", (Action)(() => ToggleMaximizePane())),
-            new($"[WORKSPACE]    Equalize Split Ratios ({Chord("workspace.equalize_splits")})", (Action)EqualizeActiveWorkspaceSplits),
-            new("[WORKSPACE]    Preset: Dual Terminal", (Action)(() => OpenPresetWorkspace(WorkspacePresetKind.DualTerminal))),
-            new("[WORKSPACE]    Preset: Development (Files + Terminal)", (Action)(() => OpenPresetWorkspace(WorkspacePresetKind.Development))),
-            new("[WORKSPACE]    Preset: Project Workspace (Projects/Files + Terminal)", (Action)(() => OpenPresetWorkspace(WorkspacePresetKind.ProjectWorkspace))),
-            new("[WORKSPACE]    Duplicate Workspace Layout", (Action)DuplicateActiveWorkspaceLayout),
-            new("[WORKSPACE]    Save Workspace Layout", (Action)(() => SaveWorkspaceLayoutsToSettings(silent: false))),
-            new($"[WORKSPACE]    New Independent Window ({Chord("window.new")})", (Action)OpenNewIndependentWindow),
+            new("TERMINAL", "New Default Shell Tab", Chord("terminal.new_tab"), "open tab shell", () => OpenNewTab(_effectiveSettings.Startup.ResolveShellProfile(), ResolveDefaultStartingDirectory())),
+            new("TERMINAL", "New PowerShell 7 Tab", string.Empty, "pwsh shell tab", () => OpenNewTab(TerminalShellProfile.PowerShell)),
+            new("TERMINAL", "New Windows PowerShell 5.1 Tab", string.Empty, "powershell.exe winps", () => OpenNewTab(TerminalShellProfile.WindowsPowerShell)),
+            new("TERMINAL", "New CMD Tab", string.Empty, "command prompt cmd.exe", () => OpenNewTab(TerminalShellProfile.Cmd)),
+            new("TERMINAL", "Find in Terminal", Chord("terminal.find"), "search scrollback", OpenSearchBar),
+            new("TERMINAL", "Select All Terminal Output", Chord("terminal.select_all"), "copy all buffer", () => ActiveTerminalCanvas?.SelectAll()),
+            new("TERMINAL", "Copy Selected Terminal Text", Chord("terminal.copy"), "clipboard selection", () => ActiveTerminalCanvas?.CopySelectionToClipboard()),
+            new("TERMINAL", "Release Focus to WorkCtl Chrome", Chord("terminal.release_focus_to_workctl"), "escape hatch focus", ReleaseFocusToWorkCtlChrome),
+            new("TERMINAL", "Zoom In Terminal Font", Chord("terminal.zoom_in"), "larger text font", () => ActiveTerminalCanvas?.AdjustFontSize(1.0)),
+            new("TERMINAL", "Zoom Out Terminal Font", Chord("terminal.zoom_out"), "smaller text font", () => ActiveTerminalCanvas?.AdjustFontSize(-1.0)),
+            new("TERMINAL", "Reset Terminal Font Size", Chord("terminal.zoom_reset"), "default font zoom", () => ActiveTerminalCanvas?.ResetFontSize()),
 
-            // MACHINE
-            new($"[MACHINE]      Open Task Manager Drawer ({Chord("open.tasks")})", (Action)ToggleTasksOverlay),
+            // WORKSPACE
+            new("WORKSPACE", "Split Pane Right", Chord("workspace.split_right"), "vertical split pane", () => SplitActivePane(SplitOrientation.Vertical)),
+            new("WORKSPACE", "Split Pane Down", Chord("workspace.split_down"), "horizontal split pane", () => SplitActivePane(SplitOrientation.Horizontal)),
+            new("WORKSPACE", "Toggle Maximize Pane", Chord("workspace.toggle_maximize"), "zoom pane restore", () => ToggleMaximizePane()),
+            new("WORKSPACE", "Equalize Split Ratios", Chord("workspace.equalize_splits"), "balance panes", EqualizeActiveWorkspaceSplits),
+            new("WORKSPACE", "Preset: Dual Terminal", string.Empty, "workspace layout two terminals", () => OpenPresetWorkspace(WorkspacePresetKind.DualTerminal)),
+            new("WORKSPACE", "Preset: Development (Files + Terminal)", string.Empty, "workspace layout dev", () => OpenPresetWorkspace(WorkspacePresetKind.Development)),
+            new("WORKSPACE", "Preset: Project Workspace", string.Empty, "workspace layout projects files", () => OpenPresetWorkspace(WorkspacePresetKind.ProjectWorkspace)),
+            new("WORKSPACE", "Duplicate Workspace Layout", string.Empty, "clone workspace", DuplicateActiveWorkspaceLayout),
+            new("WORKSPACE", "Save Workspace Layout", string.Empty, "persist named layout", () => SaveWorkspaceLayoutsToSettings(silent: false)),
+            new("WORKSPACE", "New Independent Window", Chord("window.new"), "window spawn", OpenNewIndependentWindow),
 
-            // FILESYSTEM
-            new($"[FILESYSTEM]   Open Files Explorer Drawer ({Chord("open.files")})", (Action)ToggleFilesOverlay),
-
-            // DEVELOPMENT
-            new($"[DEVELOPMENT]  Open Projects & Runtimes Drawer — WSCTL / ULVO / UTAVO ({Chord("open.projects")})", (Action)ToggleProjectsOverlay),
-
-            // PACKAGES
-            new($"[PACKAGES]     Open Packages Drawer — WinGet & Scoop ({Chord("open.packages")})", (Action)TogglePackagesOverlay),
-
-            // INTELLIGENCE
-            new($"[INTELLIGENCE] Open Local AI Assistant ({Chord("open.assistant")})", (Action)(() => ToggleAssistantOverlay())),
-            new($"[INTELLIGENCE] Local Learning Heuristic: {(learnStats.Enabled ? "ON — Click to Disable" : "OFF — Click to Enable")}", (Action)ToggleLocalLearning),
-            new($"[INTELLIGENCE] Inspect Local Learning Data ({learnStats.EventCount} events, {learnStats.UniqueStems} stems)", (Action)InspectLocalLearning),
-            new("[INTELLIGENCE] Clear Local Learning Data", (Action)ClearLocalLearning),
-
-            // REFERENCE
-            new($"[REFERENCE]    Open Unified Command Guide ({Chord("open.guide")})", (Action)ToggleGuideOverlay)
+            // TOOLS & MODULES
+            new("TOOLS", "Task Manager Drawer", Chord("open.tasks"), "machine processes cpu memory", ToggleTasksOverlay),
+            new("TOOLS", "Files Explorer Drawer", Chord("open.files"), "filesystem browse directory", ToggleFilesOverlay),
+            new("TOOLS", "Projects & Runtimes (WSCTL / ULVO / UTAVO)", Chord("open.projects"), "development repos", ToggleProjectsOverlay),
+            new("TOOLS", "Packages Drawer (WinGet & Scoop)", Chord("open.packages"), "install upgrade packages", TogglePackagesOverlay),
+            new("TOOLS", "Local AI Assistant", Chord("open.assistant"), "intelligence help explain", () => ToggleAssistantOverlay()),
+            new("TOOLS", $"Local Learning Heuristic: {(learnStats.Enabled ? "ON — Disable" : "OFF — Enable")}", string.Empty, "intelligence frequency", ToggleLocalLearning),
+            new("TOOLS", $"Inspect Local Learning ({learnStats.EventCount} events, {learnStats.UniqueStems} stems)", string.Empty, "intelligence stats", InspectLocalLearning),
+            new("TOOLS", "Clear Local Learning Data", string.Empty, "intelligence reset", ClearLocalLearning),
+            new("TOOLS", "Unified Command Guide", Chord("open.guide"), "reference help commands", ToggleGuideOverlay)
         ];
 
         PaletteFilterBox.Text = string.Empty;
         ApplyPaletteFilter();
         CommandPaletteOverlay.Visibility = Visibility.Visible;
+
+        // Optional 120ms reduced-motion-aware fade on the card.
+        if (SystemParameters.ClientAreaAnimation && !_effectiveSettings.Appearance.ReducedMotion)
+        {
+            CommandPaletteCard.Opacity = 0.0;
+            var fade = new System.Windows.Media.Animation.DoubleAnimation(0.0, 1.0, TimeSpan.FromMilliseconds(120))
+            {
+                FillBehavior = System.Windows.Media.Animation.FillBehavior.Stop
+            };
+            fade.Completed += (_, _) => CommandPaletteCard.Opacity = 1.0;
+            CommandPaletteCard.BeginAnimation(OpacityProperty, fade);
+        }
+        else
+        {
+            CommandPaletteCard.BeginAnimation(OpacityProperty, null);
+            CommandPaletteCard.Opacity = 1.0;
+        }
+
         PaletteFilterBox.Focus();
+        Keyboard.Focus(PaletteFilterBox);
         _telemetryLogger.Emit("WorkCtlTerminal", TelemetryCategory.EssentialDiagnostics, DiagnosticSeverity.Info, "palette.opened", "ok");
     }
 
@@ -1656,12 +1697,23 @@ public partial class MainWindow : Window
     private void ApplyPaletteFilter()
     {
         string filter = PaletteFilterBox.Text.Trim();
+        PaletteFilterPlaceholder.Visibility = string.IsNullOrEmpty(PaletteFilterBox.Text) ? Visibility.Visible : Visibility.Collapsed;
+
         _paletteFilteredItems = string.IsNullOrWhiteSpace(filter)
             ? _paletteAllItems.ToList()
-            : _paletteAllItems.Where(i => i.Display.Contains(filter, StringComparison.OrdinalIgnoreCase)).ToList();
+            : _paletteAllItems.Where(i =>
+                i.Label.Contains(filter, StringComparison.OrdinalIgnoreCase) ||
+                i.Category.Contains(filter, StringComparison.OrdinalIgnoreCase) ||
+                i.Shortcut.Contains(filter, StringComparison.OrdinalIgnoreCase) ||
+                i.SearchAliases.Contains(filter, StringComparison.OrdinalIgnoreCase)).ToList();
 
-        PaletteList.ItemsSource = _paletteFilteredItems.Select(i => i.Display).ToList();
-        if (_paletteFilteredItems.Count > 0)
+        var view = new System.Windows.Data.ListCollectionView(_paletteFilteredItems);
+        view.GroupDescriptions.Add(new System.Windows.Data.PropertyGroupDescription(nameof(CommandPaletteItem.Category)));
+        PaletteList.ItemsSource = view;
+
+        bool hasResults = _paletteFilteredItems.Count > 0;
+        TxtPaletteEmptyState.Visibility = hasResults ? Visibility.Collapsed : Visibility.Visible;
+        if (hasResults)
             PaletteList.SelectedIndex = 0;
     }
 
@@ -1690,14 +1742,11 @@ public partial class MainWindow : Window
 
     private void ExecuteSelectedPaletteItem()
     {
-        int idx = PaletteList.SelectedIndex;
-        if (idx < 0 || idx >= _paletteFilteredItems.Count)
+        if (PaletteList.SelectedItem is not CommandPaletteItem item)
             return;
 
-        DrawerItem item = _paletteFilteredItems[idx];
         CloseCommandPalette();
-        if (item.Payload is Action act)
-            act();
+        item.Execute();
     }
 
     private void ToggleLocalLearning()
@@ -1730,15 +1779,45 @@ public partial class MainWindow : Window
     // --- Selection Detail Panel ---
     private void SafeCopyToClipboard(string text)
     {
-        try
+        _ = SafeCopyToClipboardAsync(text);
+    }
+
+    private async Task SafeCopyToClipboardAsync(string text)
+    {
+        if (string.IsNullOrEmpty(text))
+            return;
+
+        long gen = Interlocked.Increment(ref _safeCopyGeneration);
+        CancellationTokenSource? prev = Interlocked.Exchange(ref _safeCopyCts, new CancellationTokenSource());
+        try { prev?.Cancel(); } catch { }
+        try { prev?.Dispose(); } catch { }
+        CancellationToken ct = _safeCopyCts?.Token ?? CancellationToken.None;
+
+        const int maxAttempts = 5;
+        for (int attempt = 0; attempt < maxAttempts; attempt++)
         {
-            Clipboard.SetText(text);
-            StatusText.Text = $"Copied: {text}";
+            if (ct.IsCancellationRequested || Volatile.Read(ref _safeCopyGeneration) != gen || _windowClosed)
+                return;
+
+            try
+            {
+                Clipboard.SetDataObject(text, copy: true);
+                StatusText.Text = $"Copied: {text}";
+                return;
+            }
+            catch (System.Runtime.InteropServices.COMException) when (attempt < maxAttempts - 1)
+            {
+                try { await Task.Delay(20 * (attempt + 1), ct); }
+                catch (OperationCanceledException) { return; }
+            }
+            catch
+            {
+                break;
+            }
         }
-        catch
-        {
-            StatusText.Text = "Clipboard unavailable; copy skipped.";
-        }
+
+        if (Volatile.Read(ref _safeCopyGeneration) == gen && !_windowClosed)
+            StatusText.Text = "Clipboard is busy in another app; retry copy shortly.";
     }
 
     private void OnOverlaySelectionChanged(object sender, SelectionChangedEventArgs e)

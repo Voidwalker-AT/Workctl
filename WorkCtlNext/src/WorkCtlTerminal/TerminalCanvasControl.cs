@@ -38,9 +38,9 @@ public sealed class TerminalCanvasControl : FrameworkElement
 
     private bool _isSelecting;
     private TerminalSelectionRange? _selection;
-    private int _dragAnchorRow;
-    private int _dragAnchorCol;
-    private int _dragAnchorScrollOffset;
+    private TerminalSelectionAnchor? _dragAnchor;
+    private long _clipboardCopyGeneration;
+    private CancellationTokenSource? _clipboardCopyCts;
 
     public bool HasSelection => _buffer is not null && _selection is { } sel && _buffer.IsSelectionValid(sel);
     public bool IsAlternateScreenActive => _buffer?.IsAlternateScreen ?? false;
@@ -204,6 +204,7 @@ public sealed class TerminalCanvasControl : FrameworkElement
     public void ClearSelection()
     {
         _isSelecting = false;
+        _dragAnchor = null;
         _selection = null;
     }
 
@@ -244,37 +245,58 @@ public sealed class TerminalCanvasControl : FrameworkElement
         if (string.IsNullOrEmpty(text))
             return false;
 
-        if (TrySetClipboardTextWithRetry(text))
-        {
-            StatusNotification?.Invoke("Copied selected terminal text to clipboard.");
-            ClearSelection();
-            InvalidateVisual();
-            return true;
-        }
-
-        StatusNotification?.Invoke("Clipboard is busy; could not copy selected terminal text.");
-        return false;
+        _ = CopyTextToClipboardAsync(text, clearSelectionOnSuccess: true);
+        return true;
     }
 
-    private static bool TrySetClipboardTextWithRetry(string text)
+    public async Task<bool> CopyTextToClipboardAsync(string text, bool clearSelectionOnSuccess = false)
     {
+        if (string.IsNullOrEmpty(text))
+            return false;
+
+        long gen = Interlocked.Increment(ref _clipboardCopyGeneration);
+        CancellationTokenSource? prevCts = Interlocked.Exchange(ref _clipboardCopyCts, new CancellationTokenSource());
+        try { prevCts?.Cancel(); } catch { }
+        try { prevCts?.Dispose(); } catch { }
+        CancellationToken ct = _clipboardCopyCts?.Token ?? CancellationToken.None;
+
         const int maxAttempts = 5;
         for (int attempt = 0; attempt < maxAttempts; attempt++)
         {
+            if (ct.IsCancellationRequested || Volatile.Read(ref _clipboardCopyGeneration) != gen)
+                return false;
+
             try
             {
                 Clipboard.SetDataObject(text, copy: true);
+                if (clearSelectionOnSuccess)
+                {
+                    ClearSelection();
+                    InvalidateVisual();
+                }
+                StatusNotification?.Invoke("Copied selected terminal text to clipboard.");
                 return true;
             }
             catch (System.Runtime.InteropServices.COMException) when (attempt < maxAttempts - 1)
             {
-                System.Threading.Thread.Sleep(20 * (attempt + 1));
+                try
+                {
+                    // Non-blocking STA-compatible retry: yields WPF message pump instead of Thread.Sleep.
+                    await Task.Delay(20 * (attempt + 1), ct);
+                }
+                catch (OperationCanceledException)
+                {
+                    return false;
+                }
             }
             catch
             {
-                return false;
+                break;
             }
         }
+
+        if (Volatile.Read(ref _clipboardCopyGeneration) == gen)
+            StatusNotification?.Invoke("Clipboard is busy in another app; retry copying selected text.");
         return false;
     }
 
@@ -458,9 +480,7 @@ public sealed class TerminalCanvasControl : FrameworkElement
 
             _isSelecting = true;
             _selection = null;
-            _dragAnchorRow = r;
-            _dragAnchorCol = c;
-            _dragAnchorScrollOffset = _scrollOffset;
+            _dragAnchor = _buffer.CreateSelectionAnchorFromViewport(r, c, _scrollOffset);
             CaptureMouse();
             InvalidateVisual();
             e.Handled = true;
@@ -494,14 +514,32 @@ public sealed class TerminalCanvasControl : FrameworkElement
         base.OnMouseMove(e);
         if (_isSelecting && _buffer is not null)
         {
-            (int r, int c) = HitTestCell(e.GetPosition(this));
-            if (_dragAnchorRow != r || _dragAnchorCol != c || _dragAnchorScrollOffset != _scrollOffset)
+            if (_dragAnchor is not { } anchor)
             {
-                _selection = _buffer.CreateSelectionFromViewport(_dragAnchorRow, _dragAnchorCol, r, c, _scrollOffset);
+                _isSelecting = false;
+                _selection = null;
+                if (IsMouseCaptured) ReleaseMouseCapture();
+                InvalidateVisual();
+                return;
+            }
+
+            (int r, int c) = HitTestCell(e.GetPosition(this));
+            TerminalSelectionRange? updated = _buffer.CreateSelectionFromAnchor(anchor, r, c, _scrollOffset);
+            if (updated is null)
+            {
+                // Anchor invalidated by scrollback eviction, resize, alt-screen switch, or CSI 3 J.
+                _isSelecting = false;
+                _dragAnchor = null;
+                _selection = null;
+                if (IsMouseCaptured) ReleaseMouseCapture();
+            }
+            else if (updated.Start.LineSeqId == updated.End.LineSeqId && updated.Start.Column == updated.End.Column)
+            {
+                _selection = null;
             }
             else
             {
-                _selection = null;
+                _selection = updated;
             }
             InvalidateVisual();
             return;
@@ -546,6 +584,8 @@ public sealed class TerminalCanvasControl : FrameworkElement
     protected override void OnLostMouseCapture(MouseEventArgs e)
     {
         base.OnLostMouseCapture(e);
+        _isSelecting = false;
+        _dragAnchor = null;
         _forwardedMouseButton = null;
         _lastMouseMotionCell = null;
     }
@@ -583,6 +623,7 @@ public sealed class TerminalCanvasControl : FrameworkElement
         if (_isSelecting && e.ChangedButton == MouseButton.Left)
         {
             _isSelecting = false;
+            _dragAnchor = null;
             ReleaseMouseCapture();
             if (CopyOnSelect && HasSelection)
                 CopySelectionToClipboard();
@@ -639,6 +680,22 @@ public sealed class TerminalCanvasControl : FrameworkElement
         }
 
         _scrollOffset = Math.Clamp(_scrollOffset + lines, 0, _buffer.ScrollbackCount);
+        if (_isSelecting && _dragAnchor is { } anchor)
+        {
+            (int r, int c) = HitTestCell(e.GetPosition(this));
+            TerminalSelectionRange? updated = _buffer.CreateSelectionFromAnchor(anchor, r, c, _scrollOffset);
+            if (updated is null)
+            {
+                _isSelecting = false;
+                _dragAnchor = null;
+                _selection = null;
+                if (IsMouseCaptured) ReleaseMouseCapture();
+            }
+            else
+            {
+                _selection = updated;
+            }
+        }
         InvalidateVisual();
         e.Handled = true;
     }

@@ -208,13 +208,25 @@ public sealed class WorkCtlTelemetryLogger : IDisposable
         if (!string.IsNullOrWhiteSpace(dir))
             Directory.CreateDirectory(dir);
 
+        TelemetryLoggerStats localStats = GetStats();
         var bundle = new
         {
             schemaVersion = 1,
             exportedUtc = DateTimeOffset.UtcNow,
             sessionId = SessionId,
             externalTelemetryEnabled = false,
-            stats = GetStats(),
+            stats = new
+            {
+                localStats.SessionId,
+                logDirectory = WorkCtlNext.Core.DiagnosticsRedactor.RedactPath(localStats.LogDirectory),
+                localStats.EmittedCount,
+                localStats.WrittenCount,
+                localStats.DroppedCount,
+                localStats.FilteredOutCount,
+                localStats.RecentBufferCount,
+                localStats.CurrentStorageBytes,
+                localStats.RetainedFileCount
+            },
             recentEvents = GetRecentEvents(limit: 200)
         };
 

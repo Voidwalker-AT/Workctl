@@ -11,7 +11,8 @@ public sealed record SettingsLoadResult(
     bool MigratedFromOlderSchema,
     bool RecoveredFromCorruption,
     string? QuarantinedCorruptPath,
-    IReadOnlyList<string> Warnings);
+    IReadOnlyList<string> Warnings,
+    bool IsBusy = false);
 
 public sealed record SettingsSaveResult(
     bool Succeeded,
@@ -21,7 +22,8 @@ public sealed record SettingsSaveResult(
     IReadOnlyList<SettingsValidationError> ValidationErrors,
     string? ErrorMessage,
     long SavedLayoutRevision = 0,
-    long DiskLayoutRevision = 0);
+    long DiskLayoutRevision = 0,
+    bool IsBusy = false);
 
 /// <summary>
 /// Authoritative per-user WorkCtl settings store (%LOCALAPPDATA%\WorkCtl\settings.json).
@@ -43,9 +45,16 @@ public sealed class WorkCtlSettingsStore
     public string SettingsFilePath { get; }
     public string SettingsDirectory { get; }
     public string BackupFilePath => SettingsFilePath + ".bak";
+    public TimeSpan LockTimeout { get; set; } = TimeSpan.FromSeconds(5);
     private readonly string _mutexName;
 
     public const string SettingsPathEnvVar = "WORKCTL_SETTINGS_PATH";
+
+    public static string ComputeMutexName(string validatedSettingsPath)
+    {
+        byte[] hash = SHA256.HashData(Encoding.UTF8.GetBytes(validatedSettingsPath.ToLowerInvariant()));
+        return @"Local\WorkCtlSettings_" + Convert.ToHexString(hash)[..16];
+    }
 
     /// <summary>
     /// Parses --settings-path &lt;path&gt; or --settings-path=&lt;path&gt; from CLI arguments without mutating process environment.
@@ -177,13 +186,45 @@ public sealed class WorkCtlSettingsStore
             }
         }
 
-        byte[] hash = SHA256.HashData(Encoding.UTF8.GetBytes(SettingsFilePath.ToLowerInvariant()));
-        _mutexName = @"Local\WorkCtlSettings_" + Convert.ToHexString(hash)[..16];
+        _mutexName = ComputeMutexName(SettingsFilePath);
     }
 
     public SettingsLoadResult Load()
     {
-        return WithCrossProcessLock(() => LoadCore());
+        return WithCrossProcessLock(
+            () => LoadCore(),
+            () => new SettingsLoadResult(
+                WorkCtlSettings.CreateDefaults(),
+                LoadedFromDisk: false,
+                MigratedFromOlderSchema: false,
+                RecoveredFromCorruption: false,
+                QuarantinedCorruptPath: null,
+                Warnings: ["Settings file is currently locked by another WorkCtl process. Retry shortly."],
+                IsBusy: true));
+    }
+
+    private static bool HasRawShortcutDefaultsVersion(string rawJson)
+    {
+        try
+        {
+            using JsonDocument doc = JsonDocument.Parse(rawJson, new JsonDocumentOptions
+            {
+                CommentHandling = JsonCommentHandling.Skip,
+                AllowTrailingCommas = true
+            });
+            if (doc.RootElement.ValueKind != JsonValueKind.Object)
+                return false;
+            foreach (JsonProperty prop in doc.RootElement.EnumerateObject())
+            {
+                if (prop.Name.Equals("shortcutDefaultsVersion", StringComparison.OrdinalIgnoreCase))
+                    return true;
+            }
+            return false;
+        }
+        catch
+        {
+            return true;
+        }
     }
 
     private SettingsLoadResult LoadCore()
@@ -198,12 +239,13 @@ public sealed class WorkCtlSettingsStore
             if (string.IsNullOrWhiteSpace(raw))
                 return QuarantineAndFallback("Settings file was empty; preserved for recovery and loaded defaults.");
 
+            bool rawHasShortcutDefaultsVersion = HasRawShortcutDefaultsVersion(raw);
             WorkCtlSettings? parsed = JsonSerializer.Deserialize<WorkCtlSettings>(raw, SerializerOptions);
             if (parsed is null)
                 return QuarantineAndFallback("Settings JSON deserialized to null; preserved for recovery and loaded defaults.");
 
             bool migrated = MigrateInPlace(parsed, warnings);
-            NormalizeMissingSubsections(parsed);
+            NormalizeMissingSubsections(parsed, rawHasShortcutDefaultsVersion);
 
             if (parsed.UnknownFields is { Count: > 0 })
                 warnings.Add($"Preserved {parsed.UnknownFields.Count} unrecognized setting field(s) for forward compatibility.");
@@ -293,7 +335,15 @@ public sealed class WorkCtlSettingsStore
                 try { if (File.Exists(tempPath)) File.Delete(tempPath); } catch { }
                 return new SettingsSaveResult(false, false, expectedRevision, null, [], $"Atomic settings save failed: {ex.Message}");
             }
-        });
+        },
+        onTimeout: () => new SettingsSaveResult(
+            Succeeded: false,
+            ConflictDetected: false,
+            SavedRevision: expectedRevision,
+            BackupPath: null,
+            ValidationErrors: [],
+            ErrorMessage: "Settings file is currently busy in another WorkCtl process. Your pending changes were preserved — retry saving shortly.",
+            IsBusy: true));
     }
 
     public SettingsSaveResult ExportSafeSettings(WorkCtlSettings settings, string destinationPath)
@@ -329,12 +379,13 @@ public sealed class WorkCtlSettingsStore
         try
         {
             string raw = File.ReadAllText(sourcePath, Encoding.UTF8);
+            bool rawHasShortcutDefaultsVersion = HasRawShortcutDefaultsVersion(raw);
             WorkCtlSettings? parsed = JsonSerializer.Deserialize<WorkCtlSettings>(raw, SerializerOptions);
             if (parsed is null)
                 return (null, [new SettingsValidationError("Import", "Import file did not contain a valid settings object.")], warnings);
 
             MigrateInPlace(parsed, warnings);
-            NormalizeMissingSubsections(parsed);
+            NormalizeMissingSubsections(parsed, rawHasShortcutDefaultsVersion);
 
             SettingsValidationResult val = WorkCtlSettingsValidator.Validate(parsed);
             if (!val.IsValid)
@@ -530,7 +581,17 @@ public sealed class WorkCtlSettingsStore
                 SavedLayoutRevision = saved.Succeeded ? nextLayoutRev : 0,
                 DiskLayoutRevision = saved.Succeeded ? nextLayoutRev : diskLayoutRev
             };
-        });
+        },
+        onTimeout: () => new SettingsSaveResult(
+            Succeeded: false,
+            ConflictDetected: false,
+            SavedRevision: expectedRevision,
+            BackupPath: null,
+            ValidationErrors: [],
+            ErrorMessage: "Settings file is currently busy in another WorkCtl process. Retry saving the layout shortly.",
+            SavedLayoutRevision: 0,
+            DiskLayoutRevision: expectedLayoutRevision ?? 0,
+            IsBusy: true));
     }
 
     private bool TryLoadUnsafeFromDisk(out WorkCtlSettings settings, out string? error)
@@ -633,7 +694,7 @@ public sealed class WorkCtlSettingsStore
         }
     }
 
-    private static void NormalizeMissingSubsections(WorkCtlSettings settings)
+    private static void NormalizeMissingSubsections(WorkCtlSettings settings, bool rawHasShortcutDefaultsVersion = true)
     {
         settings.Startup ??= new StartupSettings();
         settings.Appearance ??= new AppearanceSettings();
@@ -675,13 +736,17 @@ public sealed class WorkCtlSettingsStore
             : settings.Terminal.ForegroundInputRoutingMode;
 
         // Backward-compatible shortcut defaults loading:
-        // If loading a legacy R4 settings file (ShortcutDefaultsVersion < 5, or missing ShortcutDefaultsVersion where
-        // R4 chords such as open.assistant=Ctrl+Shift+A are still active), preserve all existing bindings without
+        // If loading a legacy R4 settings file (ShortcutDefaultsVersion < 5, raw JSON omitted shortcutDefaultsVersion,
+        // or R4 chords/missing R5 actions indicate a pre-R5 profile), preserve all existing bindings without
         // forcing a conflicting R5 default for newly added actions (e.g., terminal.select_all).
+        bool hasAnyLegacyR4Chord = ShortcutRegistry.LegacyR4Defaults.Any(kv =>
+            settings.Shortcuts.TryGetValue(kv.Key, out string? existingVal)
+            && !string.IsNullOrWhiteSpace(existingVal)
+            && string.Equals(ShortcutRegistry.NormalizeChord(existingVal), ShortcutRegistry.NormalizeChord(kv.Value), StringComparison.OrdinalIgnoreCase));
+
         bool looksLikeLegacyR4 = settings.ShortcutDefaultsVersion < ShortcutRegistry.CurrentDefaultsVersion
-            || (settings.Shortcuts.TryGetValue("open.assistant", out string? curAssist)
-                && string.Equals(ShortcutRegistry.NormalizeChord(curAssist), "Ctrl+Shift+A", StringComparison.OrdinalIgnoreCase)
-                && !settings.Shortcuts.ContainsKey("terminal.select_all"));
+            || !rawHasShortcutDefaultsVersion
+            || (hasAnyLegacyR4Chord && !settings.Shortcuts.ContainsKey("terminal.select_all"));
 
         if (looksLikeLegacyR4 && settings.ShortcutDefaultsVersion >= ShortcutRegistry.CurrentDefaultsVersion)
         {
@@ -749,20 +814,25 @@ public sealed class WorkCtlSettingsStore
         catch { }
     }
 
-    private T WithCrossProcessLock<T>(Func<T> action)
+    private T WithCrossProcessLock<T>(Func<T> action, Func<T> onTimeout)
     {
         using var mutex = new Mutex(initiallyOwned: false, _mutexName);
         bool acquired = false;
         try
         {
+            TimeSpan timeout = LockTimeout > TimeSpan.Zero ? LockTimeout : TimeSpan.FromMilliseconds(50);
             try
             {
-                acquired = mutex.WaitOne(TimeSpan.FromSeconds(5));
+                acquired = mutex.WaitOne(timeout);
             }
             catch (AbandonedMutexException)
             {
                 acquired = true;
             }
+
+            if (!acquired)
+                return onTimeout();
+
             return action();
         }
         finally

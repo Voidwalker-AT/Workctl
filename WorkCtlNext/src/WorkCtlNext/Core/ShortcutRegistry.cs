@@ -65,12 +65,22 @@ public sealed record ShortcutMigrationChange(
     string NewChord,
     bool PreservedCustomOverride);
 
+public enum ShortcutMigrationResolution
+{
+    KeepLegacy = 0,
+    AdoptNonConflictingOnly = 1,
+    AdoptAndOverwriteConflictingCustom = 2
+}
+
 public sealed record ShortcutMigrationPreview(
     bool MigrationAvailable,
     int FromVersion,
     int ToVersion,
     IReadOnlyList<ShortcutMigrationChange> ProposedUpdates,
-    IReadOnlyList<ShortcutMigrationChange> PreservedCustomizations);
+    IReadOnlyList<ShortcutMigrationChange> PreservedCustomizations,
+    IReadOnlyDictionary<string, string>? ProposedBindings = null,
+    IReadOnlyList<ShortcutConflict>? Conflicts = null,
+    bool Applied = false);
 
 /// <summary>
 /// Single authoritative shortcut registry shared across MainWindow, Tools menu,
@@ -590,20 +600,39 @@ public static class ShortcutRegistry
         int epoch = Volatile.Read(ref _cacheEpoch);
 
         // Lock-free, zero-allocation, zero-hashing reference-identity verification for Dictionary<string, string>.
+        // Single-owner mutation contract: callers passing a mutable Dictionary<string, string> should not mutate it
+        // concurrently while resolving; if concurrent mutation occurs, catch InvalidOperationException and fall back
+        // to a defensive snapshot without poisoning the thread cache.
         if (bindings is Dictionary<string, string> dict)
         {
-            CachedDictSnapshot? lastDict = _threadLastDictSnapshot;
-            if (lastDict is not null &&
-                ReferenceEquals(lastDict.DictRef, dict) &&
-                lastDict.Epoch == epoch &&
-                MatchesCachedDict(dict, lastDict))
+            try
             {
-                return lastDict.Snapshot;
-            }
+                CachedDictSnapshot? lastDict = _threadLastDictSnapshot;
+                if (lastDict is not null &&
+                    ReferenceEquals(lastDict.DictRef, dict) &&
+                    lastDict.Epoch == epoch &&
+                    MatchesCachedDict(dict, lastDict))
+                {
+                    return lastDict.Snapshot;
+                }
 
-            ShortcutLookupSnapshot snap = GetOrBuildByFingerprint(bindings, epoch);
-            _threadLastDictSnapshot = CaptureCachedDict(dict, epoch, snap);
-            return snap;
+                ShortcutLookupSnapshot snap = GetOrBuildByFingerprint(bindings, epoch);
+                _threadLastDictSnapshot = CaptureCachedDict(dict, epoch, snap);
+                return snap;
+            }
+            catch (InvalidOperationException)
+            {
+                var defensiveCopy = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                try
+                {
+                    foreach (KeyValuePair<string, string> kv in dict.ToArray())
+                        defensiveCopy[kv.Key] = kv.Value;
+                }
+                catch
+                {
+                }
+                return CreateLookupSnapshot(defensiveCopy);
+            }
         }
 
         return GetOrBuildByFingerprint(bindings, epoch);
@@ -662,6 +691,11 @@ public static class ShortcutRegistry
         return DefaultChordByAction.TryGetValue(actionId, out string? def) ? def : string.Empty;
     }
 
+    /// <summary>
+    /// Compatibility chord resolution entry point. Production hot paths should hold an immutable
+    /// <see cref="ShortcutLookupSnapshot"/> via <see cref="CreateLookupSnapshot"/>. Callers passing a mutable
+    /// dictionary must maintain single-owner mutation discipline (no concurrent writes during lookup).
+    /// </summary>
     public static string? ResolveActionForChord(
         IReadOnlyDictionary<string, string>? bindings,
         string normalizedChord,
@@ -758,9 +792,17 @@ public static class ShortcutRegistry
     {
         var proposed = new List<ShortcutMigrationChange>();
         var preserved = new List<ShortcutMigrationChange>();
+        var proposedBindings = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
+        foreach (ShortcutActionDescriptor action in Actions)
+        {
+            proposedBindings[action.ActionId] = settings.Shortcuts.TryGetValue(action.ActionId, out string? existing)
+                ? (string.IsNullOrWhiteSpace(existing) ? string.Empty : NormalizeChord(existing))
+                : NormalizeChord(action.DefaultChord);
+        }
 
         if (settings.ShortcutDefaultsVersion >= CurrentDefaultsVersion)
-            return new ShortcutMigrationPreview(false, settings.ShortcutDefaultsVersion, CurrentDefaultsVersion, proposed, preserved);
+            return new ShortcutMigrationPreview(false, settings.ShortcutDefaultsVersion, CurrentDefaultsVersion, proposed, preserved, proposedBindings, [], Applied: false);
 
         var overrideSet = new HashSet<string>(settings.ShortcutOverrides ?? [], StringComparer.OrdinalIgnoreCase);
         foreach (KeyValuePair<string, string> legacy in LegacyR4Defaults)
@@ -768,16 +810,17 @@ public static class ShortcutRegistry
             ShortcutActionDescriptor? desc = Actions.FirstOrDefault(a => a.ActionId.Equals(legacy.Key, StringComparison.OrdinalIgnoreCase));
             if (desc is null) continue;
 
-            string current = settings.Shortcuts.TryGetValue(desc.ActionId, out string? v)
-                ? NormalizeChord(v)
-                : string.Empty;
+            bool hasExplicitKey = settings.Shortcuts.TryGetValue(desc.ActionId, out string? rawCurrent);
+            string current = hasExplicitKey ? NormalizeChord(rawCurrent) : string.Empty;
             string legacyNorm = NormalizeChord(legacy.Value);
             string targetNorm = NormalizeChord(desc.DefaultChord);
 
             if (string.Equals(current, targetNorm, StringComparison.OrdinalIgnoreCase))
                 continue;
 
+            bool explicitlyDisabled = hasExplicitKey && string.IsNullOrEmpty(current) && !string.IsNullOrEmpty(legacyNorm);
             bool isExplicitUserCustom = overrideSet.Contains(desc.ActionId)
+                || explicitlyDisabled
                 || (!string.IsNullOrEmpty(current) && !string.Equals(current, legacyNorm, StringComparison.OrdinalIgnoreCase));
 
             if (isExplicitUserCustom)
@@ -787,34 +830,145 @@ public static class ShortcutRegistry
             else
             {
                 proposed.Add(new ShortcutMigrationChange(desc.ActionId, desc.Label, current, targetNorm, PreservedCustomOverride: false));
+                proposedBindings[desc.ActionId] = targetNorm;
             }
         }
 
-        bool available = !settings.ShortcutMigrationDismissed && proposed.Count > 0;
-        return new ShortcutMigrationPreview(available, settings.ShortcutDefaultsVersion, CurrentDefaultsVersion, proposed, preserved);
+        IReadOnlyList<ShortcutConflict> conflicts = ValidateBindings(proposedBindings);
+        bool available = !settings.ShortcutMigrationDismissed && (proposed.Count > 0 || conflicts.Count > 0);
+        return new ShortcutMigrationPreview(available, settings.ShortcutDefaultsVersion, CurrentDefaultsVersion, proposed, preserved, proposedBindings, conflicts, Applied: false);
     }
 
-    public static ShortcutMigrationPreview ApplyR5RecommendedDefaults(WorkCtlSettings settings, bool overwriteUserCustomOverrides = false)
+    public static ShortcutMigrationPreview ApplyR5RecommendedDefaults(
+        WorkCtlSettings settings,
+        ShortcutMigrationResolution resolution = ShortcutMigrationResolution.AdoptNonConflictingOnly)
     {
         ShortcutMigrationPreview preview = PreviewR5Migration(settings);
-        foreach (ShortcutMigrationChange change in preview.ProposedUpdates)
+
+        if (resolution == ShortcutMigrationResolution.KeepLegacy)
         {
-            settings.Shortcuts[change.ActionId] = change.NewChord;
+            settings.ShortcutMigrationDismissed = true;
+            return preview with { MigrationAvailable = false, Applied = false };
         }
 
-        if (overwriteUserCustomOverrides)
+        var candidateBindings = new Dictionary<string, string>(
+            preview.ProposedBindings ?? settings.Shortcuts,
+            StringComparer.OrdinalIgnoreCase);
+        var overridesToRemove = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        if (resolution == ShortcutMigrationResolution.AdoptNonConflictingOnly)
         {
-            foreach (ShortcutMigrationChange change in preview.PreservedCustomizations)
+            if (preview.Conflicts is { Count: > 0 })
             {
-                settings.Shortcuts[change.ActionId] = change.NewChord;
-                settings.ShortcutOverrides.RemoveAll(id => id.Equals(change.ActionId, StringComparison.OrdinalIgnoreCase));
+                // Atomic abort: zero mutations when the full proposed shortcut map has conflicts.
+                return preview with { Applied = false };
+            }
+        }
+        else if (resolution == ShortcutMigrationResolution.AdoptAndOverwriteConflictingCustom)
+        {
+            var conflictingIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            if (preview.Conflicts is not null)
+            {
+                foreach (ShortcutConflict c in preview.Conflicts)
+                {
+                    if (!string.IsNullOrWhiteSpace(c.ActionId))
+                        conflictingIds.Add(c.ActionId);
+                    if (!string.IsNullOrWhiteSpace(c.ConflictingActionId))
+                        conflictingIds.Add(c.ConflictingActionId);
+                }
+            }
+
+            foreach (ShortcutMigrationChange preserved in preview.PreservedCustomizations)
+            {
+                if (conflictingIds.Contains(preserved.ActionId))
+                {
+                    candidateBindings[preserved.ActionId] = preserved.NewChord;
+                    overridesToRemove.Add(preserved.ActionId);
+                }
+            }
+
+            // If any non-legacy action held a custom chord colliding with an R5 default, restore its R5 default too.
+            foreach (string conflictId in conflictingIds)
+            {
+                if (DefaultChordByAction.TryGetValue(conflictId, out string? defChord))
+                {
+                    candidateBindings[conflictId] = defChord;
+                    overridesToRemove.Add(conflictId);
+                }
             }
         }
 
+        IReadOnlyList<ShortcutConflict> finalConflicts = ValidateBindings(candidateBindings);
+        if (finalConflicts.Count > 0)
+        {
+            // Atomic abort: never commit an invalid shortcut map.
+            return preview with { ProposedBindings = candidateBindings, Conflicts = finalConflicts, Applied = false };
+        }
+
+        // Atomic commit: full proposed map is validated and conflict-free.
+        foreach (KeyValuePair<string, string> kv in candidateBindings)
+        {
+            settings.Shortcuts[kv.Key] = kv.Value;
+        }
+        if (overridesToRemove.Count > 0)
+        {
+            settings.ShortcutOverrides.RemoveAll(id => overridesToRemove.Contains(id));
+        }
         settings.ShortcutDefaultsVersion = CurrentDefaultsVersion;
         settings.ShortcutMigrationDismissed = true;
         InvalidateResolutionCache();
-        return preview;
+
+        return preview with
+        {
+            MigrationAvailable = false,
+            ProposedBindings = candidateBindings,
+            Conflicts = [],
+            Applied = true
+        };
+    }
+
+    public static ShortcutMigrationPreview ApplyR5RecommendedDefaults(WorkCtlSettings settings, bool overwriteUserCustomOverrides)
+    {
+        if (!overwriteUserCustomOverrides)
+            return ApplyR5RecommendedDefaults(settings, ShortcutMigrationResolution.AdoptNonConflictingOnly);
+
+        ShortcutMigrationPreview preview = PreviewR5Migration(settings);
+        var candidateBindings = new Dictionary<string, string>(
+            preview.ProposedBindings ?? settings.Shortcuts,
+            StringComparer.OrdinalIgnoreCase);
+        var overridesToRemove = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        foreach (ShortcutMigrationChange change in preview.PreservedCustomizations)
+        {
+            candidateBindings[change.ActionId] = change.NewChord;
+            overridesToRemove.Add(change.ActionId);
+        }
+
+        IReadOnlyList<ShortcutConflict> finalConflicts = ValidateBindings(candidateBindings);
+        if (finalConflicts.Count > 0)
+        {
+            return ApplyR5RecommendedDefaults(settings, ShortcutMigrationResolution.AdoptAndOverwriteConflictingCustom);
+        }
+
+        foreach (KeyValuePair<string, string> kv in candidateBindings)
+        {
+            settings.Shortcuts[kv.Key] = kv.Value;
+        }
+        if (overridesToRemove.Count > 0)
+        {
+            settings.ShortcutOverrides.RemoveAll(id => overridesToRemove.Contains(id));
+        }
+        settings.ShortcutDefaultsVersion = CurrentDefaultsVersion;
+        settings.ShortcutMigrationDismissed = true;
+        InvalidateResolutionCache();
+
+        return preview with
+        {
+            MigrationAvailable = false,
+            ProposedBindings = candidateBindings,
+            Conflicts = [],
+            Applied = true
+        };
     }
 }
 

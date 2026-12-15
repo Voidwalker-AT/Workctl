@@ -256,22 +256,73 @@
             </DockPanel>
         </Border>
 
-        <!-- Centered Searchable Command Palette Overlay (Ctrl+Shift+K) -->
-        <Grid x:Name="CommandPaletteOverlay" Grid.Row="0" Grid.RowSpan="4" Visibility="Collapsed" Background="#990A0B0C" MouseDown="OnPaletteBackdropMouseDown">
-            <Border Background="{DynamicResource SurfacePanelBrush}" BorderBrush="{DynamicResource BorderFocusBrush}" BorderThickness="1" CornerRadius="8" Width="620" MaxHeight="480" VerticalAlignment="Top" Margin="0,36,0,0" Padding="14">
-                <DockPanel>
-                    <DockPanel DockPanel.Dock="Top" Margin="0,0,0,10">
-                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+        <!-- Centered Searchable Command Palette Overlay (Quiet Graphite 2-Column Header & Grouped Actions) -->
+        <Grid x:Name="CommandPaletteOverlay" Grid.Row="0" Grid.RowSpan="4" Visibility="Collapsed" Style="{StaticResource CenteredPickerBackdropStyle}" MouseDown="OnPaletteBackdropMouseDown">
+            <Border x:Name="CommandPaletteCard" Style="{StaticResource CenteredPickerCardStyle}">
+                <Grid>
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="*"/>
+                        <RowDefinition Height="Auto"/>
+                    </Grid.RowDefinitions>
+
+                    <!-- Row 0: 2-Column Header (* Search Icon + Title | Auto Flush Top-Right 28x28 Close Button) -->
+                    <Grid Grid.Row="0" Margin="14,12,10,8">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
+                        </Grid.ColumnDefinitions>
+                        <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
                             <Path Data="{StaticResource IconSearch}" Stroke="{DynamicResource TextSecondaryBrush}" StrokeThickness="1.5" Width="13" Height="13" Stretch="Uniform" Margin="0,0,8,0"/>
                             <TextBlock Text="Command Palette" FontWeight="SemiBold" FontSize="13" Foreground="{DynamicResource TextPrimaryBrush}" VerticalAlignment="Center"/>
                         </StackPanel>
-                        <Button AutomationProperties.Name="Close Command Palette" ToolTip="Close (Esc)" DockPanel.Dock="Right" Click="OnClosePalette" Padding="6,3" Background="Transparent" BorderBrush="Transparent">
-                            <Path Data="{StaticResource IconClose}" Stroke="{DynamicResource TextSecondaryBrush}" StrokeThickness="1.5" Width="10" Height="10" Stretch="Uniform"/>
+                        <Button x:Name="BtnClosePalette" Grid.Column="1" Style="{StaticResource PickerCloseButtonStyle}" AutomationProperties.Name="Close Command Palette" ToolTip="Close (Esc)" Click="OnClosePalette">
+                            <Path Data="{StaticResource IconClose}" Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" StrokeThickness="1.5" Width="10" Height="10" Stretch="Uniform"/>
                         </Button>
-                    </DockPanel>
-                    <TextBox x:Name="PaletteFilterBox" AutomationProperties.Name="Command Palette Search" DockPanel.Dock="Top" Margin="0,0,0,10" FontFamily="Segoe UI, Cascadia Mono" FontSize="12" TextChanged="OnPaletteFilterChanged" KeyDown="OnPaletteFilterKeyDown"/>
-                    <ListBox x:Name="PaletteList" AutomationProperties.Name="Command Palette Actions" Background="{DynamicResource SurfaceNavBrush}" BorderBrush="{DynamicResource BorderSubtleBrush}" FontFamily="Segoe UI, Cascadia Mono" FontSize="12" MouseDoubleClick="OnPaletteItemDoubleClick"/>
-                </DockPanel>
+                    </Grid>
+
+                    <!-- Row 1: Search Input with Placeholder -->
+                    <Grid Grid.Row="1" Margin="14,0,14,10">
+                        <TextBox x:Name="PaletteFilterBox" Style="{StaticResource PickerSearchTextBoxStyle}" AutomationProperties.Name="Command Palette Search" TextChanged="OnPaletteFilterChanged" KeyDown="OnPaletteFilterKeyDown"/>
+                        <TextBlock x:Name="PaletteFilterPlaceholder" Text="Search commands, tools and actions..." Foreground="{DynamicResource TextMutedBrush}" FontSize="12.5" VerticalAlignment="Center" Margin="12,0,10,0" IsHitTestVisible="False"/>
+                    </Grid>
+
+                    <!-- Row 2: Grouped Actions List + Empty State -->
+                    <Grid Grid.Row="2" MaxHeight="330">
+                        <ListBox x:Name="PaletteList" Style="{StaticResource PickerListBoxStyle}" ItemContainerStyle="{StaticResource PickerListBoxItemStyle}" AutomationProperties.Name="Command Palette Actions" MouseDoubleClick="OnPaletteItemDoubleClick">
+                            <ListBox.GroupStyle>
+                                <GroupStyle>
+                                    <GroupStyle.HeaderTemplate>
+                                        <DataTemplate>
+                                            <TextBlock Text="{Binding Name}" FontSize="10.5" FontWeight="SemiBold" Foreground="{DynamicResource TextMutedBrush}" Margin="10,8,10,3"/>
+                                        </DataTemplate>
+                                    </GroupStyle.HeaderTemplate>
+                                </GroupStyle>
+                            </ListBox.GroupStyle>
+                            <ListBox.ItemTemplate>
+                                <DataTemplate>
+                                    <Grid>
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*"/>
+                                            <ColumnDefinition Width="Auto"/>
+                                        </Grid.ColumnDefinitions>
+                                        <TextBlock Grid.Column="0" Text="{Binding Label}" FontSize="12" Foreground="{DynamicResource TextPrimaryBrush}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
+                                        <Border Grid.Column="1" Style="{StaticResource ShortcutPillBorderStyle}" Visibility="{Binding HasShortcutVisibility}">
+                                            <TextBlock Text="{Binding Shortcut}" FontFamily="Cascadia Mono, Consolas" FontSize="10.5" Foreground="{DynamicResource TextSecondaryBrush}"/>
+                                        </Border>
+                                    </Grid>
+                                </DataTemplate>
+                            </ListBox.ItemTemplate>
+                        </ListBox>
+                        <TextBlock x:Name="TxtPaletteEmptyState" Text="No matching commands. Try 'settings', 'split', 'tab', or 'copy'." Foreground="{DynamicResource TextMutedBrush}" FontSize="12" HorizontalAlignment="Center" VerticalAlignment="Center" Margin="16,24" Visibility="Collapsed"/>
+                    </Grid>
+
+                    <!-- Row 3: Compact Keyboard Navigation Footer -->
+                    <Border Grid.Row="3" Style="{StaticResource PickerFooterBorderStyle}">
+                        <TextBlock x:Name="TxtPaletteFooter" Text="Up/Down Navigate · Enter Run · Esc Close" FontSize="11" Foreground="{DynamicResource TextMutedBrush}" VerticalAlignment="Center"/>
+                    </Border>
+                </Grid>
             </Border>
         </Grid>
 
