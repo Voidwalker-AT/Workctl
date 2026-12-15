@@ -39,12 +39,18 @@ public partial class MainWindow
     private readonly WorkCtlSettingsStore _settingsStore;
     private readonly AsyncRequestGate _settingsGate = new();
     private WorkCtlSettings _effectiveSettings = WorkCtlSettings.CreateDefaults();
+    private ShortcutLookupSnapshot _shortcutLookup = ShortcutRegistry.DefaultLookupSnapshot;
     private WorkCtlSettings? _settingsDraft;
     private long _loadedSettingsRevision = 1;
     private bool _settingsDirty;
     private string _activeSettingsCategoryId = "startup";
     private List<SettingsCategoryItem> _visibleSettingsCategories = [.. AllSettingsCategories];
     private string? _lastSettingsLoadNotice;
+
+    private void RefreshShortcutLookupSnapshot()
+    {
+        _shortcutLookup = ShortcutRegistry.CreateLookupSnapshot(_effectiveSettings.Shortcuts);
+    }
 
     private void InitializeSettingsOnStartup()
     {
@@ -59,6 +65,7 @@ public partial class MainWindow
 
     private void ApplyEffectiveSettings(WorkCtlSettings s)
     {
+        RefreshShortcutLookupSnapshot();
         ApplyThemeAndAppearancePreview(s.Appearance);
 
         foreach (WorkCtlTerminal.Workspaces.TerminalPaneRuntime term in _paneRegistry.GetAllTerminals())
@@ -324,27 +331,40 @@ public partial class MainWindow
         FocusActivePane();
     }
 
+    private void ReleaseFocusToWorkCtlChrome()
+    {
+        BtnToolsMenu.Focus();
+        StatusText.Text = $"Focus released to WorkCtl chrome (active shell unchanged). Press {ShortcutRegistry.GetChord(_effectiveSettings.Shortcuts, "terminal.focus")} to return focus to terminal.";
+    }
+
     private void PopulateShortcutReference(string? filter)
     {
         ShortcutRefList.Items.Clear();
         ShortcutScope activeScope = GetActiveShortcutScope();
-        TxtShortcutRefSubtitle.Text = $"Active Context: {activeScope} · Showing your effective bindings from ShortcutRegistry (Esc to close).";
+        ForegroundInputRoutingMode routingMode = _effectiveSettings.Terminal.ResolveForegroundInputRoutingMode();
+        TxtShortcutRefSubtitle.Text = $"Active Context: {activeScope} · Foreground Routing: {routingMode} · Escape Hatch: {ShortcutRegistry.GetChord(_effectiveSettings.Shortcuts, "terminal.release_focus_to_workctl")} (Esc to close).";
 
         string q = (filter ?? string.Empty).Trim();
         foreach (ShortcutActionDescriptor act in ShortcutRegistry.Actions)
         {
             string chord = ShortcutRegistry.GetChord(_effectiveSettings.Shortcuts, act.ActionId);
             string chordDisplay = string.IsNullOrEmpty(chord) ? "(Unbound)" : chord;
-            string line = $"[{act.Category,-12} · {act.Scope,-11}]  {chordDisplay,-16}  {act.Label,-30}  {act.Description}";
-            if (string.IsNullOrEmpty(q) || line.Contains(q, StringComparison.OrdinalIgnoreCase))
+            bool isOverride = ShortcutRegistry.IsCustomized(_effectiveSettings.Shortcuts, act.ActionId);
+            string badge = isOverride ? "Override" : "Default";
+            string line = $"[{act.Category,-12} · {act.Scope,-11} · {badge,-8}]  {chordDisplay,-16}  {act.Label,-28}  {act.Description}";
+            if (string.IsNullOrEmpty(q) ||
+                line.Contains(q, StringComparison.OrdinalIgnoreCase) ||
+                act.ActionId.Contains(q, StringComparison.OrdinalIgnoreCase))
+            {
                 ShortcutRefList.Items.Add(line);
+            }
         }
 
-        if (string.IsNullOrEmpty(q) || "shell ctrl+c tab psreadline".Contains(q, StringComparison.OrdinalIgnoreCase))
+        if (string.IsNullOrEmpty(q) || "shell ctrl+c ctrl+a tab psreadline".Contains(q, StringComparison.OrdinalIgnoreCase))
         {
             ShortcutRefList.Items.Add("─── Protected Native Shell Shortcuts (Never Intercepted) ───");
             foreach ((string chord, string owner, string reason) in ShortcutRegistry.ShellOwnedShortcuts)
-                ShortcutRefList.Items.Add($"[Shell Owned]              {chord,-16}  {owner,-30}  {reason}");
+                ShortcutRefList.Items.Add($"[Shell Owned]                       {chord,-16}  {owner,-28}  {reason}");
         }
     }
 
@@ -866,7 +886,10 @@ public partial class MainWindow
 
     private void RenderTerminalPage(WorkCtlSettings d)
     {
-        MakeSectionHeader("Terminal Input & Output", "Configure scrollback capacity, selection copy, and multiline paste protection. Security-critical prompt-readiness checks cannot be disabled.");
+        MakeSectionHeader("Terminal Input & Output", "Configure scrollback capacity, foreground input routing, selection copy, and multiline paste protection. Security-critical prompt-readiness checks cannot be disabled.");
+
+        AddSettingRow("Foreground App Input Routing", "Controls whether WorkCtl yields terminal shortcuts to full-screen TUI apps (vim/neovim/htop/less) when alternate screen or application cursor mode is active. Escape hatch (Ctrl+Shift+Space) always returns focus to WorkCtl.", "IMMEDIATE",
+            MakeCombo(["Auto", "TerminalPriority", "WorkCtlPriority"], d.Terminal.ForegroundInputRoutingMode, v => { d.Terminal.ForegroundInputRoutingMode = v; MarkSettingsDirty(); }));
 
         AddSettingRow("Scrollback Capacity (200–20,000 lines)", "Lines retained per terminal buffer.", "NEW TABS",
             MakeTextBox(d.Terminal.ScrollbackCapacity.ToString(), 120, v =>
@@ -888,83 +911,193 @@ public partial class MainWindow
 
     private void RenderShortcutsPage(WorkCtlSettings d, string? searchQuery)
     {
-        MakeSectionHeader("Keyboard Shortcuts", "One shared registry across MainWindow, Tools menu, Palette, Quick Reference, and Settings. Click Capture to press a key chord (Esc cancels). AltGr, OS-reserved, and native shell chords are protected.");
+        MakeSectionHeader("Keyboard Shortcuts", "One authoritative registry across MainWindow, Tools menu, Palette, Quick Reference, and Settings. Click Capture to press a key chord (Esc or window focus loss cancels). AltGr, OS-reserved, and native shell chords are protected.");
+
+        ShortcutMigrationPreview migration = ShortcutRegistry.PreviewR5Migration(d);
+        if (migration.MigrationAvailable && !d.ShortcutMigrationDismissed)
+        {
+            var migBorder = new Border
+            {
+                Padding = new Thickness(10),
+                Margin = new Thickness(0, 0, 0, 10),
+                CornerRadius = new CornerRadius(4),
+                Background = SemanticBrush("SurfaceSecondaryBrush"),
+                BorderBrush = SemanticBrush("AccentWarningBrush"),
+                BorderThickness = new Thickness(1)
+            };
+            var migStack = new StackPanel();
+            migStack.Children.Add(new TextBlock
+            {
+                Text = $"R5.1 Recommended Keyboard Defaults Available ({migration.ProposedUpdates.Count} update(s))",
+                FontSize = 12,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = SemanticBrush("AccentWarningBrush")
+            });
+            migStack.Children.Add(MakeHelpText("Your existing R4 bindings have been preserved. Adopting R5.1 defaults aligns WorkCtl with Windows Terminal conventions (Ctrl+Shift+T new tab, Ctrl+Shift+A select all, Ctrl+Shift+I assistant, Ctrl+Shift+Space escape hatch) while keeping your custom overrides."));
+            var migButtons = new WrapPanel();
+            migButtons.Children.Add(MakeDrawerButton("Adopt R5.1 Defaults (Preserve Custom)", (_, _) =>
+            {
+                ShortcutRegistry.ApplyR5RecommendedDefaults(d, overwriteUserCustomOverrides: false);
+                MarkSettingsDirty();
+                RenderSettingsPage("shortcuts", searchQuery);
+            }));
+            migButtons.Children.Add(MakeDrawerButton("Keep Legacy R4 Bindings", (_, _) =>
+            {
+                d.ShortcutMigrationDismissed = true;
+                MarkSettingsDirty();
+                RenderSettingsPage("shortcuts", searchQuery);
+            }));
+            migStack.Children.Add(migButtons);
+            migBorder.Child = migStack;
+            SettingsContentHost.Children.Add(migBorder);
+        }
 
         var topActions = new WrapPanel { Margin = new Thickness(0, 0, 0, 8) };
-        topActions.Children.Add(MakeDrawerButton("Open Quick Reference (Ctrl+Shift+/)", (_, _) => { CancelAndCloseSettings(); ToggleShortcutReference(); }));
+        topActions.Children.Add(MakeDrawerButton($"Open Quick Reference ({ShortcutRegistry.GetChord(d.Shortcuts, "open.shortcut_reference")})", (_, _) => { CancelAndCloseSettings(); ToggleShortcutReference(); }));
         topActions.Children.Add(MakeDrawerButton("Restore All Shortcut Defaults", (_, _) =>
         {
-            d.Shortcuts = ShortcutRegistry.CreateDefaultBindings();
-            _capturingShortcutActionId = null;
-            MarkSettingsDirty();
-            RenderSettingsPage("shortcuts", searchQuery);
+            ShowDarkConfirmation(
+                "Reset All Keyboard Shortcuts",
+                "Restore all keyboard shortcuts to R5.1 factory defaults and clear custom overrides? Click Save to persist.",
+                "Reset All Shortcuts",
+                () =>
+                {
+                    d.Shortcuts = ShortcutRegistry.CreateDefaultBindings();
+                    d.ShortcutOverrides.Clear();
+                    d.ShortcutDefaultsVersion = ShortcutRegistry.CurrentDefaultsVersion;
+                    d.ShortcutMigrationDismissed = true;
+                    _capturingShortcutActionId = null;
+                    MarkSettingsDirty();
+                    RenderSettingsPage("shortcuts", searchQuery);
+                });
         }));
         SettingsContentHost.Children.Add(topActions);
 
         if (_capturingShortcutActionId is not null)
         {
-            SettingsContentHost.Children.Add(MakeHelpText($"● CAPTURING SHORTCUT FOR '{_capturingShortcutActionId}' — press your desired key chord now (Esc to cancel; keys will not be sent to the shell).", "AccentWarningBrush"));
+            SettingsContentHost.Children.Add(MakeHelpText($"● CAPTURING SHORTCUT FOR '{_capturingShortcutActionId}' — press your desired key chord now (Esc or switching windows cancels; keys will not be sent to the shell).", "AccentWarningBrush"));
         }
 
         IReadOnlyList<ShortcutConflict> conflicts = ShortcutRegistry.ValidateBindings(d.Shortcuts);
         if (conflicts.Count > 0)
-            SettingsContentHost.Children.Add(MakeHelpText("Conflicts detected: " + string.Join("; ", conflicts.Select(c => $"{c.ActionId}: {c.Reason}")), "AccentErrorBrush"));
+            SettingsContentHost.Children.Add(MakeHelpText("Conflicts detected: " + string.Join("; ", conflicts.Select(c => $"[{c.Kind}] {c.ActionId}: {c.Reason}")), "AccentErrorBrush"));
 
-        foreach (ShortcutActionDescriptor act in ShortcutRegistry.Actions)
+        var conflictByAction = conflicts.GroupBy(c => c.ActionId, StringComparer.OrdinalIgnoreCase)
+            .ToDictionary(g => g.Key, g => g.ToList(), StringComparer.OrdinalIgnoreCase);
+
+        foreach (IGrouping<string, ShortcutActionDescriptor> catGroup in ShortcutRegistry.Actions.GroupBy(a => a.Category))
         {
-            string current = ShortcutRegistry.GetChord(d.Shortcuts, act.ActionId);
-            if (!string.IsNullOrWhiteSpace(searchQuery) &&
-                !act.Label.Contains(searchQuery, StringComparison.OrdinalIgnoreCase) &&
-                !current.Contains(searchQuery, StringComparison.OrdinalIgnoreCase) &&
-                !act.Category.Contains(searchQuery, StringComparison.OrdinalIgnoreCase) &&
-                !act.Scope.ToString().Contains(searchQuery, StringComparison.OrdinalIgnoreCase) &&
-                !"shortcut hotkey keybinding".Contains(searchQuery, StringComparison.OrdinalIgnoreCase))
+            var matching = new List<ShortcutActionDescriptor>();
+            foreach (ShortcutActionDescriptor act in catGroup)
             {
-                continue;
+                string current = ShortcutRegistry.GetChord(d.Shortcuts, act.ActionId);
+                if (!string.IsNullOrWhiteSpace(searchQuery) &&
+                    !act.Label.Contains(searchQuery, StringComparison.OrdinalIgnoreCase) &&
+                    !act.ActionId.Contains(searchQuery, StringComparison.OrdinalIgnoreCase) &&
+                    !current.Contains(searchQuery, StringComparison.OrdinalIgnoreCase) &&
+                    !act.Category.Contains(searchQuery, StringComparison.OrdinalIgnoreCase) &&
+                    !act.Scope.ToString().Contains(searchQuery, StringComparison.OrdinalIgnoreCase) &&
+                    !"shortcut hotkey keybinding".Contains(searchQuery, StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+                matching.Add(act);
             }
 
-            bool isCapturing = string.Equals(_capturingShortcutActionId, act.ActionId, StringComparison.OrdinalIgnoreCase);
-            var row = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 0, 0, 5) };
-            row.Children.Add(new TextBlock
+            if (matching.Count == 0) continue;
+
+            string catName = catGroup.Key;
+            var catHeader = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 8, 0, 4) };
+            catHeader.Children.Add(new TextBlock
             {
-                Text = $"[{act.Scope,-11}] {act.Label,-28}",
-                FontFamily = new FontFamily("Cascadia Mono, Consolas"),
+                Text = catName.ToUpperInvariant(),
                 FontSize = 11,
-                Foreground = SemanticBrush("TextPrimaryBrush"),
-                Width = 310,
-                VerticalAlignment = VerticalAlignment.Center
+                FontWeight = FontWeights.SemiBold,
+                Foreground = SemanticBrush("AccentNeutralBrush"),
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(0, 0, 10, 0)
             });
-            row.Children.Add(MakeTextBox(string.IsNullOrEmpty(current) ? "" : current, 130, v =>
+            catHeader.Children.Add(MakeDrawerButton($"Reset {catName}", (_, _) =>
             {
-                d.Shortcuts[act.ActionId] = ShortcutRegistry.NormalizeChord(v);
-                MarkSettingsDirty();
+                ShowDarkConfirmation(
+                    $"Reset {catName} Shortcuts",
+                    $"Reset all shortcuts in category '{catName}' to R5.1 defaults?",
+                    "Reset Category",
+                    () =>
+                    {
+                        foreach (ShortcutActionDescriptor a in ShortcutRegistry.Actions.Where(x => x.Category.Equals(catName, StringComparison.OrdinalIgnoreCase)))
+                        {
+                            d.Shortcuts[a.ActionId] = a.DefaultChord;
+                            d.ShortcutOverrides.RemoveAll(id => id.Equals(a.ActionId, StringComparison.OrdinalIgnoreCase));
+                        }
+                        _capturingShortcutActionId = null;
+                        MarkSettingsDirty();
+                        RenderSettingsPage("shortcuts", searchQuery);
+                    });
             }));
-            row.Children.Add(MakeDrawerButton(isCapturing ? "Listening..." : "Capture", (_, _) =>
+            SettingsContentHost.Children.Add(catHeader);
+
+            foreach (ShortcutActionDescriptor act in matching)
             {
-                _capturingShortcutActionId = isCapturing ? null : act.ActionId;
-                RenderSettingsPage("shortcuts", searchQuery);
-            }));
-            if (act.AllowEmpty)
-            {
-                row.Children.Add(MakeDrawerButton("Clear", (_, _) =>
+                string current = ShortcutRegistry.GetChord(d.Shortcuts, act.ActionId);
+                bool isOverride = ShortcutRegistry.IsCustomized(d.Shortcuts, act.ActionId);
+                string badge = isOverride ? "Override" : "Default";
+                bool isCapturing = string.Equals(_capturingShortcutActionId, act.ActionId, StringComparison.OrdinalIgnoreCase);
+
+                var row = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 0, 0, 4) };
+                row.Children.Add(new TextBlock
                 {
-                    d.Shortcuts[act.ActionId] = string.Empty;
+                    Text = $"[{act.Scope,-11}] {act.Label,-26} ({badge})",
+                    FontFamily = new FontFamily("Cascadia Mono, Consolas"),
+                    FontSize = 11,
+                    Foreground = SemanticBrush(isOverride ? "AccentWarningBrush" : "TextPrimaryBrush"),
+                    Width = 350,
+                    VerticalAlignment = VerticalAlignment.Center
+                });
+                row.Children.Add(MakeTextBox(string.IsNullOrEmpty(current) ? "" : current, 130, v =>
+                {
+                    string norm = ShortcutRegistry.NormalizeChord(v);
+                    d.Shortcuts[act.ActionId] = norm;
+                    d.ShortcutOverrides.RemoveAll(id => id.Equals(act.ActionId, StringComparison.OrdinalIgnoreCase));
+                    if (!string.Equals(norm, act.DefaultChord, StringComparison.OrdinalIgnoreCase))
+                        d.ShortcutOverrides.Add(act.ActionId);
+                    MarkSettingsDirty();
+                }));
+                row.Children.Add(MakeDrawerButton(isCapturing ? "Listening..." : "Capture", (_, _) =>
+                {
+                    _capturingShortcutActionId = isCapturing ? null : act.ActionId;
+                    RenderSettingsPage("shortcuts", searchQuery);
+                }));
+                if (act.AllowEmpty)
+                {
+                    row.Children.Add(MakeDrawerButton("Clear", (_, _) =>
+                    {
+                        d.Shortcuts[act.ActionId] = string.Empty;
+                        d.ShortcutOverrides.RemoveAll(id => id.Equals(act.ActionId, StringComparison.OrdinalIgnoreCase));
+                        d.ShortcutOverrides.Add(act.ActionId);
+                        _capturingShortcutActionId = null;
+                        MarkSettingsDirty();
+                        RenderSettingsPage("shortcuts", searchQuery);
+                    }));
+                }
+                row.Children.Add(MakeDrawerButton("Reset", (_, _) =>
+                {
+                    d.Shortcuts[act.ActionId] = act.DefaultChord;
+                    d.ShortcutOverrides.RemoveAll(id => id.Equals(act.ActionId, StringComparison.OrdinalIgnoreCase));
                     _capturingShortcutActionId = null;
                     MarkSettingsDirty();
                     RenderSettingsPage("shortcuts", searchQuery);
                 }));
+                SettingsContentHost.Children.Add(row);
+
+                if (conflictByAction.TryGetValue(act.ActionId, out List<ShortcutConflict>? actConflicts))
+                {
+                    SettingsContentHost.Children.Add(MakeHelpText("   ⚠ " + string.Join(" | ", actConflicts.Select(c => $"[{c.Kind}] {c.Reason}")), "AccentErrorBrush"));
+                }
             }
-            row.Children.Add(MakeDrawerButton("Reset", (_, _) =>
-            {
-                d.Shortcuts[act.ActionId] = act.DefaultChord;
-                _capturingShortcutActionId = null;
-                MarkSettingsDirty();
-                RenderSettingsPage("shortcuts", searchQuery);
-            }));
-            SettingsContentHost.Children.Add(row);
         }
 
-        SettingsContentHost.Children.Add(MakeHelpText("Protected Shell & AltGr Rules: Ctrl+C, Tab, Ctrl+R, Enter, normal typing, OS-reserved chords (Ctrl+Shift+Esc), and Ctrl+Alt+<printable> (AltGr) are never stolen."));
+        SettingsContentHost.Children.Add(MakeHelpText("Protected Shell & AltGr Rules: Ctrl+C, Tab, Ctrl+R, Ctrl+A (in terminal), Enter, normal typing, OS-reserved chords (Ctrl+Shift+Esc), and Ctrl+Alt+<printable> (AltGr) are never stolen."));
     }
 
     private void RenderModulesPage(WorkCtlSettings d)
@@ -1147,20 +1280,24 @@ public partial class MainWindow
     {
         MakeSectionHeader("Diagnostics & About", "WorkCtl Native Windows Terminal · https://github.com/Voidwalker-AT/Workctl");
 
+        WorkCtlVersionSnapshot ver = WorkCtlVersionInfo.GetCurrent();
         string exePath = Environment.ProcessPath ?? "workctl-terminal.exe";
-        SettingsContentHost.Children.Add(MakeHelpText($"• Runtime: .NET {Environment.Version}  |  Executable: {exePath}", "TextPrimaryBrush"));
+        SettingsContentHost.Children.Add(MakeHelpText($"• Version: {ver.Version}  |  Commit: {ver.Commit}  |  Runtime: .NET {Environment.Version}", "TextPrimaryBrush"));
+        SettingsContentHost.Children.Add(MakeHelpText($"• Executable: {exePath}"));
         SettingsContentHost.Children.Add(MakeHelpText($"• Effective Settings Path: {_settingsStore.SettingsFilePath} (Revision {_loadedSettingsRevision})"));
-        SettingsContentHost.Children.Add(MakeHelpText("• Redaction Policy: Diagnostic exports never include credentials, tokens, command history, conversations, or ULVO vault secrets."));
+        SettingsContentHost.Children.Add(MakeHelpText("• Redaction Policy: Diagnostic exports redact private user paths, usernames, credentials, API tokens, emails, command history, conversations, and ULVO vault secrets."));
 
         ConPtyTerminalSession.SessionCommandDiagnosticsInfo? termDiag = _activeTerminalRuntime?.Session.CommandDiagnostics;
         if (termDiag is not null)
         {
-            string workctlStatus = termDiag.ShimPlan.CreateWorkctlShim ? "Active (session shim)" : (termDiag.ShimPlan.WorkctlSkippedReason ?? "Skipped");
-            string wctlStatus = termDiag.ShimPlan.CreateWctlShim ? "Active (session shim)" : (termDiag.ShimPlan.WctlSkippedReason ?? "Skipped");
-            string wcStatus = termDiag.ShimPlan.CreateWcShim ? "Active (opt-in session shim)" : (termDiag.ShimPlan.WcSkippedReason ?? "Disabled");
+            string workctlRes = termDiag.EffectiveWorkctlResolution ?? (termDiag.ShimPlan.CreateWorkctlShim ? "Active (session shim)" : (termDiag.ShimPlan.WorkctlSkippedReason ?? "Skipped"));
+            string wctlRes = termDiag.EffectiveWctlResolution ?? (termDiag.ShimPlan.CreateWctlShim ? "Active (session shim)" : (termDiag.ShimPlan.WctlSkippedReason ?? "Skipped"));
+            string wcRes = termDiag.EffectiveWcResolution ?? (termDiag.ShimPlan.CreateWcShim ? "Active (opt-in session shim)" : (termDiag.ShimPlan.WcSkippedReason ?? "Disabled"));
+            string collisionStatus = termDiag.PowerShellCollisionStatus ?? "Live shell state not inspected";
             SettingsContentHost.Children.Add(MakeHelpText($"• Active Shell: {termDiag.ResolvedProfile} -> {termDiag.ShellExecutable}", "TextPrimaryBrush"));
-            SettingsContentHost.Children.Add(MakeHelpText($"• Resolved CLI: {termDiag.ResolvedCliExecutable ?? "(unavailable)"}  |  Session PATH Mode: {termDiag.PathInjectionMode}"));
-            SettingsContentHost.Children.Add(MakeHelpText($"• Command Shims: workctl=[{workctlStatus}]  |  wctl=[{wctlStatus}]  |  wc=[{wcStatus}]"));
+            SettingsContentHost.Children.Add(MakeHelpText($"• Candidate CLI Executable: {termDiag.ResolvedCliExecutable ?? "(unavailable)"}  |  Session PATH Mode: {termDiag.PathInjectionMode}"));
+            SettingsContentHost.Children.Add(MakeHelpText($"• Effective Command Resolution: workctl=[{workctlRes}]  |  wctl=[{wctlRes}]  |  wc=[{wcRes}]"));
+            SettingsContentHost.Children.Add(MakeHelpText($"• Shell Collision Inspection: {collisionStatus}"));
         }
 
         var actions = new WrapPanel { Margin = new Thickness(0, 6, 0, 12) };
@@ -1169,9 +1306,27 @@ public partial class MainWindow
             ConPtyTerminalSession.SessionCommandDiagnosticsInfo? td = _activeTerminalRuntime?.Session.CommandDiagnostics;
             string cmdDiag = td is null
                 ? "ActiveShell: (none)"
-                : $"ActiveShell: {td.ResolvedProfile} ({td.ShellExecutable})\nResolvedCli: {td.ResolvedCliExecutable ?? "(none)"}\nSessionPathMode: {td.PathInjectionMode}\nShimWorkctl: {(td.ShimPlan.CreateWorkctlShim ? "Active" : td.ShimPlan.WorkctlSkippedReason)}\nShimWctl: {(td.ShimPlan.CreateWctlShim ? "Active" : td.ShimPlan.WctlSkippedReason)}\nShimWc: {(td.ShimPlan.CreateWcShim ? "Active" : td.ShimPlan.WcSkippedReason)}";
-            string diag = $"WorkCtl Diagnostics (Redacted)\nRuntime: .NET {Environment.Version}\nTheme: {d.Appearance.Theme}\nDefaultShell: {d.Startup.DefaultShell}\nAssistantMode: {d.Assistant.Mode}\nActiveTabs: {_paneRegistry.GetAllTerminals().Count}\nSettingsRevision: {_loadedSettingsRevision}\n{cmdDiag}";
-            SafeCopyToClipboard(diag);
+                : $"ActiveShell: {td.ResolvedProfile} ({DiagnosticsRedactor.RedactPath(td.ShellExecutable)})\n" +
+                  $"CandidateCli: {DiagnosticsRedactor.RedactPath(td.ResolvedCliExecutable ?? "(none)")}\n" +
+                  $"SessionPathMode: {td.PathInjectionMode}\n" +
+                  $"EffectiveWorkctl: {DiagnosticsRedactor.Redact(td.EffectiveWorkctlResolution ?? (td.ShimPlan.CreateWorkctlShim ? "Active (session shim)" : (td.ShimPlan.WorkctlSkippedReason ?? "Skipped")))}\n" +
+                  $"EffectiveWctl: {DiagnosticsRedactor.Redact(td.EffectiveWctlResolution ?? (td.ShimPlan.CreateWctlShim ? "Active (session shim)" : (td.ShimPlan.WctlSkippedReason ?? "Skipped")))}\n" +
+                  $"EffectiveWc: {DiagnosticsRedactor.Redact(td.EffectiveWcResolution ?? (td.ShimPlan.CreateWcShim ? "Active (opt-in session shim)" : (td.ShimPlan.WcSkippedReason ?? "Disabled")))}\n" +
+                  $"ShellCollisionInspection: {td.PowerShellCollisionStatus ?? "Live shell state not inspected"}";
+            string rawDiag =
+                $"WorkCtl Diagnostics (Redacted)\n" +
+                $"Version: {ver.Version}\n" +
+                $"Commit: {ver.Commit}\n" +
+                $"Runtime: .NET {Environment.Version}\n" +
+                $"Theme: {d.Appearance.Theme}\n" +
+                $"DefaultShell: {d.Startup.DefaultShell}\n" +
+                $"ForegroundInputRouting: {d.Terminal.ForegroundInputRoutingMode}\n" +
+                $"ShortcutDefaultsVersion: {d.ShortcutDefaultsVersion}\n" +
+                $"AssistantMode: {d.Assistant.Mode}\n" +
+                $"ActiveTabs: {_paneRegistry.GetAllTerminals().Count}\n" +
+                $"SettingsRevision: {_loadedSettingsRevision}\n" +
+                $"{cmdDiag}";
+            SafeCopyToClipboard(DiagnosticsRedactor.Redact(rawDiag));
         }));
         actions.Children.Add(MakeDrawerButton("Open Settings Folder", (_, _) =>
         {

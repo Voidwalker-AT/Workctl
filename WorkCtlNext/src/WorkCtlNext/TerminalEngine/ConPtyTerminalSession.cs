@@ -404,7 +404,10 @@ public sealed class ConPtyTerminalSession : IDisposable
         bool CreateWcShim,
         string? WctlSkippedReason = null,
         string? WcSkippedReason = null,
-        string? WorkctlSkippedReason = null);
+        string? WorkctlSkippedReason = null,
+        string? ExistingWorkctlOnPath = null,
+        string? ExistingWctlOnPath = null,
+        string? ExistingWcOnPath = null);
 
     public sealed record SessionCommandDiagnosticsInfo(
         TerminalShellProfile RequestedProfile,
@@ -413,7 +416,11 @@ public sealed class ConPtyTerminalSession : IDisposable
         string? ResolvedCliExecutable,
         SessionShimPlan ShimPlan,
         string PathInjectionMode,
-        string? SessionShimDirectory);
+        string? SessionShimDirectory,
+        string? EffectiveWorkctlResolution = null,
+        string? EffectiveWctlResolution = null,
+        string? EffectiveWcResolution = null,
+        string? PowerShellCollisionStatus = null);
 
     public SessionCommandDiagnosticsInfo? CommandDiagnostics { get; private set; }
 
@@ -685,9 +692,12 @@ public sealed class ConPtyTerminalSession : IDisposable
     }
 
     public static bool IsCommandOnPath(string commandName, string? pathEnv, string? pathExtEnv = null)
+        => FindCommandOnPath(commandName, pathEnv, pathExtEnv) is not null;
+
+    public static string? FindCommandOnPath(string commandName, string? pathEnv, string? pathExtEnv = null)
     {
         if (string.IsNullOrWhiteSpace(commandName) || string.IsNullOrWhiteSpace(pathEnv))
-            return false;
+            return null;
 
         string effectivePathExt = string.IsNullOrWhiteSpace(pathExtEnv)
             ? (Environment.GetEnvironmentVariable("PATHEXT") ?? ".COM;.EXE;.BAT;.CMD;.VBS;.VBE;.JS;.JSE;.WSF;.WSH;.MSC;.PS1")
@@ -717,23 +727,32 @@ public sealed class ConPtyTerminalSession : IDisposable
             {
                 string candidate = Path.Combine(dir, commandName + ext);
                 if (File.Exists(candidate))
-                    return true;
+                    return candidate;
             }
         }
 
-        return false;
+        return null;
     }
 
     public static SessionShimPlan PlanSessionShims(string? cliExe, string? existingPath, bool enableShortWcAlias, string? pathExtEnv = null)
     {
-        if (string.IsNullOrWhiteSpace(cliExe))
-            return new SessionShimPlan(false, false, false, "CLI executable unavailable", "CLI executable unavailable", "CLI executable unavailable");
+        string? existingWorkctl = FindCommandOnPath("workctl", existingPath, pathExtEnv);
+        string? existingWctl = FindCommandOnPath("wctl", existingPath, pathExtEnv);
+        string? existingWc = FindCommandOnPath("wc", existingPath, pathExtEnv);
 
-        bool workctlExists = IsCommandOnPath("workctl", existingPath, pathExtEnv);
+        if (string.IsNullOrWhiteSpace(cliExe))
+            return new SessionShimPlan(
+                false, false, false,
+                "CLI executable unavailable", "CLI executable unavailable", "CLI executable unavailable",
+                ExistingWorkctlOnPath: existingWorkctl,
+                ExistingWctlOnPath: existingWctl,
+                ExistingWcOnPath: existingWc);
+
+        bool workctlExists = existingWorkctl is not null;
         bool createWorkctl = !workctlExists;
         string? workctlSkipped = workctlExists ? "Skipped session 'workctl' shim to avoid shadowing existing command on PATH." : null;
 
-        bool wctlExists = IsCommandOnPath("wctl", existingPath, pathExtEnv);
+        bool wctlExists = existingWctl is not null;
         bool createWctl = !wctlExists;
         string? wctlSkipped = wctlExists ? "Skipped session 'wctl' shim to avoid shadowing existing command on PATH." : null;
 
@@ -743,7 +762,7 @@ public sealed class ConPtyTerminalSession : IDisposable
         {
             wcSkipped = "Opt-in short alias 'wc' is disabled by default.";
         }
-        else if (IsCommandOnPath("wc", existingPath, pathExtEnv))
+        else if (existingWc is not null)
         {
             wcSkipped = "Skipped opt-in 'wc' shim to avoid shadowing existing command on PATH.";
         }
@@ -758,7 +777,10 @@ public sealed class ConPtyTerminalSession : IDisposable
             CreateWcShim: createWc,
             WctlSkippedReason: wctlSkipped,
             WcSkippedReason: wcSkipped,
-            WorkctlSkippedReason: workctlSkipped);
+            WorkctlSkippedReason: workctlSkipped,
+            ExistingWorkctlOnPath: existingWorkctl,
+            ExistingWctlOnPath: existingWctl,
+            ExistingWcOnPath: existingWc);
     }
 
     public static ConPtyTerminalSession Start(
@@ -838,6 +860,27 @@ public sealed class ConPtyTerminalSession : IDisposable
             out SessionShimPlan shimPlan,
             out string pathInjectionMode);
 
+        string effectiveWorkctl = shimPlan.CreateWorkctlShim && !string.IsNullOrWhiteSpace(_sessionShimDir)
+            ? $"Session shim ({Path.Combine(_sessionShimDir, "workctl.cmd")})"
+            : (!string.IsNullOrWhiteSpace(shimPlan.ExistingWorkctlOnPath)
+                ? $"Existing PATH ({shimPlan.ExistingWorkctlOnPath})"
+                : (shimPlan.WorkctlSkippedReason ?? "Unavailable"));
+        string effectiveWctl = shimPlan.CreateWctlShim && !string.IsNullOrWhiteSpace(_sessionShimDir)
+            ? $"Session shim ({Path.Combine(_sessionShimDir, "wctl.cmd")})"
+            : (!string.IsNullOrWhiteSpace(shimPlan.ExistingWctlOnPath)
+                ? $"Existing PATH ({shimPlan.ExistingWctlOnPath})"
+                : (shimPlan.WctlSkippedReason ?? "Unavailable"));
+        string effectiveWc = shimPlan.CreateWcShim && !string.IsNullOrWhiteSpace(_sessionShimDir)
+            ? $"Opt-in session shim ({Path.Combine(_sessionShimDir, "wc.cmd")})"
+            : (!string.IsNullOrWhiteSpace(shimPlan.ExistingWcOnPath)
+                ? $"Existing PATH ({shimPlan.ExistingWcOnPath})"
+                : (shimPlan.WcSkippedReason ?? "Disabled"));
+        string psCollisionStatus = profile == TerminalShellProfile.Cmd
+            ? "Not applicable (CMD shell)"
+            : (!string.IsNullOrWhiteSpace(initScriptPath)
+                ? "Live shell state not inspected by host (session-init check sets WORKCTL_SHIM_PS_COLLISIONS inside PowerShell)"
+                : "Live shell state not inspected (shell integration disabled)");
+
         CommandDiagnostics = new SessionCommandDiagnosticsInfo(
             RequestedProfile: requestedProfile,
             ResolvedProfile: profile,
@@ -845,7 +888,11 @@ public sealed class ConPtyTerminalSession : IDisposable
             ResolvedCliExecutable: cliExe,
             ShimPlan: shimPlan,
             PathInjectionMode: pathInjectionMode,
-            SessionShimDirectory: _sessionShimDir);
+            SessionShimDirectory: _sessionShimDir,
+            EffectiveWorkctlResolution: effectiveWorkctl,
+            EffectiveWctlResolution: effectiveWctl,
+            EffectiveWcResolution: effectiveWc,
+            PowerShellCollisionStatus: psCollisionStatus);
 
         string commandLine;
         if (profile == TerminalShellProfile.Cmd)

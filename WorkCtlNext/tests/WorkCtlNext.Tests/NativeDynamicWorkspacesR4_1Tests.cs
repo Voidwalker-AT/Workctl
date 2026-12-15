@@ -187,7 +187,7 @@ public sealed class NativeDynamicWorkspacesR4_1Tests
         var sw = Stopwatch.StartNew();
         for (int i = 0; i < 5_000; i++)
         {
-            string? act = ShortcutRegistry.ResolveActionForChord(bindings, "Ctrl+Shift+K", ShortcutScope.Global, false);
+            string? act = ShortcutRegistry.ResolveActionForChord(bindings, "Ctrl+Shift+P", ShortcutScope.Global, false);
             Assert.Equal("open.palette", act);
         }
         sw.Stop();
@@ -196,7 +196,7 @@ public sealed class NativeDynamicWorkspacesR4_1Tests
         // Mutating binding auto-invalidates cache
         bindings["open.palette"] = "Ctrl+Shift+M";
         Assert.Equal("open.palette", ShortcutRegistry.ResolveActionForChord(bindings, "Ctrl+Shift+M", ShortcutScope.Global, false));
-        Assert.Null(ShortcutRegistry.ResolveActionForChord(bindings, "Ctrl+Shift+K", ShortcutScope.Global, false));
+        Assert.Null(ShortcutRegistry.ResolveActionForChord(bindings, "Ctrl+Shift+P", ShortcutScope.Global, false));
     }
 
     [Fact]

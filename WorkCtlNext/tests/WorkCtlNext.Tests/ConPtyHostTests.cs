@@ -358,6 +358,35 @@ public sealed class ConPtyHostTests
     }
 
     [Fact]
+    public async Task ConPty_DirectTui_SingleCtrlC_ZeroRetry_RestoresAltScreenAndExitsCleanly()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string binary = FindReleaseOrDebugBinary();
+        using var conpty = new ConPtyRunner($"\"{binary}\" tui", Path.GetTempPath(), 90, 24);
+        var acc = new StreamAccumulator();
+        using var readCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        Task drain = StartDrainAsync(conpty.OutputRead, acc, readCts.Token);
+
+        bool entered = await acc.WaitForSubstringAsync("WorkCtl Next", TimeSpan.FromSeconds(8), ct);
+        Assert.True(entered, $"Timed out waiting for WorkCtl Next UI. Captured len={acc.Snapshot().Length}: {acc.Snapshot()}");
+
+        // Strict single-press Ctrl+C experiment: allow initial frame paint to settle, send exactly one 0x03 byte, ZERO retries.
+        await Task.Delay(200, ct);
+        conpty.SendBytes([0x03]);
+
+        bool exited = conpty.TryWaitForExit(5000, out uint exitCode);
+        conpty.CloseConsole();
+        await drain.WaitAsync(TimeSpan.FromSeconds(3), ct);
+        string captured = acc.Snapshot();
+
+        Assert.True(exited, "Single Ctrl+C (0 retries) did not exit within 5000ms.");
+        Assert.Equal(0u, exitCode);
+        Assert.Contains("\u001b[?1049h", captured, StringComparison.Ordinal);
+        Assert.Contains("\u001b[?1049l", captured, StringComparison.Ordinal);
+        Assert.Contains("\u001b[?25h", captured, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public async Task ConPty_ParentPwshSession_NormalExit_PreservesModeAndCwd()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;

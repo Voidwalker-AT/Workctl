@@ -4,6 +4,15 @@ namespace WorkCtlNext.TerminalEngine;
 
 public readonly record struct TerminalCell(char Char, uint ForegroundRgb, uint BackgroundRgb, bool Bold);
 
+public readonly record struct TerminalBufferPoint(long LineSeqId, int Column);
+
+public sealed record TerminalSelectionRange(
+    TerminalBufferPoint Start,
+    TerminalBufferPoint End,
+    bool IsAlternateScreen,
+    long BufferGeneration,
+    bool IsSelectAll = false);
+
 public enum ShellPromptState
 {
     Unknown = 0,
@@ -40,8 +49,13 @@ public sealed class VtTerminalBuffer
 
     private readonly object _lock = new();
     private readonly List<TerminalCell[]> _scrollback = [];
+    private readonly List<bool> _scrollbackSoftWrapped = [];
     private TerminalCell[,] _grid;
+    private bool[] _gridSoftWrapped;
     private TerminalCell[,]? _savedMainGrid;
+    private bool[]? _savedMainGridSoftWrapped;
+    private long _baseSeqId;
+    private long _bufferGeneration;
     private int _cols;
     private int _rows;
     private int _scrollTop;
@@ -85,6 +99,7 @@ public sealed class VtTerminalBuffer
         _scrollTop = 0;
         _scrollBottom = _rows - 1;
         _grid = new TerminalCell[_rows, _cols];
+        _gridSoftWrapped = new bool[_rows];
         ClearGrid();
     }
 
@@ -92,6 +107,9 @@ public sealed class VtTerminalBuffer
     public int Rows { get { lock (_lock) return _rows; } }
     public int MaxScrollbackLines => _maxScrollbackLines;
     public int ScrollbackCount { get { lock (_lock) return _isAlternateScreen ? 0 : _scrollback.Count; } }
+    public long OldestRetainedLineSeqId { get { lock (_lock) return _isAlternateScreen ? 0 : _baseSeqId; } }
+    public long NewestLineSeqId { get { lock (_lock) return _isAlternateScreen ? Math.Max(0, _rows - 1) : _baseSeqId + _scrollback.Count + _rows - 1; } }
+    public long BufferGeneration { get { lock (_lock) return _bufferGeneration; } }
     public string WindowTitle { get { lock (_lock) return _windowTitle; } }
     public string? CurrentWorkingDirectory { get { lock (_lock) return _currentWorkingDirectory; } }
     public bool CursorVisible { get { lock (_lock) return _cursorVisible; } }
@@ -177,11 +195,16 @@ public sealed class VtTerminalBuffer
                 return;
 
             _grid = ResizeGrid(_grid, _rows, _cols, newRows, newCols);
+            _gridSoftWrapped = ResizeSoftWrapped(_gridSoftWrapped, _rows, newRows);
             if (_savedMainGrid is not null)
+            {
                 _savedMainGrid = ResizeGrid(_savedMainGrid, _rows, _cols, newRows, newCols);
+                _savedMainGridSoftWrapped = ResizeSoftWrapped(_savedMainGridSoftWrapped, _rows, newRows);
+            }
 
             _cols = newCols;
             _rows = newRows;
+            _bufferGeneration++;
             _scrollTop = 0;
             _scrollBottom = _rows - 1;
             _cursorX = Math.Clamp(_cursorX, 0, _cols - 1);
@@ -189,6 +212,16 @@ public sealed class VtTerminalBuffer
             _savedCursorX = Math.Clamp(_savedCursorX, 0, _cols - 1);
             _savedCursorY = Math.Clamp(_savedCursorY, 0, _rows - 1);
         }
+    }
+
+    private static bool[] ResizeSoftWrapped(bool[]? oldFlags, int oldRows, int newRows)
+    {
+        var next = new bool[newRows];
+        if (oldFlags is null) return next;
+        int copyRows = Math.Min(Math.Min(oldRows, oldFlags.Length), newRows);
+        for (int r = 0; r < copyRows; r++)
+            next[r] = oldFlags[r];
+        return next;
     }
 
     private static TerminalCell[,] ResizeGrid(TerminalCell[,] oldGrid, int oldRows, int oldCols, int newRows, int newCols)
@@ -262,37 +295,257 @@ public sealed class VtTerminalBuffer
         }
     }
 
+    public TerminalSelectionRange? CreateSelectAllSelection()
+    {
+        lock (_lock)
+        {
+            if (_rows <= 0 || _cols <= 0)
+                return null;
+
+            long baseSeq = _isAlternateScreen ? 0 : _baseSeqId;
+            int totalLines = (_isAlternateScreen ? 0 : _scrollback.Count) + _rows;
+            if (totalLines <= 0)
+                return null;
+
+            // Scan from the bottom up to find the last non-empty line so Select All does not
+            // include trailing blank screen rows below the prompt.
+            int lastNonEmptyIdx = -1;
+            int lastNonEmptyCol = -1;
+            for (int idx = totalLines - 1; idx >= 0; idx--)
+            {
+                int col = FindLastNonWhitespaceColumnUnlocked(idx);
+                if (col >= 0)
+                {
+                    lastNonEmptyIdx = idx;
+                    lastNonEmptyCol = col;
+                    break;
+                }
+            }
+
+            if (lastNonEmptyIdx < 0)
+                return null;
+
+            return new TerminalSelectionRange(
+                Start: new TerminalBufferPoint(baseSeq, 0),
+                End: new TerminalBufferPoint(baseSeq + lastNonEmptyIdx, lastNonEmptyCol),
+                IsAlternateScreen: _isAlternateScreen,
+                BufferGeneration: _bufferGeneration,
+                IsSelectAll: true);
+        }
+    }
+
+    public TerminalSelectionRange? CreateSelectionFromViewport(
+        int startRow,
+        int startCol,
+        int endRow,
+        int endCol,
+        int scrollOffsetFromBottom = 0)
+    {
+        lock (_lock)
+        {
+            if (_rows <= 0 || _cols <= 0)
+                return null;
+
+            int effectiveScrollback = _isAlternateScreen ? 0 : _scrollback.Count;
+            int offset = Math.Clamp(scrollOffsetFromBottom, 0, effectiveScrollback);
+            int totalLines = effectiveScrollback + _rows;
+            int viewportTopIdx = Math.Max(0, totalLines - _rows - offset);
+            long baseSeq = _isAlternateScreen ? 0 : _baseSeqId;
+
+            int sr = Math.Clamp(startRow, 0, _rows - 1);
+            int er = Math.Clamp(endRow, 0, _rows - 1);
+            int sc = Math.Clamp(startCol, 0, _cols - 1);
+            int ec = Math.Clamp(endCol, 0, _cols - 1);
+
+            long startSeq = baseSeq + viewportTopIdx + sr;
+            long endSeq = baseSeq + viewportTopIdx + er;
+
+            if (startSeq > endSeq || (startSeq == endSeq && sc > ec))
+            {
+                (startSeq, endSeq) = (endSeq, startSeq);
+                (sc, ec) = (ec, sc);
+            }
+
+            return new TerminalSelectionRange(
+                Start: new TerminalBufferPoint(startSeq, sc),
+                End: new TerminalBufferPoint(endSeq, ec),
+                IsAlternateScreen: _isAlternateScreen,
+                BufferGeneration: _bufferGeneration,
+                IsSelectAll: false);
+        }
+    }
+
+    public bool IsSelectionValid(TerminalSelectionRange? selection)
+    {
+        lock (_lock)
+        {
+            return IsSelectionValidUnlocked(selection);
+        }
+    }
+
+    private bool IsSelectionValidUnlocked(TerminalSelectionRange? selection)
+    {
+        if (selection is null)
+            return false;
+        if (selection.IsAlternateScreen != _isAlternateScreen)
+            return false;
+        if (selection.BufferGeneration != _bufferGeneration)
+            return false;
+        if (selection.Start.LineSeqId > selection.End.LineSeqId)
+            return false;
+        if (selection.Start.LineSeqId == selection.End.LineSeqId && selection.Start.Column > selection.End.Column)
+            return false;
+
+        long oldest = _isAlternateScreen ? 0 : _baseSeqId;
+        long newest = oldest + (_isAlternateScreen ? 0 : _scrollback.Count) + _rows - 1;
+        return selection.Start.LineSeqId >= oldest && selection.End.LineSeqId <= newest;
+    }
+
+    public (bool Valid, string Text) TryGetSelectionText(TerminalSelectionRange? selection)
+    {
+        lock (_lock)
+        {
+            if (!IsSelectionValidUnlocked(selection) || selection is null)
+                return (false, string.Empty);
+
+            long baseSeq = _isAlternateScreen ? 0 : _baseSeqId;
+            var sb = new StringBuilder();
+
+            for (long seq = selection.Start.LineSeqId; seq <= selection.End.LineSeqId; seq++)
+            {
+                int lineIdx = (int)(seq - baseSeq);
+                GetLineUnlocked(lineIdx, out char[] chars, out bool softWrapped);
+                if (chars.Length == 0)
+                {
+                    if (seq < selection.End.LineSeqId && !softWrapped)
+                        sb.AppendLine();
+                    continue;
+                }
+
+                int c0 = seq == selection.Start.LineSeqId ? Math.Clamp(selection.Start.Column, 0, chars.Length - 1) : 0;
+                int c1 = seq == selection.End.LineSeqId ? Math.Clamp(selection.End.Column, 0, chars.Length - 1) : chars.Length - 1;
+                if (c1 < c0)
+                {
+                    if (seq < selection.End.LineSeqId && !softWrapped)
+                        sb.AppendLine();
+                    continue;
+                }
+
+                string segment = new string(chars, c0, c1 - c0 + 1);
+                bool isLastSelectedLine = seq == selection.End.LineSeqId;
+                if (isLastSelectedLine)
+                {
+                    sb.Append(segment.TrimEnd());
+                }
+                else if (softWrapped)
+                {
+                    // Soft-wrapped logical line continues onto the next physical row without an inserted newline.
+                    sb.Append(segment);
+                }
+                else
+                {
+                    sb.AppendLine(segment.TrimEnd());
+                }
+            }
+
+            return (true, sb.ToString());
+        }
+    }
+
+    public bool TryMapSelectionToViewport(
+        TerminalSelectionRange? selection,
+        int scrollOffsetFromBottom,
+        out int startRow,
+        out int startCol,
+        out int endRow,
+        out int endCol)
+    {
+        startRow = startCol = endRow = endCol = 0;
+        lock (_lock)
+        {
+            if (!IsSelectionValidUnlocked(selection) || selection is null || _rows <= 0 || _cols <= 0)
+                return false;
+
+            int effectiveScrollback = _isAlternateScreen ? 0 : _scrollback.Count;
+            int offset = Math.Clamp(scrollOffsetFromBottom, 0, effectiveScrollback);
+            int totalLines = effectiveScrollback + _rows;
+            int viewportTopIdx = Math.Max(0, totalLines - _rows - offset);
+            long baseSeq = _isAlternateScreen ? 0 : _baseSeqId;
+
+            long vpStartSeq = baseSeq + viewportTopIdx;
+            long vpEndSeq = vpStartSeq + _rows - 1;
+
+            if (selection.End.LineSeqId < vpStartSeq || selection.Start.LineSeqId > vpEndSeq)
+                return false;
+
+            if (selection.Start.LineSeqId < vpStartSeq)
+            {
+                startRow = 0;
+                startCol = 0;
+            }
+            else
+            {
+                startRow = (int)(selection.Start.LineSeqId - vpStartSeq);
+                startCol = Math.Clamp(selection.Start.Column, 0, _cols - 1);
+            }
+
+            if (selection.End.LineSeqId > vpEndSeq)
+            {
+                endRow = _rows - 1;
+                endCol = _cols - 1;
+            }
+            else
+            {
+                endRow = (int)(selection.End.LineSeqId - vpStartSeq);
+                endCol = Math.Clamp(selection.End.Column, 0, _cols - 1);
+            }
+
+            return true;
+        }
+    }
+
+    private int FindLastNonWhitespaceColumnUnlocked(int lineIdx)
+    {
+        GetLineUnlocked(lineIdx, out char[] chars, out _);
+        for (int c = chars.Length - 1; c >= 0; c--)
+        {
+            if (chars[c] != ' ' && chars[c] != '\0')
+                return c;
+        }
+        return -1;
+    }
+
+    private void GetLineUnlocked(int lineIdx, out char[] chars, out bool softWrapped)
+    {
+        if (!_isAlternateScreen && lineIdx >= 0 && lineIdx < _scrollback.Count)
+        {
+            TerminalCell[] sbLine = _scrollback[lineIdx];
+            chars = new char[sbLine.Length];
+            for (int c = 0; c < sbLine.Length; c++)
+                chars[c] = sbLine[c].Char;
+            softWrapped = lineIdx < _scrollbackSoftWrapped.Count && _scrollbackSoftWrapped[lineIdx];
+            return;
+        }
+
+        int gridRow = lineIdx - (_isAlternateScreen ? 0 : _scrollback.Count);
+        if (gridRow >= 0 && gridRow < _rows)
+        {
+            chars = new char[_cols];
+            for (int c = 0; c < _cols; c++)
+                chars[c] = _grid[gridRow, c].Char;
+            softWrapped = gridRow < _gridSoftWrapped.Length && _gridSoftWrapped[gridRow];
+            return;
+        }
+
+        chars = [];
+        softWrapped = false;
+    }
+
     public string GetSelectionText(int startRow, int startCol, int endRow, int endCol, int scrollOffsetFromBottom = 0)
     {
-        var (visible, _, _, _, _) = Snapshot(scrollOffsetFromBottom);
-        int rows = visible.GetLength(0);
-        int cols = visible.GetLength(1);
-        if (rows == 0 || cols == 0) return string.Empty;
-
-        startRow = Math.Clamp(startRow, 0, rows - 1);
-        endRow = Math.Clamp(endRow, 0, rows - 1);
-        startCol = Math.Clamp(startCol, 0, cols - 1);
-        endCol = Math.Clamp(endCol, 0, cols - 1);
-
-        if (startRow > endRow || (startRow == endRow && startCol > endCol))
-        {
-            (startRow, endRow) = (endRow, startRow);
-            (startCol, endCol) = (endCol, startCol);
-        }
-
-        var sb = new StringBuilder();
-        for (int r = startRow; r <= endRow; r++)
-        {
-            int c0 = r == startRow ? startCol : 0;
-            int c1 = r == endRow ? endCol : cols - 1;
-            var line = new char[c1 - c0 + 1];
-            for (int c = c0; c <= c1; c++)
-                line[c - c0] = visible[r, c].Char;
-            string s = new string(line).TrimEnd();
-            if (r < endRow) sb.AppendLine(s);
-            else sb.Append(s);
-        }
-        return sb.ToString();
+        TerminalSelectionRange? range = CreateSelectionFromViewport(startRow, startCol, endRow, endCol, scrollOffsetFromBottom);
+        (bool valid, string text) = TryGetSelectionText(range);
+        return valid ? text : string.Empty;
     }
 
     /// <summary>
@@ -460,6 +713,8 @@ public sealed class VtTerminalBuffer
     {
         if (_cursorX >= _cols)
         {
+            if (_cursorY >= 0 && _cursorY < _gridSoftWrapped.Length)
+                _gridSoftWrapped[_cursorY] = true;
             _cursorX = 0;
             NewLine();
         }
@@ -508,19 +763,29 @@ public sealed class VtTerminalBuffer
                 for (int c = 0; c < _cols; c++)
                     topRow[c] = _grid[0, c];
                 _scrollback.Add(topRow);
+                _scrollbackSoftWrapped.Add(_gridSoftWrapped.Length > 0 && _gridSoftWrapped[0]);
                 if (_scrollback.Count > _maxScrollbackLines)
+                {
                     _scrollback.RemoveAt(0);
+                    if (_scrollbackSoftWrapped.Count > 0)
+                        _scrollbackSoftWrapped.RemoveAt(0);
+                    _baseSeqId++;
+                }
                 if (_hasCommandInputStart)
                     _commandInputStartRow = Math.Max(-1, _commandInputStartRow - 1);
             }
 
             for (int r = top + 1; r <= bottom; r++)
+            {
                 for (int c = 0; c < _cols; c++)
                     _grid[r - 1, c] = _grid[r, c];
+                _gridSoftWrapped[r - 1] = _gridSoftWrapped[r];
+            }
 
             var blank = new TerminalCell(' ', DefaultFg, DefaultBg, false);
             for (int c = 0; c < _cols; c++)
                 _grid[bottom, c] = blank;
+            _gridSoftWrapped[bottom] = false;
         }
     }
 
@@ -534,11 +799,15 @@ public sealed class VtTerminalBuffer
         for (int n = 0; n < count; n++)
         {
             for (int r = bottom; r > top; r--)
+            {
                 for (int c = 0; c < _cols; c++)
                     _grid[r, c] = _grid[r - 1, c];
+                _gridSoftWrapped[r] = _gridSoftWrapped[r - 1];
+            }
 
             for (int c = 0; c < _cols; c++)
                 _grid[top, c] = blank;
+            _gridSoftWrapped[top] = false;
         }
     }
 
@@ -546,10 +815,13 @@ public sealed class VtTerminalBuffer
     {
         if (_isAlternateScreen) return;
         _savedMainGrid = _grid;
+        _savedMainGridSoftWrapped = _gridSoftWrapped;
         _savedMainCursorX = _cursorX;
         _savedMainCursorY = _cursorY;
         _grid = new TerminalCell[_rows, _cols];
+        _gridSoftWrapped = new bool[_rows];
         _isAlternateScreen = true;
+        _bufferGeneration++;
         _scrollTop = 0;
         _scrollBottom = _rows - 1;
         _cursorX = 0;
@@ -565,14 +837,20 @@ public sealed class VtTerminalBuffer
             _savedMainGrid.GetLength(1) == _cols)
         {
             _grid = _savedMainGrid;
+            _gridSoftWrapped = _savedMainGridSoftWrapped is not null && _savedMainGridSoftWrapped.Length == _rows
+                ? _savedMainGridSoftWrapped
+                : new bool[_rows];
         }
         else
         {
             _grid = new TerminalCell[_rows, _cols];
+            _gridSoftWrapped = new bool[_rows];
             ClearGrid();
         }
         _savedMainGrid = null;
+        _savedMainGridSoftWrapped = null;
         _isAlternateScreen = false;
+        _bufferGeneration++;
         _scrollTop = 0;
         _scrollBottom = _rows - 1;
         _cursorX = Math.Clamp(_savedMainCursorX, 0, _cols - 1);
@@ -583,6 +861,8 @@ public sealed class VtTerminalBuffer
     {
         _isAlternateScreen = false;
         _savedMainGrid = null;
+        _savedMainGridSoftWrapped = null;
+        _bufferGeneration++;
         _hasCommandInputStart = false;
         _scrollTop = 0;
         _scrollBottom = _rows - 1;
@@ -904,8 +1184,12 @@ public sealed class VtTerminalBuffer
     {
         var blank = new TerminalCell(' ', DefaultFg, DefaultBg, false);
         for (int r = 0; r < _rows; r++)
+        {
             for (int c = 0; c < _cols; c++)
                 _grid[r, c] = blank;
+            if (r < _gridSoftWrapped.Length)
+                _gridSoftWrapped[r] = false;
+        }
     }
 
     private void ClearFromCursorToEnd()
@@ -923,5 +1207,7 @@ public sealed class VtTerminalBuffer
         int e = Math.Clamp(endCol, 0, _cols);
         for (int c = s; c < e; c++)
             _grid[row, c] = blank;
+        if (e >= _cols && row < _gridSoftWrapped.Length)
+            _gridSoftWrapped[row] = false;
     }
 }

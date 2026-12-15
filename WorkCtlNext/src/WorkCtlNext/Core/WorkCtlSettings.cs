@@ -25,6 +25,9 @@ public sealed class WorkCtlSettings
     public StartupSettings Startup { get; set; } = new();
     public AppearanceSettings Appearance { get; set; } = new();
     public TerminalSettings Terminal { get; set; } = new();
+    public int ShortcutDefaultsVersion { get; set; } = ShortcutRegistry.CurrentDefaultsVersion;
+    public bool ShortcutMigrationDismissed { get; set; }
+    public List<string> ShortcutOverrides { get; set; } = [];
     public Dictionary<string, string> Shortcuts { get; set; } = ShortcutRegistry.CreateDefaultBindings();
     public ModulesSettings Modules { get; set; } = new();
     public AssistantSettings Assistant { get; set; } = new();
@@ -86,12 +89,23 @@ public sealed class TerminalSettings
     public bool CopyOnSelect { get; set; }
     public bool ConfirmMultilinePaste { get; set; } = true;
     /// <summary>
+    /// Foreground terminal input routing policy: Auto (default), TerminalPriority, or WorkCtlPriority.
+    /// </summary>
+    public string ForegroundInputRoutingMode { get; set; } = "Auto";
+    /// <summary>
     /// Opt-in session-scoped 'wc' shorthand alias inside WorkCtl shells. Disabled by default to avoid shadowing POSIX wc.
     /// </summary>
     public bool EnableShortWcAlias { get; set; }
 
     [JsonExtensionData]
     public Dictionary<string, JsonElement>? UnknownFields { get; set; }
+
+    public ForegroundInputRoutingMode ResolveForegroundInputRoutingMode() => ForegroundInputRoutingMode switch
+    {
+        var s when s.Equals("TerminalPriority", StringComparison.OrdinalIgnoreCase) => Core.ForegroundInputRoutingMode.TerminalPriority,
+        var s when s.Equals("WorkCtlPriority", StringComparison.OrdinalIgnoreCase) => Core.ForegroundInputRoutingMode.WorkCtlPriority,
+        _ => Core.ForegroundInputRoutingMode.Auto
+    };
 }
 
 public sealed class ModulesSettings
@@ -182,6 +196,8 @@ public static class WorkCtlSettingsValidator
         { "Disabled", "DeterministicOnly", "DeterministicWithLocalAiExplanation", "GroundedLocalAiFallback" };
     private static readonly HashSet<string> ValidAgentModes = new(StringComparer.OrdinalIgnoreCase)
         { "Compact", "Detailed" };
+    private static readonly HashSet<string> ValidForegroundRoutingModes = new(StringComparer.OrdinalIgnoreCase)
+        { "Auto", "TerminalPriority", "WorkCtlPriority" };
 
     public static SettingsValidationResult Validate(WorkCtlSettings settings)
     {
@@ -227,6 +243,9 @@ public static class WorkCtlSettingsValidator
 
         if (settings.Terminal.ScrollbackCapacity is < 200 or > 20000)
             errors.Add(new("Terminal.ScrollbackCapacity", "Scrollback capacity must be between 200 and 20,000 lines."));
+
+        if (!ValidForegroundRoutingModes.Contains(settings.Terminal.ForegroundInputRoutingMode))
+            errors.Add(new("Terminal.ForegroundInputRoutingMode", $"Invalid foreground input routing mode '{settings.Terminal.ForegroundInputRoutingMode}'. Supported: Auto, TerminalPriority, WorkCtlPriority."));
 
         if (!ValidTaskSorts.Contains(settings.Modules.TaskManagerDefaultSort))
             errors.Add(new("Modules.TaskManagerDefaultSort", $"Invalid Task Manager sort '{settings.Modules.TaskManagerDefaultSort}'."));

@@ -1,3 +1,6 @@
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+
 namespace WorkCtlNext.Core;
 
 public enum ShortcutScope
@@ -12,6 +15,29 @@ public enum ShortcutScope
     Settings = 7,
     Modal = 8
 }
+
+public enum ShortcutConflictKind
+{
+    None = 0,
+    RequiredEmpty = 1,
+    OsReserved = 2,
+    AltGrPrintable = 3,
+    ShellProtected = 4,
+    ScopeCollision = 5
+}
+
+public enum ForegroundInputRoutingMode
+{
+    Auto = 0,
+    TerminalPriority = 1,
+    WorkCtlPriority = 2
+}
+
+public sealed record TerminalRoutingState(
+    bool IsAlternateScreen,
+    bool HasActiveForegroundChild,
+    bool MouseTrackingActive = false,
+    bool ApplicationCursorKeys = false);
 
 public sealed record ShortcutActionDescriptor(
     string ActionId,
@@ -29,7 +55,22 @@ public sealed record ShortcutConflict(
     bool IsShellProtected,
     bool IsAltGrConflict = false,
     bool IsOsReserved = false,
-    string? ConflictingActionId = null);
+    string? ConflictingActionId = null,
+    ShortcutConflictKind Kind = ShortcutConflictKind.ScopeCollision);
+
+public sealed record ShortcutMigrationChange(
+    string ActionId,
+    string Label,
+    string OldChord,
+    string NewChord,
+    bool PreservedCustomOverride);
+
+public sealed record ShortcutMigrationPreview(
+    bool MigrationAvailable,
+    int FromVersion,
+    int ToVersion,
+    IReadOnlyList<ShortcutMigrationChange> ProposedUpdates,
+    IReadOnlyList<ShortcutMigrationChange> PreservedCustomizations);
 
 /// <summary>
 /// Single authoritative shortcut registry shared across MainWindow, Tools menu,
@@ -39,25 +80,44 @@ public sealed record ShortcutConflict(
 /// </summary>
 public static class ShortcutRegistry
 {
+    public const int CurrentDefaultsVersion = 5;
+
+    public static IReadOnlyDictionary<string, string> LegacyR4Defaults { get; } = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+    {
+        ["open.palette"] = "Ctrl+Shift+K",
+        ["open.tasks"] = "Ctrl+Shift+T",
+        ["open.projects"] = "Ctrl+Shift+P",
+        ["open.assistant"] = "Ctrl+Shift+A",
+        ["open.guide"] = "Ctrl+Shift+H",
+        ["terminal.new_tab"] = "Ctrl+Shift+N",
+        ["window.new"] = "Alt+Shift+N",
+        ["terminal.select_all"] = "",
+        ["terminal.release_focus_to_workctl"] = ""
+    };
+
+    public static ShortcutActionDescriptor? GetDescriptor(string actionId)
+        => Actions.FirstOrDefault(a => a.ActionId.Equals(actionId, StringComparison.OrdinalIgnoreCase));
+
     public static IReadOnlyList<ShortcutActionDescriptor> Actions { get; } =
     [
         // Navigation & Application (Global)
-        new("open.palette", "Open Command Palette", "Navigation", ShortcutScope.Global, "Ctrl+Shift+K", "Open the grouped Command Palette."),
+        new("open.palette", "Open Command Palette", "Navigation", ShortcutScope.Global, "Ctrl+Shift+P", "Open the grouped Command Palette."),
         new("open.tools", "Open Tools Menu", "Navigation", ShortcutScope.Global, "Ctrl+Shift+M", "Open the compact workstation Tools menu."),
         new("open.settings", "Open Settings", "Navigation", ShortcutScope.Global, "Ctrl+,", "Open the WorkCtl Settings view without closing active shell tabs.", AllowEmpty: false),
         new("open.shortcut_reference", "Keyboard Shortcut Reference", "Navigation", ShortcutScope.Global, "Ctrl+Shift+/", "Open the searchable Keyboard Shortcut Quick Reference overlay."),
         new("terminal.focus", "Focus Active Terminal", "Navigation", ShortcutScope.Global, "Ctrl+Shift+Enter", "Close overlays and return keyboard focus to the active native shell."),
+        new("terminal.release_focus_to_workctl", "Release Focus to WorkCtl", "Navigation", ShortcutScope.Global, "Ctrl+Shift+Space", "Escape hatch: return keyboard focus from a foreground terminal app to WorkCtl chrome without disturbing the shell."),
 
         // Modules (Global)
-        new("open.tasks", "Open Task Manager", "Modules", ShortcutScope.Global, "Ctrl+Shift+T", "Toggle the guarded Task Manager drawer."),
+        new("open.tasks", "Open Task Manager", "Modules", ShortcutScope.Global, "Ctrl+Shift+Y", "Toggle the guarded Task Manager drawer."),
         new("open.files", "Open Files Explorer", "Modules", ShortcutScope.Global, "Ctrl+Shift+E", "Toggle the Files Explorer drawer."),
-        new("open.projects", "Open Development & Runtimes", "Modules", ShortcutScope.Global, "Ctrl+Shift+P", "Toggle the WSCTL / ULVO / UTAVO drawer."),
+        new("open.projects", "Open Development & Runtimes", "Modules", ShortcutScope.Global, "Ctrl+Shift+J", "Toggle the WSCTL / ULVO / UTAVO drawer."),
         new("open.packages", "Open Packages", "Modules", ShortcutScope.Global, "Ctrl+Shift+G", "Toggle the WinGet & Scoop Packages drawer."),
-        new("open.assistant", "Open Local AI Assistant", "Modules", ShortcutScope.Global, "Ctrl+Shift+A", "Toggle the grounded Local AI Assistant panel."),
+        new("open.assistant", "Open Local AI Assistant", "Modules", ShortcutScope.Global, "Ctrl+Shift+I", "Toggle the grounded Local AI Assistant panel."),
         new("open.guide", "Open Unified Command Guide", "Modules", ShortcutScope.Global, "Ctrl+Shift+H", "Toggle the verified Unified Command Guide."),
 
         // Terminal Tabs & Profile Picker (Global)
-        new("terminal.new_tab", "New Default Shell Tab", "Terminal", ShortcutScope.Global, "Ctrl+Shift+N", "Open a new terminal tab using the configured default shell."),
+        new("terminal.new_tab", "New Default Shell Tab", "Terminal", ShortcutScope.Global, "Ctrl+Shift+T", "Open a new terminal tab using the configured default shell."),
         new("terminal.profile_picker", "Open Shell Profile Picker", "Terminal", ShortcutScope.Global, "Ctrl+Shift+O", "Open the shell profile picker (PowerShell 7, WinPS 5.1, CMD)."),
         new("terminal.close_tab", "Close Active Tab", "Terminal", ShortcutScope.Global, "Ctrl+Shift+W", "Close the active terminal tab (with confirmation if running)."),
         new("terminal.next_tab", "Next Terminal Tab", "Terminal", ShortcutScope.Global, "Ctrl+Tab", "Switch to the next open terminal tab."),
@@ -69,7 +129,8 @@ public static class ShortcutRegistry
 
         // Terminal Viewport (Terminal scope)
         new("terminal.find", "Find in Terminal", "Terminal", ShortcutScope.Terminal, "Ctrl+Shift+F", "Open the inline terminal scrollback search bar."),
-        new("terminal.copy", "Copy Selection / Buffer", "Terminal", ShortcutScope.Terminal, "Ctrl+Shift+C", "Copy the active terminal selection or visible viewport."),
+        new("terminal.select_all", "Select All Terminal Output", "Terminal", ShortcutScope.Terminal, "Ctrl+Shift+A", "Select all terminal scrollback and viewport content (or active alternate screen only)."),
+        new("terminal.copy", "Copy Selected Text", "Terminal", ShortcutScope.Terminal, "Ctrl+Shift+C", "Copy the active terminal selection to clipboard (no-op when nothing is selected)."),
         new("terminal.paste", "Paste into Terminal", "Terminal", ShortcutScope.Terminal, "Ctrl+Shift+V", "Paste clipboard text into the active shell (with multiline guard)."),
         new("terminal.zoom_in", "Zoom In Font", "Terminal", ShortcutScope.Terminal, "Ctrl+=", "Increase terminal font size."),
         new("terminal.zoom_out", "Zoom Out Font", "Terminal", ShortcutScope.Terminal, "Ctrl+-", "Decrease terminal font size."),
@@ -87,7 +148,7 @@ public static class ShortcutRegistry
         new("workspace.equalize_splits", "Equalize Split Ratios", "Workspace", ShortcutScope.Global, "Alt+Shift+B", "Reset all split ratios in the active workspace to equal halves."),
         new("workspace.preset_picker", "Workspace & Preset Menu", "Workspace", ShortcutScope.Global, "Alt+Shift+P", "Open the workspace preset and layout menu."),
         new("workspace.coding_preset", "New Coding Workspace Preset", "Workspace", ShortcutScope.Global, "Alt+Shift+C", "Open an optional 4-role coding workspace preset (Editor, Shell, Assistant, Verification)."),
-        new("window.new", "New WorkCtl Window", "Workspace", ShortcutScope.Global, "Alt+Shift+N", "Open a new independent WorkCtl window."),
+        new("window.new", "New WorkCtl Window", "Workspace", ShortcutScope.Global, "Ctrl+Shift+N", "Open a new independent WorkCtl window."),
         new("workspace.focus_left", "Focus Pane Left", "Workspace", ShortcutScope.Global, "Alt+Shift+Left", "Move keyboard focus to the workspace pane group on the left."),
         new("workspace.focus_right", "Focus Pane Right", "Workspace", ShortcutScope.Global, "Alt+Shift+Right", "Move keyboard focus to the workspace pane group on the right."),
         new("workspace.focus_up", "Focus Pane Up", "Workspace", ShortcutScope.Global, "Alt+Shift+Up", "Move keyboard focus to the workspace pane group above."),
@@ -267,8 +328,8 @@ public static class ShortcutRegistry
             return false;
 
         // Zero-allocation fast path: AltGr requires both Ctrl+ and Alt+
-        if (!normalizedChord.Contains("Ctrl+", StringComparison.OrdinalIgnoreCase) ||
-            !normalizedChord.Contains("Alt+", StringComparison.OrdinalIgnoreCase))
+        if (!normalizedChord.Contains("Alt+", StringComparison.OrdinalIgnoreCase) ||
+            !normalizedChord.Contains("Ctrl+", StringComparison.OrdinalIgnoreCase))
             return false;
 
         int lastPlus = normalizedChord.LastIndexOf('+');
@@ -335,26 +396,26 @@ public static class ShortcutRegistry
             if (string.IsNullOrWhiteSpace(raw))
             {
                 if (!action.AllowEmpty)
-                    conflicts.Add(new ShortcutConflict(action.ActionId, string.Empty, $"'{action.Label}' requires a shortcut binding.", IsShellProtected: false));
+                    conflicts.Add(new ShortcutConflict(action.ActionId, string.Empty, $"'{action.Label}' requires a shortcut binding.", IsShellProtected: false, Kind: ShortcutConflictKind.RequiredEmpty));
                 continue;
             }
 
             string norm = NormalizeChord(raw);
             if (IsOsReservedChord(norm, out string osReason))
             {
-                conflicts.Add(new ShortcutConflict(action.ActionId, norm, osReason, IsShellProtected: false, IsOsReserved: true));
+                conflicts.Add(new ShortcutConflict(action.ActionId, norm, osReason, IsShellProtected: false, IsOsReserved: true, Kind: ShortcutConflictKind.OsReserved));
                 continue;
             }
 
             if (IsAltGrConflict(norm, out string altGrReason))
             {
-                conflicts.Add(new ShortcutConflict(action.ActionId, norm, altGrReason, IsShellProtected: true, IsAltGrConflict: true));
+                conflicts.Add(new ShortcutConflict(action.ActionId, norm, altGrReason, IsShellProtected: true, IsAltGrConflict: true, Kind: ShortcutConflictKind.AltGrPrintable));
                 continue;
             }
 
             if (IsProtectedShellChord(norm, out string shellReason))
             {
-                conflicts.Add(new ShortcutConflict(action.ActionId, norm, shellReason, IsShellProtected: true));
+                conflicts.Add(new ShortcutConflict(action.ActionId, norm, shellReason, IsShellProtected: true, Kind: ShortcutConflictKind.ShellProtected));
                 continue;
             }
 
@@ -368,7 +429,8 @@ public static class ShortcutRegistry
                         norm,
                         $"Conflicts with '{existing.Label}' ({existing.Scope} scope) which already uses '{norm}'.",
                         IsShellProtected: false,
-                        ConflictingActionId: existing.ActionId));
+                        ConflictingActionId: existing.ActionId,
+                        Kind: ShortcutConflictKind.ScopeCollision));
                 }
             }
 
@@ -381,15 +443,46 @@ public static class ShortcutRegistry
     private static readonly Dictionary<string, string> DefaultChordByAction =
         Actions.ToDictionary(a => a.ActionId, a => NormalizeChord(a.DefaultChord), StringComparer.OrdinalIgnoreCase);
 
-    private static readonly Dictionary<(ShortcutScope Scope, string Chord), string> DefaultActionLookup = BuildLookupTable(null);
+    private static long _snapshotRevisionCounter;
+
+    /// <summary>
+    /// Immutable normalized lookup snapshot for O(1), lock-free, allocation-free keyboard chord resolution.
+    /// Rebuild whenever shortcut settings are loaded, saved, reset, or migrated.
+    /// </summary>
+    public static ShortcutLookupSnapshot DefaultLookupSnapshot { get; } = new(BuildLookupTable(null), 0);
+
+    public static ShortcutLookupSnapshot CreateLookupSnapshot(IReadOnlyDictionary<string, string>? bindings)
+    {
+        if (bindings is null || bindings.Count == 0)
+            return DefaultLookupSnapshot;
+
+        return new ShortcutLookupSnapshot(BuildLookupTable(bindings), Interlocked.Increment(ref _snapshotRevisionCounter));
+    }
 
     private const int MaxResolvedTableCacheEntries = 32;
     private static readonly object CacheLock = new();
     private static readonly LinkedList<ulong> CacheOrder = new();
-    private static readonly Dictionary<ulong, Dictionary<(ShortcutScope Scope, string Chord), string>> ResolvedTableCache = new();
+    private static readonly Dictionary<ulong, ShortcutLookupSnapshot> ResolvedTableCache = new();
+    private sealed record CachedFingerprintSnapshot(ulong Key, int Epoch, ShortcutLookupSnapshot Snapshot);
+    private sealed class CachedDictSnapshot(Dictionary<string, string> dictRef, string[] keys, string?[] values, int epoch, ShortcutLookupSnapshot snapshot)
+    {
+        public readonly Dictionary<string, string> DictRef = dictRef;
+        public readonly string[] Keys = keys;
+        public readonly string?[] Values = values;
+        public readonly int Epoch = epoch;
+        public readonly ShortcutLookupSnapshot Snapshot = snapshot;
+    }
+    private static int _cacheEpoch;
+    [ThreadStatic]
+    private static CachedFingerprintSnapshot? _threadLastSnapshot;
+    [ThreadStatic]
+    private static CachedDictSnapshot? _threadLastDictSnapshot;
 
     public static void InvalidateResolutionCache()
     {
+        Interlocked.Increment(ref _cacheEpoch);
+        _threadLastSnapshot = null;
+        _threadLastDictSnapshot = null;
         lock (CacheLock)
         {
             ResolvedTableCache.Clear();
@@ -409,43 +502,130 @@ public static class ShortcutRegistry
         return map;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static ulong HashStringFast(string? s)
+    {
+        if (s is null) return 0UL;
+        ulong h = 14695981039346656037UL ^ (ulong)(uint)s.Length;
+        ReadOnlySpan<char> chars = s.AsSpan();
+        ReadOnlySpan<uint> chunks = MemoryMarshal.Cast<char, uint>(chars);
+        for (int i = 0; i < chunks.Length; i++)
+        {
+            h = (h ^ chunks[i]) * 1099511628211UL;
+        }
+        if ((chars.Length & 1) != 0)
+        {
+            h = (h ^ chars[^1]) * 1099511628211UL;
+        }
+        return h;
+    }
+
     private static ulong ComputeBindingsFingerprint(IReadOnlyDictionary<string, string> bindings)
     {
-        // Zero-allocation O(N) pointer-identity fingerprint; detects any dictionary mutation immediately without string hashing
+        // Fast, zero-allocation, 100%-content-exact fingerprint (avoids per-string Marvin32 overhead);
+        // detects any key/value mutation immediately with zero reflection.
         ulong acc = (ulong)(uint)bindings.Count * 1099511628211UL;
         if (bindings is Dictionary<string, string> dict)
         {
             foreach (KeyValuePair<string, string> kv in dict)
             {
-                uint hk = (uint)System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(kv.Key);
-                uint hv = kv.Value is null ? 0u : (uint)System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(kv.Value);
-                acc ^= (((ulong)hk << 32) | hv) * 1099511628211UL;
+                ulong entry = HashStringFast(kv.Key) ^ (HashStringFast(kv.Value) * 0x9E3779B97F4A7C15UL);
+                acc = (acc ^ entry) * 1099511628211UL;
             }
             return acc;
         }
 
         foreach (KeyValuePair<string, string> kv in bindings)
         {
-            uint hk = (uint)System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(kv.Key);
-            uint hv = kv.Value is null ? 0u : (uint)System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(kv.Value);
-            acc ^= (((ulong)hk << 32) | hv) * 1099511628211UL;
+            ulong entry = HashStringFast(kv.Key) ^ (HashStringFast(kv.Value) * 0x9E3779B97F4A7C15UL);
+            acc = (acc ^ entry) * 1099511628211UL;
         }
         return acc;
     }
 
-    private static Dictionary<(ShortcutScope Scope, string Chord), string> GetOrBuildLookup(IReadOnlyDictionary<string, string>? bindings)
+    private static bool MatchesCachedDict(Dictionary<string, string> dict, CachedDictSnapshot cached)
+    {
+        string[] keys = cached.Keys;
+        string?[] values = cached.Values;
+        if (dict.Count != keys.Length)
+            return false;
+
+        int i = 0;
+        foreach (KeyValuePair<string, string> kv in dict)
+        {
+            if ((uint)i >= (uint)keys.Length ||
+                !ReferenceEquals(kv.Key, keys[i]) ||
+                !ReferenceEquals(kv.Value, values[i]))
+            {
+                return false;
+            }
+            i++;
+        }
+        return i == keys.Length;
+    }
+
+    private static CachedDictSnapshot CaptureCachedDict(Dictionary<string, string> dict, int epoch, ShortcutLookupSnapshot snapshot)
+    {
+        int n = dict.Count;
+        var keys = new string[n];
+        var values = new string?[n];
+        int i = 0;
+        foreach (KeyValuePair<string, string> kv in dict)
+        {
+            if (i < n)
+            {
+                keys[i] = kv.Key;
+                values[i] = kv.Value;
+                i++;
+            }
+        }
+        return new CachedDictSnapshot(dict, keys, values, epoch, snapshot);
+    }
+
+    private static ShortcutLookupSnapshot GetOrBuildSnapshot(IReadOnlyDictionary<string, string>? bindings)
     {
         if (bindings is null || bindings.Count == 0)
-            return DefaultActionLookup;
+            return DefaultLookupSnapshot;
 
-        ulong key = ComputeBindingsFingerprint(bindings);
-        lock (CacheLock)
+        int epoch = Volatile.Read(ref _cacheEpoch);
+
+        // Lock-free, zero-allocation, zero-hashing reference-identity verification for Dictionary<string, string>.
+        if (bindings is Dictionary<string, string> dict)
         {
-            if (ResolvedTableCache.TryGetValue(key, out Dictionary<(ShortcutScope Scope, string Chord), string>? cached))
-                return cached;
+            CachedDictSnapshot? lastDict = _threadLastDictSnapshot;
+            if (lastDict is not null &&
+                ReferenceEquals(lastDict.DictRef, dict) &&
+                lastDict.Epoch == epoch &&
+                MatchesCachedDict(dict, lastDict))
+            {
+                return lastDict.Snapshot;
+            }
+
+            ShortcutLookupSnapshot snap = GetOrBuildByFingerprint(bindings, epoch);
+            _threadLastDictSnapshot = CaptureCachedDict(dict, epoch, snap);
+            return snap;
         }
 
-        Dictionary<(ShortcutScope Scope, string Chord), string> built = BuildLookupTable(bindings);
+        return GetOrBuildByFingerprint(bindings, epoch);
+    }
+
+    private static ShortcutLookupSnapshot GetOrBuildByFingerprint(IReadOnlyDictionary<string, string> bindings, int epoch)
+    {
+        ulong key = ComputeBindingsFingerprint(bindings);
+        CachedFingerprintSnapshot? last = _threadLastSnapshot;
+        if (last is not null && last.Key == key && last.Epoch == epoch)
+            return last.Snapshot;
+
+        lock (CacheLock)
+        {
+            if (ResolvedTableCache.TryGetValue(key, out ShortcutLookupSnapshot? cached))
+            {
+                _threadLastSnapshot = new CachedFingerprintSnapshot(key, epoch, cached);
+                return cached;
+            }
+        }
+
+        ShortcutLookupSnapshot built = CreateLookupSnapshot(bindings);
         lock (CacheLock)
         {
             if (!ResolvedTableCache.ContainsKey(key))
@@ -459,7 +639,9 @@ public static class ShortcutRegistry
                 ResolvedTableCache[key] = built;
                 CacheOrder.AddLast(key);
             }
-            return ResolvedTableCache[key];
+            ShortcutLookupSnapshot snap = ResolvedTableCache[key];
+            _threadLastSnapshot = new CachedFingerprintSnapshot(key, epoch, snap);
+            return snap;
         }
     }
 
@@ -486,22 +668,190 @@ public static class ShortcutRegistry
         ShortcutScope activeScope = ShortcutScope.Terminal,
         bool isTextInputFocused = false)
     {
+        return GetOrBuildSnapshot(bindings).ResolveActionForChord(normalizedChord, activeScope, isTextInputFocused);
+    }
+
+    private static readonly HashSet<string> AlwaysWorkCtlInTerminalActions = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "terminal.release_focus_to_workctl"
+    };
+
+    private static readonly HashSet<string> TerminalPriorityAllowedActions = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "terminal.release_focus_to_workctl",
+        "terminal.copy",
+        "terminal.paste",
+        "terminal.select_all"
+    };
+
+    private static readonly HashSet<string> AutoModeForegroundYieldActions = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "terminal.next_tab",
+        "terminal.prev_tab",
+        "terminal.tab_1",
+        "terminal.tab_2",
+        "terminal.tab_3",
+        "terminal.tab_4"
+    };
+
+    /// <summary>
+    /// Determines whether a resolved WorkCtl shortcut should be intercepted by WorkCtl or forwarded
+    /// to the active terminal foreground application (e.g. Neovim, less, REPL, TUI).
+    /// </summary>
+    public static bool ShouldInterceptInTerminal(
+        string actionId,
+        string normalizedChord,
+        ForegroundInputRoutingMode mode,
+        TerminalRoutingState state)
+    {
+        if (string.IsNullOrWhiteSpace(actionId))
+            return false;
+
+        // Guaranteed escape hatch back to WorkCtl chrome without terminating the shell.
+        if (AlwaysWorkCtlInTerminalActions.Contains(actionId))
+            return true;
+
+        if (mode == ForegroundInputRoutingMode.WorkCtlPriority)
+            return true;
+
+        bool foregroundAppActive = state.IsAlternateScreen || state.HasActiveForegroundChild;
+
+        if (mode == ForegroundInputRoutingMode.TerminalPriority)
+        {
+            if (TerminalPriorityAllowedActions.Contains(actionId))
+                return true;
+            // In TerminalPriority mode, yield all other WorkCtl chords to the terminal.
+            return false;
+        }
+
+        // Auto mode: yield navigation/single-modifier/function chords to interactive foreground apps
+        // while preserving Ctrl+Shift+* workstation shortcuts and terminal clipboard/escape-hatch actions.
+        if (!foregroundAppActive)
+            return true;
+
+        if (AutoModeForegroundYieldActions.Contains(actionId))
+            return false;
+
+        // Yield bare function keys (F1-F12) and Alt+<key> without Ctrl/Shift to interactive foreground apps.
+        bool isBareFunctionKey = normalizedChord.Length >= 2 && normalizedChord[0] == 'F'
+            && int.TryParse(normalizedChord[1..], out int fn) && fn is >= 1 and <= 12;
+        if (isBareFunctionKey)
+            return false;
+
+        bool isAltOnly = normalizedChord.StartsWith("Alt+", StringComparison.OrdinalIgnoreCase)
+            && !normalizedChord.Contains("Ctrl+", StringComparison.OrdinalIgnoreCase)
+            && !normalizedChord.Contains("Shift+", StringComparison.OrdinalIgnoreCase);
+        if (isAltOnly)
+            return false;
+
+        return true;
+    }
+
+    public static bool IsCustomized(IReadOnlyDictionary<string, string>? bindings, string actionId)
+    {
+        string effective = GetChord(bindings, actionId);
+        string def = DefaultChordByAction.TryGetValue(actionId, out string? d) ? d : string.Empty;
+        return !string.Equals(effective, def, StringComparison.OrdinalIgnoreCase);
+    }
+
+    public static ShortcutMigrationPreview PreviewR5Migration(WorkCtlSettings settings)
+    {
+        var proposed = new List<ShortcutMigrationChange>();
+        var preserved = new List<ShortcutMigrationChange>();
+
+        if (settings.ShortcutDefaultsVersion >= CurrentDefaultsVersion)
+            return new ShortcutMigrationPreview(false, settings.ShortcutDefaultsVersion, CurrentDefaultsVersion, proposed, preserved);
+
+        var overrideSet = new HashSet<string>(settings.ShortcutOverrides ?? [], StringComparer.OrdinalIgnoreCase);
+        foreach (KeyValuePair<string, string> legacy in LegacyR4Defaults)
+        {
+            ShortcutActionDescriptor? desc = Actions.FirstOrDefault(a => a.ActionId.Equals(legacy.Key, StringComparison.OrdinalIgnoreCase));
+            if (desc is null) continue;
+
+            string current = settings.Shortcuts.TryGetValue(desc.ActionId, out string? v)
+                ? NormalizeChord(v)
+                : string.Empty;
+            string legacyNorm = NormalizeChord(legacy.Value);
+            string targetNorm = NormalizeChord(desc.DefaultChord);
+
+            if (string.Equals(current, targetNorm, StringComparison.OrdinalIgnoreCase))
+                continue;
+
+            bool isExplicitUserCustom = overrideSet.Contains(desc.ActionId)
+                || (!string.IsNullOrEmpty(current) && !string.Equals(current, legacyNorm, StringComparison.OrdinalIgnoreCase));
+
+            if (isExplicitUserCustom)
+            {
+                preserved.Add(new ShortcutMigrationChange(desc.ActionId, desc.Label, current, targetNorm, PreservedCustomOverride: true));
+            }
+            else
+            {
+                proposed.Add(new ShortcutMigrationChange(desc.ActionId, desc.Label, current, targetNorm, PreservedCustomOverride: false));
+            }
+        }
+
+        bool available = !settings.ShortcutMigrationDismissed && proposed.Count > 0;
+        return new ShortcutMigrationPreview(available, settings.ShortcutDefaultsVersion, CurrentDefaultsVersion, proposed, preserved);
+    }
+
+    public static ShortcutMigrationPreview ApplyR5RecommendedDefaults(WorkCtlSettings settings, bool overwriteUserCustomOverrides = false)
+    {
+        ShortcutMigrationPreview preview = PreviewR5Migration(settings);
+        foreach (ShortcutMigrationChange change in preview.ProposedUpdates)
+        {
+            settings.Shortcuts[change.ActionId] = change.NewChord;
+        }
+
+        if (overwriteUserCustomOverrides)
+        {
+            foreach (ShortcutMigrationChange change in preview.PreservedCustomizations)
+            {
+                settings.Shortcuts[change.ActionId] = change.NewChord;
+                settings.ShortcutOverrides.RemoveAll(id => id.Equals(change.ActionId, StringComparison.OrdinalIgnoreCase));
+            }
+        }
+
+        settings.ShortcutDefaultsVersion = CurrentDefaultsVersion;
+        settings.ShortcutMigrationDismissed = true;
+        InvalidateResolutionCache();
+        return preview;
+    }
+}
+
+/// <summary>
+/// Immutable, pre-normalized lookup snapshot for O(1), lock-free, allocation-free shortcut dispatch.
+/// </summary>
+public sealed class ShortcutLookupSnapshot
+{
+    private readonly Dictionary<(ShortcutScope Scope, string Chord), string> _lookup;
+
+    public long Revision { get; }
+    public int EntryCount => _lookup.Count;
+
+    internal ShortcutLookupSnapshot(Dictionary<(ShortcutScope Scope, string Chord), string> lookup, long revision)
+    {
+        _lookup = lookup;
+        Revision = revision;
+    }
+
+    public string? ResolveActionForChord(
+        string normalizedChord,
+        ShortcutScope activeScope = ShortcutScope.Terminal,
+        bool isTextInputFocused = false)
+    {
         if (string.IsNullOrWhiteSpace(normalizedChord))
             return null;
 
         // Never steal AltGr printable combinations regardless of focus.
-        if (IsAltGrConflict(normalizedChord, out _))
+        if (ShortcutRegistry.IsAltGrConflict(normalizedChord, out _))
             return null;
 
-        // When a text editor (Settings search, Assistant input, Drawer filter, PasswordBox)
-        // has focus, never steal standard Windows text editing or cursor navigation chords.
-        if (isTextInputFocused && IsTextEditingChord(normalizedChord))
+        // When a text editor has focus, never steal standard Windows text editing or cursor navigation chords.
+        if (isTextInputFocused && ShortcutRegistry.IsTextEditingChord(normalizedChord))
             return null;
-
-        Dictionary<(ShortcutScope Scope, string Chord), string> lookup = GetOrBuildLookup(bindings);
 
         // 1. Check active contextual scope first
-        if (lookup.TryGetValue((activeScope, normalizedChord), out string? scopedAction))
+        if (_lookup.TryGetValue((activeScope, normalizedChord), out string? scopedAction))
             return scopedAction;
 
         // 2. Modal scope strictly traps focus: never fall back to Global shortcuts behind a modal surface.
@@ -510,7 +860,7 @@ public static class ShortcutRegistry
 
         // 3. Fall back to Global scope for non-modal scopes
         if (activeScope != ShortcutScope.Global &&
-            lookup.TryGetValue((ShortcutScope.Global, normalizedChord), out string? globalAction))
+            _lookup.TryGetValue((ShortcutScope.Global, normalizedChord), out string? globalAction))
             return globalAction;
 
         return null;

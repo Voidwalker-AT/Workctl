@@ -37,11 +37,15 @@ public sealed class TerminalCanvasControl : FrameworkElement
     private ConPtyTerminalSession? _session;
 
     private bool _isSelecting;
-    private bool _hasSelection;
-    private int _selStartRow;
-    private int _selStartCol;
-    private int _selEndRow;
-    private int _selEndCol;
+    private TerminalSelectionRange? _selection;
+    private int _dragAnchorRow;
+    private int _dragAnchorCol;
+    private int _dragAnchorScrollOffset;
+
+    public bool HasSelection => _buffer is not null && _selection is { } sel && _buffer.IsSelectionValid(sel);
+    public bool IsAlternateScreenActive => _buffer?.IsAlternateScreen ?? false;
+    public bool IsApplicationCursorKeysActive => _buffer?.ApplicationCursorKeys ?? false;
+    public bool IsMouseTrackingActive => (_buffer?.MouseTrackingMode ?? TerminalMouseTrackingMode.None) != TerminalMouseTrackingMode.None;
 
     private TerminalMouseButton? _forwardedMouseButton;
     private (int Row, int Col)? _lastMouseMotionCell;
@@ -200,34 +204,78 @@ public sealed class TerminalCanvasControl : FrameworkElement
     public void ClearSelection()
     {
         _isSelecting = false;
-        _hasSelection = false;
+        _selection = null;
     }
 
-    public void CopySelectionOrVisibleToClipboard()
+    public bool SelectAll()
     {
-        if (_buffer is null) return;
-        string text = _hasSelection
-            ? _buffer.GetSelectionText(_selStartRow, _selStartCol, _selEndRow, _selEndCol, _scrollOffset)
-            : _buffer.GetPlainText(_scrollOffset);
+        if (_buffer is null) return false;
+        TerminalSelectionRange? all = _buffer.CreateSelectAllSelection();
+        if (all is null)
+        {
+            ClearSelection();
+            InvalidateVisual();
+            StatusNotification?.Invoke("Terminal buffer is empty; nothing to select.");
+            return false;
+        }
 
-        if (!string.IsNullOrWhiteSpace(text))
+        _isSelecting = false;
+        _selection = all;
+        InvalidateVisual();
+        StatusNotification?.Invoke(_buffer.IsAlternateScreen
+            ? "Selected active alternate-screen terminal buffer."
+            : "Selected all terminal output (scrollback + visible viewport).");
+        return true;
+    }
+
+    public bool CopySelectionToClipboard()
+    {
+        if (_buffer is null || _selection is not { } sel)
+            return false;
+
+        (bool valid, string text) = _buffer.TryGetSelectionText(sel);
+        if (!valid)
+        {
+            ClearSelection();
+            InvalidateVisual();
+            return false;
+        }
+
+        if (string.IsNullOrEmpty(text))
+            return false;
+
+        if (TrySetClipboardTextWithRetry(text))
+        {
+            StatusNotification?.Invoke("Copied selected terminal text to clipboard.");
+            ClearSelection();
+            InvalidateVisual();
+            return true;
+        }
+
+        StatusNotification?.Invoke("Clipboard is busy; could not copy selected terminal text.");
+        return false;
+    }
+
+    private static bool TrySetClipboardTextWithRetry(string text)
+    {
+        const int maxAttempts = 5;
+        for (int attempt = 0; attempt < maxAttempts; attempt++)
         {
             try
             {
-                Clipboard.SetText(text);
-                StatusNotification?.Invoke(_hasSelection
-                    ? "Copied selected terminal text to clipboard."
-                    : "Copied visible terminal buffer to clipboard.");
-                if (_hasSelection)
-                {
-                    ClearSelection();
-                    InvalidateVisual();
-                }
+                Clipboard.SetDataObject(text, copy: true);
+                return true;
+            }
+            catch (System.Runtime.InteropServices.COMException) when (attempt < maxAttempts - 1)
+            {
+                System.Threading.Thread.Sleep(20 * (attempt + 1));
             }
             catch
             {
+                return false;
             }
         }
+        return false;
     }
 
     public void PasteFromClipboard()
@@ -377,8 +425,8 @@ public sealed class TerminalCanvasControl : FrameworkElement
 
         if (e.ChangedButton == MouseButton.Right)
         {
-            if (_hasSelection)
-                CopySelectionOrVisibleToClipboard();
+            if (HasSelection)
+                CopySelectionToClipboard();
             else
                 PasteFromClipboard();
             e.Handled = true;
@@ -392,12 +440,8 @@ public sealed class TerminalCanvasControl : FrameworkElement
             {
                 // Triple-click selects the entire visible row
                 _isSelecting = false;
-                _selStartRow = r;
-                _selStartCol = 0;
-                _selEndRow = r;
-                _selEndCol = Math.Max(0, _buffer.Columns - 1);
-                _hasSelection = true;
-                if (CopyOnSelect) CopySelectionOrVisibleToClipboard();
+                _selection = _buffer.CreateSelectionFromViewport(r, 0, r, Math.Max(0, _buffer.Columns - 1), _scrollOffset);
+                if (CopyOnSelect && HasSelection) CopySelectionToClipboard();
                 else InvalidateVisual();
                 e.Handled = true;
                 return;
@@ -406,18 +450,17 @@ public sealed class TerminalCanvasControl : FrameworkElement
             {
                 // Double-click selects word boundaries around clicked cell
                 SelectWordAt(r, c);
-                if (CopyOnSelect && _hasSelection) CopySelectionOrVisibleToClipboard();
+                if (CopyOnSelect && HasSelection) CopySelectionToClipboard();
                 else InvalidateVisual();
                 e.Handled = true;
                 return;
             }
 
             _isSelecting = true;
-            _hasSelection = false;
-            _selStartRow = r;
-            _selStartCol = c;
-            _selEndRow = r;
-            _selEndCol = c;
+            _selection = null;
+            _dragAnchorRow = r;
+            _dragAnchorCol = c;
+            _dragAnchorScrollOffset = _scrollOffset;
             CaptureMouse();
             InvalidateVisual();
             e.Handled = true;
@@ -441,11 +484,9 @@ public sealed class TerminalCanvasControl : FrameworkElement
             while (end < cols - 1 && IsWordChar(grid[row, end + 1].Char)) end++;
         }
         _isSelecting = false;
-        _selStartRow = row;
-        _selStartCol = start;
-        _selEndRow = row;
-        _selEndCol = end;
-        _hasSelection = end >= start;
+        _selection = end >= start
+            ? _buffer.CreateSelectionFromViewport(row, start, row, end, _scrollOffset)
+            : null;
     }
 
     protected override void OnMouseMove(MouseEventArgs e)
@@ -454,9 +495,14 @@ public sealed class TerminalCanvasControl : FrameworkElement
         if (_isSelecting && _buffer is not null)
         {
             (int r, int c) = HitTestCell(e.GetPosition(this));
-            _selEndRow = r;
-            _selEndCol = c;
-            _hasSelection = _selStartRow != _selEndRow || _selStartCol != _selEndCol;
+            if (_dragAnchorRow != r || _dragAnchorCol != c || _dragAnchorScrollOffset != _scrollOffset)
+            {
+                _selection = _buffer.CreateSelectionFromViewport(_dragAnchorRow, _dragAnchorCol, r, c, _scrollOffset);
+            }
+            else
+            {
+                _selection = null;
+            }
             InvalidateVisual();
             return;
         }
@@ -538,8 +584,8 @@ public sealed class TerminalCanvasControl : FrameworkElement
         {
             _isSelecting = false;
             ReleaseMouseCapture();
-            if (CopyOnSelect && _hasSelection)
-                CopySelectionOrVisibleToClipboard();
+            if (CopyOnSelect && HasSelection)
+                CopySelectionToClipboard();
             else
                 InvalidateVisual();
             e.Handled = true;
@@ -634,45 +680,12 @@ public sealed class TerminalCanvasControl : FrameworkElement
             return;
 
         Key effectiveKey = e.Key == Key.System ? e.SystemKey : e.Key;
+        if (effectiveKey is Key.ImeProcessed or Key.DeadCharProcessed)
+            return;
         bool ctrl = (Keyboard.Modifiers & ModifierKeys.Control) != 0;
         bool shift = (Keyboard.Modifiers & ModifierKeys.Shift) != 0;
         bool alt = (Keyboard.Modifiers & ModifierKeys.Alt) != 0;
         TerminalKeyModifiers mods = GetCurrentTerminalModifiers();
-
-        if (ctrl && shift && !alt && effectiveKey == Key.C)
-        {
-            CopySelectionOrVisibleToClipboard();
-            e.Handled = true;
-            return;
-        }
-        if (ctrl && shift && !alt && effectiveKey == Key.V)
-        {
-            PasteFromClipboard();
-            e.Handled = true;
-            return;
-        }
-
-        if (ctrl && !shift && !alt)
-        {
-            if (effectiveKey is Key.OemPlus or Key.Add)
-            {
-                AdjustFontSize(1.0);
-                e.Handled = true;
-                return;
-            }
-            if (effectiveKey is Key.OemMinus or Key.Subtract)
-            {
-                AdjustFontSize(-1.0);
-                e.Handled = true;
-                return;
-            }
-            if (effectiveKey is Key.D0 or Key.NumPad0)
-            {
-                ResetFontSize();
-                e.Handled = true;
-                return;
-            }
-        }
 
         // Scrollback navigation via Shift+PageUp / Shift+PageDown (when not in alternate screen)
         if (shift && !ctrl && !alt && _buffer is not null && !_buffer.IsAlternateScreen)
@@ -768,11 +781,18 @@ public sealed class TerminalCanvasControl : FrameworkElement
         const double padX = 8.0;
         const double padY = 6.0;
 
-        int normStartR = _selStartRow, normStartC = _selStartCol, normEndR = _selEndRow, normEndC = _selEndCol;
-        if (_hasSelection && (normStartR > normEndR || (normStartR == normEndR && normStartC > normEndC)))
+        bool hasVisibleSelection = false;
+        int normStartR = 0, normStartC = 0, normEndR = 0, normEndC = 0;
+        if (_selection is { } activeSel)
         {
-            (normStartR, normEndR) = (normEndR, normStartR);
-            (normStartC, normEndC) = (normEndC, normStartC);
+            if (!_buffer.IsSelectionValid(activeSel))
+            {
+                _selection = null;
+            }
+            else if (_buffer.TryMapSelectionToViewport(activeSel, _scrollOffset, out normStartR, out normStartC, out normEndR, out normEndC))
+            {
+                hasVisibleSelection = true;
+            }
         }
 
         for (int r = 0; r < rows; r++)
@@ -796,8 +816,8 @@ public sealed class TerminalCanvasControl : FrameworkElement
                 }
             }
 
-            // Mouse-drag selection highlight
-            if (_hasSelection && r >= normStartR && r <= normEndR)
+            // Mouse-drag / Select All selection highlight
+            if (hasVisibleSelection && r >= normStartR && r <= normEndR)
             {
                 int sc = r == normStartR ? normStartC : 0;
                 int ec = r == normEndR ? normEndC : cols - 1;

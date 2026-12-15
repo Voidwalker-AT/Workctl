@@ -172,7 +172,7 @@ public sealed class KeyboardProductivityTests
         Dictionary<string, string> bindings = ShortcutRegistry.CreateDefaultBindings();
         bindings["open.tasks"] = string.Empty;
         Assert.Empty(ShortcutRegistry.ValidateBindings(bindings));
-        Assert.Null(ShortcutRegistry.ResolveActionForChord(bindings, "Ctrl+Shift+T", ShortcutScope.Terminal));
+        Assert.Null(ShortcutRegistry.ResolveActionForChord(bindings, "Ctrl+Shift+Y", ShortcutScope.Terminal));
 
         bindings["open.settings"] = string.Empty;
         IReadOnlyList<ShortcutConflict> conflicts = ShortcutRegistry.ValidateBindings(bindings);
@@ -248,12 +248,12 @@ public sealed class KeyboardProductivityTests
     {
         Dictionary<string, string> defaults = ShortcutRegistry.CreateDefaultBindings();
         // Warmup
-        _ = ShortcutRegistry.ResolveActionForChord(defaults, "Ctrl+Shift+K", ShortcutScope.Terminal);
+        _ = ShortcutRegistry.ResolveActionForChord(defaults, "Ctrl+Shift+P", ShortcutScope.Terminal);
 
         var sw = Stopwatch.StartNew();
         for (int i = 0; i < 10_000; i++)
         {
-            string? action = ShortcutRegistry.ResolveActionForChord(defaults, "Ctrl+Shift+K", ShortcutScope.Terminal);
+            string? action = ShortcutRegistry.ResolveActionForChord(defaults, "Ctrl+Shift+P", ShortcutScope.Terminal);
             Assert.Equal("open.palette", action);
         }
         sw.Stop();

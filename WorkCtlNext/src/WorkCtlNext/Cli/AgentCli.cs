@@ -42,6 +42,11 @@ public sealed class AgentCli
             return 0;
         }
 
+        if (cmd is "--version" or "-V" or "version")
+        {
+            return EmitVersion(args[1..]);
+        }
+
         string[] flagArgs = args[1..];
         string lowerCmd = cmd.ToLowerInvariant();
         if (lowerCmd is "tasks" or "processes" && flagArgs.Length > 0 && string.Equals(flagArgs[0], "inspect", StringComparison.OrdinalIgnoreCase))
@@ -268,9 +273,45 @@ public sealed class AgentCli
         return true;
     }
 
+    private int EmitVersion(string[] flagArgs)
+    {
+        bool json = false;
+        bool pretty = false;
+        foreach (string raw in flagArgs)
+        {
+            string arg = raw.Trim();
+            if (arg.Equals("--json", StringComparison.OrdinalIgnoreCase)) json = true;
+            else if (arg.Equals("--pretty", StringComparison.OrdinalIgnoreCase)) { json = true; pretty = true; }
+            else
+            {
+                return EmitError(2, "workctl.version", "INVALID_ARGUMENTS", $"Unknown option '{arg}' for 'version'.", pretty: false, verbose: false);
+            }
+        }
+
+        WorkCtlVersionSnapshot info = WorkCtlVersionInfo.GetCurrent();
+        if (json)
+        {
+            var env = new CapabilityEnvelope<WorkCtlVersionSnapshot>(
+                SchemaVersion: 1,
+                Ok: true,
+                Capability: "workctl.version",
+                CapturedAtUtc: DateTimeOffset.UtcNow,
+                Freshness: "live",
+                DurationMs: 0,
+                Data: info,
+                Error: null);
+            _stdout.WriteLine(JsonSerializer.Serialize(env, pretty ? JsonDefaults.Readable : JsonDefaults.Compact));
+        }
+        else
+        {
+            _stdout.WriteLine(WorkCtlVersionInfo.FormatPlainText(info));
+        }
+        return 0;
+    }
+
     public static string BuildHelpText() => string.Join(Environment.NewLine,
     [
-        "workctl (R4.1 — Native Command System, Workstation Context & Task Manager CLI)",
+        "workctl (R5.1 — Native Command System, Workstation Context & Task Manager CLI)",
         "",
         "Human TUI:",
         "  workctl                       Launch interactive full-screen workstation shell inside current tab",
@@ -278,6 +319,7 @@ public sealed class AgentCli
         "",
         "Canonical Native Commands (compact JSON on stdout, diagnostics on stderr, zero ANSI, read-only):",
         "  workctl --help",
+        "  workctl --version | workctl version [--json] [--pretty]",
         "  workctl capabilities --json",
         "  workctl capabilities --compact --json",
         "  workctl context [--project <id>] [--detailed] [--compact] [--include-env-status] --json",

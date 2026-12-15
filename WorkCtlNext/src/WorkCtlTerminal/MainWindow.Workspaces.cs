@@ -20,7 +20,7 @@ public partial class MainWindow
     private readonly DynamicWorkspaceEngine _workspaceEngine;
     private readonly PaneRuntimeRegistry _paneRegistry;
     private readonly Dictionary<string, string> _lastActiveTerminalByWorkspace = new(StringComparer.OrdinalIgnoreCase);
-    private readonly Dictionary<string, long> _knownNamedLayoutRevisions = new(StringComparer.OrdinalIgnoreCase);
+    private readonly NamedLayoutRevisionTracker _namedLayoutRevisionTracker = new();
     private TerminalPaneRuntime? _activeTerminalRuntime;
     private ContextMenu? _activeWorkspaceMenu;
     private bool _bypassWindowCloseConfirm;
@@ -200,9 +200,24 @@ public partial class MainWindow
         };
         title.SetResourceReference(TextBlock.ForegroundProperty, "AccentWarningBrush");
 
+        string requestedDirDisplay = string.IsNullOrWhiteSpace(pane.WorkingDirectory) ? "(not specified)" : pane.WorkingDirectory;
+        bool savedDirExists = !string.IsNullOrWhiteSpace(pane.WorkingDirectory) && Directory.Exists(pane.WorkingDirectory);
+        string workspaceRootDir = ResolveWorkspaceRootForPane(capturedWsId);
+        TerminalShellProfile fallbackProfile = ConPtyTerminalSession.TryResolveShellProfile(requestedProfile, _config, allowSilentFallback: true).ResolvedProfile;
+        string proposedDirDisplay = savedDirExists
+            ? pane.WorkingDirectory!
+            : $"{workspaceRootDir} (broad workspace root fallback — saved directory unavailable)";
+
         var body = new TextBlock
         {
-            Text = $"{issueSummary}\n\nWorkCtl did not silently substitute an unverified shell or replay commands. Choose how to recover this pane:",
+            Text =
+                $"Requested Shell: {requestedProfile}\n" +
+                $"Requested Directory: {requestedDirDisplay}\n" +
+                $"Reason:\n{issueSummary}\n\n" +
+                $"Proposed Replacement:\n" +
+                $"• Shell: {fallbackProfile} (or choose Windows PowerShell / CMD below)\n" +
+                $"• Directory: {proposedDirDisplay}\n\n" +
+                "WorkCtl did not silently substitute an unverified shell, change directory, or replay commands. Choose how to recover this pane:",
             FontSize = 12,
             TextWrapping = TextWrapping.Wrap,
             Margin = new Thickness(0, 0, 0, 14)
@@ -825,13 +840,7 @@ public partial class MainWindow
 
     private void SyncKnownNamedLayoutRevisions(WorkCtlSettings settings)
     {
-        _knownNamedLayoutRevisions.Clear();
-        if (settings.Layout?.NamedLayouts is null)
-            return;
-        foreach (var kv in settings.Layout.NamedLayouts)
-        {
-            _knownNamedLayoutRevisions[kv.Key] = kv.Value.Revision > 0 ? kv.Value.Revision : 1;
-        }
+        _namedLayoutRevisionTracker.InitializeFromStartupSettings(settings);
     }
 
     private void SaveNamedWorkspaceLayout(string layoutName, bool silent = false, bool overwriteSameNameConflict = false, long? authorizedOverwriteRevision = null)
@@ -846,7 +855,7 @@ public partial class MainWindow
             { activeIdx = i; break; }
         }
 
-        long expectedLayoutRev = _knownNamedLayoutRevisions.TryGetValue(layoutName, out long knownRev) ? knownRev : 0;
+        long expectedLayoutRev = _namedLayoutRevisionTracker.GetExpectedRevision(layoutName);
 
         var namedLayout = new PersistedNamedLayout
         {
@@ -889,9 +898,9 @@ public partial class MainWindow
             SettingsLoadResult reloaded = _settingsStore.Load();
             _effectiveSettings = reloaded.Settings;
             _loadedSettingsRevision = reloaded.Settings.Revision;
-            SyncKnownNamedLayoutRevisions(reloaded.Settings);
-            if (save.SavedLayoutRevision > 0)
-                _knownNamedLayoutRevisions[layoutName] = save.SavedLayoutRevision;
+            RefreshShortcutLookupSnapshot();
+            // F-01: Update ONLY the saved layout's tracked revision; never silently advance unrelated layouts.
+            _namedLayoutRevisionTracker.RecordSavedLayout(layoutName, save.SavedLayoutRevision);
         }
 
         if (!silent)
@@ -905,7 +914,7 @@ public partial class MainWindow
         SettingsLoadResult fresh = _settingsStore.Load();
         _effectiveSettings = fresh.Settings;
         _loadedSettingsRevision = fresh.Settings.Revision;
-        SyncKnownNamedLayoutRevisions(fresh.Settings);
+        RefreshShortcutLookupSnapshot();
 
         if (!_effectiveSettings.Layout.NamedLayouts.TryGetValue(layoutName, out PersistedNamedLayout? layout) ||
             layout.Workspaces is not { Count: > 0 })
@@ -913,6 +922,9 @@ public partial class MainWindow
             StatusText.Text = $"Named layout '{layoutName}' was not found or is empty.";
             return;
         }
+
+        // F-01: Update ONLY the restored layout's tracked revision; never silently advance unrelated layouts.
+        _namedLayoutRevisionTracker.RecordLoadedOrRestoredLayout(layoutName, layout.Revision);
 
         var restoredWorkspaces = new List<WorkspaceTabState>();
         int fallbackCount = 0;
@@ -951,6 +963,7 @@ public partial class MainWindow
         {
             _effectiveSettings = updated;
             _loadedSettingsRevision = save.SavedRevision;
+            RefreshShortcutLookupSnapshot();
             StatusText.Text = nextState
                 ? $"Restore layout on startup ENABLED (layout: '{updated.Layout.StartupWorkspaceLayoutName}')."
                 : "Restore layout on startup DISABLED.";

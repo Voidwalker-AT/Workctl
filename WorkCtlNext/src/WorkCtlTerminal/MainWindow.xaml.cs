@@ -103,6 +103,7 @@ public partial class MainWindow : Window
             getWorkspaceSettings: () => _effectiveSettings.Workspace);
         _filesSurface.DirectoryChanged += dir => _currentFileBrowserDir = dir;
         _filesSurface.NavigateShellRequested += dir => { NavigateShellToDirectory(dir); CloseOverlay(); };
+        Deactivated += (_, _) => CancelShortcutCaptureIfActive();
         _filesSurface.OpenTerminalHereRequested += dir => { OpenNewTab(_effectiveSettings.Startup.ResolveShellProfile(), dir); CloseOverlay(); };
         _filesSurface.AskAssistantRequested += (q, path) => ToggleAssistantOverlay(q, path);
         _filesSurface.CopyTextRequested += SafeCopyToClipboard;
@@ -481,6 +482,10 @@ public partial class MainWindow : Window
             string capturedChord = ShortcutRegistry.NormalizeChord(string.Join("+", capParts));
 
             _settingsDraft.Shortcuts[_capturingShortcutActionId] = capturedChord;
+            ShortcutActionDescriptor? capturedDesc = ShortcutRegistry.GetDescriptor(_capturingShortcutActionId);
+            _settingsDraft.ShortcutOverrides.RemoveAll(id => id.Equals(_capturingShortcutActionId, StringComparison.OrdinalIgnoreCase));
+            if (capturedDesc is null || !string.Equals(capturedChord, capturedDesc.DefaultChord, StringComparison.OrdinalIgnoreCase))
+                _settingsDraft.ShortcutOverrides.Add(_capturingShortcutActionId);
             _capturingShortcutActionId = null;
             MarkSettingsDirty();
             RenderSettingsPage("shortcuts", SettingsSearchBox.Text);
@@ -577,14 +582,9 @@ public partial class MainWindow : Window
             }
         }
 
-        if (e.Key == Key.F1)
-        {
-            ToggleGuideOverlay();
-            e.Handled = true;
-            return;
-        }
-
         Key key = e.Key == Key.System ? e.SystemKey : e.Key;
+        if (key is Key.ImeProcessed or Key.DeadCharProcessed)
+            return;
         if (key is Key.LeftCtrl or Key.RightCtrl or Key.LeftShift or Key.RightShift or Key.LeftAlt or Key.RightAlt)
             return;
 
@@ -606,9 +606,21 @@ public partial class MainWindow : Window
         bool isTextFocused = Keyboard.FocusedElement is System.Windows.Controls.Primitives.TextBoxBase
             or PasswordBox
             or ComboBox { IsEditable: true };
-        string? actionId = ShortcutRegistry.ResolveActionForChord(_effectiveSettings.Shortcuts, chord, activeScope, isTextFocused);
+        string? actionId = _shortcutLookup.ResolveActionForChord(chord, activeScope, isTextFocused);
         if (actionId is null)
             return;
+
+        if (activeScope == ShortcutScope.Terminal && ActiveTerminalCanvas is { } activeCanvas)
+        {
+            var termState = new TerminalRoutingState(
+                IsAlternateScreen: activeCanvas.IsAlternateScreenActive,
+                HasActiveForegroundChild: activeCanvas.IsAlternateScreenActive || activeCanvas.IsApplicationCursorKeysActive || activeCanvas.IsMouseTrackingActive,
+                MouseTrackingActive: activeCanvas.IsMouseTrackingActive,
+                ApplicationCursorKeys: activeCanvas.IsApplicationCursorKeysActive);
+            ForegroundInputRoutingMode routingMode = _effectiveSettings.Terminal.ResolveForegroundInputRoutingMode();
+            if (!ShortcutRegistry.ShouldInterceptInTerminal(actionId, chord, routingMode, termState))
+                return;
+        }
 
         switch (actionId)
         {
@@ -621,6 +633,10 @@ public partial class MainWindow : Window
                 CloseAssistantOverlay();
                 CloseShortcutReference();
                 FocusActivePane();
+                e.Handled = true;
+                return;
+            case "terminal.release_focus_to_workctl":
+                ReleaseFocusToWorkCtlChrome();
                 e.Handled = true;
                 return;
             case "open.assistant": ToggleAssistantOverlay(); e.Handled = true; return;
@@ -642,7 +658,8 @@ public partial class MainWindow : Window
             case "terminal.tab_3": SelectTabByIndex(2); e.Handled = true; return;
             case "terminal.tab_4": SelectTabByIndex(3); e.Handled = true; return;
             case "terminal.find": OpenSearchBar(); e.Handled = true; return;
-            case "terminal.copy": ActiveTerminalCanvas?.CopySelectionOrVisibleToClipboard(); e.Handled = true; return;
+            case "terminal.select_all": ActiveTerminalCanvas?.SelectAll(); e.Handled = true; return;
+            case "terminal.copy": ActiveTerminalCanvas?.CopySelectionToClipboard(); e.Handled = true; return;
             case "terminal.paste": ActiveTerminalCanvas?.PasteFromClipboard(); e.Handled = true; return;
             case "terminal.zoom_in": ActiveTerminalCanvas?.AdjustFontSize(1.0); e.Handled = true; return;
             case "terminal.zoom_out": ActiveTerminalCanvas?.AdjustFontSize(-1.0); e.Handled = true; return;
@@ -1574,7 +1591,9 @@ public partial class MainWindow : Window
             new("[TERMINAL]     New Windows PowerShell 5.1 Tab", (Action)(() => OpenNewTab(TerminalShellProfile.WindowsPowerShell))),
             new("[TERMINAL]     New CMD Tab", (Action)(() => OpenNewTab(TerminalShellProfile.Cmd))),
             new($"[TERMINAL]     Find in Terminal ({Chord("terminal.find")})", (Action)OpenSearchBar),
-            new($"[TERMINAL]     Copy Terminal Selection / Buffer ({Chord("terminal.copy")})", (Action)(() => ActiveTerminalCanvas?.CopySelectionOrVisibleToClipboard())),
+            new($"[TERMINAL]     Select All Terminal Output ({Chord("terminal.select_all")})", (Action)(() => ActiveTerminalCanvas?.SelectAll())),
+            new($"[TERMINAL]     Copy Selected Terminal Text ({Chord("terminal.copy")})", (Action)(() => ActiveTerminalCanvas?.CopySelectionToClipboard())),
+            new($"[TERMINAL]     Release Focus to WorkCtl ({Chord("terminal.release_focus_to_workctl")})", (Action)ReleaseFocusToWorkCtlChrome),
             new($"[TERMINAL]     Zoom In Font ({Chord("terminal.zoom_in")})", (Action)(() => ActiveTerminalCanvas?.AdjustFontSize(1.0))),
             new($"[TERMINAL]     Zoom Out Font ({Chord("terminal.zoom_out")})", (Action)(() => ActiveTerminalCanvas?.AdjustFontSize(-1.0))),
             new($"[TERMINAL]     Reset Font Size ({Chord("terminal.zoom_reset")})", (Action)(() => ActiveTerminalCanvas?.ResetFontSize())),
@@ -1608,7 +1627,7 @@ public partial class MainWindow : Window
             new("[INTELLIGENCE] Clear Local Learning Data", (Action)ClearLocalLearning),
 
             // REFERENCE
-            new($"[REFERENCE]    Open Unified Command Guide ({Chord("open.guide")} / F1)", (Action)ToggleGuideOverlay)
+            new($"[REFERENCE]    Open Unified Command Guide ({Chord("open.guide")})", (Action)ToggleGuideOverlay)
         ];
 
         PaletteFilterBox.Text = string.Empty;

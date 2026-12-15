@@ -866,15 +866,9 @@ public partial class FilesExplorerControl : UserControl, IManagementSurfaceConte
         bool ctrl = (Keyboard.Modifiers & ModifierKeys.Control) != 0;
         bool alt = (Keyboard.Modifiers & ModifierKeys.Alt) != 0;
 
-        if (ctrl && e.Key == Key.L)
-        {
-            FocusAddressBar();
-            e.Handled = true;
-            return;
-        }
-
         if (isTextBox) return;
 
+        if (ctrl && e.Key == Key.A) { EntriesList.SelectAll(); e.Handled = true; return; }
         if (ctrl && e.Key == Key.C) { CopySelected(); e.Handled = true; return; }
         if (ctrl && e.Key == Key.X) { CutSelected(); e.Handled = true; return; }
         if (ctrl && e.Key == Key.V) { PasteIntoCurrent(); e.Handled = true; return; }

@@ -669,10 +669,45 @@ public sealed class WorkCtlSettingsStore
         }
 
         settings.Shortcuts ??= ShortcutRegistry.CreateDefaultBindings();
+        settings.ShortcutOverrides ??= [];
+        settings.Terminal.ForegroundInputRoutingMode = string.IsNullOrWhiteSpace(settings.Terminal.ForegroundInputRoutingMode)
+            ? "Auto"
+            : settings.Terminal.ForegroundInputRoutingMode;
+
+        // Backward-compatible shortcut defaults loading:
+        // If loading a legacy R4 settings file (ShortcutDefaultsVersion < 5, or missing ShortcutDefaultsVersion where
+        // R4 chords such as open.assistant=Ctrl+Shift+A are still active), preserve all existing bindings without
+        // forcing a conflicting R5 default for newly added actions (e.g., terminal.select_all).
+        bool looksLikeLegacyR4 = settings.ShortcutDefaultsVersion < ShortcutRegistry.CurrentDefaultsVersion
+            || (settings.Shortcuts.TryGetValue("open.assistant", out string? curAssist)
+                && string.Equals(ShortcutRegistry.NormalizeChord(curAssist), "Ctrl+Shift+A", StringComparison.OrdinalIgnoreCase)
+                && !settings.Shortcuts.ContainsKey("terminal.select_all"));
+
+        if (looksLikeLegacyR4 && settings.ShortcutDefaultsVersion >= ShortcutRegistry.CurrentDefaultsVersion)
+        {
+            settings.ShortcutDefaultsVersion = 4;
+        }
+
+        var existingUsed = new HashSet<(ShortcutScope Scope, string Chord)>();
+        foreach (ShortcutActionDescriptor action in ShortcutRegistry.Actions)
+        {
+            if (settings.Shortcuts.TryGetValue(action.ActionId, out string? existing) && !string.IsNullOrWhiteSpace(existing))
+                existingUsed.Add((action.Scope, ShortcutRegistry.NormalizeChord(existing)));
+        }
+
         foreach (ShortcutActionDescriptor action in ShortcutRegistry.Actions)
         {
             if (!settings.Shortcuts.ContainsKey(action.ActionId))
-                settings.Shortcuts[action.ActionId] = action.DefaultChord;
+            {
+                string defChord = ShortcutRegistry.NormalizeChord(action.DefaultChord);
+                bool collidesWithExisting = !string.IsNullOrEmpty(defChord) && ShortcutRegistry.Actions.Any(other =>
+                    settings.Shortcuts.TryGetValue(other.ActionId, out string? otherVal)
+                    && !string.IsNullOrWhiteSpace(otherVal)
+                    && ShortcutRegistry.ScopesOverlap(other.Scope, action.Scope)
+                    && string.Equals(ShortcutRegistry.NormalizeChord(otherVal), defChord, StringComparison.OrdinalIgnoreCase));
+
+                settings.Shortcuts[action.ActionId] = collidesWithExisting ? string.Empty : action.DefaultChord;
+            }
         }
 
         if (settings.Modules.VisibleCategories is null || settings.Modules.VisibleCategories.Count == 0)
