@@ -85,6 +85,9 @@ public sealed class ConPtyTerminalSession : IDisposable
     private volatile bool _disposed;
     private volatile bool _exited;
     private int _exitCode = -1;
+    private volatile bool _cachedHasActiveChildProcess;
+    private long _lastChildProbeUtcTicks;
+    private int _childProbeInFlight;
 
     public int ProcessId { get; private set; }
     public long ProcessCreationTimeUtcTicks { get; private set; }
@@ -95,6 +98,101 @@ public sealed class ConPtyTerminalSession : IDisposable
     public short Rows { get; private set; }
     public bool HasExited => _exited;
     public int ExitCode => _exitCode;
+
+    /// <summary>
+    /// Non-blocking cached indicator of whether a non-infrastructure foreground child process
+    /// is currently running under this ConPTY shell. Refreshes asynchronously on a background
+    /// thread at most every 250ms so the WPF keyboard hot path never blocks.
+    /// </summary>
+    public bool CachedHasActiveChildProcess
+    {
+        get
+        {
+            if (_exited || _disposed || ProcessId <= 0)
+                return false;
+
+            long nowTicks = DateTime.UtcNow.Ticks;
+            long lastTicks = Interlocked.Read(ref _lastChildProbeUtcTicks);
+            if (nowTicks - lastTicks >= TimeSpan.FromMilliseconds(250).Ticks &&
+                Interlocked.CompareExchange(ref _childProbeInFlight, 1, 0) == 0)
+            {
+                Interlocked.Exchange(ref _lastChildProbeUtcTicks, nowTicks);
+                int pid = ProcessId;
+                TerminalShellProfile profile = Profile;
+                string shellExe = ShellExecutable;
+                _ = Task.Run(() =>
+                {
+                    try
+                    {
+                        _cachedHasActiveChildProcess = ProbeHasActiveChildProcessFast(pid, profile, shellExe);
+                    }
+                    catch
+                    {
+                        // Leave previous cached signal untouched on transient snapshot failure.
+                    }
+                    finally
+                    {
+                        Interlocked.Exchange(ref _childProbeInFlight, 0);
+                    }
+                });
+            }
+
+            return _cachedHasActiveChildProcess;
+        }
+    }
+
+    private static bool ProbeHasActiveChildProcessFast(int launcherPid, TerminalShellProfile profile, string? shellExe)
+    {
+        if (!OperatingSystem.IsWindows() || launcherPid <= 0)
+            return false;
+
+        Dictionary<int, Win32ProcessInterop.ToolhelpEntry> map = Win32ProcessInterop.CaptureToolhelpMap();
+        if (!map.ContainsKey(launcherPid))
+            return false;
+
+        static bool IsInfra(string exeFile)
+        {
+            string stem = Path.GetFileNameWithoutExtension(exeFile);
+            return string.Equals(stem, "conhost", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(stem, "OpenConsole", StringComparison.OrdinalIgnoreCase);
+        }
+
+        static bool IsExpectedShell(string exeFile, TerminalShellProfile p)
+        {
+            string stem = Path.GetFileNameWithoutExtension(exeFile);
+            return p switch
+            {
+                TerminalShellProfile.PowerShell => string.Equals(stem, "pwsh", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(stem, "powershell", StringComparison.OrdinalIgnoreCase),
+                TerminalShellProfile.WindowsPowerShell => string.Equals(stem, "powershell", StringComparison.OrdinalIgnoreCase),
+                TerminalShellProfile.Cmd => string.Equals(stem, "cmd", StringComparison.OrdinalIgnoreCase),
+                _ => false
+            };
+        }
+
+        var directNonInfra = new List<Win32ProcessInterop.ToolhelpEntry>();
+        foreach (Win32ProcessInterop.ToolhelpEntry e in map.Values)
+        {
+            if (e.ParentPid == launcherPid && e.Pid != launcherPid && !IsInfra(e.ExeFile))
+                directNonInfra.Add(e);
+        }
+
+        bool isShim = !string.IsNullOrWhiteSpace(shellExe) &&
+            shellExe.Contains("\\shims\\", StringComparison.OrdinalIgnoreCase);
+
+        if (isShim && directNonInfra.Count == 1 && IsExpectedShell(directNonInfra[0].ExeFile, profile))
+        {
+            int shellPid = directNonInfra[0].Pid;
+            foreach (Win32ProcessInterop.ToolhelpEntry e in map.Values)
+            {
+                if (e.ParentPid == shellPid && e.Pid != shellPid && !IsInfra(e.ExeFile))
+                    return true;
+            }
+            return false;
+        }
+
+        return directNonInfra.Count > 0;
+    }
 
     public event Action<string>? OutputReceived;
     public event Action<int>? Exited;
@@ -794,7 +892,8 @@ public sealed class ConPtyTerminalSession : IDisposable
         bool enableShellIntegration = false,
         bool enableShortWcAlias = false,
         string? savedShellExecutable = null,
-        bool allowSilentFallback = false)
+        bool allowSilentFallback = false,
+        IReadOnlyDictionary<string, string>? extraEnvironmentVariables = null)
     {
         if (!OperatingSystem.IsWindows())
             throw new PlatformNotSupportedException("ConPtyTerminalSession requires Windows 10 1809+.");
@@ -810,7 +909,7 @@ public sealed class ConPtyTerminalSession : IDisposable
         var session = new ConPtyTerminalSession(resolved.ResolvedProfile, resolved.ResolvedExecutable, cwd, cols, rows);
         if (onOutput is not null)
             session.OutputReceived += onOutput;
-        session.StartInternal(profile, resolved.ResolvedProfile, resolved.ResolvedExecutable, workctlCliExecutable, enableShellIntegration, enableShortWcAlias);
+        session.StartInternal(profile, resolved.ResolvedProfile, resolved.ResolvedExecutable, workctlCliExecutable, enableShellIntegration, enableShortWcAlias, extraEnvironmentVariables);
         return session;
     }
 
@@ -820,7 +919,8 @@ public sealed class ConPtyTerminalSession : IDisposable
         string exe,
         string? workctlCliExecutable,
         bool enableShellIntegration,
-        bool enableShortWcAlias)
+        bool enableShortWcAlias,
+        IReadOnlyDictionary<string, string>? extraEnvironmentVariables)
     {
         if (!CreatePipe(out SafeFileHandle ptyInRead, out SafeFileHandle ptyInWrite, nint.Zero, 0))
             throw new Win32Exception(Marshal.GetLastWin32Error(), "CreatePipe (stdin) failed.");
@@ -855,6 +955,7 @@ public sealed class ConPtyTerminalSession : IDisposable
             cliExe,
             enableShellIntegration && profile != TerminalShellProfile.Cmd,
             enableShortWcAlias,
+            extraEnvironmentVariables,
             out _sessionShimDir,
             out string? initScriptPath,
             out SessionShimPlan shimPlan,
@@ -1228,6 +1329,7 @@ public sealed class ConPtyTerminalSession : IDisposable
         string? cliExe,
         bool createPsShellIntegrationScript,
         bool enableShortWcAlias,
+        IReadOnlyDictionary<string, string>? extraEnvironmentVariables,
         out string? shimDir,
         out string? initScriptPath,
         out SessionShimPlan shimPlan,
@@ -1324,6 +1426,20 @@ public sealed class ConPtyTerminalSession : IDisposable
 
             env["WORKCTL_TERMINAL"] = "1";
             env["TERM"] = "xterm-256color";
+
+            if (extraEnvironmentVariables is not null)
+            {
+                foreach (var kv in extraEnvironmentVariables)
+                {
+                    if (string.IsNullOrWhiteSpace(kv.Key) ||
+                        kv.Key.Equals("PATH", StringComparison.OrdinalIgnoreCase) ||
+                        kv.Key.Equals("COMSPEC", StringComparison.OrdinalIgnoreCase))
+                    {
+                        continue;
+                    }
+                    env[kv.Key] = kv.Value ?? string.Empty;
+                }
+            }
 
             var sb = new StringBuilder();
             foreach (var kv in env)

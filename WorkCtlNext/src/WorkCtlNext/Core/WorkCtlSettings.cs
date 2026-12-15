@@ -37,6 +37,7 @@ public sealed class WorkCtlSettings
     public WorkspaceIntelligenceSettings Workspace { get; set; } = new();
     public ObservabilitySettings Observability { get; set; } = new();
     public WorkspaceLayoutSettings Layout { get; set; } = new();
+    public LiveControlSettings LiveControl { get; set; } = new();
 
     [JsonExtensionData]
     public Dictionary<string, JsonElement>? UnknownFields { get; set; }
@@ -78,6 +79,14 @@ public sealed class AppearanceSettings
     public string CursorShape { get; set; } = "Underline";
     public string Density { get; set; } = "Standard";
     public bool ReducedMotion { get; set; }
+
+    [JsonExtensionData]
+    public Dictionary<string, JsonElement>? UnknownFields { get; set; }
+}
+
+public sealed class LiveControlSettings
+{
+    public bool Enabled { get; set; } = true;
 
     [JsonExtensionData]
     public Dictionary<string, JsonElement>? UnknownFields { get; set; }

@@ -461,6 +461,13 @@ public static class ShortcutRegistry
     /// </summary>
     public static ShortcutLookupSnapshot DefaultLookupSnapshot { get; } = new(BuildLookupTable(null), 0);
 
+    /// <summary>
+    /// Fail-closed empty lookup snapshot used when a caller-owned mutable dictionary cannot be
+    /// snapshotted safely due to concurrent mutation, so custom bindings never silently fall back
+    /// to factory defaults.
+    /// </summary>
+    public static ShortcutLookupSnapshot EmptyLookupSnapshot { get; } = new(new Dictionary<(ShortcutScope, string), string>(ScopeChordComparer.Instance), -1);
+
     public static ShortcutLookupSnapshot CreateLookupSnapshot(IReadOnlyDictionary<string, string>? bindings)
     {
         if (bindings is null || bindings.Count == 0)
@@ -622,16 +629,38 @@ public static class ShortcutRegistry
             }
             catch (InvalidOperationException)
             {
-                var defensiveCopy = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-                try
+                // Bounded retry for concurrent mutation on a caller-owned mutable dictionary.
+                // Never silently fall back to factory DefaultLookupSnapshot when custom bindings
+                // exist — fall back to last verified snapshot for this dict/epoch, or fail-closed EmptyLookupSnapshot.
+                for (int attempt = 0; attempt < 3; attempt++)
                 {
-                    foreach (KeyValuePair<string, string> kv in dict.ToArray())
-                        defensiveCopy[kv.Key] = kv.Value;
+                    try
+                    {
+                        KeyValuePair<string, string>[] items = dict.ToArray();
+                        if (items.Length == 0)
+                            return EmptyLookupSnapshot;
+
+                        var defensiveCopy = new Dictionary<string, string>(items.Length, StringComparer.OrdinalIgnoreCase);
+                        foreach (KeyValuePair<string, string> kv in items)
+                            defensiveCopy[kv.Key] = kv.Value;
+
+                        return CreateLookupSnapshot(defensiveCopy);
+                    }
+                    catch (InvalidOperationException)
+                    {
+                        // Retry boundedly
+                    }
                 }
-                catch
+
+                CachedDictSnapshot? fallbackDict = _threadLastDictSnapshot;
+                if (fallbackDict is not null &&
+                    ReferenceEquals(fallbackDict.DictRef, dict) &&
+                    fallbackDict.Epoch == epoch)
                 {
+                    return fallbackDict.Snapshot;
                 }
-                return CreateLookupSnapshot(defensiveCopy);
+
+                return EmptyLookupSnapshot;
             }
         }
 

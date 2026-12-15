@@ -85,6 +85,7 @@ public partial class MainWindow
 
         ApplyModuleVisibilitySettings(s.Modules);
         UpdateTopBarTooltips(s.Shortcuts);
+        _services.ApplyLiveControlEnabled(s.LiveControl.Enabled);
     }
 
     private static bool IsEffectiveHighContrast(AppearanceSettings a)
@@ -359,7 +360,9 @@ public partial class MainWindow
         ShortcutRefList.Items.Clear();
         ShortcutScope activeScope = GetActiveShortcutScope();
         ForegroundInputRoutingMode routingMode = _effectiveSettings.Terminal.ResolveForegroundInputRoutingMode();
-        TxtShortcutRefSubtitle.Text = $"Active Context: {activeScope} · Foreground Routing: {routingMode} · Escape Hatch: {ShortcutRegistry.GetChord(_effectiveSettings.Shortcuts, "terminal.release_focus_to_workctl")} (Esc to close).";
+        string escChord = ShortcutRegistry.GetChord(_effectiveSettings.Shortcuts, "terminal.release_focus_to_workctl");
+        string escDisplay = string.IsNullOrEmpty(escChord) ? "(Unbound)" : escChord;
+        TxtShortcutRefSubtitle.Text = $"Active Context: {activeScope} · Foreground Routing: {routingMode} · Escape Hatch: {escDisplay} (Esc to close).";
 
         string q = (filter ?? string.Empty).Trim();
         foreach (ShortcutActionDescriptor act in ShortcutRegistry.Actions)
@@ -576,25 +579,49 @@ public partial class MainWindow
         }
         if (save.ConflictDetected)
         {
-            ShowDarkConfirmation(
-                "Settings Conflict Detected",
-                $"{save.ErrorMessage}\n\nOverwrite disk settings with your current draft?",
-                "Overwrite",
-                () =>
-                {
-                    if (_settingsDraft is null) return;
-                    SettingsSaveResult forced = _settingsStore.Save(_settingsDraft, _loadedSettingsRevision, forceOverwrite: true);
-                    CompleteSettingsSave(forced, closeAfterSave);
-                });
+            PromptRevisionBoundOverwrite(save, closeAfterSave);
             return;
         }
 
         CompleteSettingsSave(save, closeAfterSave);
     }
 
+    private void PromptRevisionBoundOverwrite(SettingsSaveResult conflictResult, bool closeAfterSave)
+    {
+        long approvedConflictRevision = conflictResult.SavedRevision;
+        ShowDarkConfirmation(
+            conflictResult.StaleOverwriteApproval ? "Settings Changed Again" : "Settings Conflict Detected",
+            $"{conflictResult.ErrorMessage}\n\nOverwrite disk revision {approvedConflictRevision} with your current draft?",
+            "Overwrite",
+            () =>
+            {
+                if (_settingsDraft is null) return;
+                SettingsSaveResult forced = _settingsStore.Save(
+                    _settingsDraft,
+                    _loadedSettingsRevision,
+                    forceOverwrite: true,
+                    expectedConflictRevision: approvedConflictRevision);
+                CompleteSettingsSave(forced, closeAfterSave);
+            });
+    }
+
     private void CompleteSettingsSave(SettingsSaveResult save, bool closeAfterSave)
     {
         if (_settingsDraft is null) return;
+        if (save.IsBusy)
+        {
+            _telemetryLogger.Emit("WorkCtlTerminal", TelemetryCategory.EssentialDiagnostics, DiagnosticSeverity.Warning, "settings.saved", "busy");
+            TxtSettingsValidationMessage.Text = save.ErrorMessage ?? "Settings file is currently locked by another WorkCtl process. Your pending changes were preserved — retry saving shortly.";
+            SettingsValidationBanner.Visibility = Visibility.Visible;
+            StatusText.Text = "Settings file busy; pending edits preserved — retry Save.";
+            return;
+        }
+        if (save.StaleOverwriteApproval || save.ConflictDetected)
+        {
+            _telemetryLogger.Emit("WorkCtlTerminal", TelemetryCategory.EssentialDiagnostics, DiagnosticSeverity.Warning, "settings.saved", "conflict_stale");
+            PromptRevisionBoundOverwrite(save, closeAfterSave);
+            return;
+        }
         if (!save.Succeeded)
         {
             _telemetryLogger.Emit("WorkCtlTerminal", TelemetryCategory.EssentialDiagnostics, DiagnosticSeverity.Warning, "settings.saved", "failed");
@@ -913,7 +940,9 @@ public partial class MainWindow
     {
         MakeSectionHeader("Terminal Input & Output", "Configure scrollback capacity, foreground input routing, selection copy, and multiline paste protection. Security-critical prompt-readiness checks cannot be disabled.");
 
-        AddSettingRow("Foreground App Input Routing", "Controls whether WorkCtl yields terminal shortcuts to full-screen TUI apps (vim/neovim/htop/less) when alternate screen or application cursor mode is active. Escape hatch (Ctrl+Shift+Space) always returns focus to WorkCtl.", "IMMEDIATE",
+        string escChord = ShortcutRegistry.GetChord(d.Shortcuts, "terminal.release_focus_to_workctl");
+        string escDisplay = string.IsNullOrEmpty(escChord) ? "(Unbound)" : escChord;
+        AddSettingRow("Foreground App Input Routing", $"Controls whether WorkCtl yields terminal shortcuts to interactive foreground console and TUI apps (vim/neovim/htop/less/python/ssh) when active. Escape hatch ({escDisplay}) always returns focus to WorkCtl.", "IMMEDIATE",
             MakeCombo(["Auto", "TerminalPriority", "WorkCtlPriority"], d.Terminal.ForegroundInputRoutingMode, v => { d.Terminal.ForegroundInputRoutingMode = v; MarkSettingsDirty(); }));
 
         AddSettingRow("Scrollback Capacity (200–20,000 lines)", "Lines retained per terminal buffer.", "NEW TABS",
@@ -932,6 +961,12 @@ public partial class MainWindow
             ? "No active tab"
             : $"{_activeTerminalRuntime.Label}: {(_activeTerminalRuntime.Buffer.HasShellIntegration ? "Verified (OSC 133 active)" : (_activeTerminalRuntime.Profile == TerminalShellProfile.Cmd ? "Unsupported (CMD fail-closed COPY fallback)" : "Unverified / Waiting for prompt"))}";
         SettingsContentHost.Children.Add(MakeHelpText($"Active Shell Integration Status: {activeInt}", "TextPrimaryBrush"));
+
+        AddSettingRow("Live Native Command Control (Local Named Pipe IPC)", "Allows local same-user WorkCtl CLI (wctl) commands to inspect and control this running WorkCtl instance over a local-only Windows Named Pipe. Disabling keeps WorkCtl fully usable standalone.", "IMMEDIATE",
+            MakeCheckBox("Enable local live command control", d.LiveControl.Enabled, v => { d.LiveControl.Enabled = v; MarkSettingsDirty(); }));
+
+        string ipcDiag = $"Live Control: {(_services.IsLiveControlRunning ? "Enabled" : "Disabled")} · Protocol: v{WorkCtlNext.Ipc.IpcProtocol.ProtocolVersion} · Instance: {_services.InstanceId} · Endpoint: {(_services.IsLiveControlRunning ? (_services.ActivePipeName ?? "active") : "stopped")}";
+        SettingsContentHost.Children.Add(MakeHelpText(ipcDiag, "TextSecondaryBrush"));
     }
 
     private void RenderShortcutsPage(WorkCtlSettings d, string? searchQuery)

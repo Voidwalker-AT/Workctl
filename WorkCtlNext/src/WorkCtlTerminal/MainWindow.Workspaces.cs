@@ -281,6 +281,15 @@ public partial class MainWindow
         string sessionId = !string.IsNullOrWhiteSpace(pane.SessionId) ? pane.SessionId : $"term-{Guid.NewGuid():N}"[..13];
         string? startDir = ResolvePaneDirectory(ws, pane);
         var buffer = new VtTerminalBuffer(120, 32, _effectiveSettings.Terminal.ScrollbackCapacity);
+        var sessionEnvHints = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+        {
+            [WorkCtlNext.Ipc.WorkCtlInstanceRegistry.InstanceIdEnvVar] = _services.InstanceId,
+            [WorkCtlNext.Ipc.WorkCtlInstanceRegistry.WindowIdEnvVar] = _windowId,
+            [WorkCtlNext.Ipc.WorkCtlInstanceRegistry.WorkspaceIdEnvVar] = ws.WorkspaceId,
+            [WorkCtlNext.Ipc.WorkCtlInstanceRegistry.PaneIdEnvVar] = pane.PaneId,
+            [WorkCtlNext.Ipc.WorkCtlInstanceRegistry.SessionIdEnvVar] = sessionId,
+            [WorkCtlNext.Ipc.WorkCtlInstanceRegistry.IpcDirEnvVar] = _services.InstanceRegistry.RegistryDirectory
+        };
         var session = ConPtyTerminalSession.Start(
             profile,
             _config,
@@ -291,7 +300,8 @@ public partial class MainWindow
             enableShellIntegration: profile != TerminalShellProfile.Cmd,
             enableShortWcAlias: _effectiveSettings.Terminal.EnableShortWcAlias,
             savedShellExecutable: validatedShellExe,
-            allowSilentFallback: false);
+            allowSilentFallback: false,
+            extraEnvironmentVariables: sessionEnvHints);
 
         var canvas = new TerminalCanvasControl
         {

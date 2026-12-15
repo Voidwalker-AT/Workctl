@@ -47,6 +47,11 @@ public sealed class AgentCli
             return EmitVersion(args[1..]);
         }
 
+        if (LiveIpcCliRouter.TryMatchLiveCommand(args, out string ipcCommand, out Dictionary<string, string> ipcArgs, out string[] ipcFlags))
+        {
+            return await LiveIpcCliRouter.ExecuteLiveAsync(ipcCommand, ipcArgs, ipcFlags, _stdout, _stderr, cancellationToken).ConfigureAwait(false);
+        }
+
         string[] flagArgs = args[1..];
         string lowerCmd = cmd.ToLowerInvariant();
         if (lowerCmd is "tasks" or "processes" && flagArgs.Length > 0 && string.Equals(flagArgs[0], "inspect", StringComparison.OrdinalIgnoreCase))
@@ -311,11 +316,28 @@ public sealed class AgentCli
 
     public static string BuildHelpText() => string.Join(Environment.NewLine,
     [
-        "workctl (R5.1 — Native Command System, Workstation Context & Task Manager CLI)",
+        "workctl (R5.2B — Native Command System, Live Local IPC Control & Workstation Context CLI)",
         "",
         "Human TUI:",
         "  workctl                       Launch interactive full-screen workstation shell inside current tab",
         "  workctl tui                   Explicit TUI launch",
+        "",
+        "Live WorkCtl Control (Local Same-User Named Pipe IPC):",
+        "  workctl status [--instance <id>] [--json] [--compact]",
+        "  workctl window list [--instance <id>] [--json]",
+        "  workctl workspace list [--window <id>] [--instance <id>] [--json]",
+        "  workctl pane list [--workspace <id>] [--instance <id>] [--json]",
+        "  workctl session list [--workspace <id>] [--instance <id>] [--json]",
+        "  workctl session inspect [<sessionId>] [--pane <id>] [--instance <id>] [--json]",
+        "  workctl window new --expected-revision <n> [--cwd <dir>] [--json]",
+        "  workctl workspace new [<name>] --expected-revision <n> [--cwd <dir>] [--json]",
+        "  workctl workspace switch <name>|--workspace <id> --expected-revision <n> [--json]",
+        "  workctl workspace save <name> --expected-revision <n> [--json]",
+        "  workctl workspace restore <name> --expected-revision <n> --confirm [--json]",
+        "  workctl split right|down --expected-revision <n> [--pane <id>] [--json]",
+        "  workctl focus left|right|up|down --expected-revision <n> [--json]",
+        "  workctl pane maximize|restore --expected-revision <n> [--pane <id>] [--json]",
+        "  workctl open files|projects|tasks|assistant|guide|settings --expected-revision <n> [--json]",
         "",
         "Canonical Native Commands (compact JSON on stdout, diagnostics on stderr, zero ANSI, read-only):",
         "  workctl --help",

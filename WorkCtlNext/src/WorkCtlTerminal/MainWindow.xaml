@@ -290,7 +290,7 @@
 
                     <!-- Row 2: Grouped Actions List + Empty State -->
                     <Grid Grid.Row="2" MaxHeight="330">
-                        <ListBox x:Name="PaletteList" Style="{StaticResource PickerListBoxStyle}" ItemContainerStyle="{StaticResource PickerListBoxItemStyle}" AutomationProperties.Name="Command Palette Actions" MouseDoubleClick="OnPaletteItemDoubleClick">
+                        <ListBox x:Name="PaletteList" Style="{StaticResource PickerListBoxStyle}" ItemContainerStyle="{StaticResource PickerListBoxItemStyle}" AutomationProperties.Name="Command Palette Actions" MouseDoubleClick="OnPaletteItemDoubleClick" PreviewKeyDown="OnPaletteListPreviewKeyDown">
                             <ListBox.GroupStyle>
                                 <GroupStyle>
                                     <GroupStyle.HeaderTemplate>

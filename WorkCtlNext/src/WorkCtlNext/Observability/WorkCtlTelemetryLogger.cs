@@ -209,6 +209,7 @@ public sealed class WorkCtlTelemetryLogger : IDisposable
             Directory.CreateDirectory(dir);
 
         TelemetryLoggerStats localStats = GetStats();
+        string redactedLogDirectory = RedactExportLogDirectory(localStats.LogDirectory);
         var bundle = new
         {
             schemaVersion = 1,
@@ -218,7 +219,7 @@ public sealed class WorkCtlTelemetryLogger : IDisposable
             stats = new
             {
                 localStats.SessionId,
-                logDirectory = WorkCtlNext.Core.DiagnosticsRedactor.RedactPath(localStats.LogDirectory),
+                logDirectory = redactedLogDirectory,
                 localStats.EmittedCount,
                 localStats.WrittenCount,
                 localStats.DroppedCount,
@@ -232,6 +233,41 @@ public sealed class WorkCtlTelemetryLogger : IDisposable
 
         File.WriteAllText(fullDest, JsonSerializer.Serialize(bundle, new JsonSerializerOptions(JsonOpts) { WriteIndented = true }), Encoding.UTF8);
         return true;
+    }
+
+    private static string RedactExportLogDirectory(string? logDirectory)
+    {
+        if (string.IsNullOrWhiteSpace(logDirectory))
+            return string.Empty;
+
+        try
+        {
+            string fullLogDir = Path.GetFullPath(logDirectory).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            string localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+            string userProfile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+
+            bool underLocalWorkCtl = !string.IsNullOrWhiteSpace(localAppData) &&
+                IsSameOrSubPath(fullLogDir, Path.Combine(localAppData, "WorkCtl"));
+            bool underUserProfile = !string.IsNullOrWhiteSpace(userProfile) &&
+                IsSameOrSubPath(fullLogDir, userProfile);
+
+            if (!underLocalWorkCtl && !underUserProfile)
+                return "<CUSTOM_LOG_DIR>";
+        }
+        catch
+        {
+            return "<CUSTOM_LOG_DIR>";
+        }
+
+        return WorkCtlNext.Core.DiagnosticsRedactor.RedactPath(logDirectory);
+    }
+
+    private static bool IsSameOrSubPath(string candidate, string root)
+    {
+        string normRoot = Path.GetFullPath(root).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        if (string.Equals(candidate, normRoot, StringComparison.OrdinalIgnoreCase))
+            return true;
+        return candidate.StartsWith(normRoot + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase);
     }
 
     public int ClearRetainedLogs()

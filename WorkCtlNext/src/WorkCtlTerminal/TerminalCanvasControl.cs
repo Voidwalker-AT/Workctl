@@ -39,6 +39,7 @@ public sealed class TerminalCanvasControl : FrameworkElement
     private bool _isSelecting;
     private TerminalSelectionRange? _selection;
     private TerminalSelectionAnchor? _dragAnchor;
+    private long _selectionGeneration;
     private long _clipboardCopyGeneration;
     private CancellationTokenSource? _clipboardCopyCts;
 
@@ -46,6 +47,13 @@ public sealed class TerminalCanvasControl : FrameworkElement
     public bool IsAlternateScreenActive => _buffer?.IsAlternateScreen ?? false;
     public bool IsApplicationCursorKeysActive => _buffer?.ApplicationCursorKeys ?? false;
     public bool IsMouseTrackingActive => (_buffer?.MouseTrackingMode ?? TerminalMouseTrackingMode.None) != TerminalMouseTrackingMode.None;
+    public ShellPromptState PromptState => _buffer?.PromptState ?? ShellPromptState.Unknown;
+    public bool HasActiveForegroundProcess =>
+        IsAlternateScreenActive ||
+        IsApplicationCursorKeysActive ||
+        IsMouseTrackingActive ||
+        PromptState == ShellPromptState.CommandRunning ||
+        (_session?.CachedHasActiveChildProcess ?? false);
 
     private TerminalMouseButton? _forwardedMouseButton;
     private (int Row, int Col)? _lastMouseMotionCell;
@@ -101,10 +109,20 @@ public sealed class TerminalCanvasControl : FrameworkElement
         };
 
         MeasureCellMetrics();
+        Unloaded += (_, _) => CancelPendingClipboardCopy();
+    }
+
+    public void CancelPendingClipboardCopy()
+    {
+        Interlocked.Increment(ref _clipboardCopyGeneration);
+        CancellationTokenSource? prevCts = Interlocked.Exchange(ref _clipboardCopyCts, null);
+        try { prevCts?.Cancel(); } catch { }
+        try { prevCts?.Dispose(); } catch { }
     }
 
     public void Detach()
     {
+        CancelPendingClipboardCopy();
         _resizeDebounceTimer.Stop();
         _resizePending = false;
         _buffer = null;
@@ -203,6 +221,7 @@ public sealed class TerminalCanvasControl : FrameworkElement
 
     public void ClearSelection()
     {
+        Interlocked.Increment(ref _selectionGeneration);
         _isSelecting = false;
         _dragAnchor = null;
         _selection = null;
@@ -220,6 +239,7 @@ public sealed class TerminalCanvasControl : FrameworkElement
             return false;
         }
 
+        Interlocked.Increment(ref _selectionGeneration);
         _isSelecting = false;
         _selection = all;
         InvalidateVisual();
@@ -234,6 +254,7 @@ public sealed class TerminalCanvasControl : FrameworkElement
         if (_buffer is null || _selection is not { } sel)
             return false;
 
+        long capturedSelectionGen = Volatile.Read(ref _selectionGeneration);
         (bool valid, string text) = _buffer.TryGetSelectionText(sel);
         if (!valid)
         {
@@ -245,11 +266,11 @@ public sealed class TerminalCanvasControl : FrameworkElement
         if (string.IsNullOrEmpty(text))
             return false;
 
-        _ = CopyTextToClipboardAsync(text, clearSelectionOnSuccess: true);
+        _ = CopyTextToClipboardAsync(text, clearSelectionOnSuccess: true, expectedSelectionGeneration: capturedSelectionGen);
         return true;
     }
 
-    public async Task<bool> CopyTextToClipboardAsync(string text, bool clearSelectionOnSuccess = false)
+    public async Task<bool> CopyTextToClipboardAsync(string text, bool clearSelectionOnSuccess = false, long? expectedSelectionGeneration = null)
     {
         if (string.IsNullOrEmpty(text))
             return false;
@@ -269,7 +290,8 @@ public sealed class TerminalCanvasControl : FrameworkElement
             try
             {
                 Clipboard.SetDataObject(text, copy: true);
-                if (clearSelectionOnSuccess)
+                if (clearSelectionOnSuccess &&
+                    (!expectedSelectionGeneration.HasValue || Volatile.Read(ref _selectionGeneration) == expectedSelectionGeneration.Value))
                 {
                     ClearSelection();
                     InvalidateVisual();
@@ -503,6 +525,7 @@ public sealed class TerminalCanvasControl : FrameworkElement
             while (start > 0 && IsWordChar(grid[row, start - 1].Char)) start--;
             while (end < cols - 1 && IsWordChar(grid[row, end + 1].Char)) end++;
         }
+        Interlocked.Increment(ref _selectionGeneration);
         _isSelecting = false;
         _selection = end >= start
             ? _buffer.CreateSelectionFromViewport(row, start, row, end, _scrollOffset)
@@ -539,6 +562,7 @@ public sealed class TerminalCanvasControl : FrameworkElement
             }
             else
             {
+                Interlocked.Increment(ref _selectionGeneration);
                 _selection = updated;
             }
             InvalidateVisual();
@@ -691,8 +715,13 @@ public sealed class TerminalCanvasControl : FrameworkElement
                 _selection = null;
                 if (IsMouseCaptured) ReleaseMouseCapture();
             }
+            else if (updated.Start.LineSeqId == updated.End.LineSeqId && updated.Start.Column == updated.End.Column)
+            {
+                _selection = null;
+            }
             else
             {
+                Interlocked.Increment(ref _selectionGeneration);
                 _selection = updated;
             }
         }

@@ -23,7 +23,8 @@ public sealed record SettingsSaveResult(
     string? ErrorMessage,
     long SavedLayoutRevision = 0,
     long DiskLayoutRevision = 0,
-    bool IsBusy = false);
+    bool IsBusy = false,
+    bool StaleOverwriteApproval = false);
 
 /// <summary>
 /// Authoritative per-user WorkCtl settings store (%LOCALAPPDATA%\WorkCtl\settings.json).
@@ -270,7 +271,11 @@ public sealed class WorkCtlSettingsStore
         }
     }
 
-    public SettingsSaveResult Save(WorkCtlSettings draft, long expectedRevision, bool forceOverwrite = false)
+    public SettingsSaveResult Save(
+        WorkCtlSettings draft,
+        long expectedRevision,
+        bool forceOverwrite = false,
+        long? expectedConflictRevision = null)
     {
         NormalizeMissingSubsections(draft);
         SettingsValidationResult validation = WorkCtlSettingsValidator.Validate(draft);
@@ -295,6 +300,18 @@ public sealed class WorkCtlSettingsStore
                         BackupPath: null,
                         ValidationErrors: [],
                         ErrorMessage: $"Another WorkCtl instance saved newer settings (disk revision {diskRevision} > loaded revision {expectedRevision}). Reload or confirm overwrite.");
+                }
+
+                if (forceOverwrite && expectedConflictRevision.HasValue && diskRevision != expectedConflictRevision.Value)
+                {
+                    return new SettingsSaveResult(
+                        false,
+                        ConflictDetected: true,
+                        SavedRevision: diskRevision,
+                        BackupPath: null,
+                        ValidationErrors: [],
+                        ErrorMessage: $"Disk settings advanced again while confirming overwrite (disk revision {diskRevision} != approved conflict revision {expectedConflictRevision.Value}). Review and re-confirm.",
+                        StaleOverwriteApproval: true);
                 }
             }
 
@@ -605,10 +622,12 @@ public sealed class WorkCtlSettingsStore
         try
         {
             string raw = File.ReadAllText(SettingsFilePath, Encoding.UTF8);
+            bool rawHasShortcutDefaultsVersion = HasRawShortcutDefaultsVersion(raw);
             WorkCtlSettings? parsed = JsonSerializer.Deserialize<WorkCtlSettings>(raw, SerializerOptions);
             if (parsed is not null)
             {
-                NormalizeMissingSubsections(parsed);
+                MigrateInPlace(parsed, new List<string>());
+                NormalizeMissingSubsections(parsed, rawHasShortcutDefaultsVersion);
                 settings = parsed;
                 return true;
             }
@@ -731,6 +750,7 @@ public sealed class WorkCtlSettingsStore
 
         settings.Shortcuts ??= ShortcutRegistry.CreateDefaultBindings();
         settings.ShortcutOverrides ??= [];
+        settings.LiveControl ??= new();
         settings.Terminal.ForegroundInputRoutingMode = string.IsNullOrWhiteSpace(settings.Terminal.ForegroundInputRoutingMode)
             ? "Auto"
             : settings.Terminal.ForegroundInputRoutingMode;

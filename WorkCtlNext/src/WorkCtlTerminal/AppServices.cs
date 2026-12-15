@@ -1,9 +1,12 @@
 using System.IO;
 using WorkCtlNext.Assistant;
 using WorkCtlNext.Core;
+using WorkCtlNext.Ipc;
 using WorkCtlNext.Observability;
 using WorkCtlNext.Providers;
+using WorkCtlNext.TerminalEngine;
 using WorkCtlNext.Workspace;
+using WorkCtlTerminal.Ipc;
 
 namespace WorkCtlTerminal;
 
@@ -18,9 +21,17 @@ public sealed class AppServices : IDisposable
     private int _disposed;
     private int _windowSequence;
     private readonly string _processInstanceId = Guid.NewGuid().ToString("N")[..8];
+    private readonly object _windowsLock = new();
+    private readonly List<MainWindow> _openWindows = [];
+    private readonly object _ipcLock = new();
+    private WorkCtlIpcServer? _ipcServer;
+    private TerminalIpcActionHost? _ipcHost;
+    private Func<TerminalShellProfile, string?, bool, MainWindow>? _openNewWindowFunc;
 
+    public string InstanceId => $"wc-{Environment.ProcessId}-{_processInstanceId}";
     public string? ExplicitSettingsPath { get; }
     public WorkCtlSettingsStore SettingsStore { get; }
+    public WorkCtlInstanceRegistry InstanceRegistry { get; }
     public WorkctlPathsConfig Config { get; }
     public ProcessRunner Runner { get; }
     public WindowsTelemetryProvider TelemetryProvider { get; }
@@ -37,10 +48,22 @@ public sealed class AppServices : IDisposable
     public SharedWorkspaceContextService SharedWorkspaceContext { get; }
     public LocalLearningStore LearningStore { get; }
 
+    public bool IsLiveControlRunning
+    {
+        get { lock (_ipcLock) return _ipcServer?.IsRunning ?? false; }
+    }
+
+    public string? ActivePipeName
+    {
+        get { lock (_ipcLock) return _ipcServer?.PipeName; }
+    }
+
     public AppServices(string? explicitSettingsPath = null)
     {
         ExplicitSettingsPath = explicitSettingsPath;
         SettingsStore = new WorkCtlSettingsStore(explicitSettingsPath);
+        string ipcDir = WorkCtlInstanceRegistry.ResolveRegistryDirectory(settingsDirectory: SettingsStore.SettingsDirectory);
+        InstanceRegistry = new WorkCtlInstanceRegistry(ipcDir);
         Config = WorkctlPathsConfig.FromEnvironment();
         Runner = new ProcessRunner();
         TelemetryProvider = new WindowsTelemetryProvider(Config);
@@ -72,12 +95,83 @@ public sealed class AppServices : IDisposable
         LearningStore = new LocalLearningStore(enabled: false, storagePath: explicitLearningPath);
     }
 
+    public void ConfigureLiveControlHost(Func<TerminalShellProfile, string?, bool, MainWindow> openNewWindowFunc, bool enabled)
+    {
+        _openNewWindowFunc = openNewWindowFunc;
+        ApplyLiveControlEnabled(enabled);
+    }
+
+    public void ApplyLiveControlEnabled(bool enabled)
+    {
+        if (!OperatingSystem.IsWindows())
+            return;
+
+        lock (_ipcLock)
+        {
+            if (Volatile.Read(ref _disposed) != 0)
+                return;
+
+            if (enabled)
+            {
+                if (_ipcServer is { IsRunning: true })
+                    return;
+
+                _ipcHost ??= new TerminalIpcActionHost(
+                    this,
+                    _openNewWindowFunc ?? ((_, _, _) => throw new InvalidOperationException("Window factory not configured.")),
+                    mutationsEnabled: true);
+                _ipcServer = new WorkCtlIpcServer(_ipcHost, InstanceRegistry, SettingsStore.SettingsDirectory);
+                _ipcServer.Start();
+            }
+            else
+            {
+                if (_ipcServer is not null)
+                {
+                    _ipcServer.Dispose();
+                    _ipcServer = null;
+                }
+            }
+        }
+    }
+
+    public void RegisterWindow(MainWindow window)
+    {
+        lock (_windowsLock)
+        {
+            if (!_openWindows.Contains(window))
+                _openWindows.Add(window);
+        }
+        _ipcHost?.BumpStateRevision();
+    }
+
+    public void UnregisterWindow(MainWindow window)
+    {
+        lock (_windowsLock)
+        {
+            _openWindows.Remove(window);
+        }
+        _ipcHost?.BumpStateRevision();
+    }
+
+    public IReadOnlyList<MainWindow> GetOpenWindowsSnapshot()
+    {
+        lock (_windowsLock)
+        {
+            return _openWindows.Where(w => !w.IsWindowClosed).ToList();
+        }
+    }
+
     public string NextWindowId() => $"win-{Environment.ProcessId}-{_processInstanceId}-{Interlocked.Increment(ref _windowSequence)}";
 
     public void Dispose()
     {
         if (Interlocked.Exchange(ref _disposed, 1) != 0)
             return;
+        lock (_ipcLock)
+        {
+            _ipcServer?.Dispose();
+            _ipcServer = null;
+        }
         SharedWorkspaceContext.Dispose();
         TelemetryLogger.Dispose();
     }

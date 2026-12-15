@@ -23,6 +23,7 @@ public partial class MainWindow : Window
 {
     private sealed record DrawerItem(string Display, object Payload);
 
+    private readonly AppServices _services;
     private readonly WorkctlPathsConfig _config;
     private readonly ProcessRunner _runner;
     private readonly WindowsTelemetryProvider _telemetryProvider;
@@ -74,7 +75,9 @@ public partial class MainWindow : Window
     {
         InitializeComponent();
 
+        _services = services;
         _windowId = services.NextWindowId();
+        _services.RegisterWindow(this);
         _restoreSavedLayoutOnStartup = restoreSavedLayout;
         _settingsStore = services.SettingsStore;
         _config = services.Config;
@@ -196,6 +199,7 @@ public partial class MainWindow : Window
 
         Closed += (_, _) =>
         {
+            _services.UnregisterWindow(this);
             SystemParameters.StaticPropertyChanged -= OnSystemParametersChanged;
             CancelShortcutCaptureIfActive();
             _windowClosed = true;
@@ -635,7 +639,7 @@ public partial class MainWindow : Window
         {
             var termState = new TerminalRoutingState(
                 IsAlternateScreen: activeCanvas.IsAlternateScreenActive,
-                HasActiveForegroundChild: activeCanvas.IsAlternateScreenActive || activeCanvas.IsApplicationCursorKeysActive || activeCanvas.IsMouseTrackingActive,
+                HasActiveForegroundChild: activeCanvas.HasActiveForegroundProcess,
                 MouseTrackingActive: activeCanvas.IsMouseTrackingActive,
                 ApplicationCursorKeys: activeCanvas.IsApplicationCursorKeysActive);
             ForegroundInputRoutingMode routingMode = _effectiveSettings.Terminal.ResolveForegroundInputRoutingMode();
@@ -1738,15 +1742,36 @@ public partial class MainWindow : Window
         }
     }
 
+    private bool _paletteExecuting;
+
+    private void OnPaletteListPreviewKeyDown(object sender, KeyEventArgs e)
+    {
+        if (e.Key == Key.Enter)
+        {
+            ExecuteSelectedPaletteItem();
+            e.Handled = true;
+        }
+    }
+
     private void OnPaletteItemDoubleClick(object sender, MouseButtonEventArgs e) => ExecuteSelectedPaletteItem();
 
     private void ExecuteSelectedPaletteItem()
     {
+        if (_paletteExecuting)
+            return;
         if (PaletteList.SelectedItem is not CommandPaletteItem item)
             return;
 
-        CloseCommandPalette();
-        item.Execute();
+        _paletteExecuting = true;
+        try
+        {
+            CloseCommandPalette();
+            item.Execute();
+        }
+        finally
+        {
+            _paletteExecuting = false;
+        }
     }
 
     private void ToggleLocalLearning()
