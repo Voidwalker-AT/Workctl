@@ -19,7 +19,9 @@ public sealed record SettingsSaveResult(
     long SavedRevision,
     string? BackupPath,
     IReadOnlyList<SettingsValidationError> ValidationErrors,
-    string? ErrorMessage);
+    string? ErrorMessage,
+    long SavedLayoutRevision = 0,
+    long DiskLayoutRevision = 0);
 
 /// <summary>
 /// Authoritative per-user WorkCtl settings store (%LOCALAPPDATA%\WorkCtl\settings.json).
@@ -425,13 +427,16 @@ public sealed class WorkCtlSettingsStore
     /// <summary>
     /// Atomically saves a named workspace layout into settings.json under the cross-process lock,
     /// preserving distinct named layouts saved by other WorkCtl windows and detecting same-name
-    /// concurrent edits without mutating RestoreWorkspaceLayoutOnStartup.
+    /// concurrent edits via per-layout revision concurrency (never bypassing based on SourceWindowId)
+    /// without mutating RestoreWorkspaceLayoutOnStartup.
     /// </summary>
     public SettingsSaveResult SaveNamedLayout(
         string layoutName,
         WorkCtlNext.Workspaces.PersistedNamedLayout layout,
         long expectedRevision,
-        bool overwriteSameNameConflict = false)
+        bool overwriteSameNameConflict = false,
+        long? expectedLayoutRevision = null,
+        long? authorizedOverwriteRevision = null)
     {
         if (!TryValidateLayoutName(layoutName, out string cleanName, out string? nameError))
         {
@@ -458,11 +463,32 @@ public sealed class WorkCtlSettingsStore
             }
 
             long diskRev = disk.Revision;
+            bool existsOnDisk = disk.Layout.NamedLayouts.TryGetValue(cleanName, out WorkCtlNext.Workspaces.PersistedNamedLayout? existing);
+            // Backward-compatible migration: legacy revision-0 layouts on disk count as revision 1.
+            long diskLayoutRev = existsOnDisk && existing is not null
+                ? (existing.Revision > 0 ? existing.Revision : 1)
+                : 0;
 
-            if (disk.Layout.NamedLayouts.TryGetValue(cleanName, out WorkCtlNext.Workspaces.PersistedNamedLayout? existing)
-                && diskRev > expectedRevision
-                && !string.Equals(existing.SourceWindowId, layout.SourceWindowId, StringComparison.OrdinalIgnoreCase)
-                && !overwriteSameNameConflict)
+            bool isConflict;
+            if (expectedLayoutRevision.HasValue)
+            {
+                bool authorizedExactOverwrite = overwriteSameNameConflict
+                    && authorizedOverwriteRevision.HasValue
+                    && authorizedOverwriteRevision.Value == diskLayoutRev;
+                isConflict = existsOnDisk
+                    && diskLayoutRev != expectedLayoutRevision.Value
+                    && !authorizedExactOverwrite;
+            }
+            else
+            {
+                // Legacy callers passing only settings-level expectedRevision:
+                // NEVER bypass conflict using SourceWindowId (cross-process IDs can collide or match).
+                isConflict = existsOnDisk
+                    && diskRev > expectedRevision
+                    && !overwriteSameNameConflict;
+            }
+
+            if (isConflict)
             {
                 return new SettingsSaveResult(
                     Succeeded: false,
@@ -470,10 +496,14 @@ public sealed class WorkCtlSettingsStore
                     SavedRevision: diskRev,
                     BackupPath: null,
                     ValidationErrors: [],
-                    ErrorMessage: $"Layout '{cleanName}' was modified by another window (revision {diskRev} > {expectedRevision}). Choose overwrite or save under a different name.");
+                    ErrorMessage: expectedLayoutRevision.HasValue
+                        ? $"Layout '{cleanName}' changed on disk (layout revision {diskLayoutRev}, expected {expectedLayoutRevision.Value}). Refresh, overwrite explicitly, or save under a different name."
+                        : $"Layout '{cleanName}' was modified on disk (settings revision {diskRev} > {expectedRevision}, layout revision {diskLayoutRev}). Choose overwrite or save under a different name.",
+                    SavedLayoutRevision: 0,
+                    DiskLayoutRevision: diskLayoutRev);
             }
 
-            if (!disk.Layout.NamedLayouts.ContainsKey(cleanName)
+            if (!existsOnDisk
                 && disk.Layout.NamedLayouts.Count >= WorkCtlNext.Workspaces.WorkspaceLayoutLimits.MaxNamedLayouts)
             {
                 return new SettingsSaveResult(
@@ -482,15 +512,24 @@ public sealed class WorkCtlSettingsStore
                     SavedRevision: diskRev,
                     BackupPath: null,
                     ValidationErrors: [],
-                    ErrorMessage: $"Maximum named layout limit ({WorkCtlNext.Workspaces.WorkspaceLayoutLimits.MaxNamedLayouts}) reached.");
+                    ErrorMessage: $"Maximum named layout limit ({WorkCtlNext.Workspaces.WorkspaceLayoutLimits.MaxNamedLayouts}) reached.",
+                    SavedLayoutRevision: 0,
+                    DiskLayoutRevision: diskLayoutRev);
             }
 
+            long nextLayoutRev = diskLayoutRev + 1;
             layout.Name = cleanName;
+            layout.Revision = nextLayoutRev;
             layout.UpdatedUtc = DateTimeOffset.UtcNow;
             disk.Layout.NamedLayouts[cleanName] = layout;
 
             // Preserve startup restore preference verbatim; never auto-enable on save
-            return SaveUnlocked(disk, expectedRevision: diskRev, forceOverwrite: true);
+            SettingsSaveResult saved = SaveUnlocked(disk, expectedRevision: diskRev, forceOverwrite: true);
+            return saved with
+            {
+                SavedLayoutRevision = saved.Succeeded ? nextLayoutRev : 0,
+                DiskLayoutRevision = saved.Succeeded ? nextLayoutRev : diskLayoutRev
+            };
         });
     }
 

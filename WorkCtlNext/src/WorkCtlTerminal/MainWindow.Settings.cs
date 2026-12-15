@@ -51,6 +51,7 @@ public partial class MainWindow
         SettingsLoadResult load = _settingsStore.Load();
         _effectiveSettings = load.Settings;
         _loadedSettingsRevision = load.Settings.Revision;
+        SyncKnownNamedLayoutRevisions(load.Settings);
         if (load.Warnings.Count > 0)
             _lastSettingsLoadNotice = string.Join(" ", load.Warnings);
         ApplyEffectiveSettings(_effectiveSettings);
@@ -1151,10 +1152,25 @@ public partial class MainWindow
         SettingsContentHost.Children.Add(MakeHelpText($"• Effective Settings Path: {_settingsStore.SettingsFilePath} (Revision {_loadedSettingsRevision})"));
         SettingsContentHost.Children.Add(MakeHelpText("• Redaction Policy: Diagnostic exports never include credentials, tokens, command history, conversations, or ULVO vault secrets."));
 
+        ConPtyTerminalSession.SessionCommandDiagnosticsInfo? termDiag = _activeTerminalRuntime?.Session.CommandDiagnostics;
+        if (termDiag is not null)
+        {
+            string workctlStatus = termDiag.ShimPlan.CreateWorkctlShim ? "Active (session shim)" : (termDiag.ShimPlan.WorkctlSkippedReason ?? "Skipped");
+            string wctlStatus = termDiag.ShimPlan.CreateWctlShim ? "Active (session shim)" : (termDiag.ShimPlan.WctlSkippedReason ?? "Skipped");
+            string wcStatus = termDiag.ShimPlan.CreateWcShim ? "Active (opt-in session shim)" : (termDiag.ShimPlan.WcSkippedReason ?? "Disabled");
+            SettingsContentHost.Children.Add(MakeHelpText($"• Active Shell: {termDiag.ResolvedProfile} -> {termDiag.ShellExecutable}", "TextPrimaryBrush"));
+            SettingsContentHost.Children.Add(MakeHelpText($"• Resolved CLI: {termDiag.ResolvedCliExecutable ?? "(unavailable)"}  |  Session PATH Mode: {termDiag.PathInjectionMode}"));
+            SettingsContentHost.Children.Add(MakeHelpText($"• Command Shims: workctl=[{workctlStatus}]  |  wctl=[{wctlStatus}]  |  wc=[{wcStatus}]"));
+        }
+
         var actions = new WrapPanel { Margin = new Thickness(0, 6, 0, 12) };
         actions.Children.Add(MakeDrawerButton("Copy Redacted Diagnostics", (_, _) =>
         {
-            string diag = $"WorkCtl Diagnostics (Redacted)\nRuntime: .NET {Environment.Version}\nTheme: {d.Appearance.Theme}\nDefaultShell: {d.Startup.DefaultShell}\nAssistantMode: {d.Assistant.Mode}\nActiveTabs: {_paneRegistry.GetAllTerminals().Count}\nSettingsRevision: {_loadedSettingsRevision}";
+            ConPtyTerminalSession.SessionCommandDiagnosticsInfo? td = _activeTerminalRuntime?.Session.CommandDiagnostics;
+            string cmdDiag = td is null
+                ? "ActiveShell: (none)"
+                : $"ActiveShell: {td.ResolvedProfile} ({td.ShellExecutable})\nResolvedCli: {td.ResolvedCliExecutable ?? "(none)"}\nSessionPathMode: {td.PathInjectionMode}\nShimWorkctl: {(td.ShimPlan.CreateWorkctlShim ? "Active" : td.ShimPlan.WorkctlSkippedReason)}\nShimWctl: {(td.ShimPlan.CreateWctlShim ? "Active" : td.ShimPlan.WctlSkippedReason)}\nShimWc: {(td.ShimPlan.CreateWcShim ? "Active" : td.ShimPlan.WcSkippedReason)}";
+            string diag = $"WorkCtl Diagnostics (Redacted)\nRuntime: .NET {Environment.Version}\nTheme: {d.Appearance.Theme}\nDefaultShell: {d.Startup.DefaultShell}\nAssistantMode: {d.Assistant.Mode}\nActiveTabs: {_paneRegistry.GetAllTerminals().Count}\nSettingsRevision: {_loadedSettingsRevision}\n{cmdDiag}";
             SafeCopyToClipboard(diag);
         }));
         actions.Children.Add(MakeDrawerButton("Open Settings Folder", (_, _) =>

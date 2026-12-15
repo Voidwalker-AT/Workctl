@@ -841,14 +841,23 @@ public sealed class DynamicWorkspaceEngine
         }
 
         SanitizeRatiosAndSessions(clonedRoot);
-        List<PaneTabGroup> groups = EnumerateGroups(clonedRoot).ToList();
-        if (groups.Count == 0 || groups.Any(g => g.Tabs.Count == 0 || g.Tabs.Count > WorkspaceLayoutLimits.MaxTabsPerGroup))
+        List<PaneTabGroup> validatedGroups = EnumerateGroups(clonedRoot).ToList();
+        if (validatedGroups.Count == 0 || validatedGroups.Any(g => g.Tabs.Count == 0 || g.Tabs.Count > WorkspaceLayoutLimits.MaxTabsPerGroup))
         {
             return (CreateWorkspaceTab(persisted.WorkspaceName), true, "Persisted layout contained empty or oversized tab group; restored safe layout.");
         }
 
-        string activeGroup = groups.Any(g => string.Equals(g.GroupId, persisted.ActiveGroupId, StringComparison.OrdinalIgnoreCase))
-            ? persisted.ActiveGroupId!
+        // Mint fresh runtime identities (NodeId, GroupId, PaneId) and strip SessionId so
+        // restored workspaces never collide with live panes or reuse existing IPaneRuntime instances.
+        var groupIdMap = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        WorkspaceLayoutNode freshRoot = CloneNodeWithFreshIds(clonedRoot, groupIdMap);
+        SanitizeRatiosAndSessions(freshRoot);
+        List<PaneTabGroup> groups = EnumerateGroups(freshRoot).ToList();
+
+        string activeGroup = !string.IsNullOrWhiteSpace(persisted.ActiveGroupId)
+            && groupIdMap.TryGetValue(persisted.ActiveGroupId, out string? mappedActiveGroup)
+            && groups.Any(g => string.Equals(g.GroupId, mappedActiveGroup, StringComparison.OrdinalIgnoreCase))
+            ? mappedActiveGroup
             : groups[0].GroupId;
 
         var ws = new WorkspaceTabState
@@ -856,8 +865,9 @@ public sealed class DynamicWorkspaceEngine
             Name = string.IsNullOrWhiteSpace(persisted.WorkspaceName) ? "Workspace" : persisted.WorkspaceName.Trim(),
             ProjectId = persisted.ProjectId,
             PresetName = persisted.PresetName,
-            Root = clonedRoot,
-            ActiveGroupId = activeGroup
+            Root = freshRoot,
+            ActiveGroupId = activeGroup,
+            MaximizedPaneId = null
         };
 
         _workspaces.Add(ws);

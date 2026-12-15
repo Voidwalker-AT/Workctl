@@ -17,6 +17,7 @@ public sealed class AppServices : IDisposable
 {
     private int _disposed;
     private int _windowSequence;
+    private readonly string _processInstanceId = Guid.NewGuid().ToString("N")[..8];
 
     public string? ExplicitSettingsPath { get; }
     public WorkCtlSettingsStore SettingsStore { get; }
@@ -71,7 +72,7 @@ public sealed class AppServices : IDisposable
         LearningStore = new LocalLearningStore(enabled: false, storagePath: explicitLearningPath);
     }
 
-    public string NextWindowId() => $"win-{Interlocked.Increment(ref _windowSequence)}";
+    public string NextWindowId() => $"win-{Environment.ProcessId}-{_processInstanceId}-{Interlocked.Increment(ref _windowSequence)}";
 
     public void Dispose()
     {

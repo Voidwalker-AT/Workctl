@@ -69,8 +69,9 @@ public sealed class TerminalFoundationTests
                 $"Pipeline/external commands failed. Captured:\n{buffer.GetAllTextWithScrollback()}");
             Assert.Contains("git version", buffer.GetAllTextWithScrollback(), StringComparison.OrdinalIgnoreCase);
 
-            // 4. WorkCtl capability core coexisting inside the live native shell
-            session.WriteInput("workctl capabilities --json\r");
+            // 4. WorkCtl capability core coexisting inside the live native shell (respects F-04 non-shadowing)
+            string workctlCmd = session.CommandDiagnostics?.ShimPlan.CreateWorkctlShim == true ? "workctl" : "wctl";
+            session.WriteInput($"{workctlCmd} capabilities --json\r");
             Assert.True(await WaitForBufferContainsAsync(buffer, "\"workctl.capabilities\"", TimeSpan.FromSeconds(10)),
                 $"WorkCtl CLI capability did not run inside native shell. Captured:\n{buffer.GetAllTextWithScrollback()}");
 
@@ -123,7 +124,8 @@ public sealed class TerminalFoundationTests
             Assert.True(await WaitForBufferContainsAsync(buffer, "sub cmd", TimeSpan.FromSeconds(10)),
                 $"CMD working directory did not persist. Captured:\n{buffer.GetAllTextWithScrollback()}");
 
-            session.WriteInput("workctl capabilities --json\r");
+            string workctlCmd = session.CommandDiagnostics?.ShimPlan.CreateWorkctlShim == true ? "workctl" : "wctl";
+            session.WriteInput($"{workctlCmd} capabilities --json\r");
             Assert.True(await WaitForBufferContainsAsync(buffer, "\"workctl.capabilities\"", TimeSpan.FromSeconds(10)),
                 $"WorkCtl CLI did not run inside CMD session. Captured:\n{buffer.GetAllTextWithScrollback()}");
 

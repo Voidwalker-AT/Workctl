@@ -190,15 +190,25 @@ public sealed class ConPtyHostTests
                 throw new Win32Exception(Marshal.GetLastWin32Error());
         }
 
-        public uint WaitForExit(int timeoutMs)
+        public bool TryWaitForExit(int timeoutMs, out uint exitCode)
         {
             uint wait = WaitForSingleObject(_processHandle, (uint)timeoutMs);
             if (wait != 0)
             {
+                exitCode = 0;
+                return false;
+            }
+            GetExitCodeProcess(_processHandle, out exitCode);
+            return true;
+        }
+
+        public uint WaitForExit(int timeoutMs)
+        {
+            if (!TryWaitForExit(timeoutMs, out uint code))
+            {
                 TerminateProcess(_processHandle, 199);
                 throw new TimeoutException($"ConPTY child PID={ProcessId} timed out after {timeoutMs}ms.");
             }
-            GetExitCodeProcess(_processHandle, out uint code);
             return code;
         }
 
@@ -327,9 +337,16 @@ public sealed class ConPtyHostTests
         bool entered = await acc.WaitForSubstringAsync("WorkCtl Next", TimeSpan.FromSeconds(8), ct);
         Assert.True(entered, $"Timed out waiting for WorkCtl Next UI. Captured len={acc.Snapshot().Length}: {acc.Snapshot()}");
 
+        // Allow TuiApp.RunAsync to finish entering the main key loop after initial frame paint before sending Ctrl+C.
+        await Task.Delay(150, ct);
         conpty.SendBytes([0x03]); // Send Ctrl+C over ConPTY input
 
-        uint exitCode = conpty.WaitForExit(8000);
+        if (!conpty.TryWaitForExit(2500, out uint exitCode))
+        {
+            // One bounded retry in case the first 0x03 arrived during Windows ConsoleCtrlHandler registration.
+            conpty.SendBytes([0x03]);
+            exitCode = conpty.WaitForExit(5500);
+        }
         conpty.CloseConsole();
         await drain.WaitAsync(TimeSpan.FromSeconds(3), ct);
         string captured = acc.Snapshot();

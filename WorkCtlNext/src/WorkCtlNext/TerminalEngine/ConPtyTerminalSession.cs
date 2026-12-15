@@ -403,7 +403,19 @@ public sealed class ConPtyTerminalSession : IDisposable
         bool CreateWctlShim,
         bool CreateWcShim,
         string? WctlSkippedReason = null,
-        string? WcSkippedReason = null);
+        string? WcSkippedReason = null,
+        string? WorkctlSkippedReason = null);
+
+    public sealed record SessionCommandDiagnosticsInfo(
+        TerminalShellProfile RequestedProfile,
+        TerminalShellProfile ResolvedProfile,
+        string ShellExecutable,
+        string? ResolvedCliExecutable,
+        SessionShimPlan ShimPlan,
+        string PathInjectionMode,
+        string? SessionShimDirectory);
+
+    public SessionCommandDiagnosticsInfo? CommandDiagnostics { get; private set; }
 
     private static readonly HashSet<string> AllowedShellFileNames = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -412,40 +424,155 @@ public sealed class ConPtyTerminalSession : IDisposable
         "cmd.exe"
     };
 
+    private static bool IsPathUnderDirectory(string fullFilePath, string? rootDir)
+    {
+        if (string.IsNullOrWhiteSpace(rootDir))
+            return false;
+        try
+        {
+            string normalizedRoot = Path.GetFullPath(rootDir.Trim()).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) + Path.DirectorySeparatorChar;
+            string normalizedFile = Path.GetFullPath(fullFilePath.Trim());
+            return normalizedFile.StartsWith(normalizedRoot, StringComparison.OrdinalIgnoreCase);
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static IReadOnlyList<string> GetTrustedShellRoots(TerminalShellProfile profile)
+    {
+        var roots = new List<string>();
+        string sysDir = Environment.SystemDirectory;
+
+        if (profile == TerminalShellProfile.Cmd)
+        {
+            if (!string.IsNullOrWhiteSpace(sysDir))
+                roots.Add(sysDir);
+            return roots;
+        }
+
+        if (profile == TerminalShellProfile.WindowsPowerShell)
+        {
+            if (!string.IsNullOrWhiteSpace(sysDir))
+                roots.Add(Path.Combine(sysDir, "WindowsPowerShell", "v1.0"));
+            return roots;
+        }
+
+        // PowerShell 7 trusted installation roots
+        string pf = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
+        string pf86 = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86);
+        string localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+        string userProfile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+
+        if (!string.IsNullOrWhiteSpace(pf)) roots.Add(Path.Combine(pf, "PowerShell"));
+        if (!string.IsNullOrWhiteSpace(pf86)) roots.Add(Path.Combine(pf86, "PowerShell"));
+        if (!string.IsNullOrWhiteSpace(localAppData)) roots.Add(Path.Combine(localAppData, "Microsoft", "WindowsApps"));
+        if (!string.IsNullOrWhiteSpace(userProfile))
+        {
+            roots.Add(Path.Combine(userProfile, ".dotnet", "tools"));
+            roots.Add(Path.Combine(userProfile, "scoop", "apps", "pwsh"));
+            roots.Add(Path.Combine(userProfile, "scoop", "shims"));
+        }
+
+        string? scoopEnv = Environment.GetEnvironmentVariable("SCOOP");
+        if (!string.IsNullOrWhiteSpace(scoopEnv))
+        {
+            roots.Add(Path.Combine(scoopEnv, "apps", "pwsh"));
+            roots.Add(Path.Combine(scoopEnv, "shims"));
+        }
+
+        string? scoopGlobal = Environment.GetEnvironmentVariable("SCOOP_GLOBAL");
+        if (!string.IsNullOrWhiteSpace(scoopGlobal))
+        {
+            roots.Add(Path.Combine(scoopGlobal, "apps", "pwsh"));
+            roots.Add(Path.Combine(scoopGlobal, "shims"));
+        }
+
+        return roots;
+    }
+
+    public static bool IsTrustedShellExecutable(TerminalShellProfile requestedProfile, string? candidatePath, WorkctlPathsConfig? config = null)
+    {
+        if (string.IsNullOrWhiteSpace(candidatePath))
+            return false;
+
+        string trimmed = candidatePath.Trim();
+        // Reject UNC paths, extended device paths, and forward-slash network paths.
+        if (trimmed.StartsWith(@"\\", StringComparison.Ordinal) || trimmed.StartsWith("//", StringComparison.Ordinal))
+            return false;
+
+        if (!Path.IsPathRooted(trimmed))
+            return false;
+
+        string? fileName = Path.GetFileName(trimmed);
+        bool matchesProfileName = requestedProfile switch
+        {
+            TerminalShellProfile.PowerShell => string.Equals(fileName, "pwsh.exe", StringComparison.OrdinalIgnoreCase),
+            TerminalShellProfile.WindowsPowerShell => string.Equals(fileName, "powershell.exe", StringComparison.OrdinalIgnoreCase),
+            TerminalShellProfile.Cmd => string.Equals(fileName, "cmd.exe", StringComparison.OrdinalIgnoreCase),
+            _ => false
+        };
+        if (!matchesProfileName || string.IsNullOrWhiteSpace(fileName) || !AllowedShellFileNames.Contains(fileName))
+            return false;
+
+        string fullPath;
+        try
+        {
+            fullPath = Path.GetFullPath(trimmed);
+        }
+        catch
+        {
+            return false;
+        }
+
+        if (!File.Exists(fullPath))
+            return false;
+
+        // Explicitly reject Temp and Downloads directories regardless of environment configuration.
+        string tempPath = Path.GetTempPath();
+        if (IsPathUnderDirectory(fullPath, tempPath))
+            return false;
+
+        string userProfile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        if (!string.IsNullOrWhiteSpace(userProfile) && IsPathUnderDirectory(fullPath, Path.Combine(userProfile, "Downloads")))
+            return false;
+
+        // For CMD and Windows PowerShell, require exact parent directory match (no subdirectories).
+        if (requestedProfile == TerminalShellProfile.Cmd)
+        {
+            string expectedCmd = Path.GetFullPath(Path.Combine(Environment.SystemDirectory, "cmd.exe"));
+            return string.Equals(fullPath, expectedCmd, StringComparison.OrdinalIgnoreCase);
+        }
+
+        if (requestedProfile == TerminalShellProfile.WindowsPowerShell)
+        {
+            string expectedWinPs = Path.GetFullPath(Path.Combine(Environment.SystemDirectory, "WindowsPowerShell", "v1.0", "powershell.exe"));
+            return string.Equals(fullPath, expectedWinPs, StringComparison.OrdinalIgnoreCase);
+        }
+
+        foreach (string root in GetTrustedShellRoots(TerminalShellProfile.PowerShell))
+        {
+            if (IsPathUnderDirectory(fullPath, root))
+                return true;
+        }
+
+        return false;
+    }
+
     /// <summary>
-    /// Resolves a shell profile to a validated executable. Never blindly executes arbitrary paths
-    /// from persisted layout settings; saved executables must match the trusted resolved binary
-    /// for the requested shell profile.
+    /// Unified trusted shell profile resolver used for both normal launch and layout restoration.
+    /// Never blindly executes arbitrary paths, UNC/device paths, Temp/Downloads binaries, or spoofed
+    /// filenames, and never silently substitutes a different shell profile when allowSilentFallback is false.
     /// </summary>
     public static ShellProfileResolutionResult TryResolveShellProfile(
         TerminalShellProfile requestedProfile,
         WorkctlPathsConfig config,
         string? savedShellExecutable = null,
-        bool allowSilentFallback = true)
+        bool allowSilentFallback = false)
     {
-        // Resolve the trusted canonical executable(s) for the requested profile first.
-        string? trustedCanonical = null;
-        string? trustedAlternate = null;
-        if (requestedProfile == TerminalShellProfile.Cmd)
-        {
-            string sysCmd = Path.Combine(Environment.SystemDirectory, "cmd.exe");
-            trustedCanonical = File.Exists(sysCmd) ? Path.GetFullPath(sysCmd) : null;
-        }
-        else if (requestedProfile == TerminalShellProfile.WindowsPowerShell)
-        {
-            string sysPs = Path.Combine(Environment.SystemDirectory, "WindowsPowerShell", "v1.0", "powershell.exe");
-            trustedCanonical = File.Exists(sysPs) ? Path.GetFullPath(sysPs) : null;
-        }
-        else
-        {
-            string trustedPwsh = ShellSessionStateEvaluator.ResolveScoopShimExecutable(config.PwshExecutable);
-            if (!string.IsNullOrWhiteSpace(trustedPwsh) && File.Exists(trustedPwsh))
-                trustedCanonical = Path.GetFullPath(trustedPwsh);
-            if (!string.IsNullOrWhiteSpace(config.PwshExecutable) && File.Exists(config.PwshExecutable))
-                trustedAlternate = Path.GetFullPath(config.PwshExecutable);
-        }
-
         bool savedRejected = false;
+        string? rejectedSavedPath = null;
         if (!string.IsNullOrWhiteSpace(savedShellExecutable))
         {
             string trimmedSaved = savedShellExecutable.Trim();
@@ -458,104 +585,135 @@ public sealed class ConPtyTerminalSession : IDisposable
                 _ => false
             };
 
-            bool matchesTrustedPath = false;
-            if (matchesProfile && !string.IsNullOrWhiteSpace(savedName) && AllowedShellFileNames.Contains(savedName))
+            bool isBareAllowedName = matchesProfile
+                && !Path.IsPathRooted(trimmedSaved)
+                && string.Equals(trimmedSaved, savedName, StringComparison.OrdinalIgnoreCase);
+
+            if (!isBareAllowedName)
             {
-                if (!Path.IsPathRooted(trimmedSaved))
+                if (IsTrustedShellExecutable(requestedProfile, trimmedSaved, config))
                 {
-                    // Bare allowed shell name (e.g., "cmd.exe" / "powershell.exe") is safe to resolve via profile.
-                    matchesTrustedPath = string.Equals(trimmedSaved, savedName, StringComparison.OrdinalIgnoreCase);
+                    return new ShellProfileResolutionResult(
+                        Resolved: true,
+                        RequestedProfile: requestedProfile,
+                        ResolvedProfile: requestedProfile,
+                        ResolvedExecutable: Path.GetFullPath(trimmedSaved),
+                        FallbackReason: null,
+                        SavedExecutableRejected: false);
                 }
+
+                savedRejected = true;
+                rejectedSavedPath = trimmedSaved;
+            }
+        }
+
+        string? trustedExecutable = null;
+        if (requestedProfile == TerminalShellProfile.Cmd)
+        {
+            string sysCmd = Path.Combine(Environment.SystemDirectory, "cmd.exe");
+            if (IsTrustedShellExecutable(TerminalShellProfile.Cmd, sysCmd, config))
+                trustedExecutable = Path.GetFullPath(sysCmd);
+        }
+        else if (requestedProfile == TerminalShellProfile.WindowsPowerShell)
+        {
+            string sysPs = Path.Combine(Environment.SystemDirectory, "WindowsPowerShell", "v1.0", "powershell.exe");
+            if (IsTrustedShellExecutable(TerminalShellProfile.WindowsPowerShell, sysPs, config))
+                trustedExecutable = Path.GetFullPath(sysPs);
+        }
+        else
+        {
+            // PowerShell 7: probe only trusted locations (Scoop, ProgramFiles, WindowsApps, .dotnet/tools)
+            string resolvedScoop = ShellSessionStateEvaluator.ResolveScoopShimExecutable(config.PwshExecutable);
+            if (IsTrustedShellExecutable(TerminalShellProfile.PowerShell, resolvedScoop, config))
+                trustedExecutable = Path.GetFullPath(resolvedScoop);
+            else if (IsTrustedShellExecutable(TerminalShellProfile.PowerShell, config.PwshExecutable, config))
+                trustedExecutable = Path.GetFullPath(config.PwshExecutable);
+            else
+            {
+                string? pwshOnPath = ProcessRunner.FindExecutableOnPath("pwsh.exe");
+                if (IsTrustedShellExecutable(TerminalShellProfile.PowerShell, pwshOnPath, config))
+                    trustedExecutable = Path.GetFullPath(pwshOnPath!);
                 else
                 {
-                    try
-                    {
-                        string savedFull = Path.GetFullPath(trimmedSaved);
-                        matchesTrustedPath =
-                            (!string.IsNullOrWhiteSpace(trustedCanonical) && string.Equals(savedFull, trustedCanonical, StringComparison.OrdinalIgnoreCase)) ||
-                            (!string.IsNullOrWhiteSpace(trustedAlternate) && string.Equals(savedFull, trustedAlternate, StringComparison.OrdinalIgnoreCase));
-                    }
-                    catch
-                    {
-                        matchesTrustedPath = false;
-                    }
+                    string pfPwsh = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "PowerShell", "7", "pwsh.exe");
+                    if (IsTrustedShellExecutable(TerminalShellProfile.PowerShell, pfPwsh, config))
+                        trustedExecutable = Path.GetFullPath(pfPwsh);
                 }
             }
+        }
 
-            if (!matchesTrustedPath)
-            {
-                savedRejected = true;
-            }
-            else if (Path.IsPathRooted(trimmedSaved) && File.Exists(trimmedSaved))
+        if (savedRejected)
+        {
+            // Fail closed (Resolved=false, SavedExecutableRejected=true) while exposing the trusted profile
+            // executable (if available) for explicit recovery UI without ever launching the rejected path.
+            return new ShellProfileResolutionResult(
+                Resolved: false,
+                RequestedProfile: requestedProfile,
+                ResolvedProfile: requestedProfile,
+                ResolvedExecutable: trustedExecutable,
+                FallbackReason: $"Saved shell executable '{rejectedSavedPath}' is not a trusted {requestedProfile} binary.",
+                SavedExecutableRejected: true);
+        }
+
+        if (!string.IsNullOrWhiteSpace(trustedExecutable))
+        {
+            return new ShellProfileResolutionResult(true, requestedProfile, requestedProfile, trustedExecutable, null, false);
+        }
+
+        if (requestedProfile == TerminalShellProfile.PowerShell && allowSilentFallback)
+        {
+            string sysPs = Path.Combine(Environment.SystemDirectory, "WindowsPowerShell", "v1.0", "powershell.exe");
+            if (IsTrustedShellExecutable(TerminalShellProfile.WindowsPowerShell, sysPs, config))
             {
                 return new ShellProfileResolutionResult(
                     Resolved: true,
                     RequestedProfile: requestedProfile,
-                    ResolvedProfile: requestedProfile,
-                    ResolvedExecutable: Path.GetFullPath(trimmedSaved),
-                    FallbackReason: null,
+                    ResolvedProfile: TerminalShellProfile.WindowsPowerShell,
+                    ResolvedExecutable: Path.GetFullPath(sysPs),
+                    FallbackReason: "PowerShell 7 (pwsh.exe) was not found; fell back to Windows PowerShell.",
                     SavedExecutableRejected: false);
             }
         }
 
-        if (requestedProfile == TerminalShellProfile.Cmd)
+        string unavailableReason = requestedProfile switch
         {
-            return new ShellProfileResolutionResult(true, requestedProfile, TerminalShellProfile.Cmd, trustedCanonical ?? "cmd.exe", null, savedRejected);
-        }
-
-        if (requestedProfile == TerminalShellProfile.WindowsPowerShell)
-        {
-            return new ShellProfileResolutionResult(true, requestedProfile, TerminalShellProfile.WindowsPowerShell, trustedCanonical ?? "powershell.exe", null, savedRejected);
-        }
-
-        // PowerShell 7
-        string resolvedPwsh = ShellSessionStateEvaluator.ResolveScoopShimExecutable(config.PwshExecutable);
-        if (!string.IsNullOrWhiteSpace(resolvedPwsh) && File.Exists(resolvedPwsh))
-        {
-            return new ShellProfileResolutionResult(true, requestedProfile, TerminalShellProfile.PowerShell, resolvedPwsh, null, savedRejected);
-        }
-
-        string? pwshOnPath = ProcessRunner.FindExecutableOnPath("pwsh.exe");
-        if (!string.IsNullOrWhiteSpace(pwshOnPath) && File.Exists(pwshOnPath))
-        {
-            return new ShellProfileResolutionResult(true, requestedProfile, TerminalShellProfile.PowerShell, pwshOnPath, null, savedRejected);
-        }
-
-        if (allowSilentFallback)
-        {
-            return new ShellProfileResolutionResult(
-                Resolved: true,
-                RequestedProfile: requestedProfile,
-                ResolvedProfile: TerminalShellProfile.WindowsPowerShell,
-                ResolvedExecutable: "powershell.exe",
-                FallbackReason: "PowerShell 7 (pwsh.exe) was not found; fell back to Windows PowerShell.",
-                SavedExecutableRejected: savedRejected);
-        }
-
-        return new ShellProfileResolutionResult(
-            Resolved: false,
-            RequestedProfile: requestedProfile,
-            ResolvedProfile: requestedProfile,
-            ResolvedExecutable: null,
-            FallbackReason: savedRejected
-                ? "Saved shell executable is not a supported profile binary and PowerShell 7 (pwsh.exe) is unavailable."
-                : "PowerShell 7 (pwsh.exe) is not installed or could not be found.",
-            SavedExecutableRejected: savedRejected);
+            TerminalShellProfile.Cmd => "Trusted Windows CMD (System32\\cmd.exe) could not be found.",
+            TerminalShellProfile.WindowsPowerShell => "Trusted Windows PowerShell 5.1 (System32\\WindowsPowerShell\\v1.0\\powershell.exe) could not be found.",
+            _ => "PowerShell 7 (pwsh.exe) is not installed in a trusted location."
+        };
+        return new ShellProfileResolutionResult(false, requestedProfile, requestedProfile, null, unavailableReason, false);
     }
 
-    public static bool IsCommandOnPath(string commandName, string? pathEnv)
+    public static bool IsCommandOnPath(string commandName, string? pathEnv, string? pathExtEnv = null)
     {
         if (string.IsNullOrWhiteSpace(commandName) || string.IsNullOrWhiteSpace(pathEnv))
             return false;
 
-        string[] exts = [".exe", ".cmd", ".bat", ".com", ".ps1"];
+        string effectivePathExt = string.IsNullOrWhiteSpace(pathExtEnv)
+            ? (Environment.GetEnvironmentVariable("PATHEXT") ?? ".COM;.EXE;.BAT;.CMD;.VBS;.VBE;.JS;.JSE;.WSF;.WSH;.MSC;.PS1")
+            : pathExtEnv;
+
+        var extList = new List<string>();
+        var extSeen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (string rawExt in effectivePathExt.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            string normalized = rawExt.StartsWith('.') ? rawExt : "." + rawExt;
+            if (extSeen.Add(normalized))
+                extList.Add(normalized);
+        }
+        foreach (string required in new[] { ".exe", ".cmd", ".bat", ".com", ".ps1" })
+        {
+            if (extSeen.Add(required))
+                extList.Add(required);
+        }
+
         foreach (string rawDir in pathEnv.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
         {
             string dir = rawDir.Trim('"');
             if (string.IsNullOrWhiteSpace(dir) || !Directory.Exists(dir))
                 continue;
 
-            foreach (string ext in exts)
+            foreach (string ext in extList)
             {
                 string candidate = Path.Combine(dir, commandName + ext);
                 if (File.Exists(candidate))
@@ -566,12 +724,16 @@ public sealed class ConPtyTerminalSession : IDisposable
         return false;
     }
 
-    public static SessionShimPlan PlanSessionShims(string? cliExe, string? existingPath, bool enableShortWcAlias)
+    public static SessionShimPlan PlanSessionShims(string? cliExe, string? existingPath, bool enableShortWcAlias, string? pathExtEnv = null)
     {
         if (string.IsNullOrWhiteSpace(cliExe))
-            return new SessionShimPlan(false, false, false, "CLI executable unavailable", "CLI executable unavailable");
+            return new SessionShimPlan(false, false, false, "CLI executable unavailable", "CLI executable unavailable", "CLI executable unavailable");
 
-        bool wctlExists = IsCommandOnPath("wctl", existingPath);
+        bool workctlExists = IsCommandOnPath("workctl", existingPath, pathExtEnv);
+        bool createWorkctl = !workctlExists;
+        string? workctlSkipped = workctlExists ? "Skipped session 'workctl' shim to avoid shadowing existing command on PATH." : null;
+
+        bool wctlExists = IsCommandOnPath("wctl", existingPath, pathExtEnv);
         bool createWctl = !wctlExists;
         string? wctlSkipped = wctlExists ? "Skipped session 'wctl' shim to avoid shadowing existing command on PATH." : null;
 
@@ -581,7 +743,7 @@ public sealed class ConPtyTerminalSession : IDisposable
         {
             wcSkipped = "Opt-in short alias 'wc' is disabled by default.";
         }
-        else if (IsCommandOnPath("wc", existingPath))
+        else if (IsCommandOnPath("wc", existingPath, pathExtEnv))
         {
             wcSkipped = "Skipped opt-in 'wc' shim to avoid shadowing existing command on PATH.";
         }
@@ -591,11 +753,12 @@ public sealed class ConPtyTerminalSession : IDisposable
         }
 
         return new SessionShimPlan(
-            CreateWorkctlShim: true,
+            CreateWorkctlShim: createWorkctl,
             CreateWctlShim: createWctl,
             CreateWcShim: createWc,
             WctlSkippedReason: wctlSkipped,
-            WcSkippedReason: wcSkipped);
+            WcSkippedReason: wcSkipped,
+            WorkctlSkippedReason: workctlSkipped);
     }
 
     public static ConPtyTerminalSession Start(
@@ -609,7 +772,7 @@ public sealed class ConPtyTerminalSession : IDisposable
         bool enableShellIntegration = false,
         bool enableShortWcAlias = false,
         string? savedShellExecutable = null,
-        bool allowSilentFallback = true)
+        bool allowSilentFallback = false)
     {
         if (!OperatingSystem.IsWindows())
             throw new PlatformNotSupportedException("ConPtyTerminalSession requires Windows 10 1809+.");
@@ -619,17 +782,18 @@ public sealed class ConPtyTerminalSession : IDisposable
             : (Directory.Exists(config.WorkspaceRoot) ? config.WorkspaceRoot : Environment.CurrentDirectory);
 
         ShellProfileResolutionResult resolved = TryResolveShellProfile(profile, config, savedShellExecutable, allowSilentFallback);
-        if (!resolved.Resolved || string.IsNullOrWhiteSpace(resolved.ResolvedExecutable))
+        if (!resolved.Resolved || resolved.SavedExecutableRejected || string.IsNullOrWhiteSpace(resolved.ResolvedExecutable))
             throw new InvalidOperationException(resolved.FallbackReason ?? $"Shell profile '{profile}' could not be resolved.");
 
         var session = new ConPtyTerminalSession(resolved.ResolvedProfile, resolved.ResolvedExecutable, cwd, cols, rows);
         if (onOutput is not null)
             session.OutputReceived += onOutput;
-        session.StartInternal(resolved.ResolvedProfile, resolved.ResolvedExecutable, workctlCliExecutable, enableShellIntegration, enableShortWcAlias);
+        session.StartInternal(profile, resolved.ResolvedProfile, resolved.ResolvedExecutable, workctlCliExecutable, enableShellIntegration, enableShortWcAlias);
         return session;
     }
 
     private void StartInternal(
+        TerminalShellProfile requestedProfile,
         TerminalShellProfile profile,
         string exe,
         string? workctlCliExecutable,
@@ -665,12 +829,28 @@ public sealed class ConPtyTerminalSession : IDisposable
 
         // Prepare session-scoped workctl shim + optional OSC 133 init script (never touches global PATH or user profiles).
         string? cliExe = ResolveWorkctlCliExecutable(workctlCliExecutable);
-        string? envBlock = BuildSessionEnvironmentBlock(cliExe, enableShellIntegration && profile != TerminalShellProfile.Cmd, enableShortWcAlias, out _sessionShimDir, out string? initScriptPath);
+        string? envBlock = BuildSessionEnvironmentBlock(
+            cliExe,
+            enableShellIntegration && profile != TerminalShellProfile.Cmd,
+            enableShortWcAlias,
+            out _sessionShimDir,
+            out string? initScriptPath,
+            out SessionShimPlan shimPlan,
+            out string pathInjectionMode);
+
+        CommandDiagnostics = new SessionCommandDiagnosticsInfo(
+            RequestedProfile: requestedProfile,
+            ResolvedProfile: profile,
+            ShellExecutable: exe,
+            ResolvedCliExecutable: cliExe,
+            ShimPlan: shimPlan,
+            PathInjectionMode: pathInjectionMode,
+            SessionShimDirectory: _sessionShimDir);
 
         string commandLine;
         if (profile == TerminalShellProfile.Cmd)
         {
-            commandLine = "cmd.exe";
+            commandLine = $"\"{exe}\"";
         }
         else if (!string.IsNullOrWhiteSpace(initScriptPath) && File.Exists(initScriptPath))
         {
@@ -863,12 +1043,15 @@ public sealed class ConPtyTerminalSession : IDisposable
             _hPc = nint.Zero;
         }
 
-        try { _readCts.Cancel(); } catch { }
-
+        // ClosePseudoConsole BEFORE cancelling _readCts so the read loop can drain any final
+        // ConPTY flush bytes and prevent Windows ConPTY ClosePseudoConsole pipe-drain deadlocks.
         if (hPcToClose != nint.Zero)
         {
             ClosePseudoConsole(hPcToClose);
         }
+
+        try { _readLoopTask?.Wait(300); } catch { }
+        try { _readCts.Cancel(); } catch { }
 
         lock (_writeLock)
         {
@@ -941,10 +1124,14 @@ public sealed class ConPtyTerminalSession : IDisposable
         bool createPsShellIntegrationScript,
         bool enableShortWcAlias,
         out string? shimDir,
-        out string? initScriptPath)
+        out string? initScriptPath,
+        out SessionShimPlan shimPlan,
+        out string pathInjectionMode)
     {
         shimDir = null;
         initScriptPath = null;
+        shimPlan = new SessionShimPlan(false, false, false, "CLI executable unavailable", "CLI executable unavailable", "CLI executable unavailable");
+        pathInjectionMode = "Unmodified";
 
         try
         {
@@ -956,19 +1143,23 @@ public sealed class ConPtyTerminalSession : IDisposable
             }
 
             string existingPath = env.TryGetValue("PATH", out string? p) ? p : string.Empty;
-            SessionShimPlan shimPlan = PlanSessionShims(cliExe, existingPath, enableShortWcAlias);
+            string? existingPathExt = env.TryGetValue("PATHEXT", out string? pe) ? pe : null;
+            shimPlan = PlanSessionShims(cliExe, existingPath, enableShortWcAlias, existingPathExt);
 
-            bool needTempDir = shimPlan.CreateWorkctlShim || createPsShellIntegrationScript;
+            bool anyShimCreated = !string.IsNullOrWhiteSpace(cliExe)
+                && (shimPlan.CreateWorkctlShim || shimPlan.CreateWctlShim || shimPlan.CreateWcShim);
+            bool needTempDir = anyShimCreated || createPsShellIntegrationScript;
             if (needTempDir)
             {
                 string dir = Path.Combine(Path.GetTempPath(), $"workctl-term-shim-{Environment.ProcessId}-{Guid.NewGuid():N}");
                 Directory.CreateDirectory(dir);
                 shimDir = dir;
 
-                if (shimPlan.CreateWorkctlShim && !string.IsNullOrWhiteSpace(cliExe))
+                if (anyShimCreated && !string.IsNullOrWhiteSpace(cliExe))
                 {
                     string shimBody = $"@echo off\r\n\"{cliExe}\" %*\r\n";
-                    File.WriteAllText(Path.Combine(dir, "workctl.cmd"), shimBody, new UTF8Encoding(false));
+                    if (shimPlan.CreateWorkctlShim)
+                        File.WriteAllText(Path.Combine(dir, "workctl.cmd"), shimBody, new UTF8Encoding(false));
                     if (shimPlan.CreateWctlShim)
                         File.WriteAllText(Path.Combine(dir, "wctl.cmd"), shimBody, new UTF8Encoding(false));
                     if (shimPlan.CreateWcShim)
@@ -978,11 +1169,22 @@ public sealed class ConPtyTerminalSession : IDisposable
                 if (createPsShellIntegrationScript)
                 {
                     string psInit = Path.Combine(dir, "workctl-init.ps1");
-                    // Session-scoped OSC 133 + OSC 9;9 prompt wrapper; never touches user's global PowerShell profile.
+                    // Session-scoped OSC 133 + OSC 9;9 prompt wrapper + non-destructive PowerShell alias/function/cmdlet collision guard.
+                    // Never modifies user's global PowerShell profile or removes/overrides existing commands.
                     const string initScript = """
                         try {
                             [Console]::InputEncoding = [System.Text.UTF8Encoding]::new($false)
                             [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+                            $__wcCollisions = @()
+                            foreach ($__wcName in @('workctl', 'wctl', 'wc')) {
+                                $existingCmd = Get-Command -Name $__wcName -CommandType Alias,Function,Filter,Cmdlet -ErrorAction SilentlyContinue
+                                if ($null -ne $existingCmd) {
+                                    $__wcCollisions += "$($__wcName):$($existingCmd.CommandType)"
+                                }
+                            }
+                            if ($__wcCollisions.Count -gt 0) {
+                                $env:WORKCTL_SHIM_PS_COLLISIONS = ($__wcCollisions -join ';')
+                            }
                             $script:__workctlOrigPrompt = $function:prompt
                             function global:prompt {
                                 $ec = if ($global:LASTEXITCODE -is [int]) { $global:LASTEXITCODE } elseif ($?) { 0 } else { 1 }
@@ -1008,9 +1210,11 @@ public sealed class ConPtyTerminalSession : IDisposable
                 }
             }
 
-            if (!string.IsNullOrWhiteSpace(shimDir))
+            // Append (never prepend) session shim directory to session-local PATH so existing PATH tools always win.
+            if (anyShimCreated && !string.IsNullOrWhiteSpace(shimDir))
             {
-                env["PATH"] = string.IsNullOrEmpty(existingPath) ? shimDir : $"{shimDir};{existingPath}";
+                env["PATH"] = string.IsNullOrEmpty(existingPath) ? shimDir : $"{existingPath};{shimDir}";
+                pathInjectionMode = "Appended";
             }
 
             env["WORKCTL_TERMINAL"] = "1";

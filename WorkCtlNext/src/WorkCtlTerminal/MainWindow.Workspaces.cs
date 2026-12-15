@@ -20,6 +20,7 @@ public partial class MainWindow
     private readonly DynamicWorkspaceEngine _workspaceEngine;
     private readonly PaneRuntimeRegistry _paneRegistry;
     private readonly Dictionary<string, string> _lastActiveTerminalByWorkspace = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, long> _knownNamedLayoutRevisions = new(StringComparer.OrdinalIgnoreCase);
     private TerminalPaneRuntime? _activeTerminalRuntime;
     private ContextMenu? _activeWorkspaceMenu;
     private bool _bypassWindowCloseConfirm;
@@ -129,8 +130,12 @@ public partial class MainWindow
 
     private IPaneRuntime ResolveOrCreatePaneRuntime(WorkspaceTabState ws, WorkspacePaneDescriptor pane)
     {
-        if (_paneRegistry.TryGet(pane.PaneId, out IPaneRuntime? existing) && existing is not null)
+        if (_paneRegistry.TryGet(pane.PaneId, out IPaneRuntime? existing)
+            && existing is not null
+            && string.Equals(existing.WorkspaceId, ws.WorkspaceId, StringComparison.OrdinalIgnoreCase))
+        {
             return existing;
+        }
         return pane.PaneType switch
         {
             WorkspacePaneType.Terminal => ResolveOrRecoverTerminalPaneRuntime(ws, pane),
@@ -143,14 +148,13 @@ public partial class MainWindow
     private IPaneRuntime ResolveOrRecoverTerminalPaneRuntime(WorkspaceTabState ws, WorkspacePaneDescriptor pane)
     {
         TerminalShellProfile defaultProfile = _effectiveSettings.Startup.ResolveShellProfile();
-        bool hasSavedProfile = !string.IsNullOrWhiteSpace(pane.ShellProfileId) || !string.IsNullOrWhiteSpace(pane.ShellExecutable);
         TerminalShellProfile requestedProfile = ParseSavedShellProfile(pane.ShellProfileId, defaultProfile);
 
         ConPtyTerminalSession.ShellProfileResolutionResult shellRes = ConPtyTerminalSession.TryResolveShellProfile(
             requestedProfile,
             _config,
             pane.ShellExecutable,
-            allowSilentFallback: !hasSavedProfile);
+            allowSilentFallback: false);
 
         bool hasSavedDir = !string.IsNullOrWhiteSpace(pane.WorkingDirectory);
         bool dirMissing = hasSavedDir && !Directory.Exists(pane.WorkingDirectory);
@@ -270,7 +274,7 @@ public partial class MainWindow
             enableShellIntegration: profile != TerminalShellProfile.Cmd,
             enableShortWcAlias: _effectiveSettings.Terminal.EnableShortWcAlias,
             savedShellExecutable: validatedShellExe,
-            allowSilentFallback: true);
+            allowSilentFallback: false);
 
         var canvas = new TerminalCanvasControl
         {
@@ -567,9 +571,14 @@ public partial class MainWindow
         WorkspacePaneDescriptor? pane = ws.Root.TabGroup?.ActivePane;
         if (pane is not null)
         {
-            TerminalPaneRuntime runtime = CreateTerminalPaneRuntime(ws, pane, profile);
-            ws.Name = runtime.Label;
-            SetActiveTerminalRuntime(ws.WorkspaceId, runtime);
+            _workspaceEngine.UpdatePaneMetadata(ws, pane.PaneId, shellProfileId: profile.ToString());
+            WorkspacePaneDescriptor updatedPane = ws.Root.TabGroup?.ActivePane ?? pane;
+            IPaneRuntime runtime = ResolveOrRecoverTerminalPaneRuntime(ws, updatedPane);
+            if (runtime is TerminalPaneRuntime terminalRuntime)
+            {
+                ws.Name = terminalRuntime.Label;
+                SetActiveTerminalRuntime(ws.WorkspaceId, terminalRuntime);
+            }
         }
         SyncActiveWorkspaceView(focusActivePane: true);
     }
@@ -814,7 +823,18 @@ public partial class MainWindow
     private void SaveWorkspaceLayoutsToSettings(bool silent = false)
         => SaveNamedWorkspaceLayout("Default", silent: silent, overwriteSameNameConflict: false);
 
-    private void SaveNamedWorkspaceLayout(string layoutName, bool silent = false, bool overwriteSameNameConflict = false)
+    private void SyncKnownNamedLayoutRevisions(WorkCtlSettings settings)
+    {
+        _knownNamedLayoutRevisions.Clear();
+        if (settings.Layout?.NamedLayouts is null)
+            return;
+        foreach (var kv in settings.Layout.NamedLayouts)
+        {
+            _knownNamedLayoutRevisions[kv.Key] = kv.Value.Revision > 0 ? kv.Value.Revision : 1;
+        }
+    }
+
+    private void SaveNamedWorkspaceLayout(string layoutName, bool silent = false, bool overwriteSameNameConflict = false, long? authorizedOverwriteRevision = null)
     {
         if (_workspaceEngine.Workspaces.Count == 0) return;
         SyncLivePaneMetadataBeforeSave();
@@ -826,29 +846,40 @@ public partial class MainWindow
             { activeIdx = i; break; }
         }
 
+        long expectedLayoutRev = _knownNamedLayoutRevisions.TryGetValue(layoutName, out long knownRev) ? knownRev : 0;
+
         var namedLayout = new PersistedNamedLayout
         {
             Name = layoutName,
+            Revision = expectedLayoutRev,
             Workspaces = _workspaceEngine.Workspaces.Select(w => _workspaceEngine.ExportMetadata(w)).ToList(),
             ActiveWorkspaceIndex = activeIdx,
             UpdatedUtc = DateTimeOffset.UtcNow,
             SourceWindowId = _windowId
         };
 
-        SettingsSaveResult save = _settingsStore.SaveNamedLayout(layoutName, namedLayout, _loadedSettingsRevision, overwriteSameNameConflict);
+        SettingsSaveResult save = _settingsStore.SaveNamedLayout(
+            layoutName,
+            namedLayout,
+            _loadedSettingsRevision,
+            overwriteSameNameConflict,
+            expectedLayoutRevision: expectedLayoutRev,
+            authorizedOverwriteRevision: authorizedOverwriteRevision);
+
         if (save.ConflictDetected && !overwriteSameNameConflict)
         {
             string capturedName = layoutName;
-            StatusText.Text = save.ErrorMessage ?? $"Layout '{layoutName}' was modified by another window.";
+            long conflictingDiskRev = save.DiskLayoutRevision;
+            StatusText.Text = save.ErrorMessage ?? $"Layout '{layoutName}' was modified on disk (rev {conflictingDiskRev}).";
             ShowDarkConfirmation(
                 "Named Layout Conflict",
-                $"{save.ErrorMessage}\n\nOverwrite '{layoutName}' with this window's current layout?",
+                $"{save.ErrorMessage}\n\nOverwrite '{layoutName}' (disk revision {conflictingDiskRev}) with this window's current layout?",
                 "Overwrite Layout",
                 () =>
                 {
                     SettingsLoadResult refreshed = _settingsStore.Load();
                     _loadedSettingsRevision = refreshed.Settings.Revision;
-                    SaveNamedWorkspaceLayout(capturedName, silent: false, overwriteSameNameConflict: true);
+                    SaveNamedWorkspaceLayout(capturedName, silent: false, overwriteSameNameConflict: true, authorizedOverwriteRevision: conflictingDiskRev);
                 });
             return;
         }
@@ -858,11 +889,14 @@ public partial class MainWindow
             SettingsLoadResult reloaded = _settingsStore.Load();
             _effectiveSettings = reloaded.Settings;
             _loadedSettingsRevision = reloaded.Settings.Revision;
+            SyncKnownNamedLayoutRevisions(reloaded.Settings);
+            if (save.SavedLayoutRevision > 0)
+                _knownNamedLayoutRevisions[layoutName] = save.SavedLayoutRevision;
         }
 
         if (!silent)
             StatusText.Text = save.Succeeded
-                ? $"Saved named layout '{layoutName}' ({_workspaceEngine.Workspaces.Count} workspace(s), rev {save.SavedRevision}; startup restore unchanged; commands never replayed)."
+                ? $"Saved named layout '{layoutName}' ({_workspaceEngine.Workspaces.Count} workspace(s), layout rev {save.SavedLayoutRevision}, settings rev {save.SavedRevision}; startup restore unchanged; commands never replayed)."
                 : $"Could not save workspace layout: {save.ErrorMessage}";
     }
 
@@ -871,6 +905,7 @@ public partial class MainWindow
         SettingsLoadResult fresh = _settingsStore.Load();
         _effectiveSettings = fresh.Settings;
         _loadedSettingsRevision = fresh.Settings.Revision;
+        SyncKnownNamedLayoutRevisions(fresh.Settings);
 
         if (!_effectiveSettings.Layout.NamedLayouts.TryGetValue(layoutName, out PersistedNamedLayout? layout) ||
             layout.Workspaces is not { Count: > 0 })
@@ -879,20 +914,23 @@ public partial class MainWindow
             return;
         }
 
-        int restoredCount = 0, fallbackCount = 0;
+        var restoredWorkspaces = new List<WorkspaceTabState>();
+        int fallbackCount = 0;
         foreach (PersistedWorkspaceLayout persisted in layout.Workspaces.Take(12))
         {
-            (_, bool usedFallback, _) = _workspaceEngine.RestoreFromPersistedMetadata(persisted);
-            restoredCount++;
+            (WorkspaceTabState restoredWs, bool usedFallback, _) = _workspaceEngine.RestoreFromPersistedMetadata(persisted);
+            restoredWorkspaces.Add(restoredWs);
             if (usedFallback) fallbackCount++;
         }
 
-        if (restoredCount > 0)
+        if (restoredWorkspaces.Count > 0)
         {
+            int targetIdx = Math.Clamp(layout.ActiveWorkspaceIndex, 0, restoredWorkspaces.Count - 1);
+            _workspaceEngine.SelectWorkspace(restoredWorkspaces[targetIdx].WorkspaceId);
             SyncActiveWorkspaceView(focusActivePane: true);
             StatusText.Text = fallbackCount > 0
-                ? $"Restored named layout '{layoutName}' ({restoredCount} workspace(s), {fallbackCount} safe fallback)."
-                : $"Restored named layout '{layoutName}' ({restoredCount} workspace(s) with fresh sessions).";
+                ? $"Restored named layout '{layoutName}' ({restoredWorkspaces.Count} workspace(s), active #{targetIdx + 1}, {fallbackCount} safe fallback)."
+                : $"Restored named layout '{layoutName}' ({restoredWorkspaces.Count} workspace(s), active #{targetIdx + 1}, fresh sessions).";
         }
     }
 

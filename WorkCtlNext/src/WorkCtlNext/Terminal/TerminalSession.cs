@@ -213,9 +213,21 @@ public sealed class WindowsTerminalBackend : ITerminalBackend
         catch { /* Best-effort */ }
     }
 
+    [System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool SetConsoleCtrlHandler(nint handlerRoutine, bool add);
+
     public void SetTreatControlCAsInput(bool treatAsInput)
     {
-        try { Console.TreatControlCAsInput = treatAsInput; }
+        try
+        {
+            if (OperatingSystem.IsWindows() && !treatAsInput)
+            {
+                // Clear any inherited IgnoreCtrlC PEB flag (set by Windows when an ancestor was launched
+                // with CREATE_NEW_PROCESS_GROUP) so ConPTY 0x03 reliably delivers CTRL_C_EVENT.
+                SetConsoleCtrlHandler(nint.Zero, add: false);
+            }
+            Console.TreatControlCAsInput = treatAsInput;
+        }
         catch { /* Best-effort */ }
     }
 

@@ -128,15 +128,22 @@ public sealed partial class TuiApp
     {
         using var session = new TerminalSession(_backend);
         using var loopCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        bool exitRequested = false;
+        int exitRequested = 0;
 
         ConsoleCancelEventHandler cancelHandler = (_, e) =>
         {
             e.Cancel = true;
             if (session.IsSuspendedForForegroundChild)
                 return;
-            exitRequested = true;
-            loopCts.Cancel();
+            Volatile.Write(ref exitRequested, 1);
+            try
+            {
+                loopCts.Cancel();
+            }
+            catch (ObjectDisposedException)
+            {
+                // RunAsync already exited and disposed loopCts before a late Ctrl+C callback fired.
+            }
         };
 
         _backend.CancelKeyPress += cancelHandler;
@@ -175,7 +182,7 @@ public sealed partial class TuiApp
             long nextAnimTickTs = Stopwatch.GetTimestamp() + animStepTicks;
             bool dirty = false;
 
-            while (!exitRequested && !_commandExitRequested && !loopCts.IsCancellationRequested && !session.CancelRequested)
+            while (Volatile.Read(ref exitRequested) == 0 && !_commandExitRequested && !loopCts.IsCancellationRequested && !session.CancelRequested)
             {
                 dirty |= PumpBackgroundTasks();
 
@@ -204,12 +211,12 @@ public sealed partial class TuiApp
                         dirty = true;
                     if (shouldExit || _commandExitRequested)
                     {
-                        exitRequested = true;
+                        Volatile.Write(ref exitRequested, 1);
                         break;
                     }
                 }
 
-                if (exitRequested || _commandExitRequested)
+                if (Volatile.Read(ref exitRequested) != 0 || _commandExitRequested)
                     break;
 
                 long nowTs = Stopwatch.GetTimestamp();

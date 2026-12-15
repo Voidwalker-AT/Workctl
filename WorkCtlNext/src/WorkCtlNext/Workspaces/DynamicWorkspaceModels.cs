@@ -141,6 +141,7 @@ public sealed class PersistedWorkspaceLayout
 public sealed class PersistedNamedLayout
 {
     public string Name { get; set; } = "Default";
+    public long Revision { get; set; }
     public List<PersistedWorkspaceLayout> Workspaces { get; set; } = [];
     public int ActiveWorkspaceIndex { get; set; }
     public DateTimeOffset UpdatedUtc { get; set; } = DateTimeOffset.UtcNow;
