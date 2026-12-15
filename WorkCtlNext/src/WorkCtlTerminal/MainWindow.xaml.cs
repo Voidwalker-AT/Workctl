@@ -116,6 +116,18 @@ public partial class MainWindow : Window
         _filesSurface.NavigateShellRequested += dir => { NavigateShellToDirectory(dir); CloseOverlay(); };
         Deactivated += (_, _) => CancelShortcutCaptureIfActive();
         _filesSurface.OpenTerminalHereRequested += dir => { OpenNewTab(_effectiveSettings.Startup.ResolveShellProfile(), dir); CloseOverlay(); };
+        _filesSurface.OpenFileInEditorRequested += path =>
+        {
+            if (_workspaceEngine.ActiveWorkspace is { } ws)
+                OpenEditorPaneInWorkspace(ws.WorkspaceId, path);
+            CloseOverlay();
+        };
+        _filesSurface.PreviewFileRequested += path =>
+        {
+            if (_workspaceEngine.ActiveWorkspace is { } ws)
+                OpenPreviewPaneInWorkspace(ws.WorkspaceId, path);
+            CloseOverlay();
+        };
         _filesSurface.AskAssistantRequested += (q, path) => ToggleAssistantOverlay(q, path);
         _filesSurface.CopyTextRequested += SafeCopyToClipboard;
         _filesSurface.StatusMessageRequested += msg => StatusText.Text = msg;
@@ -134,6 +146,12 @@ public partial class MainWindow : Window
         };
         _projectsSurface.NavigateShellRequested += dir => { NavigateShellToDirectory(dir); CloseOverlay(); };
         _projectsSurface.OpenTerminalHereRequested += dir => { OpenNewTab(_effectiveSettings.Startup.ResolveShellProfile(), dir); CloseOverlay(); };
+        _projectsSurface.OpenProjectInEditorRequested += dir =>
+        {
+            if (_workspaceEngine.ActiveWorkspace is { } ws)
+                OpenEditorPaneInWorkspace(ws.WorkspaceId, dir);
+            CloseOverlay();
+        };
         Activated += (_, _) => FocusActivePane();
         _projectsSurface.AskAssistantRequested += (q, path) => ToggleAssistantOverlay(q, path);
         _projectsSurface.CopyTextRequested += SafeCopyToClipboard;

@@ -119,7 +119,9 @@ public static class IpcProtocol
         "pane.focus",
         "pane.maximize",
         "pane.restore",
-        "open.surface"
+        "open.surface",
+        "open.editor",
+        "open.preview"
     };
 
     public static IpcCommandKind ClassifyCommand(string? command)

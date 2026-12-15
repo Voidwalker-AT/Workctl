@@ -68,7 +68,8 @@ public sealed class TerminalPaneRuntime : IPaneRuntime
 
     public string PaneId { get; }
     public string WorkspaceId { get; }
-    public WorkspacePaneType PaneType => WorkspacePaneType.Terminal;
+    public WorkspacePaneType PaneType { get; }
+    public bool IsEditor => PaneType == WorkspacePaneType.Editor;
     public PaneLifecycleState LifecycleState { get; set; } = PaneLifecycleState.Created;
     public int NumericTabId { get; }
     public string SessionId { get; }
@@ -79,7 +80,11 @@ public sealed class TerminalPaneRuntime : IPaneRuntime
     public FrameworkElement VisualRoot => Canvas;
     public volatile bool Dirty = true;
 
-    public string Label => $"{Profile switch { TerminalShellProfile.PowerShell => "PS7", TerminalShellProfile.WindowsPowerShell => "WinPS", _ => "CMD" }} #{NumericTabId}";
+    public string Label => IsEditor
+        ? (!string.IsNullOrWhiteSpace(Session.EditorTargetFilePath)
+            ? $"Neovim · {System.IO.Path.GetFileName(Session.EditorTargetFilePath)}"
+            : $"Neovim #{NumericTabId}")
+        : $"{Profile switch { TerminalShellProfile.PowerShell => "PS7", TerminalShellProfile.WindowsPowerShell => "WinPS", TerminalShellProfile.Neovim => "Neovim", _ => "CMD" }} #{NumericTabId}";
     public string? CurrentWorkingDirectory => Buffer.CurrentWorkingDirectory ?? Session.InitialWorkingDirectory;
 
     public TerminalPaneRuntime(
@@ -92,10 +97,12 @@ public sealed class TerminalPaneRuntime : IPaneRuntime
         ConPtyTerminalSession session,
         TerminalCanvasControl canvas,
         Action<int>? onExited,
-        Action<string>? onStatus)
+        Action<string>? onStatus,
+        WorkspacePaneType paneType = WorkspacePaneType.Terminal)
     {
         PaneId = paneId;
         WorkspaceId = workspaceId;
+        PaneType = paneType;
         NumericTabId = numericTabId;
         SessionId = sessionId;
         Profile = profile;
@@ -160,6 +167,8 @@ public sealed class SurfacePaneRuntime : IPaneRuntime
     public string? SessionId => null;
     public FilesExplorerControl? FilesControl { get; }
     public ProjectsSurfaceControl? ProjectsControl { get; }
+    public VisualPreviewPaneControl? PreviewControl { get; }
+    public VerificationPaneControl? VerificationControl { get; }
 
     public SurfacePaneRuntime(
         string paneId,
@@ -168,6 +177,8 @@ public sealed class SurfacePaneRuntime : IPaneRuntime
         FrameworkElement visualRoot,
         FilesExplorerControl? filesControl = null,
         ProjectsSurfaceControl? projectsControl = null,
+        VisualPreviewPaneControl? previewControl = null,
+        VerificationPaneControl? verificationControl = null,
         Action? onDispose = null)
     {
         PaneId = paneId;
@@ -176,6 +187,8 @@ public sealed class SurfacePaneRuntime : IPaneRuntime
         VisualRoot = visualRoot;
         FilesControl = filesControl;
         ProjectsControl = projectsControl;
+        PreviewControl = previewControl;
+        VerificationControl = verificationControl;
         _onDispose = onDispose;
     }
 

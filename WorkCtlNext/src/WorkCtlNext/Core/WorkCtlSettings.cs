@@ -87,6 +87,12 @@ public sealed class AppearanceSettings
 public sealed class LiveControlSettings
 {
     public bool Enabled { get; set; } = true;
+    /// <summary>
+    /// Explicit opt-in for controlled live UI mutations over local IPC (default: false).
+    /// Read-only inspection remains available when Enabled is true.
+    /// Arbitrary shell execution and raw stdin injection remain permanently disabled.
+    /// </summary>
+    public bool AllowMutations { get; set; }
 
     [JsonExtensionData]
     public Dictionary<string, JsonElement>? UnknownFields { get; set; }

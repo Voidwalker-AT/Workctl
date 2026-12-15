@@ -143,6 +143,8 @@ public partial class FilesExplorerControl : UserControl, IManagementSurfaceConte
 
     public event Action<string>? NavigateShellRequested;
     public event Action<string>? OpenTerminalHereRequested;
+    public event Action<string>? OpenFileInEditorRequested;
+    public event Action<string>? PreviewFileRequested;
     public event Action<string, string>? AskAssistantRequested;
     public event Action<string>? StatusMessageRequested;
     public event Action<string>? CopyTextRequested;
@@ -213,6 +215,8 @@ public partial class FilesExplorerControl : UserControl, IManagementSurfaceConte
         _workspaceContext.ContextChanged -= OnWorkspaceContextChanged;
         NavigateShellRequested = null;
         OpenTerminalHereRequested = null;
+        OpenFileInEditorRequested = null;
+        PreviewFileRequested = null;
         AskAssistantRequested = null;
         StatusMessageRequested = null;
         CopyTextRequested = null;
@@ -1120,8 +1124,11 @@ public partial class FilesExplorerControl : UserControl, IManagementSurfaceConte
     {
         List<FsEntry> selected = GetSelectedActionableEntries();
         bool hasSingle = selected.Count == 1;
+        bool hasSingleFile = hasSingle && !selected[0].IsDirectory;
         bool hasAny = selected.Count > 0;
         CtxOpen.IsEnabled = hasSingle;
+        CtxOpenEditor.IsEnabled = hasSingle;
+        CtxPreview.IsEnabled = hasSingleFile;
         CtxCopy.IsEnabled = hasAny;
         CtxCut.IsEnabled = hasAny;
         CtxPaste.IsEnabled = _selection.ClipboardPaths.Count > 0;
@@ -1130,6 +1137,25 @@ public partial class FilesExplorerControl : UserControl, IManagementSurfaceConte
     }
 
     private void OnCtxOpenClick(object sender, RoutedEventArgs e) => OpenSelectedEntry();
+
+    private void OnCtxOpenEditorClick(object sender, RoutedEventArgs e)
+    {
+        FsEntry? sel = GetSelectedActionableEntries().FirstOrDefault();
+        string target = sel?.FullPath ?? _selection.CurrentDirectory;
+        if (!string.IsNullOrWhiteSpace(target))
+            OpenFileInEditorRequested?.Invoke(target);
+    }
+
+    private void OnCtxPreviewClick(object sender, RoutedEventArgs e)
+    {
+        FsEntry? sel = GetSelectedActionableEntries().FirstOrDefault();
+        if (sel is null || sel.IsDirectory)
+        {
+            StatusMessageRequested?.Invoke("Select a file to open in Visual Preview.");
+            return;
+        }
+        PreviewFileRequested?.Invoke(sel.FullPath);
+    }
 
     private void OnCtxCdShellClick(object sender, RoutedEventArgs e)
     {

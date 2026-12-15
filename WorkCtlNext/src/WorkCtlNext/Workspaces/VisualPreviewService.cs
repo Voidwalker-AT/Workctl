@@ -24,7 +24,8 @@ public sealed record VisualPreviewResult(
     int? ImageHeightPx,
     string? TextContent,
     bool Truncated,
-    string? ErrorMessage = null);
+    string? ErrorMessage = null,
+    byte[]? ImageBytes = null);
 
 /// <summary>
 /// Bounded, read-only Visual Preview loader for raster images (PNG/JPEG/BMP/GIF) and
@@ -162,7 +163,12 @@ public sealed class VisualPreviewService
             if (totalPixels > MaxDecodedPixels || estimatedRgbaBytes > MaxEstimatedDecodedBytes)
                 return new VisualPreviewResult(false, false, PreviewKind.RasterImage, fullPath, fi.Length, w, h, null, false, $"Image decoded pixel count ({totalPixels:N0} px, ~{estimatedRgbaBytes / (1024 * 1024)} MB RGBA) exceeds safe preview budget ({MaxDecodedPixels:N0} px).");
 
-            return new VisualPreviewResult(true, false, PreviewKind.RasterImage, fullPath, fi.Length, w, h, null, false);
+            cancellationToken.ThrowIfCancellationRequested();
+            byte[] imageBytes = File.ReadAllBytes(fullPath);
+            if (imageBytes.Length == 0 || imageBytes.Length > MaxImageBytes)
+                return new VisualPreviewResult(false, false, PreviewKind.RasterImage, fullPath, imageBytes.Length, w, h, null, false, "Image size changed outside safe preview limits during load.");
+
+            return new VisualPreviewResult(true, false, PreviewKind.RasterImage, fullPath, imageBytes.Length, w, h, null, false, null, imageBytes);
         }
 
         PreviewKind kind = ext.ToLowerInvariant() switch

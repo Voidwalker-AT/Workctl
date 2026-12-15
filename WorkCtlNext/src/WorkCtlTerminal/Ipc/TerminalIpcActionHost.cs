@@ -25,20 +25,25 @@ public sealed class TerminalIpcActionHost : IWorkCtlLiveCommandHost
     private readonly object _dedupLock = new();
     private readonly Dictionary<string, (DateTimeOffset SeenUtc, IpcResponseEnvelope Response)> _dedupCache = new(StringComparer.Ordinal);
     private readonly LinkedList<string> _dedupOrder = new();
+    private readonly LiveMutationAuthorizationGate _mutationGate;
     private long _stateRevision = 1;
 
     public string InstanceId => _services.InstanceId;
     public long CurrentStateRevision => Interlocked.Read(ref _stateRevision);
-    public bool MutationsEnabled { get; set; }
+    public bool MutationsEnabled
+    {
+        get => _mutationGate.IsEnabled;
+        set => _mutationGate.SetEnabled(value);
+    }
 
     public TerminalIpcActionHost(
         AppServices services,
         Func<TerminalShellProfile, string?, bool, MainWindow> openNewWindowFunc,
-        bool mutationsEnabled = true)
+        bool mutationsEnabled = false)
     {
         _services = services ?? throw new ArgumentNullException(nameof(services));
         _openNewWindowFunc = openNewWindowFunc ?? throw new ArgumentNullException(nameof(openNewWindowFunc));
-        MutationsEnabled = mutationsEnabled;
+        _mutationGate = new LiveMutationAuthorizationGate(mutationsEnabled);
     }
 
     public long BumpStateRevision() => Interlocked.Increment(ref _stateRevision);
@@ -49,9 +54,10 @@ public sealed class TerminalIpcActionHost : IWorkCtlLiveCommandHost
         CancellationToken cancellationToken)
     {
         IpcCommandKind kind = IpcProtocol.ClassifyCommand(request.Command);
+        long capturedPolicyEpoch = 0;
         if (kind == IpcCommandKind.Mutating)
         {
-            if (!MutationsEnabled)
+            if (!_mutationGate.TryBeginDispatch(out capturedPolicyEpoch))
             {
                 return Error(request, IpcErrorCodes.MutationDisabled, $"Live mutating command '{request.Command}' is disabled.");
             }
@@ -75,13 +81,14 @@ public sealed class TerminalIpcActionHost : IWorkCtlLiveCommandHost
             return Error(request, IpcErrorCodes.ServerShuttingDown, "WorkCtl UI dispatcher is shutting down.");
         }
 
-        var op = app.Dispatcher.InvokeAsync(() => ExecuteOnUiThread(request, kind, client, cancellationToken));
+        var op = app.Dispatcher.InvokeAsync(() => ExecuteOnUiThread(request, kind, capturedPolicyEpoch, client, cancellationToken));
         return await op.Task.WaitAsync(cancellationToken).ConfigureAwait(false);
     }
 
     private IpcResponseEnvelope ExecuteOnUiThread(
         IpcRequestEnvelope req,
         IpcCommandKind kind,
+        long capturedPolicyEpoch,
         IpcClientIdentity client,
         CancellationToken cancellationToken)
     {
@@ -101,6 +108,12 @@ public sealed class TerminalIpcActionHost : IWorkCtlLiveCommandHost
         if (kind == IpcCommandKind.ReadOnly)
         {
             return ExecuteReadOnlyOnUiThread(req, cmd, windows, targetWindow!);
+        }
+
+        // Revalidate mutation authorization ON THE UI THREAD immediately before mutating (closes queued-request race).
+        if (!_mutationGate.AuthorizeOnExecutionThread(capturedPolicyEpoch, out string? authReject))
+        {
+            return Error(req, IpcErrorCodes.MutationDisabled, authReject ?? $"Live mutating command '{req.Command}' is disabled.");
         }
 
         // Double-check stateRevision ON THE UI THREAD before mutating (prevents TOCTOU races).
@@ -212,17 +225,17 @@ public sealed class TerminalIpcActionHost : IWorkCtlLiveCommandHost
             }
             case "session.inspect":
             {
-                object? found = targetWindow.InspectLiveSession(req.TargetSessionId, req.TargetPaneId);
+                object? found = targetWindow.InspectLiveSession(req.TargetSessionId, req.TargetPaneId, req.TargetWorkspaceId);
                 if (found is null && string.IsNullOrWhiteSpace(req.TargetWindowId))
                 {
                     foreach (MainWindow w in windows)
                     {
-                        found = w.InspectLiveSession(req.TargetSessionId, req.TargetPaneId);
+                        found = w.InspectLiveSession(req.TargetSessionId, req.TargetPaneId, req.TargetWorkspaceId);
                         if (found is not null) break;
                     }
                 }
                 if (found is null)
-                    return Error(req, IpcErrorCodes.StaleTarget, "Requested terminal session or pane was not found.");
+                    return Error(req, IpcErrorCodes.StaleTarget, "Requested terminal session, pane, or workspace target was not found or mismatched.");
                 return Ok(req, found);
             }
             case "capabilities":
@@ -233,7 +246,7 @@ public sealed class TerminalIpcActionHost : IWorkCtlLiveCommandHost
                     mutationsEnabled = MutationsEnabled,
                     readOnly = new[] { "context", "status", "window.list", "workspace.list", "pane.list", "session.list", "session.inspect", "capabilities", "version" },
                     mutating = MutationsEnabled
-                        ? new[] { "window.new", "workspace.new", "workspace.switch", "workspace.save", "workspace.restore", "pane.split", "pane.focus", "pane.maximize", "pane.restore", "open.surface" }
+                        ? new[] { "window.new", "workspace.new", "workspace.switch", "workspace.save", "workspace.restore", "pane.split", "pane.focus", "pane.maximize", "pane.restore", "open.surface", "open.editor", "open.preview" }
                         : Array.Empty<string>(),
                     disallowed = new[] { "shell.exec", "stdin.write", "process.kill", "fs.delete" }
                 });
@@ -268,7 +281,7 @@ public sealed class TerminalIpcActionHost : IWorkCtlLiveCommandHost
             }
             case "workspace.new":
             {
-                object data = targetWindow.IpcCreateWorkspace(Arg("name"), Arg("cwd"));
+                object data = targetWindow.IpcCreateWorkspace(Arg("name"), Arg("cwd"), Arg("preset"));
                 BumpStateRevision();
                 return Ok(req, data);
             }
@@ -293,12 +306,12 @@ public sealed class TerminalIpcActionHost : IWorkCtlLiveCommandHost
             }
             case "workspace.restore":
             {
+                // Strictly append-only and non-destructive: appends restored workspaces with fresh
+                // sessions while preserving all existing live workspaces and terminals untouched.
+                // Client-controlled --confirm is never treated as operator approval for destructive actions.
                 string? name = Arg("name");
                 if (string.IsNullOrWhiteSpace(name))
                     return Error(req, IpcErrorCodes.InvalidRequest, "workspace.restore requires argument 'name'.");
-                if (!req.Confirmed)
-                    return Error(req, IpcErrorCodes.ConfirmationRequired,
-                        $"workspace.restore replaces the current workspace layout in window '{targetWindow.WindowId}' (stateRevision={CurrentStateRevision}). Re-run with --confirm and --expected-revision {CurrentStateRevision}.");
                 (bool ok, string? err, object? data) = targetWindow.IpcRestoreWorkspaceLayout(name);
                 if (!ok) return Error(req, IpcErrorCodes.StaleTarget, err ?? "Failed to restore workspace layout.");
                 BumpStateRevision();
@@ -309,7 +322,7 @@ public sealed class TerminalIpcActionHost : IWorkCtlLiveCommandHost
                 string dir = Arg("direction") ?? "right";
                 if (!dir.Equals("right", StringComparison.OrdinalIgnoreCase) && !dir.Equals("down", StringComparison.OrdinalIgnoreCase))
                     return Error(req, IpcErrorCodes.InvalidRequest, "pane.split direction must be 'right' or 'down'.");
-                (bool ok, string? err, object? data) = targetWindow.IpcSplitPane(dir, req.TargetPaneId);
+                (bool ok, string? err, object? data) = targetWindow.IpcSplitPane(dir, req.TargetPaneId, req.TargetWorkspaceId);
                 if (!ok) return Error(req, IpcErrorCodes.StaleTarget, err ?? "Could not split pane.");
                 BumpStateRevision();
                 return Ok(req, data);
@@ -319,21 +332,21 @@ public sealed class TerminalIpcActionHost : IWorkCtlLiveCommandHost
                 string dir = Arg("direction") ?? string.Empty;
                 if (dir.ToLowerInvariant() is not ("left" or "right" or "up" or "down"))
                     return Error(req, IpcErrorCodes.InvalidRequest, "pane.focus direction must be left, right, up, or down.");
-                (bool ok, string? err, object? data) = targetWindow.IpcFocusDirection(dir);
+                (bool ok, string? err, object? data) = targetWindow.IpcFocusDirection(dir, req.TargetWorkspaceId);
                 if (!ok) return Error(req, IpcErrorCodes.StaleTarget, err ?? "Could not focus pane.");
                 BumpStateRevision();
                 return Ok(req, data);
             }
             case "pane.maximize":
             {
-                (bool ok, string? err, object? data) = targetWindow.IpcSetPaneMaximize(true, req.TargetPaneId);
+                (bool ok, string? err, object? data) = targetWindow.IpcSetPaneMaximize(true, req.TargetPaneId, req.TargetWorkspaceId);
                 if (!ok) return Error(req, IpcErrorCodes.StaleTarget, err ?? "Could not maximize pane.");
                 BumpStateRevision();
                 return Ok(req, data);
             }
             case "pane.restore":
             {
-                (bool ok, string? err, object? data) = targetWindow.IpcSetPaneMaximize(false, req.TargetPaneId);
+                (bool ok, string? err, object? data) = targetWindow.IpcSetPaneMaximize(false, req.TargetPaneId, req.TargetWorkspaceId);
                 if (!ok) return Error(req, IpcErrorCodes.StaleTarget, err ?? "Could not restore pane.");
                 BumpStateRevision();
                 return Ok(req, data);
@@ -343,6 +356,23 @@ public sealed class TerminalIpcActionHost : IWorkCtlLiveCommandHost
                 string surface = Arg("surface") ?? string.Empty;
                 (bool ok, string? err, object? data) = targetWindow.IpcOpenSurface(surface);
                 if (!ok) return Error(req, IpcErrorCodes.InvalidRequest, err ?? "Could not open surface.");
+                BumpStateRevision();
+                return Ok(req, data);
+            }
+            case "open.editor":
+            {
+                (bool ok, string? err, object? data) = targetWindow.IpcOpenEditor(Arg("file"), Arg("cwd"), req.TargetWorkspaceId);
+                if (!ok) return Error(req, IpcErrorCodes.InvalidRequest, err ?? "Could not open Neovim editor.");
+                BumpStateRevision();
+                return Ok(req, data);
+            }
+            case "open.preview":
+            {
+                string file = Arg("file") ?? string.Empty;
+                if (string.IsNullOrWhiteSpace(file))
+                    return Error(req, IpcErrorCodes.InvalidRequest, "open.preview requires argument 'file'.");
+                (bool ok, string? err, object? data) = targetWindow.IpcOpenPreview(file, req.TargetWorkspaceId);
+                if (!ok) return Error(req, IpcErrorCodes.InvalidRequest, err ?? "Could not open Visual Preview.");
                 BumpStateRevision();
                 return Ok(req, data);
             }

@@ -69,6 +69,32 @@ public static class LiveIpcCliRouter
                 flagArgs = args[2..];
                 return true;
 
+            case "open" when c1 is "editor":
+                ipcCommand = "open.editor";
+                if (args.Length > 2 && !args[2].StartsWith("--", StringComparison.Ordinal))
+                {
+                    positionalArgs["file"] = args[2];
+                    flagArgs = args[3..];
+                }
+                else
+                {
+                    flagArgs = args[2..];
+                }
+                return true;
+
+            case "open" when c1 is "preview":
+                ipcCommand = "open.preview";
+                if (args.Length > 2 && !args[2].StartsWith("--", StringComparison.Ordinal))
+                {
+                    positionalArgs["file"] = args[2];
+                    flagArgs = args[3..];
+                }
+                else
+                {
+                    flagArgs = args[2..];
+                }
+                return true;
+
             default:
                 return false;
         }
@@ -153,6 +179,14 @@ public static class LiveIpcCliRouter
                 case "--cwd":
                     if (i + 1 >= flagArgs.Length) return EmitEnvelopeError(stdout, stderr, 2, capabilityId, "INVALID_ARGUMENTS", "Missing value for '--cwd'.", pretty, sw.ElapsedMilliseconds);
                     arguments["cwd"] = flagArgs[++i];
+                    break;
+                case "--preset":
+                    if (i + 1 >= flagArgs.Length) return EmitEnvelopeError(stdout, stderr, 2, capabilityId, "INVALID_ARGUMENTS", "Missing value for '--preset'.", pretty, sw.ElapsedMilliseconds);
+                    arguments["preset"] = flagArgs[++i];
+                    break;
+                case "--file":
+                    if (i + 1 >= flagArgs.Length) return EmitEnvelopeError(stdout, stderr, 2, capabilityId, "INVALID_ARGUMENTS", "Missing value for '--file'.", pretty, sw.ElapsedMilliseconds);
+                    arguments["file"] = flagArgs[++i];
                     break;
                 default:
                     if (!arg.StartsWith('-') && ipcCommand is "workspace.new" or "workspace.switch" or "workspace.save" or "workspace.restore" && !arguments.ContainsKey("name"))

@@ -158,6 +158,8 @@
                 <ListBox.ContextMenu>
                     <ContextMenu x:Name="EntryContextMenu" Opened="OnContextMenuOpened">
                         <MenuItem x:Name="CtxOpen" Header="Open" Click="OnCtxOpenClick"/>
+                        <MenuItem x:Name="CtxOpenEditor" Header="Open in Editor (Neovim)" Click="OnCtxOpenEditorClick"/>
+                        <MenuItem x:Name="CtxPreview" Header="Open in Preview" Click="OnCtxPreviewClick"/>
                         <MenuItem x:Name="CtxCdShell" Header="CD in Active Shell" Click="OnCtxCdShellClick"/>
                         <MenuItem x:Name="CtxOpenTerminal" Header="Open Terminal Here" Click="OnCtxOpenTerminalClick"/>
                         <MenuItem x:Name="CtxAskAssistant" Header="Ask Assistant" Click="OnCtxAskAssistantClick"/>
@@ -215,6 +217,8 @@
                 <TextBlock x:Name="TxtDetailSummary" FontFamily="Cascadia Mono, Consolas" FontSize="11" Foreground="{DynamicResource TextPrimaryBrush}" TextTrimming="CharacterEllipsis" Margin="0,0,0,6"/>
                 <WrapPanel x:Name="DetailActionsPanel" Orientation="Horizontal">
                     <Button x:Name="BtnDetailOpen" Content="Open" Click="OnCtxOpenClick" Padding="8,3" FontSize="11" Margin="0,0,4,2"/>
+                    <Button x:Name="BtnDetailEditor" Content="Edit (Neovim)" Click="OnCtxOpenEditorClick" Padding="8,3" FontSize="11" Margin="0,0,4,2"/>
+                    <Button x:Name="BtnDetailPreview" Content="Preview" Click="OnCtxPreviewClick" Padding="8,3" FontSize="11" Margin="0,0,4,2"/>
                     <Button x:Name="BtnDetailCd" Content="CD in Shell" Click="OnCtxCdShellClick" Padding="8,3" FontSize="11" Margin="0,0,4,2" Background="{DynamicResource TextPrimaryBrush}" Foreground="{DynamicResource SurfaceWindowBrush}" FontWeight="SemiBold"/>
                     <Button x:Name="BtnDetailNewTab" Content="Open Terminal Here" Click="OnCtxOpenTerminalClick" Padding="8,3" FontSize="11" Margin="0,0,4,2"/>
                     <Button x:Name="BtnDetailAskAi" Content="Ask Assistant" Click="OnCtxAskAssistantClick" Padding="8,3" FontSize="11" Margin="0,0,4,2"/>

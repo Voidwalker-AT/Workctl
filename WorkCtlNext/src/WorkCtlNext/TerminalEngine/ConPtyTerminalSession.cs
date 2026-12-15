@@ -11,7 +11,8 @@ public enum TerminalShellProfile
 {
     PowerShell = 0,
     Cmd = 1,
-    WindowsPowerShell = 2
+    WindowsPowerShell = 2,
+    Neovim = 3
 }
 
 public sealed record CommandInsertionDecision(
@@ -94,6 +95,8 @@ public sealed class ConPtyTerminalSession : IDisposable
     public TerminalShellProfile Profile { get; }
     public string ShellExecutable { get; }
     public string InitialWorkingDirectory { get; }
+    public string? EditorTargetFilePath { get; private set; }
+    public bool IsEditorSession => Profile == TerminalShellProfile.Neovim;
     public short Columns { get; private set; }
     public short Rows { get; private set; }
     public bool HasExited => _exited;
@@ -913,6 +916,42 @@ public sealed class ConPtyTerminalSession : IDisposable
         return session;
     }
 
+    /// <summary>
+    /// Starts a directly owned Neovim process inside a Windows ConPTY session without invoking
+    /// an intermediate shell. Uses structured Win32 command-line quoting, isolated NVIM_APPNAME=workctl
+    /// when WorkCtl's lightweight config is enabled, and exact absolute target file paths.
+    /// </summary>
+    public static ConPtyTerminalSession StartNeovim(
+        WorkCtlNext.Workspaces.NeovimLaunchPlan plan,
+        short cols = 120,
+        short rows = 36,
+        Action<string>? onOutput = null)
+    {
+        if (!OperatingSystem.IsWindows())
+            throw new PlatformNotSupportedException("ConPTY Neovim sessions are supported on Windows.");
+        if (plan is null || !plan.Ready || string.IsNullOrWhiteSpace(plan.ExecutablePath) || string.IsNullOrWhiteSpace(plan.WorkingDirectory))
+            throw new InvalidOperationException(plan?.ErrorMessage ?? "Neovim launch plan is not ready.");
+
+        string cmdLine = WorkCtlNext.Workspaces.NeovimEditorService.BuildWin32CommandLine(plan.ExecutablePath, plan.Arguments);
+        var session = new ConPtyTerminalSession(TerminalShellProfile.Neovim, plan.ExecutablePath, plan.WorkingDirectory, cols, rows)
+        {
+            EditorTargetFilePath = plan.TargetFilePath
+        };
+        if (onOutput is not null)
+            session.OutputReceived += onOutput;
+        session.StartInternal(
+            TerminalShellProfile.Neovim,
+            TerminalShellProfile.Neovim,
+            plan.ExecutablePath,
+            workctlCliExecutable: null,
+            enableShellIntegration: false,
+            enableShortWcAlias: false,
+            extraEnvironmentVariables: plan.EnvironmentVariables,
+            explicitCommandLine: cmdLine,
+            skipSessionShim: true);
+        return session;
+    }
+
     private void StartInternal(
         TerminalShellProfile requestedProfile,
         TerminalShellProfile profile,
@@ -920,7 +959,9 @@ public sealed class ConPtyTerminalSession : IDisposable
         string? workctlCliExecutable,
         bool enableShellIntegration,
         bool enableShortWcAlias,
-        IReadOnlyDictionary<string, string>? extraEnvironmentVariables)
+        IReadOnlyDictionary<string, string>? extraEnvironmentVariables,
+        string? explicitCommandLine = null,
+        bool skipSessionShim = false)
     {
         if (!CreatePipe(out SafeFileHandle ptyInRead, out SafeFileHandle ptyInWrite, nint.Zero, 0))
             throw new Win32Exception(Marshal.GetLastWin32Error(), "CreatePipe (stdin) failed.");
@@ -950,11 +991,11 @@ public sealed class ConPtyTerminalSession : IDisposable
         _outputStream = new FileStream(_outputRead, FileAccess.Read, bufferSize: 8192, isAsync: false);
 
         // Prepare session-scoped workctl shim + optional OSC 133 init script (never touches global PATH or user profiles).
-        string? cliExe = ResolveWorkctlCliExecutable(workctlCliExecutable);
+        string? cliExe = skipSessionShim ? null : ResolveWorkctlCliExecutable(workctlCliExecutable);
         string? envBlock = BuildSessionEnvironmentBlock(
             cliExe,
-            enableShellIntegration && profile != TerminalShellProfile.Cmd,
-            enableShortWcAlias,
+            !skipSessionShim && enableShellIntegration && profile != TerminalShellProfile.Cmd,
+            !skipSessionShim && enableShortWcAlias,
             extraEnvironmentVariables,
             out _sessionShimDir,
             out string? initScriptPath,
@@ -996,7 +1037,11 @@ public sealed class ConPtyTerminalSession : IDisposable
             PowerShellCollisionStatus: psCollisionStatus);
 
         string commandLine;
-        if (profile == TerminalShellProfile.Cmd)
+        if (!string.IsNullOrWhiteSpace(explicitCommandLine))
+        {
+            commandLine = explicitCommandLine;
+        }
+        else if (profile == TerminalShellProfile.Cmd)
         {
             commandLine = $"\"{exe}\"";
         }
@@ -1077,6 +1122,57 @@ public sealed class ConPtyTerminalSession : IDisposable
         }
 
         _readLoopTask = Task.Run(ReadOutputLoopAsync);
+        _ = Task.Run(MonitorProcessExitLoop);
+    }
+
+    /// <summary>
+    /// Watches the directly owned ConPTY child process handle so that when a direct non-shell
+    /// child (such as nvim.exe) exits, ClosePseudoConsole is invoked immediately to flush remaining
+    /// output and signal EOF to ReadOutputLoopAsync instead of leaving the PTY pipe open.
+    /// </summary>
+    private void MonitorProcessExitLoop()
+    {
+        SafeProcessHandle? proc = TryAcquireProcessHandle(out bool addedRef);
+        if (proc is null)
+            return;
+        try
+        {
+            nint handle = proc.DangerousGetHandle();
+            while (!_disposed && !_readCts.IsCancellationRequested)
+            {
+                uint res = WaitForSingleObject(handle, 200);
+                if (res == WaitObject0)
+                {
+                    if (GetExitCodeProcess(handle, out uint code))
+                        _exitCode = unchecked((int)code);
+
+                    nint hPcToClose = nint.Zero;
+                    lock (_ptyHandleLock)
+                    {
+                        if (!_disposed && _hPc != nint.Zero)
+                        {
+                            hPcToClose = _hPc;
+                            _hPc = nint.Zero;
+                        }
+                    }
+
+                    if (hPcToClose != nint.Zero)
+                    {
+                        ClosePseudoConsole(hPcToClose);
+                    }
+                    break;
+                }
+            }
+        }
+        catch
+        {
+            // Ignore shutdown races
+        }
+        finally
+        {
+            if (addedRef)
+                proc.DangerousRelease();
+        }
     }
 
     private SafeProcessHandle? TryAcquireProcessHandle(out bool addedRef)

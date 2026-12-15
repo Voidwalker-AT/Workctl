@@ -72,6 +72,7 @@
                     <Button x:Name="BtnOpenInFiles" Content="Open in Files" AutomationProperties.Name="Open Project in Files Explorer" Click="OnOpenInFilesClick" Padding="8,3" FontSize="11" Margin="0,0,4,2" Background="{DynamicResource TextPrimaryBrush}" Foreground="{DynamicResource SurfaceWindowBrush}" FontWeight="SemiBold"/>
                     <Button x:Name="BtnCdShell" Content="CD in Shell" AutomationProperties.Name="CD Project in Active Shell" Click="OnCdShellClick" Padding="8,3" FontSize="11" Margin="0,0,4,2"/>
                     <Button x:Name="BtnNewTerminal" Content="Open Terminal Here" AutomationProperties.Name="Open Terminal in Project" Click="OnOpenTerminalClick" Padding="8,3" FontSize="11" Margin="0,0,4,2"/>
+                    <Button x:Name="BtnOpenEditor" Content="Open in Editor" AutomationProperties.Name="Open Project in Editor" Click="OnOpenEditorClick" Padding="8,3" FontSize="11" Margin="0,0,4,2"/>
                     <Button x:Name="BtnAskAssistant" Content="Ask Assistant" AutomationProperties.Name="Ask Assistant About Project" Click="OnAskAssistantClick" Padding="8,3" FontSize="11" Margin="0,0,4,2"/>
                     <Button x:Name="BtnCopyPath" Content="Copy Path" AutomationProperties.Name="Copy Project Path" Click="OnCopyPathClick" Padding="8,3" FontSize="11" Margin="0,0,4,2"/>
                     <Button x:Name="BtnRetryInspect" Content="Retry Probe" AutomationProperties.Name="Retry Project Inspection" Visibility="Collapsed" Click="OnRetryInspectClick" Padding="8,3" FontSize="11" Margin="0,0,4,2"/>

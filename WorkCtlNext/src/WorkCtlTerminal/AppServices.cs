@@ -95,13 +95,21 @@ public sealed class AppServices : IDisposable
         LearningStore = new LocalLearningStore(enabled: false, storagePath: explicitLearningPath);
     }
 
-    public void ConfigureLiveControlHost(Func<TerminalShellProfile, string?, bool, MainWindow> openNewWindowFunc, bool enabled)
+    public void ConfigureLiveControlHost(
+        Func<TerminalShellProfile, string?, bool, MainWindow> openNewWindowFunc,
+        bool enabled,
+        bool allowMutations = false)
     {
         _openNewWindowFunc = openNewWindowFunc;
-        ApplyLiveControlEnabled(enabled);
+        ApplyLiveControlEnabled(enabled, allowMutations);
     }
 
-    public void ApplyLiveControlEnabled(bool enabled)
+    public bool IsLiveControlMutationsEnabled => _ipcHost?.MutationsEnabled ?? false;
+    public long CurrentLiveStateRevision => _ipcHost?.CurrentStateRevision ?? 0;
+
+    public void NotifyLiveStateChanged() => _ipcHost?.BumpStateRevision();
+
+    public void ApplyLiveControlEnabled(bool enabled, bool allowMutations = false)
     {
         if (!OperatingSystem.IsWindows())
             return;
@@ -113,18 +121,22 @@ public sealed class AppServices : IDisposable
 
             if (enabled)
             {
-                if (_ipcServer is { IsRunning: true })
-                    return;
-
                 _ipcHost ??= new TerminalIpcActionHost(
                     this,
                     _openNewWindowFunc ?? ((_, _, _) => throw new InvalidOperationException("Window factory not configured.")),
-                    mutationsEnabled: true);
+                    mutationsEnabled: allowMutations);
+                _ipcHost.MutationsEnabled = allowMutations;
+
+                if (_ipcServer is { IsRunning: true })
+                    return;
+
                 _ipcServer = new WorkCtlIpcServer(_ipcHost, InstanceRegistry, SettingsStore.SettingsDirectory);
                 _ipcServer.Start();
             }
             else
             {
+                if (_ipcHost is not null)
+                    _ipcHost.MutationsEnabled = false;
                 if (_ipcServer is not null)
                 {
                     _ipcServer.Dispose();

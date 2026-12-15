@@ -238,7 +238,8 @@ public sealed class DynamicWorkspaceEngine
         string? workingDirectory = null,
         bool clearProjectId = false,
         string? shellProfileId = null,
-        string? shellExecutable = null)
+        string? shellExecutable = null,
+        string? targetFilePath = null)
     {
         foreach (PaneTabGroup group in EnumerateGroups(ws.Root))
         {
@@ -251,7 +252,8 @@ public sealed class DynamicWorkspaceEngine
                 ProjectId = clearProjectId ? null : (projectId ?? cur.ProjectId),
                 WorkingDirectory = workingDirectory ?? cur.WorkingDirectory,
                 ShellProfileId = shellProfileId ?? cur.ShellProfileId,
-                ShellExecutable = shellExecutable ?? cur.ShellExecutable
+                ShellExecutable = shellExecutable ?? cur.ShellExecutable,
+                TargetFilePath = targetFilePath ?? cur.TargetFilePath
             };
             return true;
         }
@@ -490,16 +492,16 @@ public sealed class DynamicWorkspaceEngine
             return g;
         }
 
-        PaneTabGroup topLeft = MakeGroup((WorkspacePaneType.Files, "Files"));
-        PaneTabGroup topRight = MakeGroup((WorkspacePaneType.Terminal, "Terminal"), (WorkspacePaneType.Output, "Output"));
-        PaneTabGroup bottomLeft = MakeGroup((WorkspacePaneType.Assistant, "Assistant"), (WorkspacePaneType.Guide, "Guide"));
-        PaneTabGroup bottomRight = MakeGroup((WorkspacePaneType.Verification, "Verification"), (WorkspacePaneType.VisualPreview, "Visual Preview"));
+        PaneTabGroup topLeft = MakeGroup((WorkspacePaneType.Editor, "Editor"));
+        PaneTabGroup topRight = MakeGroup((WorkspacePaneType.Terminal, "Terminal"), (WorkspacePaneType.Assistant, "Assistant"));
+        PaneTabGroup bottomLeft = MakeGroup((WorkspacePaneType.Files, "Files"), (WorkspacePaneType.Projects, "Projects"));
+        PaneTabGroup bottomRight = MakeGroup((WorkspacePaneType.Verification, "Verification"), (WorkspacePaneType.VisualPreview, "Preview"));
 
         WorkspaceLayoutNode topRow = WorkspaceLayoutNode.CreateSplit(
             SplitOrientation.Vertical,
             WorkspaceLayoutNode.CreateLeaf(topLeft),
             WorkspaceLayoutNode.CreateLeaf(topRight),
-            ratio: 0.42);
+            ratio: 0.56);
 
         WorkspaceLayoutNode bottomRow = WorkspaceLayoutNode.CreateSplit(
             SplitOrientation.Vertical,
@@ -511,7 +513,7 @@ public sealed class DynamicWorkspaceEngine
             SplitOrientation.Horizontal,
             topRow,
             bottomRow,
-            ratio: 0.62);
+            ratio: 0.64);
 
         var ws = new WorkspaceTabState
         {
@@ -519,7 +521,7 @@ public sealed class DynamicWorkspaceEngine
             ProjectId = projectId,
             PresetName = "Coding4Pane",
             Root = root,
-            ActiveGroupId = topRight.GroupId
+            ActiveGroupId = topLeft.GroupId
         };
 
         _workspaces.Add(ws);

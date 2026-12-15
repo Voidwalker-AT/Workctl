@@ -76,6 +76,7 @@ public partial class ProjectsSurfaceControl : UserControl, IManagementSurfaceCon
     public event Action<string>? OpenInFilesRequested;
     public event Action<string>? NavigateShellRequested;
     public event Action<string>? OpenTerminalHereRequested;
+    public event Action<string>? OpenProjectInEditorRequested;
     public event Action<string, string>? AskAssistantRequested;
     public event Action<string>? CopyTextRequested;
     public event Action<string>? StatusMessageRequested;
@@ -109,6 +110,7 @@ public partial class ProjectsSurfaceControl : UserControl, IManagementSurfaceCon
         OpenInFilesRequested = null;
         NavigateShellRequested = null;
         OpenTerminalHereRequested = null;
+        OpenProjectInEditorRequested = null;
         AskAssistantRequested = null;
         CopyTextRequested = null;
         StatusMessageRequested = null;
@@ -468,6 +470,12 @@ public partial class ProjectsSurfaceControl : UserControl, IManagementSurfaceCon
     {
         if (_selectedProject is not null)
             OpenTerminalHereRequested?.Invoke(_selectedProject.RootPath);
+    }
+
+    private void OnOpenEditorClick(object sender, RoutedEventArgs e)
+    {
+        if (_selectedProject is not null)
+            OpenProjectInEditorRequested?.Invoke(_selectedProject.RootPath);
     }
 
     private void OnAskAssistantClick(object sender, RoutedEventArgs e)

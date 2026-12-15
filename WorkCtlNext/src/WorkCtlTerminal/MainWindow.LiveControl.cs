@@ -91,7 +91,8 @@ public partial class MainWindow
                         title = termRt?.Label ?? pane.Title,
                         isActive = isActiveGroup && string.Equals(group.ActivePane?.PaneId, pane.PaneId, StringComparison.OrdinalIgnoreCase),
                         sessionId = termRt?.SessionId ?? pane.SessionId,
-                        workingDirectory = termRt?.CurrentWorkingDirectory ?? pane.WorkingDirectory
+                        workingDirectory = termRt?.CurrentWorkingDirectory ?? pane.WorkingDirectory,
+                        targetFilePath = termRt?.Session.EditorTargetFilePath ?? pane.TargetFilePath
                     });
                 }
             }
@@ -121,23 +122,35 @@ public partial class MainWindow
         return list;
     }
 
-    internal object? InspectLiveSession(string? sessionId, string? paneId)
+    internal object? InspectLiveSession(string? sessionId, string? paneId, string? workspaceId = null)
     {
+        string? cleanPaneId = string.IsNullOrWhiteSpace(paneId) ? null : paneId.Trim();
+        string? cleanSessionId = string.IsNullOrWhiteSpace(sessionId) ? null : sessionId.Trim();
+        string? cleanWorkspaceId = string.IsNullOrWhiteSpace(workspaceId) ? null : workspaceId.Trim();
+
         TerminalPaneRuntime? target = null;
-        if (!string.IsNullOrWhiteSpace(paneId))
+        if (cleanPaneId is not null)
         {
-            target = _paneRegistry.GetTerminal(paneId.Trim());
+            target = _paneRegistry.GetTerminal(cleanPaneId);
+            if (target is null)
+                return null;
+            if (cleanSessionId is not null && !string.Equals(target.SessionId, cleanSessionId, StringComparison.OrdinalIgnoreCase))
+                return null;
+            if (cleanWorkspaceId is not null && !string.Equals(target.WorkspaceId, cleanWorkspaceId, StringComparison.OrdinalIgnoreCase))
+                return null;
         }
-        else if (!string.IsNullOrWhiteSpace(sessionId))
+        else if (cleanSessionId is not null)
         {
             foreach (WorkspaceTabState ws in _workspaceEngine.Workspaces)
             {
+                if (cleanWorkspaceId is not null && !string.Equals(ws.WorkspaceId, cleanWorkspaceId, StringComparison.OrdinalIgnoreCase))
+                    continue;
                 foreach (PaneTabGroup group in DynamicWorkspaceEngine.EnumerateGroups(ws.Root))
                 {
                     foreach (WorkspacePaneDescriptor pane in group.Tabs)
                     {
                         TerminalPaneRuntime? rt = _paneRegistry.GetTerminal(pane.PaneId);
-                        if (rt is not null && string.Equals(rt.SessionId, sessionId.Trim(), StringComparison.OrdinalIgnoreCase))
+                        if (rt is not null && string.Equals(rt.SessionId, cleanSessionId, StringComparison.OrdinalIgnoreCase))
                         {
                             target = rt;
                             break;
@@ -151,6 +164,9 @@ public partial class MainWindow
         else
         {
             target = _activeTerminalRuntime;
+            if (target is not null && cleanWorkspaceId is not null &&
+                !string.Equals(target.WorkspaceId, cleanWorkspaceId, StringComparison.OrdinalIgnoreCase))
+                return null;
         }
 
         return target is null ? null : BuildSessionSummary(target, includeDetails: true);
@@ -210,8 +226,26 @@ public partial class MainWindow
 
     // === Controlled B2 Live Mutations (Always executed on WPF UI thread via TerminalIpcActionHost) ===
 
-    internal object IpcCreateWorkspace(string? name, string? cwd)
+    internal object IpcCreateWorkspace(string? name, string? cwd, string? preset = null)
     {
+        if (string.Equals(preset?.Trim(), "coding", StringComparison.OrdinalIgnoreCase))
+        {
+            string? startDir = cwd ?? _activeTerminalRuntime?.CurrentWorkingDirectory ?? _initialCwd ?? ResolveDefaultStartingDirectory();
+            _workspaceEngine.CreateCodingWorkspacePreset(workingDirectory: startDir);
+            WorkspaceTabState? codingWs = _workspaceEngine.ActiveWorkspace;
+            if (codingWs is not null && !string.IsNullOrWhiteSpace(name))
+                codingWs.Name = name.Trim();
+            SyncActiveWorkspaceView(focusActivePane: true);
+            return new
+            {
+                windowId = _windowId,
+                workspaceId = codingWs?.WorkspaceId,
+                name = codingWs?.Name,
+                preset = "coding",
+                activePaneId = _activeTerminalRuntime?.PaneId
+            };
+        }
+
         OpenNewTab(_effectiveSettings.Startup.ResolveShellProfile(), cwd);
         WorkspaceTabState? ws = _workspaceEngine.ActiveWorkspace;
         if (ws is not null && !string.IsNullOrWhiteSpace(name))
@@ -226,6 +260,50 @@ public partial class MainWindow
             name = ws?.Name,
             activePaneId = _activeTerminalRuntime?.PaneId
         };
+    }
+
+    internal (bool Ok, string? Error, object? Data) IpcOpenEditor(string? filePath, string? cwd, string? targetWorkspaceId = null)
+    {
+        WorkspaceTabState? ws = !string.IsNullOrWhiteSpace(targetWorkspaceId)
+            ? _workspaceEngine.Workspaces.FirstOrDefault(w => string.Equals(w.WorkspaceId, targetWorkspaceId.Trim(), StringComparison.OrdinalIgnoreCase))
+            : _workspaceEngine.ActiveWorkspace;
+        if (ws is null)
+            return (false, "Target workspace was not found.", null);
+
+        (bool ok, string? err, string? paneId) = OpenEditorPaneInWorkspace(ws.WorkspaceId, filePath, cwd);
+        if (!ok) return (false, err ?? "Could not open Neovim editor pane.", null);
+
+        return (true, null, new
+        {
+            windowId = _windowId,
+            workspaceId = ws.WorkspaceId,
+            paneId,
+            filePath,
+            opened = true
+        });
+    }
+
+    internal (bool Ok, string? Error, object? Data) IpcOpenPreview(string filePath, string? targetWorkspaceId = null)
+    {
+        WorkspaceTabState? ws = !string.IsNullOrWhiteSpace(targetWorkspaceId)
+            ? _workspaceEngine.Workspaces.FirstOrDefault(w => string.Equals(w.WorkspaceId, targetWorkspaceId.Trim(), StringComparison.OrdinalIgnoreCase))
+            : _workspaceEngine.ActiveWorkspace;
+        if (ws is null)
+            return (false, "Target workspace was not found.", null);
+
+        (bool ok, string? err, string? paneId, string? previewKind) = OpenPreviewPaneInWorkspace(ws.WorkspaceId, filePath);
+        if (!ok) return (false, err ?? "Could not open Visual Preview pane.", null);
+
+        return (true, null, new
+        {
+            windowId = _windowId,
+            workspaceId = ws.WorkspaceId,
+            paneId,
+            filePath,
+            previewKind,
+            status = "validated_and_loading",
+            opened = true
+        });
     }
 
     internal (bool Ok, string? Error, object? Data) IpcSwitchWorkspace(string? workspaceId, string? name)
@@ -309,21 +387,28 @@ public partial class MainWindow
         if (!loaded.Settings.Layout.NamedLayouts.TryGetValue(clean, out PersistedNamedLayout? preset) || preset is null)
             return (false, $"Saved workspace layout '{clean}' was not found.", null);
 
+        int priorCount = _workspaceEngine.Workspaces.Count;
         RestoreNamedWorkspaceLayout(clean);
         return (true, null, new
         {
             windowId = _windowId,
             layoutName = clean,
+            restoredMode = "append_only",
+            existingWorkspacesPreserved = _workspaceEngine.Workspaces.Count >= priorCount,
+            priorWorkspaceCount = priorCount,
             workspaceCount = _workspaceEngine.Workspaces.Count,
             activeWorkspaceId = _workspaceEngine.ActiveWorkspaceId
         });
     }
 
-    internal (bool Ok, string? Error, object? Data) IpcSplitPane(string direction, string? targetPaneId)
+    internal (bool Ok, string? Error, object? Data) IpcSplitPane(string direction, string? targetPaneId, string? targetWorkspaceId = null)
     {
         WorkspaceTabState? ws = _workspaceEngine.ActiveWorkspace;
         if (ws is null)
             return (false, "No active workspace.", null);
+        if (!string.IsNullOrWhiteSpace(targetWorkspaceId) &&
+            !string.Equals(ws.WorkspaceId, targetWorkspaceId.Trim(), StringComparison.OrdinalIgnoreCase))
+            return (false, $"Target workspace '{targetWorkspaceId}' does not match active workspace '{ws.WorkspaceId}'.", null);
 
         string? groupId = null;
         if (!string.IsNullOrWhiteSpace(targetPaneId))
@@ -354,11 +439,14 @@ public partial class MainWindow
         });
     }
 
-    internal (bool Ok, string? Error, object? Data) IpcFocusDirection(string direction)
+    internal (bool Ok, string? Error, object? Data) IpcFocusDirection(string direction, string? targetWorkspaceId = null)
     {
         WorkspaceTabState? ws = _workspaceEngine.ActiveWorkspace;
         if (ws is null)
             return (false, "No active workspace.", null);
+        if (!string.IsNullOrWhiteSpace(targetWorkspaceId) &&
+            !string.Equals(ws.WorkspaceId, targetWorkspaceId.Trim(), StringComparison.OrdinalIgnoreCase))
+            return (false, $"Target workspace '{targetWorkspaceId}' does not match active workspace '{ws.WorkspaceId}'.", null);
 
         FocusPaneDirection(direction);
         PaneTabGroup? activeGroup = DynamicWorkspaceEngine.EnumerateGroups(ws.Root)
@@ -373,11 +461,14 @@ public partial class MainWindow
         });
     }
 
-    internal (bool Ok, string? Error, object? Data) IpcSetPaneMaximize(bool maximize, string? targetPaneId)
+    internal (bool Ok, string? Error, object? Data) IpcSetPaneMaximize(bool maximize, string? targetPaneId, string? targetWorkspaceId = null)
     {
         WorkspaceTabState? ws = _workspaceEngine.ActiveWorkspace;
         if (ws is null)
             return (false, "No active workspace.", null);
+        if (!string.IsNullOrWhiteSpace(targetWorkspaceId) &&
+            !string.Equals(ws.WorkspaceId, targetWorkspaceId.Trim(), StringComparison.OrdinalIgnoreCase))
+            return (false, $"Target workspace '{targetWorkspaceId}' does not match active workspace '{ws.WorkspaceId}'.", null);
 
         string? groupId = null;
         if (!string.IsNullOrWhiteSpace(targetPaneId))

@@ -141,8 +141,11 @@ public partial class MainWindow
         return pane.PaneType switch
         {
             WorkspacePaneType.Terminal => ResolveOrRecoverTerminalPaneRuntime(ws, pane),
+            WorkspacePaneType.Editor => CreateEditorPaneRuntime(ws, pane),
             WorkspacePaneType.Files => CreateFilesPaneRuntime(ws, pane),
             WorkspacePaneType.Projects => CreateProjectsPaneRuntime(ws, pane),
+            WorkspacePaneType.VisualPreview => CreateVisualPreviewPaneRuntime(ws, pane),
+            WorkspacePaneType.Verification => CreateVerificationPaneRuntime(ws, pane),
             _ => CreatePlaceholderSurfaceRuntime(ws, pane)
         };
     }
@@ -337,6 +340,118 @@ public partial class MainWindow
         return runtime;
     }
 
+    private IPaneRuntime CreateEditorPaneRuntime(WorkspaceTabState ws, WorkspacePaneDescriptor pane)
+    {
+        string capturedWorkspaceId = ws.WorkspaceId;
+        string capturedPaneId = pane.PaneId;
+        string? startDir = ResolvePaneDirectory(ws, pane);
+        string? targetFile = !string.IsNullOrWhiteSpace(pane.TargetFilePath) ? pane.TargetFilePath : null;
+        string sessionId = !string.IsNullOrWhiteSpace(pane.SessionId) ? pane.SessionId : $"nvim-{Guid.NewGuid():N}"[..13];
+
+        var sessionEnvHints = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+        {
+            [WorkCtlNext.Ipc.WorkCtlInstanceRegistry.InstanceIdEnvVar] = _services.InstanceId,
+            [WorkCtlNext.Ipc.WorkCtlInstanceRegistry.WindowIdEnvVar] = _windowId,
+            [WorkCtlNext.Ipc.WorkCtlInstanceRegistry.WorkspaceIdEnvVar] = capturedWorkspaceId,
+            [WorkCtlNext.Ipc.WorkCtlInstanceRegistry.PaneIdEnvVar] = capturedPaneId,
+            [WorkCtlNext.Ipc.WorkCtlInstanceRegistry.SessionIdEnvVar] = sessionId,
+            [WorkCtlNext.Ipc.WorkCtlInstanceRegistry.IpcDirEnvVar] = _services.InstanceRegistry.RegistryDirectory
+        };
+
+        NeovimLaunchPlan plan = NeovimEditorService.BuildLaunchPlan(
+            workingDirectory: startDir,
+            targetFilePath: targetFile,
+            useWorkCtlConfig: true,
+            extraEnvironmentVariables: sessionEnvHints);
+
+        if (!plan.Ready)
+        {
+            return CreateEditorUnavailableSurfaceRuntime(ws, pane, plan.ErrorMessage ?? "Neovim could not be launched.");
+        }
+
+        try
+        {
+            int numericTabId = _paneRegistry.AllocateNumericTabId();
+            var buffer = new VtTerminalBuffer(120, 36, _effectiveSettings.Terminal.ScrollbackCapacity);
+            var session = ConPtyTerminalSession.StartNeovim(plan, cols: 120, rows: 36);
+
+            var canvas = new TerminalCanvasControl
+            {
+                CopyOnSelect = _effectiveSettings.Terminal.CopyOnSelect,
+                ConfirmMultilinePaste = _effectiveSettings.Terminal.ConfirmMultilinePaste,
+                ConfirmPasteAsyncHandler = ShowDarkConfirmation
+            };
+            bool hc = IsEffectiveHighContrast(_effectiveSettings.Appearance);
+            canvas.ApplyAppearance(_effectiveSettings.Appearance.FontFamily, _effectiveSettings.Appearance.FontSize, _effectiveSettings.Appearance.LineSpacingMultiplier, _effectiveSettings.Appearance.CursorShape, hc);
+            canvas.Attach(buffer, session);
+
+            var runtime = new TerminalPaneRuntime(
+                capturedPaneId, capturedWorkspaceId, numericTabId, sessionId, TerminalShellProfile.Neovim, buffer, session, canvas,
+                onExited: code => Dispatcher.BeginInvoke(() =>
+                {
+                    if (_windowClosed || !_paneRegistry.TryGet(capturedPaneId, out _)) return;
+                    StatusText.Text = $"Neovim editor #{numericTabId} exited (code {code}).";
+                    RequestClosePane(capturedPaneId, bypassRunningConfirm: true);
+                }),
+                onStatus: msg => Dispatcher.BeginInvoke(() => { if (!_windowClosed) StatusText.Text = msg; }),
+                paneType: WorkspacePaneType.Editor);
+
+            _paneRegistry.Register(runtime);
+            _workspaceEngine.UpdatePaneMetadata(
+                ws,
+                capturedPaneId,
+                title: runtime.Label,
+                workingDirectory: plan.WorkingDirectory,
+                shellProfileId: TerminalShellProfile.Neovim.ToString(),
+                shellExecutable: session.ShellExecutable,
+                targetFilePath: plan.TargetFilePath);
+            return runtime;
+        }
+        catch (Exception ex)
+        {
+            return CreateEditorUnavailableSurfaceRuntime(ws, pane, $"Failed to start Neovim: {ex.Message}");
+        }
+    }
+
+    private SurfacePaneRuntime CreateEditorUnavailableSurfaceRuntime(WorkspaceTabState ws, WorkspacePaneDescriptor pane, string reason)
+    {
+        var panel = new Border { Padding = new Thickness(20) };
+        panel.SetResourceReference(Border.BackgroundProperty, "SurfacePanelBrush");
+        var stack = new StackPanel { VerticalAlignment = VerticalAlignment.Center, HorizontalAlignment = HorizontalAlignment.Center, MaxWidth = 440 };
+        var title = new TextBlock { Text = "Neovim Editor Unavailable", FontSize = 14, FontWeight = FontWeights.SemiBold, Margin = new Thickness(0, 0, 0, 8) };
+        title.SetResourceReference(TextBlock.ForegroundProperty, "AccentWarningBrush");
+        var body = new TextBlock { Text = reason, FontSize = 12, TextWrapping = TextWrapping.Wrap };
+        body.SetResourceReference(TextBlock.ForegroundProperty, "TextSecondaryBrush");
+        stack.Children.Add(title);
+        stack.Children.Add(body);
+        panel.Child = stack;
+
+        var runtime = new SurfacePaneRuntime(pane.PaneId, ws.WorkspaceId, WorkspacePaneType.Editor, panel);
+        _paneRegistry.Register(runtime);
+        return runtime;
+    }
+
+    private SurfacePaneRuntime CreateVisualPreviewPaneRuntime(WorkspaceTabState ws, WorkspacePaneDescriptor pane)
+    {
+        var previewControl = new VisualPreviewPaneControl();
+        if (!string.IsNullOrWhiteSpace(pane.TargetFilePath))
+            _ = previewControl.LoadFileAsync(pane.TargetFilePath, pane.ProjectId ?? ws.ProjectId);
+
+        var runtime = new SurfacePaneRuntime(pane.PaneId, ws.WorkspaceId, WorkspacePaneType.VisualPreview, previewControl, previewControl: previewControl);
+        _paneRegistry.Register(runtime);
+        return runtime;
+    }
+
+    private SurfacePaneRuntime CreateVerificationPaneRuntime(WorkspaceTabState ws, WorkspacePaneDescriptor pane)
+    {
+        string? dir = ResolvePaneDirectory(ws, pane);
+        var verificationControl = new VerificationPaneControl(_runner, _utavoProvider, _ulvoProvider, pane.ProjectId ?? ws.ProjectId, dir);
+        // Initial ULVO refresh is triggered once on VerificationPaneControl.Loaded (avoiding duplicate probes).
+        var runtime = new SurfacePaneRuntime(pane.PaneId, ws.WorkspaceId, WorkspacePaneType.Verification, verificationControl, verificationControl: verificationControl);
+        _paneRegistry.Register(runtime);
+        return runtime;
+    }
+
     private SurfacePaneRuntime CreateFilesPaneRuntime(WorkspaceTabState ws, WorkspacePaneDescriptor pane)
     {
         string capturedWorkspaceId = ws.WorkspaceId;
@@ -357,6 +472,8 @@ public partial class MainWindow
         };
         filesControl.NavigateShellRequested += dir => NavigateWorkspaceTerminalToDirectory(capturedWorkspaceId, dir);
         filesControl.OpenTerminalHereRequested += dir => OpenTerminalPaneInWorkspace(capturedWorkspaceId, dir);
+        filesControl.OpenFileInEditorRequested += path => OpenEditorPaneInWorkspace(capturedWorkspaceId, path);
+        filesControl.PreviewFileRequested += path => OpenPreviewPaneInWorkspace(capturedWorkspaceId, path);
         filesControl.AskAssistantRequested += (q, path) => ToggleAssistantOverlay(q, path);
         filesControl.CopyTextRequested += SafeCopyToClipboard;
         filesControl.StatusMessageRequested += msg => { if (!_windowClosed) StatusText.Text = msg; };
@@ -392,6 +509,7 @@ public partial class MainWindow
         projectsControl.OpenInFilesRequested += dir => OpenDirectoryInWorkspaceFilesPane(capturedWorkspaceId, dir);
         projectsControl.NavigateShellRequested += dir => NavigateWorkspaceTerminalToDirectory(capturedWorkspaceId, dir);
         projectsControl.OpenTerminalHereRequested += dir => OpenTerminalPaneInWorkspace(capturedWorkspaceId, dir);
+        projectsControl.OpenProjectInEditorRequested += dir => OpenEditorPaneInWorkspace(capturedWorkspaceId, dir);
         projectsControl.AskAssistantRequested += (q, path) => ToggleAssistantOverlay(q, path);
         projectsControl.CopyTextRequested += SafeCopyToClipboard;
         projectsControl.StatusMessageRequested += msg => { if (!_windowClosed) StatusText.Text = msg; };
@@ -588,6 +706,123 @@ public partial class MainWindow
             () => OpenNewTab(_effectiveSettings.Startup.ResolveShellProfile(), dirPath));
     }
 
+    private (bool Ok, string? Error, string? PaneId) OpenEditorPaneInWorkspace(string workspaceId, string? targetPath = null, string? explicitCwd = null)
+    {
+        WorkspaceTabState? ws = _workspaceEngine.Workspaces.FirstOrDefault(w => string.Equals(w.WorkspaceId, workspaceId, StringComparison.OrdinalIgnoreCase));
+        if (ws is null)
+            return (false, $"Workspace '{workspaceId}' not found.", null);
+
+        string? validatedTarget = null;
+        string? cwd = null;
+        if (!string.IsNullOrWhiteSpace(explicitCwd))
+        {
+            if (!NeovimEditorService.TryValidateWorkingDirectory(explicitCwd, out string normDir, out string? dirErr))
+            {
+                StatusText.Text = dirErr ?? "Invalid editor working directory.";
+                return (false, dirErr ?? "Invalid editor working directory.", null);
+            }
+            cwd = normDir;
+        }
+
+        if (!string.IsNullOrWhiteSpace(targetPath))
+        {
+            if (!NeovimEditorService.TryValidateEditorTargetPath(targetPath, out string norm, out string? pathErr))
+            {
+                StatusText.Text = pathErr ?? "Invalid editor target path.";
+                return (false, pathErr ?? "Invalid editor target path.", null);
+            }
+            if (Directory.Exists(norm))
+            {
+                cwd = norm;
+                validatedTarget = null;
+            }
+            else
+            {
+                validatedTarget = norm;
+                cwd ??= Path.GetDirectoryName(norm);
+            }
+        }
+
+        cwd ??= _activeTerminalRuntime?.CurrentWorkingDirectory ?? ResolveWorkspaceRootForPane(workspaceId);
+        string title = validatedTarget is not null ? $"Neovim · {Path.GetFileName(validatedTarget)}" : "Neovim";
+
+        // Try adding as an internal tab to an existing Editor pane group first, otherwise split
+        PaneTabGroup? existingEditorGroup = DynamicWorkspaceEngine.EnumerateGroups(ws.Root)
+            .FirstOrDefault(g => g.Tabs.Any(t => t.PaneType == WorkspacePaneType.Editor));
+
+        WorkspaceOperationResult res = existingEditorGroup is not null
+            ? _workspaceEngine.AddInternalTab(ws, existingEditorGroup.GroupId, WorkspacePaneType.Editor, title: title, workingDirectory: cwd)
+            : _workspaceEngine.SplitActiveGroup(ws, SplitOrientation.Vertical, WorkspacePaneType.Editor, workingDirectory: cwd);
+
+        if (!res.Succeeded || string.IsNullOrWhiteSpace(res.AffectedPaneId))
+        {
+            string msg = res.Message ?? "Could not open Neovim editor pane.";
+            StatusText.Text = msg;
+            return (false, msg, null);
+        }
+
+        _workspaceEngine.UpdatePaneMetadata(ws, res.AffectedPaneId, title: title, workingDirectory: cwd, targetFilePath: validatedTarget);
+        SyncActiveWorkspaceView(focusActivePane: true);
+        StatusText.Text = validatedTarget is not null
+            ? $"Opened {Path.GetFileName(validatedTarget)} in Neovim."
+            : $"Opened Neovim editor in {cwd}.";
+        return (true, null, res.AffectedPaneId);
+    }
+
+    private (bool Ok, string? Error, string? PaneId, string? PreviewKindName) OpenPreviewPaneInWorkspace(string workspaceId, string filePath)
+    {
+        WorkspaceTabState? ws = _workspaceEngine.Workspaces.FirstOrDefault(w => string.Equals(w.WorkspaceId, workspaceId, StringComparison.OrdinalIgnoreCase));
+        if (ws is null)
+            return (false, $"Workspace '{workspaceId}' not found.", null, null);
+
+        if (string.IsNullOrWhiteSpace(filePath))
+            return (false, "Preview file path is required.", null, null);
+
+        // Pre-validate through VisualPreviewService BEFORE creating/updating pane or returning success over IPC.
+        var validator = new VisualPreviewService();
+        long seq = validator.BeginRequest();
+        VisualPreviewResult preCheck = validator.LoadPreview(filePath, seq);
+        if (!preCheck.Succeeded)
+        {
+            string errMsg = preCheck.ErrorMessage ?? $"Preview target rejected ({preCheck.Kind}).";
+            StatusText.Text = errMsg;
+            return (false, errMsg, null, preCheck.Kind.ToString());
+        }
+
+        string fullPath = preCheck.FilePath;
+        string kindName = preCheck.Kind.ToString();
+
+        foreach (PaneTabGroup group in DynamicWorkspaceEngine.EnumerateGroups(ws.Root))
+        {
+            WorkspacePaneDescriptor? existingPreview = group.Tabs.FirstOrDefault(t => t.PaneType == WorkspacePaneType.VisualPreview);
+            if (existingPreview is not null)
+            {
+                _workspaceEngine.UpdatePaneMetadata(ws, existingPreview.PaneId, targetFilePath: fullPath);
+                _workspaceEngine.SwitchInternalTab(ws, group.GroupId, existingPreview.PaneId);
+                SyncActiveWorkspaceView(focusActivePane: false);
+                SurfacePaneRuntime? surf = _paneRegistry.GetSurface(existingPreview.PaneId);
+                if (surf?.PreviewControl is not null)
+                    _ = surf.PreviewControl.LoadFileAsync(fullPath, existingPreview.ProjectId ?? ws.ProjectId);
+                StatusText.Text = $"Previewing {Path.GetFileName(fullPath)} ({kindName}).";
+                return (true, null, existingPreview.PaneId, kindName);
+            }
+        }
+
+        string? dir = Path.GetDirectoryName(fullPath);
+        WorkspaceOperationResult res = _workspaceEngine.SplitActiveGroup(ws, SplitOrientation.Vertical, WorkspacePaneType.VisualPreview, workingDirectory: dir);
+        if (!res.Succeeded || string.IsNullOrWhiteSpace(res.AffectedPaneId))
+        {
+            string msg = res.Message ?? "Could not open Visual Preview pane.";
+            StatusText.Text = msg;
+            return (false, msg, null, null);
+        }
+
+        _workspaceEngine.UpdatePaneMetadata(ws, res.AffectedPaneId, title: "Preview", targetFilePath: fullPath);
+        SyncActiveWorkspaceView(focusActivePane: false);
+        StatusText.Text = $"Previewing {Path.GetFileName(fullPath)} ({kindName}).";
+        return (true, null, res.AffectedPaneId, kindName);
+    }
+
     private void OpenNewTab(TerminalShellProfile profile, string? cwd = null)
     {
         string? startDir = cwd ?? _activeTerminalRuntime?.CurrentWorkingDirectory ?? _initialCwd ?? ResolveDefaultStartingDirectory();
@@ -733,6 +968,18 @@ public partial class MainWindow
         if (!bypassRunningConfirm && _effectiveSettings.Startup.ConfirmCloseRunningTab &&
             _paneRegistry.GetTerminal(paneId) is { } termRuntime && !termRuntime.Session.HasExited)
         {
+            if (termRuntime.IsEditor)
+            {
+                string capturedPaneId = paneId;
+                _telemetryLogger.Emit("WorkCtlTerminal", TelemetryCategory.EssentialDiagnostics, DiagnosticSeverity.Info, "editor.close_confirm_prompted", "prompted");
+                ShowDarkConfirmation(
+                    "Confirm Close Neovim Editor",
+                    $"{termRuntime.Label} is active (unsaved buffer state cannot be verified without RPC).\n\nUse :w or :wq inside Neovim to save first, or discard and close this editor pane?",
+                    "Close Editor Pane",
+                    () => RequestClosePane(capturedPaneId, bypassRunningConfirm: true));
+                return;
+            }
+
             if (EvaluateTerminalRuntime(termRuntime).ShouldConfirmTabClose)
             {
                 string capturedPaneId = paneId;
@@ -757,7 +1004,10 @@ public partial class MainWindow
         if (isActiveWorkspace)
             SyncActiveWorkspaceView(focusActivePane: true);
         else
+        {
             RebuildTabStrip();
+            _services.NotifyLiveStateChanged();
+        }
     }
 
     private void RequestCloseWorkspace(string workspaceId, bool bypassRunningConfirm = false)
@@ -768,14 +1018,18 @@ public partial class MainWindow
         if (!bypassRunningConfirm && _effectiveSettings.Startup.ConfirmCloseRunningTab)
         {
             List<TerminalPaneRuntime> busy = _paneRegistry.GetTerminalsInWorkspace(workspaceId)
-                .Where(t => !t.Session.HasExited && EvaluateTerminalRuntime(t).ShouldConfirmTabClose).ToList();
+                .Where(t => !t.Session.HasExited && (t.IsEditor || EvaluateTerminalRuntime(t).ShouldConfirmTabClose)).ToList();
             if (busy.Count > 0)
             {
                 string capturedWsId = workspaceId;
+                int editorCount = busy.Count(t => t.IsEditor);
                 string names = string.Join(", ", busy.Select(t => t.Label));
+                string detail = editorCount > 0
+                    ? $"Workspace '{ws.Name}' has {editorCount} active Neovim editor pane(s) (unsaved buffer state cannot be verified without RPC) and {busy.Count} active session(s) ({names}).\n\nSave with :w/:wq first, or close this workspace and terminate its sessions?"
+                    : $"Workspace '{ws.Name}' has {busy.Count} active terminal session(s) ({names}).\n\nClose this workspace and terminate its sessions?";
                 ShowDarkConfirmation(
-                    "Confirm Close Running Workspace",
-                    $"Workspace '{ws.Name}' has {busy.Count} active terminal session(s) ({names}).\n\nClose this workspace and terminate its sessions?",
+                    editorCount > 0 ? "Confirm Close Workspace With Active Editor" : "Confirm Close Running Workspace",
+                    detail,
                     "Close Workspace",
                     () => RequestCloseWorkspace(capturedWsId, bypassRunningConfirm: true));
                 return;
@@ -818,6 +1072,7 @@ public partial class MainWindow
         if (_activeTerminalRuntime is not null) UpdateProfileFooter(_activeTerminalRuntime);
         else TxtProfileInfo.Text = ws is not null ? $"{ws.Name} · Surface" : "No Workspace";
         RevalidateAssistantInsertUi();
+        _services.NotifyLiveStateChanged();
         if (focusActivePane)
             FocusActivePane();
     }
@@ -842,7 +1097,20 @@ public partial class MainWindow
                     title: term.Label,
                     workingDirectory: term.CurrentWorkingDirectory,
                     shellProfileId: term.Profile.ToString(),
-                    shellExecutable: term.Session.ShellExecutable);
+                    shellExecutable: term.Session.ShellExecutable,
+                    targetFilePath: term.Session.EditorTargetFilePath);
+            }
+
+            foreach (PaneTabGroup group in DynamicWorkspaceEngine.EnumerateGroups(ws.Root))
+            {
+                foreach (WorkspacePaneDescriptor p in group.Tabs)
+                {
+                    if (_paneRegistry.GetSurface(p.PaneId)?.PreviewControl is { } prev &&
+                        !string.IsNullOrWhiteSpace(prev.CurrentFilePath))
+                    {
+                        _workspaceEngine.UpdatePaneMetadata(ws, p.PaneId, targetFilePath: prev.CurrentFilePath);
+                    }
+                }
             }
         }
     }
@@ -1077,11 +1345,15 @@ public partial class MainWindow
         AddItem("Preset: Dual Terminal", () => OpenPresetWorkspace(WorkspacePresetKind.DualTerminal));
         AddItem("Preset: Development", () => OpenPresetWorkspace(WorkspacePresetKind.Development));
         AddItem("Preset: Project Workspace", () => OpenPresetWorkspace(WorkspacePresetKind.ProjectWorkspace));
+        AddItem("Preset: Coding Workspace (Neovim 4-Pane)", OpenCodingWorkspacePreset, "Coding Workspace Preset");
         menu.Items.Add(new Separator());
         AddItem("Split Pane Right (Alt+Shift+V)", () => SplitActivePane(SplitOrientation.Vertical), "Split Pane Right");
         AddItem("Split Pane Down (Alt+Shift+H)", () => SplitActivePane(SplitOrientation.Horizontal), "Split Pane Down");
+        AddItem("Add Editor Pane (Neovim)", () => SplitActivePane(SplitOrientation.Vertical, WorkspacePaneType.Editor));
         AddItem("Add Files Pane", () => SplitActivePane(SplitOrientation.Vertical, WorkspacePaneType.Files));
         AddItem("Add Projects Pane", () => SplitActivePane(SplitOrientation.Vertical, WorkspacePaneType.Projects));
+        AddItem("Add Verification Pane (UTAVO/ULVO)", () => SplitActivePane(SplitOrientation.Vertical, WorkspacePaneType.Verification));
+        AddItem("Add Visual Preview Pane", () => SplitActivePane(SplitOrientation.Vertical, WorkspacePaneType.VisualPreview));
         AddItem("Equalize Splits (Alt+Shift+B)", EqualizeActiveWorkspaceSplits, "Equalize Splits");
         menu.Items.Add(new Separator());
         AddItem("Duplicate Workspace Layout", DuplicateActiveWorkspaceLayout);
@@ -1135,14 +1407,18 @@ public partial class MainWindow
             return;
 
         List<TerminalPaneRuntime> busy = _paneRegistry.GetAllTerminals()
-            .Where(t => !t.Session.HasExited && EvaluateTerminalRuntime(t).ShouldConfirmTabClose).ToList();
+            .Where(t => !t.Session.HasExited && (t.IsEditor || EvaluateTerminalRuntime(t).ShouldConfirmTabClose)).ToList();
         if (busy.Count == 0) return;
 
         e.Cancel = true;
+        int editorCount = busy.Count(t => t.IsEditor);
         string names = string.Join(", ", busy.Select(t => t.Label));
+        string detail = editorCount > 0
+            ? $"This window has {editorCount} active Neovim editor pane(s) (unsaved buffer state cannot be verified without RPC) and {busy.Count} active session(s) ({names}).\n\nSave with :w/:wq first, or close this window anyway?"
+            : $"This window has {busy.Count} running terminal session(s) ({names}).\n\nClose this window anyway?";
         ShowDarkConfirmation(
-            "Confirm Close Window",
-            $"This window has {busy.Count} running terminal session(s) ({names}).\n\nClose this window anyway?",
+            editorCount > 0 ? "Confirm Close Window With Active Editor" : "Confirm Close Window",
+            detail,
             "Close Window",
             () => { _bypassWindowCloseConfirm = true; Close(); });
     }

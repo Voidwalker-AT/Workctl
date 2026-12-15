@@ -6,6 +6,7 @@ namespace WorkCtlNext.Workspaces;
 public enum WorkspacePaneType
 {
     Terminal,
+    Editor,
     Files,
     Projects,
     Assistant,
@@ -65,7 +66,8 @@ public sealed record WorkspacePaneDescriptor(
     bool IsSessionSpawned = false,
     DateTimeOffset? CreatedUtc = null,
     string? ShellProfileId = null,
-    string? ShellExecutable = null);
+    string? ShellExecutable = null,
+    string? TargetFilePath = null);
 
 /// <summary>
 /// Single-level internal tab group inside a layout leaf. Arbitrary recursive tab nesting is disallowed.

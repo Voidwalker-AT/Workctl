@@ -85,7 +85,7 @@ public partial class MainWindow
 
         ApplyModuleVisibilitySettings(s.Modules);
         UpdateTopBarTooltips(s.Shortcuts);
-        _services.ApplyLiveControlEnabled(s.LiveControl.Enabled);
+        _services.ApplyLiveControlEnabled(s.LiveControl.Enabled, s.LiveControl.AllowMutations);
     }
 
     private static bool IsEffectiveHighContrast(AppearanceSettings a)
@@ -962,10 +962,13 @@ public partial class MainWindow
             : $"{_activeTerminalRuntime.Label}: {(_activeTerminalRuntime.Buffer.HasShellIntegration ? "Verified (OSC 133 active)" : (_activeTerminalRuntime.Profile == TerminalShellProfile.Cmd ? "Unsupported (CMD fail-closed COPY fallback)" : "Unverified / Waiting for prompt"))}";
         SettingsContentHost.Children.Add(MakeHelpText($"Active Shell Integration Status: {activeInt}", "TextPrimaryBrush"));
 
-        AddSettingRow("Live Native Command Control (Local Named Pipe IPC)", "Allows local same-user WorkCtl CLI (wctl) commands to inspect and control this running WorkCtl instance over a local-only Windows Named Pipe. Disabling keeps WorkCtl fully usable standalone.", "IMMEDIATE",
-            MakeCheckBox("Enable local live command control", d.LiveControl.Enabled, v => { d.LiveControl.Enabled = v; MarkSettingsDirty(); }));
+        AddSettingRow("Live Native Command Control (Local Named Pipe IPC)", "Allows local same-user WorkCtl CLI (wctl) commands to inspect this running WorkCtl instance over a local-only Windows Named Pipe. Disabling keeps WorkCtl fully usable standalone.", "IMMEDIATE",
+            MakeCheckBox("Enable local live command control (read-only by default)", d.LiveControl.Enabled, v => { d.LiveControl.Enabled = v; MarkSettingsDirty(); }));
 
-        string ipcDiag = $"Live Control: {(_services.IsLiveControlRunning ? "Enabled" : "Disabled")} · Protocol: v{WorkCtlNext.Ipc.IpcProtocol.ProtocolVersion} · Instance: {_services.InstanceId} · Endpoint: {(_services.IsLiveControlRunning ? (_services.ActivePipeName ?? "active") : "stopped")}";
+        AddSettingRow("Live Control Mutations (Opt-In)", "Allows local same-user wctl commands to perform controlled non-destructive UI mutations (new/switch workspace, split/focus/maximize pane, open surface). Default: Off. Arbitrary shell execution and raw stdin injection remain permanently disabled.", "IMMEDIATE",
+            MakeCheckBox("Allow controlled live UI mutations (opt-in)", d.LiveControl.AllowMutations, v => { d.LiveControl.AllowMutations = v; MarkSettingsDirty(); }));
+
+        string ipcDiag = $"Live Control: {(_services.IsLiveControlRunning ? "Enabled" : "Disabled")} · Mutations: {(_services.IsLiveControlMutationsEnabled ? "Opted-In" : "Disabled (Read-Only)")} · Protocol: v{WorkCtlNext.Ipc.IpcProtocol.ProtocolVersion} · Instance: {_services.InstanceId} · Endpoint: {(_services.IsLiveControlRunning ? (_services.ActivePipeName ?? "active") : "stopped")}";
         SettingsContentHost.Children.Add(MakeHelpText(ipcDiag, "TextSecondaryBrush"));
     }
 

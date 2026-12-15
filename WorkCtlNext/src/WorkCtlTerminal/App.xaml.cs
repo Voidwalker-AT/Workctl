@@ -82,7 +82,10 @@ public partial class App : Application
 
         Services = new AppServices(validatedSettingsPath);
         WorkCtlNext.Core.SettingsLoadResult initialSettings = Services.SettingsStore.Load();
-        Services.ConfigureLiveControlHost(OpenNewWindow, enabled: initialSettings.Settings.LiveControl.Enabled);
+        Services.ConfigureLiveControlHost(
+            OpenNewWindow,
+            enabled: initialSettings.Settings.LiveControl.Enabled,
+            allowMutations: initialSettings.Settings.LiveControl.AllowMutations);
         var win = new MainWindow(Services, profile, initialCwd, restoreSavedLayout: true);
         MainWindow = win;
         win.Show();

@@ -22,7 +22,7 @@ public sealed record WorkCtlVersionSnapshot(
 /// </summary>
 public static class WorkCtlVersionInfo
 {
-    public const string FallbackVersion = "0.5.2-b";
+    public const string FallbackVersion = "0.6.0";
 
     public static WorkCtlVersionSnapshot GetCurrent(Assembly? assembly = null)
     {
