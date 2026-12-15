@@ -623,8 +623,10 @@ public static class ShortcutRegistry
                     return lastDict.Snapshot;
                 }
 
-                ShortcutLookupSnapshot snap = GetOrBuildByFingerprint(bindings, epoch);
-                _threadLastDictSnapshot = CaptureCachedDict(dict, epoch, snap);
+                (ShortcutLookupSnapshot snap, ulong verifiedKey) = GetOrBuildByFingerprint(bindings, epoch);
+                CachedDictSnapshot candidate = CaptureCachedDict(dict, epoch, snap);
+                if (ComputeCachedDictFingerprint(candidate) == verifiedKey)
+                    _threadLastDictSnapshot = candidate;
                 return snap;
             }
             catch (InvalidOperationException)
@@ -664,29 +666,47 @@ public static class ShortcutRegistry
             }
         }
 
-        return GetOrBuildByFingerprint(bindings, epoch);
+        return GetOrBuildByFingerprint(bindings, epoch).Snapshot;
     }
 
-    private static ShortcutLookupSnapshot GetOrBuildByFingerprint(IReadOnlyDictionary<string, string> bindings, int epoch)
+    private static ulong ComputeCachedDictFingerprint(CachedDictSnapshot cached)
+    {
+        ulong acc = (ulong)(uint)cached.Keys.Length * 1099511628211UL;
+        for (int i = 0; i < cached.Keys.Length; i++)
+        {
+            ulong entry = HashStringFast(cached.Keys[i]) ^ (HashStringFast(cached.Values[i]) * 0x9E3779B97F4A7C15UL);
+            acc = (acc ^ entry) * 1099511628211UL;
+        }
+        return acc;
+    }
+
+    private static (ShortcutLookupSnapshot Snapshot, ulong VerifiedKey) GetOrBuildByFingerprint(IReadOnlyDictionary<string, string> bindings, int epoch)
     {
         ulong key = ComputeBindingsFingerprint(bindings);
         CachedFingerprintSnapshot? last = _threadLastSnapshot;
         if (last is not null && last.Key == key && last.Epoch == epoch)
-            return last.Snapshot;
+            return (last.Snapshot, key);
 
         lock (CacheLock)
         {
             if (ResolvedTableCache.TryGetValue(key, out ShortcutLookupSnapshot? cached))
             {
                 _threadLastSnapshot = new CachedFingerprintSnapshot(key, epoch, cached);
-                return cached;
+                return (cached, key);
             }
         }
 
-        ShortcutLookupSnapshot built = CreateLookupSnapshot(bindings);
+        // Cold path: snapshot bindings ONCE into an isolated local dictionary so concurrent mutation
+        // between fingerprinting and snapshot construction can never poison ResolvedTableCache.
+        var frozenCopy = new Dictionary<string, string>(bindings.Count, StringComparer.OrdinalIgnoreCase);
+        foreach (KeyValuePair<string, string> kv in bindings)
+            frozenCopy[kv.Key] = kv.Value;
+
+        ulong verifiedKey = ComputeBindingsFingerprint(frozenCopy);
+        ShortcutLookupSnapshot built = CreateLookupSnapshot(frozenCopy);
         lock (CacheLock)
         {
-            if (!ResolvedTableCache.ContainsKey(key))
+            if (!ResolvedTableCache.ContainsKey(verifiedKey))
             {
                 if (ResolvedTableCache.Count >= MaxResolvedTableCacheEntries && CacheOrder.First is not null)
                 {
@@ -694,12 +714,12 @@ public static class ShortcutRegistry
                     CacheOrder.RemoveFirst();
                     ResolvedTableCache.Remove(oldest);
                 }
-                ResolvedTableCache[key] = built;
-                CacheOrder.AddLast(key);
+                ResolvedTableCache[verifiedKey] = built;
+                CacheOrder.AddLast(verifiedKey);
             }
-            ShortcutLookupSnapshot snap = ResolvedTableCache[key];
-            _threadLastSnapshot = new CachedFingerprintSnapshot(key, epoch, snap);
-            return snap;
+            ShortcutLookupSnapshot snap = ResolvedTableCache[verifiedKey];
+            _threadLastSnapshot = new CachedFingerprintSnapshot(verifiedKey, epoch, snap);
+            return (snap, verifiedKey);
         }
     }
 

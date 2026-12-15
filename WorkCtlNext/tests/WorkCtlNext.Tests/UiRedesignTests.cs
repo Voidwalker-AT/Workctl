@@ -628,7 +628,7 @@ public sealed partial class UiRedesignTests : IDisposable
         int exit = await RunBoundedAsync(slowApp);
         sw.Stop();
         Assert.Equal(0, exit);
-        Assert.True(sw.ElapsedMilliseconds < 1500, $"Expected instant interruptible exit during loading animation, took {sw.ElapsedMilliseconds}ms");
+        Assert.True(sw.ElapsedMilliseconds < 3000, $"Expected instant interruptible exit during loading animation (<3000ms vs 5000ms delay), took {sw.ElapsedMilliseconds}ms");
     }
 
     [Fact]

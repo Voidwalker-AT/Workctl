@@ -3,6 +3,16 @@ using WorkCtlNext.Core;
 
 namespace WorkCtlNext.Workspaces;
 
+public enum EditorLaunchStatus
+{
+    PaneCreated,
+    EditorLaunching,
+    EditorProcessStarted,
+    EditorReady,
+    EditorUnavailable,
+    EditorLaunchFailed
+}
+
 public sealed record NeovimLaunchPlan(
     bool Ready,
     string? ExecutablePath,
@@ -59,21 +69,13 @@ public static class NeovimEditorService
 
     public static string? ResolveWorkCtlInitLuaPath()
     {
-        // Search relative to AppContext.BaseDirectory (upwards to repo root) and current working directory.
-        string[] roots = [AppContext.BaseDirectory, Environment.CurrentDirectory];
-        foreach (string start in roots)
-        {
-            if (string.IsNullOrWhiteSpace(start)) continue;
-            var dir = new DirectoryInfo(start);
-            for (int depth = 0; depth < 8 && dir is not null; depth++)
-            {
-                string candidate = Path.Combine(dir.FullName, "editor", "neovim", "init.lua");
-                if (File.Exists(candidate))
-                    return candidate;
-                dir = dir.Parent;
-            }
-        }
-        return null;
+        // Strictly resolve from the trusted application-owned packaged resource directory.
+        // Never search Environment.CurrentDirectory or arbitrary user project directories.
+        if (string.IsNullOrWhiteSpace(AppContext.BaseDirectory))
+            return null;
+
+        string packaged = Path.Combine(AppContext.BaseDirectory, "editor", "neovim", "init.lua");
+        return File.Exists(packaged) ? Path.GetFullPath(packaged) : null;
     }
 
     private static readonly HashSet<string> ReservedDeviceNames = new(StringComparer.OrdinalIgnoreCase)
@@ -207,9 +209,21 @@ public static class NeovimEditorService
         string? explicitInitLuaPath = null,
         IReadOnlyDictionary<string, string>? extraEnvironmentVariables = null)
     {
-        string? exe = !string.IsNullOrWhiteSpace(explicitNeovimExecutable) && File.Exists(explicitNeovimExecutable)
-            ? explicitNeovimExecutable
-            : ResolveNeovimExecutable();
+        string? exe;
+        if (!string.IsNullOrWhiteSpace(explicitNeovimExecutable))
+        {
+            if (!File.Exists(explicitNeovimExecutable))
+            {
+                return new NeovimLaunchPlan(
+                    false, null, null, null, null, [], new Dictionary<string, string>(),
+                    $"Explicit Neovim executable was not found: {explicitNeovimExecutable}");
+            }
+            exe = explicitNeovimExecutable;
+        }
+        else
+        {
+            exe = ResolveNeovimExecutable();
+        }
         if (string.IsNullOrWhiteSpace(exe))
         {
             return new NeovimLaunchPlan(
@@ -254,15 +268,29 @@ public static class NeovimEditorService
         string? initLua = null;
         if (useWorkCtlConfig)
         {
-            initLua = !string.IsNullOrWhiteSpace(explicitInitLuaPath) && File.Exists(explicitInitLuaPath)
-                ? explicitInitLuaPath
-                : ResolveWorkCtlInitLuaPath();
-            env["NVIM_APPNAME"] = IsolatedAppName;
-            if (!string.IsNullOrWhiteSpace(initLua))
+            if (!string.IsNullOrWhiteSpace(explicitInitLuaPath))
             {
-                args.Add("-u");
-                args.Add(initLua);
+                if (!File.Exists(explicitInitLuaPath))
+                {
+                    return new NeovimLaunchPlan(
+                        false, exe, cwd, validatedFile, null, [], new Dictionary<string, string>(),
+                        $"Trusted WorkCtl Neovim configuration is unavailable (missing explicit init.lua: {explicitInitLuaPath}).");
+                }
+                initLua = Path.GetFullPath(explicitInitLuaPath);
             }
+            else
+            {
+                initLua = ResolveWorkCtlInitLuaPath();
+            }
+            if (string.IsNullOrWhiteSpace(initLua))
+            {
+                return new NeovimLaunchPlan(
+                    false, exe, cwd, validatedFile, null, [], new Dictionary<string, string>(),
+                    "Trusted WorkCtl Neovim configuration is unavailable (missing packaged editor/neovim/init.lua).");
+            }
+            env["NVIM_APPNAME"] = IsolatedAppName;
+            args.Add("-u");
+            args.Add(initLua);
         }
 
         if (validatedFile is not null)

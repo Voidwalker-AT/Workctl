@@ -64,6 +64,65 @@ public partial class MainWindow
     internal bool HasPane(string paneId)
         => _workspaceEngine.Workspaces.Any(w => _workspaceEngine.FindPaneById(w, paneId).Pane is not null);
 
+    internal bool HasPaneInWorkspace(string workspaceId, string paneId)
+    {
+        WorkspaceTabState? ws = _workspaceEngine.Workspaces.FirstOrDefault(w => string.Equals(w.WorkspaceId, workspaceId, StringComparison.OrdinalIgnoreCase));
+        return ws is not null && _workspaceEngine.FindPaneById(ws, paneId).Pane is not null;
+    }
+
+    internal bool HasSession(string sessionId)
+        => FindPaneIdForSession(sessionId) is not null;
+
+    internal bool HasSessionInWorkspace(string workspaceId, string sessionId)
+    {
+        WorkspaceTabState? ws = _workspaceEngine.Workspaces.FirstOrDefault(w => string.Equals(w.WorkspaceId, workspaceId, StringComparison.OrdinalIgnoreCase));
+        if (ws is null) return false;
+        foreach (PaneTabGroup group in DynamicWorkspaceEngine.EnumerateGroups(ws.Root))
+        {
+            foreach (WorkspacePaneDescriptor pane in group.Tabs)
+            {
+                _paneRegistry.TryGet(pane.PaneId, out IPaneRuntime? rt);
+                string? liveSessionId = (rt as TerminalPaneRuntime)?.SessionId ?? pane.SessionId;
+                if (string.Equals(liveSessionId, sessionId, StringComparison.OrdinalIgnoreCase))
+                    return true;
+            }
+        }
+        return false;
+    }
+
+    internal bool HasSessionInPane(string paneId, string sessionId)
+    {
+        foreach (WorkspaceTabState ws in _workspaceEngine.Workspaces)
+        {
+            (_, WorkspacePaneDescriptor? pane) = _workspaceEngine.FindPaneById(ws, paneId);
+            if (pane is not null)
+            {
+                _paneRegistry.TryGet(pane.PaneId, out IPaneRuntime? rt);
+                string? liveSessionId = (rt as TerminalPaneRuntime)?.SessionId ?? pane.SessionId;
+                return string.Equals(liveSessionId, sessionId, StringComparison.OrdinalIgnoreCase);
+            }
+        }
+        return false;
+    }
+
+    internal string? FindPaneIdForSession(string sessionId)
+    {
+        foreach (WorkspaceTabState ws in _workspaceEngine.Workspaces)
+        {
+            foreach (PaneTabGroup group in DynamicWorkspaceEngine.EnumerateGroups(ws.Root))
+            {
+                foreach (WorkspacePaneDescriptor pane in group.Tabs)
+                {
+                    _paneRegistry.TryGet(pane.PaneId, out IPaneRuntime? rt);
+                    string? liveSessionId = (rt as TerminalPaneRuntime)?.SessionId ?? pane.SessionId;
+                    if (string.Equals(liveSessionId, sessionId, StringComparison.OrdinalIgnoreCase))
+                        return pane.PaneId;
+                }
+            }
+        }
+        return null;
+    }
+
     internal IReadOnlyList<object> GetLivePanes(string? filterWorkspaceId = null)
     {
         var list = new List<object>();
@@ -81,6 +140,7 @@ public partial class MainWindow
                 {
                     _paneRegistry.TryGet(pane.PaneId, out IPaneRuntime? rt);
                     TerminalPaneRuntime? termRt = rt as TerminalPaneRuntime;
+                    Surfaces.VisualPreviewPaneControl? previewCtrl = rt?.VisualRoot as Surfaces.VisualPreviewPaneControl;
                     list.Add(new
                     {
                         windowId = _windowId,
@@ -91,8 +151,14 @@ public partial class MainWindow
                         title = termRt?.Label ?? pane.Title,
                         isActive = isActiveGroup && string.Equals(group.ActivePane?.PaneId, pane.PaneId, StringComparison.OrdinalIgnoreCase),
                         sessionId = termRt?.SessionId ?? pane.SessionId,
+                        pid = termRt?.Session.ProcessId,
+                        hasExited = termRt?.Session.HasExited,
                         workingDirectory = termRt?.CurrentWorkingDirectory ?? pane.WorkingDirectory,
-                        targetFilePath = termRt?.Session.EditorTargetFilePath ?? pane.TargetFilePath
+                        targetFilePath = termRt?.Session.EditorTargetFilePath ?? previewCtrl?.CurrentFilePath ?? pane.TargetFilePath,
+                        previewState = previewCtrl?.State.ToString(),
+                        previewError = previewCtrl?.LastError,
+                        renderedWidthPx = previewCtrl?.RenderedWidthPx,
+                        renderedHeightPx = previewCtrl?.RenderedHeightPx
                     });
                 }
             }
@@ -270,17 +336,24 @@ public partial class MainWindow
         if (ws is null)
             return (false, "Target workspace was not found.", null);
 
-        (bool ok, string? err, string? paneId) = OpenEditorPaneInWorkspace(ws.WorkspaceId, filePath, cwd);
-        if (!ok) return (false, err ?? "Could not open Neovim editor pane.", null);
-
-        return (true, null, new
+        EditorOpenOutcome outcome = OpenEditorPaneInWorkspace(ws.WorkspaceId, filePath, cwd);
+        object payload = new
         {
             windowId = _windowId,
             workspaceId = ws.WorkspaceId,
-            paneId,
-            filePath,
-            opened = true
-        });
+            status = outcome.Status.ToString(),
+            paneId = outcome.PaneId,
+            sessionId = outcome.SessionId,
+            pid = outcome.Pid,
+            requestedWorkingDirectory = outcome.RequestedWorkingDirectory,
+            actualWorkingDirectory = outcome.ActualWorkingDirectory,
+            filePath = outcome.TargetFilePath ?? filePath,
+            opened = outcome.Ok
+        };
+        if (!outcome.Ok)
+            return (false, outcome.Error ?? "Could not open Neovim editor pane.", payload);
+
+        return (true, null, payload);
     }
 
     internal (bool Ok, string? Error, object? Data) IpcOpenPreview(string filePath, string? targetWorkspaceId = null)
@@ -301,6 +374,7 @@ public partial class MainWindow
             paneId,
             filePath,
             previewKind,
+            previewState = PreviewLifecycleState.Loading.ToString(),
             status = "validated_and_loading",
             opened = true
         });
@@ -394,6 +468,7 @@ public partial class MainWindow
             windowId = _windowId,
             layoutName = clean,
             restoredMode = "append_only",
+            restoreScope = "layout_and_launch_targets",
             existingWorkspacesPreserved = _workspaceEngine.Workspaces.Count >= priorCount,
             priorWorkspaceCount = priorCount,
             workspaceCount = _workspaceEngine.Workspaces.Count,

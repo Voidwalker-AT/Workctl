@@ -30,10 +30,16 @@ public sealed class VisualPreviewPaneControl : UserControl
     private string? _currentPath;
     private string? _projectId;
     private long _activeSeq;
+    private CancellationTokenSource? _loadCts;
     private bool _fitMode = true;
     private double _zoom = 1.0;
 
     public string? CurrentFilePath => _currentPath;
+    public PreviewLifecycleState State { get; private set; } = PreviewLifecycleState.Requested;
+    public string? LastError { get; private set; }
+    public int? RenderedWidthPx { get; private set; }
+    public int? RenderedHeightPx { get; private set; }
+    public string? RenderedTextPreview => _textPreview.Visibility == Visibility.Visible ? _textPreview.Text : null;
 
     public VisualPreviewPaneControl()
     {
@@ -193,13 +199,28 @@ public sealed class VisualPreviewPaneControl : UserControl
         }
     }
 
-    public async Task LoadFileAsync(string filePath, string? projectId = null)
+    public Task LoadFileAsync(string filePath, string? projectId = null)
+        => LoadCoreAsync(filePath, preloaded: null, projectId: projectId);
+
+    public Task LoadPreloadedAsync(VisualPreviewResult preloaded, string? projectId = null)
+        => LoadCoreAsync(preloaded.FilePath, preloaded: preloaded, projectId: projectId);
+
+    private async Task LoadCoreAsync(string filePath, VisualPreviewResult? preloaded, string? projectId)
     {
         _currentPath = filePath;
         _projectId = projectId;
+        LastError = null;
+        RenderedWidthPx = null;
+        RenderedHeightPx = null;
+        State = PreviewLifecycleState.Requested;
+
+        CancellationTokenSource nextCts = new();
+        CancellationTokenSource? prevCts = Interlocked.Exchange(ref _loadCts, nextCts);
+        try { prevCts?.Cancel(); prevCts?.Dispose(); } catch { }
+        CancellationToken ct = nextCts.Token;
 
         _titleText.Text = Path.GetFileName(filePath);
-        _metaText.Text = "Loading preview...";
+        _metaText.Text = "Validating preview...";
         _stateText.Text = "Loading...";
         _stateText.Visibility = Visibility.Visible;
         _imageScroller.Visibility = Visibility.Collapsed;
@@ -208,70 +229,115 @@ public sealed class VisualPreviewPaneControl : UserControl
 
         long seq = _previewService.BeginRequest();
         _activeSeq = seq;
-        VisualPreviewResult result = await Task.Run(() => _previewService.LoadPreview(filePath, seq)).ConfigureAwait(true);
-        if (result.IsStale || _activeSeq != seq)
-            return;
+        State = preloaded is null ? PreviewLifecycleState.Validating : PreviewLifecycleState.Loading;
 
-        if (!result.Succeeded)
+        try
         {
-            _metaText.Text = $"{result.Kind} · {result.ErrorMessage}";
-            _stateText.Text = result.ErrorMessage ?? "Preview unavailable.";
-            _stateText.Visibility = Visibility.Visible;
-            return;
-        }
+            VisualPreviewResult result = preloaded is not null
+                ? preloaded
+                : await Task.Run(() => _previewService.LoadPreview(filePath, seq, ct), ct).ConfigureAwait(true);
 
-        if (result.Kind == PreviewKind.RasterImage)
-        {
-            try
+            if (ct.IsCancellationRequested || result.IsStale || _activeSeq != seq)
             {
+                if (_activeSeq == seq) State = PreviewLifecycleState.Cancelled;
+                return;
+            }
+
+            if (!result.Succeeded)
+            {
+                State = PreviewLifecycleState.Failed;
+                LastError = result.ErrorMessage ?? "Preview unavailable.";
+                _metaText.Text = $"Failed · {result.Kind} · {LastError}";
+                _stateText.Text = LastError;
+                _stateText.Visibility = Visibility.Visible;
+                return;
+            }
+
+            if (result.Kind == PreviewKind.RasterImage)
+            {
+                State = PreviewLifecycleState.Loading;
                 if (result.ImageBytes is null || result.ImageBytes.Length == 0)
                 {
-                    _metaText.Text = "Image decode error";
-                    _stateText.Text = "Validated image buffer was empty.";
+                    State = PreviewLifecycleState.Failed;
+                    LastError = "Validated image buffer was empty.";
+                    _metaText.Text = "Failed · Image decode error";
+                    _stateText.Text = LastError;
                     _stateText.Visibility = Visibility.Visible;
                     return;
                 }
 
-                using var ms = new MemoryStream(result.ImageBytes);
-                var bmp = new BitmapImage();
-                bmp.BeginInit();
-                bmp.CacheOption = BitmapCacheOption.OnLoad;
-                bmp.CreateOptions = BitmapCreateOptions.IgnoreImageCache;
-                bmp.StreamSource = ms;
-                bmp.EndInit();
-                bmp.Freeze();
+                byte[] exactBytes = result.ImageBytes;
+                // Decode bounded raster image off the UI thread and Freeze() for safe WPF UI thread handoff.
+                (BitmapImage? bmp, string? decodeErr) = await Task.Run(() =>
+                {
+                    ct.ThrowIfCancellationRequested();
+                    try
+                    {
+                        using var ms = new MemoryStream(exactBytes, writable: false);
+                        var image = new BitmapImage();
+                        image.BeginInit();
+                        image.CacheOption = BitmapCacheOption.OnLoad;
+                        image.StreamSource = ms;
+                        image.EndInit();
+                        image.Freeze();
+                        return (image, (string?)null);
+                    }
+                    catch (Exception ex)
+                    {
+                        return ((BitmapImage?)null, ex.Message);
+                    }
+                }, ct).ConfigureAwait(true);
+
+                if (ct.IsCancellationRequested || _activeSeq != seq)
+                {
+                    if (_activeSeq == seq) State = PreviewLifecycleState.Cancelled;
+                    return;
+                }
+
+                if (bmp is null)
+                {
+                    State = PreviewLifecycleState.Failed;
+                    LastError = decodeErr ?? "Could not decode image.";
+                    _metaText.Text = "Failed · Image decode error";
+                    _stateText.Text = $"Could not decode image: {LastError}";
+                    _stateText.Visibility = Visibility.Visible;
+                    return;
+                }
 
                 _imageControl.Source = bmp;
                 _fitMode = true;
                 _zoom = 1.0;
                 ApplyImageZoom();
 
-                _metaText.Text = $"Image · {result.ImageWidthPx}×{result.ImageHeightPx} px · {FormatBytes(result.FileSizeBytes)}" +
+                RenderedWidthPx = bmp.PixelWidth;
+                RenderedHeightPx = bmp.PixelHeight;
+                State = PreviewLifecycleState.Rendered;
+                _metaText.Text = $"Rendered · Image · {bmp.PixelWidth}×{bmp.PixelHeight} px · {FormatBytes(result.FileSizeBytes)}" +
                     (string.IsNullOrWhiteSpace(projectId) ? "" : $" · {projectId}");
                 _stateText.Visibility = Visibility.Collapsed;
                 _textPreview.Visibility = Visibility.Collapsed;
                 _imageScroller.Visibility = Visibility.Visible;
                 SetImageControlsEnabled(true);
+                return;
             }
-            catch (Exception ex)
-            {
-                _metaText.Text = "Image decode error";
-                _stateText.Text = $"Could not decode image: {ex.Message}";
-                _stateText.Visibility = Visibility.Visible;
-            }
-            return;
-        }
 
-        if (result.Kind is PreviewKind.PlainText or PreviewKind.Markdown or PreviewKind.Json or PreviewKind.Csv)
+            if (result.Kind is PreviewKind.PlainText or PreviewKind.Markdown or PreviewKind.Json or PreviewKind.Csv)
+            {
+                _textPreview.Text = result.TextContent ?? string.Empty;
+                State = PreviewLifecycleState.Rendered;
+                _metaText.Text = $"Rendered · {result.Kind} · {FormatBytes(result.FileSizeBytes)}" +
+                    (result.Truncated ? " · Truncated to 64 KB" : "") +
+                    (string.IsNullOrWhiteSpace(projectId) ? "" : $" · {projectId}");
+                _stateText.Visibility = Visibility.Collapsed;
+                _imageScroller.Visibility = Visibility.Collapsed;
+                _textPreview.Visibility = Visibility.Visible;
+                SetImageControlsEnabled(false);
+            }
+        }
+        catch (OperationCanceledException)
         {
-            _textPreview.Text = result.TextContent ?? string.Empty;
-            _metaText.Text = $"{result.Kind} · {FormatBytes(result.FileSizeBytes)}" +
-                (result.Truncated ? " · Truncated to 64 KB" : "") +
-                (string.IsNullOrWhiteSpace(projectId) ? "" : $" · {projectId}");
-            _stateText.Visibility = Visibility.Collapsed;
-            _imageScroller.Visibility = Visibility.Collapsed;
-            _textPreview.Visibility = Visibility.Visible;
-            SetImageControlsEnabled(false);
+            if (_activeSeq == seq)
+                State = PreviewLifecycleState.Cancelled;
         }
     }
 

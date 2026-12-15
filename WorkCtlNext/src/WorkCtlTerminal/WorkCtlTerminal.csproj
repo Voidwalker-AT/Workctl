@@ -11,5 +11,9 @@
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="..\WorkCtlNext\WorkCtlNext.csproj" />
+    <Content Include="..\..\editor\neovim\**\*">
+      <Link>editor\neovim\%(RecursiveDir)%(Filename)%(Extension)</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </Content>
   </ItemGroup>
 </Project>

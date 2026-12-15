@@ -57,6 +57,11 @@ public sealed class StartupSettings
     public string StartingDirectoryMode { get; set; } = "WorkspaceRoot";
     public string? CustomStartingDirectory { get; set; }
     public bool ConfirmCloseRunningTab { get; set; } = true;
+    /// <summary>
+    /// Independent safeguard for active Neovim editor panes (default: true).
+    /// Disabling general ConfirmCloseRunningTab does not disable editor close protection.
+    /// </summary>
+    public bool ConfirmCloseActiveEditor { get; set; } = true;
 
     [JsonExtensionData]
     public Dictionary<string, JsonElement>? UnknownFields { get; set; }

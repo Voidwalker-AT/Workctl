@@ -99,9 +99,9 @@ public sealed class TerminalIpcActionHost : IWorkCtlLiveCommandHost
         if (windows.Count == 0)
             return Error(req, IpcErrorCodes.ServerShuttingDown, "No open WorkCtl windows.");
 
-        MainWindow? targetWindow = ResolveWindow(windows, req.TargetWindowId, out string? winErr);
-        if (winErr is not null)
-            return Error(req, IpcErrorCodes.StaleTarget, winErr);
+        MainWindow? targetWindow = ResolveAndValidateTargetHierarchy(windows, req, out string? targetErr);
+        if (targetErr is not null)
+            return Error(req, IpcErrorCodes.StaleTarget, targetErr);
 
         string cmd = req.Command.Trim().ToLowerInvariant();
 
@@ -362,7 +362,19 @@ public sealed class TerminalIpcActionHost : IWorkCtlLiveCommandHost
             case "open.editor":
             {
                 (bool ok, string? err, object? data) = targetWindow.IpcOpenEditor(Arg("file"), Arg("cwd"), req.TargetWorkspaceId);
-                if (!ok) return Error(req, IpcErrorCodes.InvalidRequest, err ?? "Could not open Neovim editor.");
+                if (!ok)
+                {
+                    return new IpcResponseEnvelope(
+                        ProtocolVersion: IpcProtocol.ProtocolVersion,
+                        RequestId: req.RequestId,
+                        Ok: false,
+                        Command: req.Command,
+                        InstanceId: InstanceId,
+                        StateRevision: CurrentStateRevision,
+                        Data: data,
+                        ErrorCode: IpcErrorCodes.InvalidRequest,
+                        ErrorMessage: err ?? "Could not open Neovim editor.");
+                }
                 BumpStateRevision();
                 return Ok(req, data);
             }
@@ -379,6 +391,128 @@ public sealed class TerminalIpcActionHost : IWorkCtlLiveCommandHost
             default:
                 return Error(req, IpcErrorCodes.UnknownCommand, $"Unknown mutating command '{req.Command}'.");
         }
+    }
+
+    private static MainWindow? ResolveAndValidateTargetHierarchy(
+        IReadOnlyList<MainWindow> windows,
+        IpcRequestEnvelope req,
+        out string? error)
+    {
+        error = null;
+        string? winId = string.IsNullOrWhiteSpace(req.TargetWindowId) ? null : req.TargetWindowId.Trim();
+        string? wsId = string.IsNullOrWhiteSpace(req.TargetWorkspaceId) ? null : req.TargetWorkspaceId.Trim();
+        string? paneId = string.IsNullOrWhiteSpace(req.TargetPaneId) ? null : req.TargetPaneId.Trim();
+        string? sessId = string.IsNullOrWhiteSpace(req.TargetSessionId) ? null : req.TargetSessionId.Trim();
+
+        MainWindow? targetWindow;
+        if (winId is not null)
+        {
+            targetWindow = ResolveWindow(windows, winId, out error);
+            if (error is not null || targetWindow is null)
+                return null;
+        }
+        else if (wsId is not null)
+        {
+            List<MainWindow> matches = windows.Where(w => w.HasWorkspace(wsId)).ToList();
+            if (matches.Count == 0)
+            {
+                error = $"Target workspace '{wsId}' was not found in any open window.";
+                return null;
+            }
+            if (matches.Count > 1)
+            {
+                error = $"Target workspace '{wsId}' matched multiple open windows; specify --window explicitly.";
+                return null;
+            }
+            targetWindow = matches[0];
+        }
+        else if (paneId is not null)
+        {
+            List<MainWindow> matches = windows.Where(w => w.HasPane(paneId)).ToList();
+            if (matches.Count == 0)
+            {
+                error = $"Target pane '{paneId}' was not found in any open window.";
+                return null;
+            }
+            if (matches.Count > 1)
+            {
+                error = $"Target pane '{paneId}' matched multiple open windows; specify --window explicitly.";
+                return null;
+            }
+            targetWindow = matches[0];
+        }
+        else if (sessId is not null)
+        {
+            List<MainWindow> matches = windows.Where(w => w.HasSession(sessId)).ToList();
+            if (matches.Count == 0)
+            {
+                error = $"Target session '{sessId}' was not found in any open window.";
+                return null;
+            }
+            if (matches.Count > 1)
+            {
+                error = $"Target session '{sessId}' matched multiple open windows; specify --window explicitly.";
+                return null;
+            }
+            targetWindow = matches[0];
+        }
+        else
+        {
+            targetWindow = ResolveWindow(windows, null, out error);
+            if (error is not null || targetWindow is null)
+                return null;
+        }
+
+        // Strict hierarchical containment validation: Window -> Workspace -> Pane -> Session
+        if (wsId is not null && !targetWindow.HasWorkspace(wsId))
+        {
+            error = $"Workspace '{wsId}' does not belong to target window '{targetWindow.WindowId}'.";
+            return null;
+        }
+
+        if (paneId is not null)
+        {
+            if (wsId is not null)
+            {
+                if (!targetWindow.HasPaneInWorkspace(wsId, paneId))
+                {
+                    error = $"Pane '{paneId}' does not belong to workspace '{wsId}' in window '{targetWindow.WindowId}'.";
+                    return null;
+                }
+            }
+            else if (!targetWindow.HasPane(paneId))
+            {
+                error = $"Pane '{paneId}' does not belong to target window '{targetWindow.WindowId}'.";
+                return null;
+            }
+        }
+
+        if (sessId is not null)
+        {
+            if (paneId is not null)
+            {
+                if (!targetWindow.HasSessionInPane(paneId, sessId))
+                {
+                    error = $"Session '{sessId}' does not belong to pane '{paneId}' in window '{targetWindow.WindowId}'.";
+                    return null;
+                }
+            }
+            else if (wsId is not null)
+            {
+                if (!targetWindow.HasSessionInWorkspace(wsId, sessId))
+                {
+                    error = $"Session '{sessId}' does not belong to workspace '{wsId}' in window '{targetWindow.WindowId}'.";
+                    return null;
+                }
+            }
+            else if (!targetWindow.HasSession(sessId))
+            {
+                error = $"Session '{sessId}' does not belong to target window '{targetWindow.WindowId}'.";
+                return null;
+            }
+        }
+
+        return targetWindow;
     }
 
     private static MainWindow? ResolveWindow(IReadOnlyList<MainWindow> windows, string? targetWindowId, out string? error)

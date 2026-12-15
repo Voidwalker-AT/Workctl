@@ -136,12 +136,12 @@ public static class LiveIpcCliRouter
                     pretty = true;
                     break;
                 case "--confirm":
-                    confirmed = true;
-                    break;
+                    return EmitEnvelopeError(stdout, stderr, 2, capabilityId, "INVALID_ARGUMENTS",
+                        "Option '--confirm' is obsolete on live WorkCtl commands. Use '--expected-revision <n>' for optimistic concurrency.", pretty, sw.ElapsedMilliseconds);
                 case "--force":
                 case "-f":
                     return EmitEnvelopeError(stdout, stderr, 2, capabilityId, "POLICY_BLOCKED",
-                        "Unrestricted '--force' is prohibited on live WorkCtl mutations. Use '--expected-revision <n>' (and '--confirm' where required).", pretty, sw.ElapsedMilliseconds);
+                        "Unrestricted '--force' is prohibited on live WorkCtl mutations. Use '--expected-revision <n>'.", pretty, sw.ElapsedMilliseconds);
                 case "--instance":
                     if (i + 1 >= flagArgs.Length) return EmitEnvelopeError(stdout, stderr, 2, capabilityId, "INVALID_ARGUMENTS", "Missing value for '--instance'.", pretty, sw.ElapsedMilliseconds);
                     explicitInstance = flagArgs[++i];

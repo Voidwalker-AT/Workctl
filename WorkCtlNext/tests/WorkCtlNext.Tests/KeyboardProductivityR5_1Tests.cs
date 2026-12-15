@@ -341,7 +341,7 @@ public sealed class KeyboardProductivityR5_1Tests
         using var readerStarted = new ManualResetEventSlim(false);
         int reads = 0;
 
-        Task reader = Task.Run(() =>
+        Task reader = Task.Factory.StartNew(() =>
         {
             while (!cts.IsCancellationRequested)
             {
@@ -351,7 +351,7 @@ public sealed class KeyboardProductivityR5_1Tests
                 if (Interlocked.Increment(ref reads) == 1)
                     readerStarted.Set();
             }
-        }, ct);
+        }, ct, TaskCreationOptions.LongRunning, TaskScheduler.Default);
 
         Assert.True(readerStarted.Wait(TimeSpan.FromSeconds(5), ct), "Reader task did not start within 5 seconds.");
 

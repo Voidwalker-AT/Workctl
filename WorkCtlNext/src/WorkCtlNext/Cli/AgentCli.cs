@@ -333,7 +333,7 @@ public sealed class AgentCli
         "  workctl workspace new [<name>] --expected-revision <n> [--cwd <dir>] [--json]",
         "  workctl workspace switch <name>|--workspace <id> --expected-revision <n> [--json]",
         "  workctl workspace save <name> --expected-revision <n> [--json]",
-        "  workctl workspace restore <name> --expected-revision <n> --confirm [--json]",
+        "  workctl workspace restore <name> --expected-revision <n> [--json]",
         "  workctl split right|down --expected-revision <n> [--pane <id>] [--json]",
         "  workctl focus left|right|up|down --expected-revision <n> [--json]",
         "  workctl pane maximize|restore --expected-revision <n> [--pane <id>] [--json]",

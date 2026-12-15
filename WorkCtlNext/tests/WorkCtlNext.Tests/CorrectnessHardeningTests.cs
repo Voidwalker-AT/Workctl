@@ -414,7 +414,7 @@ public sealed class CorrectnessHardeningTests
             callbackRan.Set();
         });
 
-        Task worker1 = Task.Run(() =>
+        Task worker1 = Task.Factory.StartNew(() =>
         {
             try
             {
@@ -434,7 +434,7 @@ public sealed class CorrectnessHardeningTests
             {
                 workerException = ex;
             }
-        }, ct);
+        }, ct, TaskCreationOptions.LongRunning, TaskScheduler.Default);
 
         Assert.True(workerStarted.Wait(TimeSpan.FromSeconds(5), ct));
 

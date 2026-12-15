@@ -3,6 +3,16 @@ using System.Text;
 
 namespace WorkCtlNext.Workspaces;
 
+public enum PreviewLifecycleState
+{
+    Requested,
+    Validating,
+    Loading,
+    Rendered,
+    Failed,
+    Cancelled
+}
+
 public enum PreviewKind
 {
     Unsupported,
@@ -151,22 +161,25 @@ public sealed class VisualPreviewService
             if (fi.Length > MaxImageBytes)
                 return new VisualPreviewResult(false, false, PreviewKind.RasterImage, fullPath, fi.Length, null, null, null, false, $"Image exceeds maximum preview size ({MaxImageBytes / (1024 * 1024)} MB).");
 
-            if (!TryReadImageDimensions(fullPath, ext, out int w, out int h, out string? imgErr))
-                return new VisualPreviewResult(false, false, PreviewKind.RasterImage, fullPath, fi.Length, null, null, null, false, imgErr ?? "Invalid or corrupted image header.");
+            cancellationToken.ThrowIfCancellationRequested();
+            // Single-read invariant: read bytes ONCE and validate header dimensions from the exact same byte buffer.
+            byte[] imageBytes = File.ReadAllBytes(fullPath);
+            if (imageBytes.Length == 0)
+                return new VisualPreviewResult(false, false, PreviewKind.RasterImage, fullPath, 0, null, null, null, false, "Image file is empty or corrupted.");
+            if (imageBytes.Length > MaxImageBytes)
+                return new VisualPreviewResult(false, false, PreviewKind.RasterImage, fullPath, imageBytes.Length, null, null, null, false, "Image size changed outside safe preview limits during load.");
+
+            if (!TryReadImageDimensionsFromBytes(imageBytes, ext, out int w, out int h, out string? imgErr))
+                return new VisualPreviewResult(false, false, PreviewKind.RasterImage, fullPath, imageBytes.Length, null, null, null, false, imgErr ?? "Invalid or corrupted image header.");
 
             if (w <= 0 || h <= 0 || w > MaxImageDimensionPx || h > MaxImageDimensionPx)
-                return new VisualPreviewResult(false, false, PreviewKind.RasterImage, fullPath, fi.Length, w, h, null, false, $"Image dimensions ({w}x{h}) exceed safe preview limit ({MaxImageDimensionPx}px).");
+                return new VisualPreviewResult(false, false, PreviewKind.RasterImage, fullPath, imageBytes.Length, w, h, null, false, $"Image dimensions ({w}x{h}) exceed safe preview limit ({MaxImageDimensionPx}px).");
 
             // Overflow-safe long pixel count and RGBA memory budget check
             long totalPixels = (long)w * (long)h;
             long estimatedRgbaBytes = totalPixels * 4L;
             if (totalPixels > MaxDecodedPixels || estimatedRgbaBytes > MaxEstimatedDecodedBytes)
-                return new VisualPreviewResult(false, false, PreviewKind.RasterImage, fullPath, fi.Length, w, h, null, false, $"Image decoded pixel count ({totalPixels:N0} px, ~{estimatedRgbaBytes / (1024 * 1024)} MB RGBA) exceeds safe preview budget ({MaxDecodedPixels:N0} px).");
-
-            cancellationToken.ThrowIfCancellationRequested();
-            byte[] imageBytes = File.ReadAllBytes(fullPath);
-            if (imageBytes.Length == 0 || imageBytes.Length > MaxImageBytes)
-                return new VisualPreviewResult(false, false, PreviewKind.RasterImage, fullPath, imageBytes.Length, w, h, null, false, "Image size changed outside safe preview limits during load.");
+                return new VisualPreviewResult(false, false, PreviewKind.RasterImage, fullPath, imageBytes.Length, w, h, null, false, $"Image decoded pixel count ({totalPixels:N0} px, ~{estimatedRgbaBytes / (1024 * 1024)} MB RGBA) exceeds safe preview budget ({MaxDecodedPixels:N0} px).");
 
             return new VisualPreviewResult(true, false, PreviewKind.RasterImage, fullPath, imageBytes.Length, w, h, null, false, null, imageBytes);
         }
@@ -199,80 +212,77 @@ public sealed class VisualPreviewService
         return new VisualPreviewResult(true, false, kind, fullPath, fi.Length, null, null, text, truncated);
     }
 
-    private static bool TryReadImageDimensions(string path, string ext, out int width, out int height, out string? error)
+    private static bool TryReadImageDimensionsFromBytes(ReadOnlySpan<byte> data, string ext, out int width, out int height, out string? error)
     {
         width = 0;
         height = 0;
         error = null;
         try
         {
-            using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
-            byte[] header = new byte[32];
-            int read = fs.Read(header, 0, header.Length);
+            int read = data.Length;
             if (ext.Equals(".png", StringComparison.OrdinalIgnoreCase))
             {
-                if (read < 24 || header[0] != 0x89 || header[1] != 0x50 || header[2] != 0x4E || header[3] != 0x47)
+                if (read < 24 || data[0] != 0x89 || data[1] != 0x50 || data[2] != 0x4E || data[3] != 0x47)
                 {
                     error = "Corrupted PNG signature.";
                     return false;
                 }
-                width = BinaryPrimitives.ReadInt32BigEndian(header.AsSpan(16, 4));
-                height = BinaryPrimitives.ReadInt32BigEndian(header.AsSpan(20, 4));
+                width = BinaryPrimitives.ReadInt32BigEndian(data.Slice(16, 4));
+                height = BinaryPrimitives.ReadInt32BigEndian(data.Slice(20, 4));
                 return true;
             }
             if (ext.Equals(".gif", StringComparison.OrdinalIgnoreCase))
             {
-                if (read < 10 || header[0] != (byte)'G' || header[1] != (byte)'I' || header[2] != (byte)'F')
+                if (read < 10 || data[0] != (byte)'G' || data[1] != (byte)'I' || data[2] != (byte)'F')
                 {
                     error = "Corrupted GIF signature.";
                     return false;
                 }
-                width = BinaryPrimitives.ReadUInt16LittleEndian(header.AsSpan(6, 2));
-                height = BinaryPrimitives.ReadUInt16LittleEndian(header.AsSpan(8, 2));
+                width = BinaryPrimitives.ReadUInt16LittleEndian(data.Slice(6, 2));
+                height = BinaryPrimitives.ReadUInt16LittleEndian(data.Slice(8, 2));
                 return true;
             }
             if (ext.Equals(".bmp", StringComparison.OrdinalIgnoreCase))
             {
-                if (read < 26 || header[0] != (byte)'B' || header[1] != (byte)'M')
+                if (read < 26 || data[0] != (byte)'B' || data[1] != (byte)'M')
                 {
                     error = "Corrupted BMP signature.";
                     return false;
                 }
-                width = BinaryPrimitives.ReadInt32LittleEndian(header.AsSpan(18, 4));
-                height = Math.Abs(BinaryPrimitives.ReadInt32LittleEndian(header.AsSpan(22, 4)));
+                width = BinaryPrimitives.ReadInt32LittleEndian(data.Slice(18, 4));
+                height = Math.Abs(BinaryPrimitives.ReadInt32LittleEndian(data.Slice(22, 4)));
                 return true;
             }
             if (ext.Equals(".jpg", StringComparison.OrdinalIgnoreCase) || ext.Equals(".jpeg", StringComparison.OrdinalIgnoreCase))
             {
-                if (read < 2 || header[0] != 0xFF || header[1] != 0xD8)
+                if (read < 2 || data[0] != 0xFF || data[1] != 0xD8)
                 {
                     error = "Corrupted JPEG signature.";
                     return false;
                 }
-                // Minimal valid JPEG SOF scan
-                fs.Position = 2;
-                while (fs.Position < fs.Length)
+                // Minimal valid JPEG SOF scan on the exact in-memory buffer
+                int pos = 2;
+                while (pos < data.Length)
                 {
-                    int b = fs.ReadByte();
-                    if (b != 0xFF) break;
-                    int marker = fs.ReadByte();
-                    while (marker == 0xFF) marker = fs.ReadByte();
+                    if (data[pos] != 0xFF) break;
+                    pos++;
+                    while (pos < data.Length && data[pos] == 0xFF) pos++;
+                    if (pos >= data.Length) break;
+                    byte marker = data[pos++];
                     if (marker is 0xC0 or 0xC1 or 0xC2)
                     {
-                        byte[] sof = new byte[7];
-                        if (fs.Read(sof, 0, 7) == 7)
+                        if (pos + 7 <= data.Length)
                         {
-                            height = BinaryPrimitives.ReadUInt16BigEndian(sof.AsSpan(3, 2));
-                            width = BinaryPrimitives.ReadUInt16BigEndian(sof.AsSpan(5, 2));
+                            height = BinaryPrimitives.ReadUInt16BigEndian(data.Slice(pos + 3, 2));
+                            width = BinaryPrimitives.ReadUInt16BigEndian(data.Slice(pos + 5, 2));
                             return true;
                         }
                         break;
                     }
-                    byte[] lenBuf = new byte[2];
-                    if (fs.Read(lenBuf, 0, 2) != 2) break;
-                    int segLen = BinaryPrimitives.ReadUInt16BigEndian(lenBuf);
+                    if (pos + 2 > data.Length) break;
+                    int segLen = BinaryPrimitives.ReadUInt16BigEndian(data.Slice(pos, 2));
                     if (segLen < 2) break;
-                    fs.Position += segLen - 2;
+                    pos += segLen;
                 }
                 error = "JPEG SOF dimension marker not found.";
                 return false;
