@@ -1,0 +1,146 @@
+{
+  "schema_version": 1,
+  "id": "workctl_r3_files_explorer_navigation_and_filter",
+  "name": "workctl_r3_files_explorer_navigation_and_filter",
+  "description": "Launch isolated WorkCtl Terminal, open Files Explorer (Ctrl+Shift+E), verify core controls, filter entries, capture screenshots, and exit cleanly.",
+  "target": {
+    "product": "WorkCtl",
+    "kind": "desktop_application",
+    "executable": "E:\\Workspace\\Active\\WorkCtlNext\\src\\WorkCtlTerminal\\bin\\Release\\net10.0-windows\\workctl-terminal.exe",
+    "executable_sha256": "45887eb5cb7b321d683f766c82b310cce27d64bad80c939486b07c3742c3a4cc",
+    "args": [
+      "--cwd",
+      "{disposable_dir}",
+      "--settings-path",
+      "{disposable_dir}\\isolated_settings.json"
+    ]
+  },
+  "execution": {
+    "provider": "desktop",
+    "desktop_backend": "auto",
+    "session_mode": "qualification",
+    "step_timeout_seconds": 30.0,
+    "timeout_seconds": 120.0
+  },
+  "scope": {
+    "authority_level": "APPROVED_INTERACTION",
+    "disposable_state_required": true,
+    "network": "disabled",
+    "target_source_mutation": false
+  },
+  "steps": [
+    {
+      "id": "launch_app",
+      "action": "launch_application",
+      "params": {
+        "executable": "E:\\Workspace\\Active\\WorkCtlNext\\src\\WorkCtlTerminal\\bin\\Release\\net10.0-windows\\workctl-terminal.exe",
+        "args": [
+          "--cwd",
+          "{disposable_dir}",
+          "--settings-path",
+          "{disposable_dir}\\isolated_settings.json"
+        ],
+        "wait_seconds": 3.0
+      }
+    },
+    {
+      "id": "shot_terminal_baseline",
+      "action": "capture_screenshot",
+      "params": {
+        "name": "01_terminal_baseline"
+      }
+    },
+    {
+      "id": "focus_app",
+      "action": "focus",
+      "params": {}
+    },
+    {
+      "id": "open_files_drawer",
+      "action": "send_keys",
+      "params": {
+        "keys": "Ctrl+Shift+E"
+      }
+    },
+    {
+      "id": "wait_files_drawer",
+      "action": "sleep",
+      "params": {
+        "seconds": 1.5
+      }
+    },
+    {
+      "id": "verify_files_back",
+      "action": "find_control",
+      "selector": {
+        "name": "Back Directory"
+      },
+      "params": {}
+    },
+    {
+      "id": "verify_files_list",
+      "action": "find_control",
+      "selector": {
+        "name": "Files Explorer Entries"
+      },
+      "params": {}
+    },
+    {
+      "id": "shot_files_open",
+      "action": "capture_screenshot",
+      "params": {
+        "name": "02_files_explorer_open"
+      }
+    },
+    {
+      "id": "filter_files_input",
+      "action": "enter_text",
+      "selector": {
+        "name": "Filter Files"
+      },
+      "params": {
+        "text": "isolated_settings"
+      }
+    },
+    {
+      "id": "wait_filter",
+      "action": "sleep",
+      "params": {
+        "seconds": 0.6
+      }
+    },
+    {
+      "id": "shot_files_filtered",
+      "action": "capture_screenshot",
+      "params": {
+        "name": "03_files_filtered"
+      }
+    },
+    {
+      "id": "close_app",
+      "action": "close_application",
+      "params": {}
+    }
+  ],
+  "assertions": [
+    {
+      "id": "assert_shot_baseline",
+      "type": "screenshot_valid",
+      "params": {
+        "step_id": "shot_terminal_baseline"
+      }
+    },
+    {
+      "id": "assert_shot_files",
+      "type": "screenshot_valid",
+      "params": {
+        "step_id": "shot_files_open"
+      }
+    },
+    {
+      "id": "assert_exited",
+      "type": "process_exited",
+      "params": {}
+    }
+  ]
+}

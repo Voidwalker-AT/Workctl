@@ -1,0 +1,350 @@
+using System.IO;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Media;
+using System.Windows.Media.Imaging;
+using WorkCtlNext.Workspaces;
+
+namespace WorkCtlTerminal.Surfaces;
+
+/// <summary>
+/// Native Quiet Graphite Visual Preview pane backed strictly by VisualPreviewService.
+/// Supports bounded PNG/JPEG/BMP/GIF images (Fit, Actual Size, Zoom) and scrollable
+/// read-only plain text / Markdown / JSON / CSV / test artifacts. Never embeds active HTML/SVG/JS.
+/// </summary>
+public sealed class VisualPreviewPaneControl : UserControl
+{
+    private readonly VisualPreviewService _previewService = new();
+    private readonly TextBlock _titleText;
+    private readonly TextBlock _metaText;
+    private readonly TextBlock _stateText;
+    private readonly ScrollViewer _imageScroller;
+    private readonly Image _imageControl;
+    private readonly ScaleTransform _imageScale = new(1.0, 1.0);
+    private readonly TextBox _textPreview;
+    private readonly Button _btnFit;
+    private readonly Button _btnActual;
+    private readonly Button _btnZoomOut;
+    private readonly Button _btnZoomIn;
+
+    private string? _currentPath;
+    private string? _projectId;
+    private long _activeSeq;
+    private CancellationTokenSource? _loadCts;
+    private bool _fitMode = true;
+    private double _zoom = 1.0;
+
+    public string? CurrentFilePath => _currentPath;
+    public PreviewLifecycleState State { get; private set; } = PreviewLifecycleState.Requested;
+    public string? LastError { get; private set; }
+    public int? RenderedWidthPx { get; private set; }
+    public int? RenderedHeightPx { get; private set; }
+    public string? RenderedTextPreview => _textPreview.Visibility == Visibility.Visible ? _textPreview.Text : null;
+
+    public VisualPreviewPaneControl()
+    {
+        var root = new Grid();
+        root.SetResourceReference(Panel.BackgroundProperty, "SurfacePanelBrush");
+        root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        root.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+
+        // Compact header toolbar
+        var header = new Border
+        {
+            Padding = new Thickness(10, 6, 10, 6),
+            BorderThickness = new Thickness(0, 0, 0, 1)
+        };
+        header.SetResourceReference(Border.BackgroundProperty, "SurfaceNavBrush");
+        header.SetResourceReference(Border.BorderBrushProperty, "BorderSubtleBrush");
+
+        var headerGrid = new Grid();
+        headerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        headerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+        var titleStack = new StackPanel { Orientation = Orientation.Vertical };
+        _titleText = new TextBlock
+        {
+            Text = "Visual Preview",
+            FontSize = 12,
+            FontWeight = FontWeights.SemiBold,
+            TextTrimming = TextTrimming.CharacterEllipsis
+        };
+        _titleText.SetResourceReference(TextBlock.ForegroundProperty, "TextPrimaryBrush");
+        _metaText = new TextBlock
+        {
+            Text = "Select an image or text file from Files or run wctl open preview <file>",
+            FontSize = 10.5,
+            TextTrimming = TextTrimming.CharacterEllipsis
+        };
+        _metaText.SetResourceReference(TextBlock.ForegroundProperty, "TextSecondaryBrush");
+        titleStack.Children.Add(_titleText);
+        titleStack.Children.Add(_metaText);
+        Grid.SetColumn(titleStack, 0);
+        headerGrid.Children.Add(titleStack);
+
+        var controls = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+        _btnFit = MakeButton("Fit", () => { _fitMode = true; _zoom = 1.0; ApplyImageZoom(); });
+        _btnActual = MakeButton("100%", () => { _fitMode = false; _zoom = 1.0; ApplyImageZoom(); });
+        _btnZoomOut = MakeButton("−", () => { _fitMode = false; _zoom = Math.Max(0.25, _zoom - 0.25); ApplyImageZoom(); });
+        _btnZoomIn = MakeButton("+", () => { _fitMode = false; _zoom = Math.Min(4.0, _zoom + 0.25); ApplyImageZoom(); });
+        Button btnReload = MakeButton("Reload", () => { if (!string.IsNullOrWhiteSpace(_currentPath)) _ = LoadFileAsync(_currentPath, _projectId); });
+        controls.Children.Add(_btnFit);
+        controls.Children.Add(_btnActual);
+        controls.Children.Add(_btnZoomOut);
+        controls.Children.Add(_btnZoomIn);
+        controls.Children.Add(btnReload);
+        Grid.SetColumn(controls, 1);
+        headerGrid.Children.Add(controls);
+
+        header.Child = headerGrid;
+        Grid.SetRow(header, 0);
+        root.Children.Add(header);
+
+        // Content host
+        var contentHost = new Grid();
+        Grid.SetRow(contentHost, 1);
+
+        _stateText = new TextBlock
+        {
+            Text = "No file loaded.\nSupported: PNG, JPEG, BMP, GIF, plain text, Markdown, JSON, CSV, logs.\nActive HTML/SVG/JS and sensitive files are blocked by policy.",
+            FontSize = 12,
+            TextWrapping = TextWrapping.Wrap,
+            TextAlignment = TextAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Center,
+            HorizontalAlignment = HorizontalAlignment.Center,
+            Margin = new Thickness(20)
+        };
+        _stateText.SetResourceReference(TextBlock.ForegroundProperty, "TextSecondaryBrush");
+
+        _imageControl = new Image
+        {
+            Stretch = Stretch.Uniform,
+            HorizontalAlignment = HorizontalAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Center,
+            LayoutTransform = _imageScale
+        };
+        RenderOptions.SetBitmapScalingMode(_imageControl, BitmapScalingMode.HighQuality);
+
+        _imageScroller = new ScrollViewer
+        {
+            HorizontalScrollBarVisibility = ScrollBarVisibility.Auto,
+            VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+            Visibility = Visibility.Collapsed,
+            Padding = new Thickness(8),
+            Content = _imageControl
+        };
+
+        _textPreview = new TextBox
+        {
+            IsReadOnly = true,
+            AcceptsReturn = true,
+            FontFamily = new FontFamily("Cascadia Mono, Consolas"),
+            FontSize = 12,
+            BorderThickness = new Thickness(0),
+            Padding = new Thickness(12, 8, 12, 8),
+            HorizontalScrollBarVisibility = ScrollBarVisibility.Auto,
+            VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+            Visibility = Visibility.Collapsed
+        };
+        _textPreview.SetResourceReference(Control.BackgroundProperty, "SurfaceTerminalBrush");
+        _textPreview.SetResourceReference(Control.ForegroundProperty, "TextPrimaryBrush");
+
+        contentHost.Children.Add(_imageScroller);
+        contentHost.Children.Add(_textPreview);
+        contentHost.Children.Add(_stateText);
+        root.Children.Add(contentHost);
+
+        Content = root;
+        SetImageControlsEnabled(false);
+    }
+
+    private static Button MakeButton(string text, Action onClick)
+    {
+        var btn = new Button
+        {
+            Content = text,
+            Padding = new Thickness(7, 2, 7, 2),
+            Margin = new Thickness(4, 0, 0, 0),
+            FontSize = 11,
+            BorderThickness = new Thickness(1)
+        };
+        btn.SetResourceReference(Control.BackgroundProperty, "SurfaceControlBrush");
+        btn.SetResourceReference(Control.ForegroundProperty, "TextPrimaryBrush");
+        btn.SetResourceReference(Control.BorderBrushProperty, "BorderSubtleBrush");
+        btn.Click += (_, _) => onClick();
+        return btn;
+    }
+
+    private void SetImageControlsEnabled(bool enabled)
+    {
+        _btnFit.IsEnabled = enabled;
+        _btnActual.IsEnabled = enabled;
+        _btnZoomOut.IsEnabled = enabled;
+        _btnZoomIn.IsEnabled = enabled;
+    }
+
+    private void ApplyImageZoom()
+    {
+        if (_fitMode)
+        {
+            _imageControl.Stretch = Stretch.Uniform;
+            _imageScale.ScaleX = 1.0;
+            _imageScale.ScaleY = 1.0;
+        }
+        else
+        {
+            _imageControl.Stretch = Stretch.None;
+            _imageScale.ScaleX = _zoom;
+            _imageScale.ScaleY = _zoom;
+        }
+    }
+
+    public Task LoadFileAsync(string filePath, string? projectId = null)
+        => LoadCoreAsync(filePath, preloaded: null, projectId: projectId);
+
+    public Task LoadPreloadedAsync(VisualPreviewResult preloaded, string? projectId = null)
+        => LoadCoreAsync(preloaded.FilePath, preloaded: preloaded, projectId: projectId);
+
+    private async Task LoadCoreAsync(string filePath, VisualPreviewResult? preloaded, string? projectId)
+    {
+        _currentPath = filePath;
+        _projectId = projectId;
+        LastError = null;
+        RenderedWidthPx = null;
+        RenderedHeightPx = null;
+        State = PreviewLifecycleState.Requested;
+
+        CancellationTokenSource nextCts = new();
+        CancellationTokenSource? prevCts = Interlocked.Exchange(ref _loadCts, nextCts);
+        try { prevCts?.Cancel(); prevCts?.Dispose(); } catch { }
+        CancellationToken ct = nextCts.Token;
+
+        _titleText.Text = Path.GetFileName(filePath);
+        _metaText.Text = "Validating preview...";
+        _stateText.Text = "Loading...";
+        _stateText.Visibility = Visibility.Visible;
+        _imageScroller.Visibility = Visibility.Collapsed;
+        _textPreview.Visibility = Visibility.Collapsed;
+        SetImageControlsEnabled(false);
+
+        long seq = _previewService.BeginRequest();
+        _activeSeq = seq;
+        State = preloaded is null ? PreviewLifecycleState.Validating : PreviewLifecycleState.Loading;
+
+        try
+        {
+            VisualPreviewResult result = preloaded is not null
+                ? preloaded
+                : await Task.Run(() => _previewService.LoadPreview(filePath, seq, ct), ct).ConfigureAwait(true);
+
+            if (ct.IsCancellationRequested || result.IsStale || _activeSeq != seq)
+            {
+                if (_activeSeq == seq) State = PreviewLifecycleState.Cancelled;
+                return;
+            }
+
+            if (!result.Succeeded)
+            {
+                State = PreviewLifecycleState.Failed;
+                LastError = result.ErrorMessage ?? "Preview unavailable.";
+                _metaText.Text = $"Failed · {result.Kind} · {LastError}";
+                _stateText.Text = LastError;
+                _stateText.Visibility = Visibility.Visible;
+                return;
+            }
+
+            if (result.Kind == PreviewKind.RasterImage)
+            {
+                State = PreviewLifecycleState.Loading;
+                if (result.ImageBytes is null || result.ImageBytes.Length == 0)
+                {
+                    State = PreviewLifecycleState.Failed;
+                    LastError = "Validated image buffer was empty.";
+                    _metaText.Text = "Failed · Image decode error";
+                    _stateText.Text = LastError;
+                    _stateText.Visibility = Visibility.Visible;
+                    return;
+                }
+
+                byte[] exactBytes = result.ImageBytes;
+                // Decode bounded raster image off the UI thread and Freeze() for safe WPF UI thread handoff.
+                (BitmapImage? bmp, string? decodeErr) = await Task.Run(() =>
+                {
+                    ct.ThrowIfCancellationRequested();
+                    try
+                    {
+                        using var ms = new MemoryStream(exactBytes, writable: false);
+                        var image = new BitmapImage();
+                        image.BeginInit();
+                        image.CacheOption = BitmapCacheOption.OnLoad;
+                        image.StreamSource = ms;
+                        image.EndInit();
+                        image.Freeze();
+                        return (image, (string?)null);
+                    }
+                    catch (Exception ex)
+                    {
+                        return ((BitmapImage?)null, ex.Message);
+                    }
+                }, ct).ConfigureAwait(true);
+
+                if (ct.IsCancellationRequested || _activeSeq != seq)
+                {
+                    if (_activeSeq == seq) State = PreviewLifecycleState.Cancelled;
+                    return;
+                }
+
+                if (bmp is null)
+                {
+                    State = PreviewLifecycleState.Failed;
+                    LastError = decodeErr ?? "Could not decode image.";
+                    _metaText.Text = "Failed · Image decode error";
+                    _stateText.Text = $"Could not decode image: {LastError}";
+                    _stateText.Visibility = Visibility.Visible;
+                    return;
+                }
+
+                _imageControl.Source = bmp;
+                _fitMode = true;
+                _zoom = 1.0;
+                ApplyImageZoom();
+
+                RenderedWidthPx = bmp.PixelWidth;
+                RenderedHeightPx = bmp.PixelHeight;
+                State = PreviewLifecycleState.Rendered;
+                _metaText.Text = $"Rendered · Image · {bmp.PixelWidth}×{bmp.PixelHeight} px · {FormatBytes(result.FileSizeBytes)}" +
+                    (string.IsNullOrWhiteSpace(projectId) ? "" : $" · {projectId}");
+                _stateText.Visibility = Visibility.Collapsed;
+                _textPreview.Visibility = Visibility.Collapsed;
+                _imageScroller.Visibility = Visibility.Visible;
+                SetImageControlsEnabled(true);
+                return;
+            }
+
+            if (result.Kind is PreviewKind.PlainText or PreviewKind.Markdown or PreviewKind.Json or PreviewKind.Csv)
+            {
+                _textPreview.Text = result.TextContent ?? string.Empty;
+                State = PreviewLifecycleState.Rendered;
+                _metaText.Text = $"Rendered · {result.Kind} · {FormatBytes(result.FileSizeBytes)}" +
+                    (result.Truncated ? " · Truncated to 64 KB" : "") +
+                    (string.IsNullOrWhiteSpace(projectId) ? "" : $" · {projectId}");
+                _stateText.Visibility = Visibility.Collapsed;
+                _imageScroller.Visibility = Visibility.Collapsed;
+                _textPreview.Visibility = Visibility.Visible;
+                SetImageControlsEnabled(false);
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            if (_activeSeq == seq)
+                State = PreviewLifecycleState.Cancelled;
+        }
+    }
+
+    private static string FormatBytes(long bytes)
+    {
+        if (bytes < 1024) return $"{bytes} B";
+        if (bytes < 1024 * 1024) return $"{bytes / 1024.0:F1} KB";
+        return $"{bytes / (1024.0 * 1024.0):F2} MB";
+    }
+}

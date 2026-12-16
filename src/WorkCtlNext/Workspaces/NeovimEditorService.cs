@@ -1,0 +1,377 @@
+using System.Text;
+using WorkCtlNext.Core;
+
+namespace WorkCtlNext.Workspaces;
+
+public enum EditorLaunchStatus
+{
+    PaneCreated,
+    EditorLaunching,
+    EditorProcessStarted,
+    EditorReady,
+    EditorUnavailable,
+    EditorLaunchFailed
+}
+
+public sealed record NeovimLaunchPlan(
+    bool Ready,
+    string? ExecutablePath,
+    string? WorkingDirectory,
+    string? TargetFilePath,
+    string? WorkCtlInitLuaPath,
+    IReadOnlyList<string> Arguments,
+    IReadOnlyDictionary<string, string> EnvironmentVariables,
+    string? ErrorMessage = null);
+
+/// <summary>
+/// Safe Level-A Neovim discovery, path validation, and structured Win32 launch-plan builder.
+/// Resolves the actual nvim.exe executable (preferring the real Scoop app binary over the shim
+/// for direct process ownership), enforces exact absolute path validation with '--' flag termination,
+/// supports spaces and Unicode paths, and isolates WorkCtl's lightweight Neovim config via
+/// NVIM_APPNAME=workctl so personal Neovim configuration remains untouched.
+/// </summary>
+public static class NeovimEditorService
+{
+    public const string IsolatedAppName = "workctl";
+
+    public static string? ResolveNeovimExecutable()
+    {
+        // Prefer actual Scoop binary over shim so ConPTY ProcessId is directly nvim.exe
+        string userProfile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        if (!string.IsNullOrWhiteSpace(userProfile))
+        {
+            string actualScoop = Path.Combine(userProfile, "scoop", "apps", "neovim", "current", "bin", "nvim.exe");
+            if (File.Exists(actualScoop))
+                return actualScoop;
+        }
+
+        string pf = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
+        if (!string.IsNullOrWhiteSpace(pf))
+        {
+            string pfNvim = Path.Combine(pf, "Neovim", "bin", "nvim.exe");
+            if (File.Exists(pfNvim))
+                return pfNvim;
+        }
+
+        string? onPath = ProcessRunner.FindExecutableOnPath("nvim.exe");
+        if (!string.IsNullOrWhiteSpace(onPath) && File.Exists(onPath))
+            return onPath;
+
+        if (!string.IsNullOrWhiteSpace(userProfile))
+        {
+            string shim = Path.Combine(userProfile, "scoop", "shims", "nvim.exe");
+            if (File.Exists(shim))
+                return shim;
+        }
+
+        return null;
+    }
+
+    public static string? ResolveWorkCtlInitLuaPath()
+    {
+        // Strictly resolve from the trusted application-owned packaged resource directory.
+        // Never search Environment.CurrentDirectory or arbitrary user project directories.
+        if (string.IsNullOrWhiteSpace(AppContext.BaseDirectory))
+            return null;
+
+        string packaged = Path.Combine(AppContext.BaseDirectory, "editor", "neovim", "init.lua");
+        return File.Exists(packaged) ? Path.GetFullPath(packaged) : null;
+    }
+
+    private static readonly HashSet<string> ReservedDeviceNames = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "CON", "PRN", "AUX", "NUL",
+        "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+        "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9"
+    };
+
+    private static bool ContainsReservedDeviceSegment(string path)
+    {
+        string[] segments = path.Split([Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar], StringSplitOptions.RemoveEmptyEntries);
+        foreach (string seg in segments)
+        {
+            string baseName = Path.GetFileNameWithoutExtension(seg);
+            if (ReservedDeviceNames.Contains(seg) || ReservedDeviceNames.Contains(baseName))
+                return true;
+        }
+        return false;
+    }
+
+    public static bool TryValidateWorkingDirectory(string? candidateDir, out string normalizedDir, out string? error)
+    {
+        normalizedDir = string.Empty;
+        error = null;
+
+        if (string.IsNullOrWhiteSpace(candidateDir))
+        {
+            error = "Working directory is empty.";
+            return false;
+        }
+
+        string trimmed = candidateDir.Trim();
+        if (trimmed.Any(c => c == '\0' || char.IsControl(c)))
+        {
+            error = "Working directory contains control characters.";
+            return false;
+        }
+
+        if (trimmed.StartsWith(@"\\", StringComparison.Ordinal) || trimmed.StartsWith("//", StringComparison.Ordinal))
+        {
+            error = "UNC and Windows device namespace paths are blocked for editor working directories.";
+            return false;
+        }
+
+        if (!Path.IsPathFullyQualified(trimmed))
+        {
+            error = "Editor working directory must be a fully qualified local path.";
+            return false;
+        }
+
+        if (ContainsReservedDeviceSegment(trimmed))
+        {
+            error = "Reserved Windows device names are blocked for editor working directories.";
+            return false;
+        }
+
+        try
+        {
+            normalizedDir = Path.GetFullPath(trimmed);
+        }
+        catch (Exception ex)
+        {
+            error = $"Invalid working directory path: {ex.Message}";
+            return false;
+        }
+
+        if (!Directory.Exists(normalizedDir))
+        {
+            error = $"Editor working directory does not exist: '{normalizedDir}'.";
+            return false;
+        }
+
+        return true;
+    }
+
+    public static bool TryValidateEditorTargetPath(string? candidatePath, out string normalizedPath, out string? error)
+    {
+        normalizedPath = string.Empty;
+        error = null;
+
+        if (string.IsNullOrWhiteSpace(candidatePath))
+        {
+            error = "Target path is empty.";
+            return false;
+        }
+
+        string trimmed = candidatePath.Trim();
+        if (trimmed.Any(c => c == '\0' || char.IsControl(c)))
+        {
+            error = "Target path contains control characters.";
+            return false;
+        }
+
+        if (trimmed.StartsWith(@"\\", StringComparison.Ordinal) || trimmed.StartsWith("//", StringComparison.Ordinal))
+        {
+            error = "UNC and Windows device namespace paths are blocked for editor targets.";
+            return false;
+        }
+
+        if (!Path.IsPathFullyQualified(trimmed))
+        {
+            error = "Editor target path must be an exact fully qualified absolute path.";
+            return false;
+        }
+
+        if (ContainsReservedDeviceSegment(trimmed))
+        {
+            error = "Reserved Windows device names are blocked for editor targets.";
+            return false;
+        }
+
+        try
+        {
+            normalizedPath = Path.GetFullPath(trimmed);
+        }
+        catch (Exception ex)
+        {
+            error = $"Invalid target path: {ex.Message}";
+            return false;
+        }
+
+        return true;
+    }
+
+    public static NeovimLaunchPlan BuildLaunchPlan(
+        string? workingDirectory,
+        string? targetFilePath = null,
+        bool useWorkCtlConfig = true,
+        string? explicitNeovimExecutable = null,
+        string? explicitInitLuaPath = null,
+        IReadOnlyDictionary<string, string>? extraEnvironmentVariables = null)
+    {
+        string? exe;
+        if (!string.IsNullOrWhiteSpace(explicitNeovimExecutable))
+        {
+            if (!File.Exists(explicitNeovimExecutable))
+            {
+                return new NeovimLaunchPlan(
+                    false, null, null, null, null, [], new Dictionary<string, string>(),
+                    $"Explicit Neovim executable was not found: {explicitNeovimExecutable}");
+            }
+            exe = explicitNeovimExecutable;
+        }
+        else
+        {
+            exe = ResolveNeovimExecutable();
+        }
+        if (string.IsNullOrWhiteSpace(exe))
+        {
+            return new NeovimLaunchPlan(
+                false, null, null, null, null, [], new Dictionary<string, string>(),
+                "Neovim (nvim.exe) was not found. Install Neovim or add it to PATH.");
+        }
+
+        string? validatedFile = null;
+        if (!string.IsNullOrWhiteSpace(targetFilePath))
+        {
+            if (!TryValidateEditorTargetPath(targetFilePath, out string normFile, out string? pathErr))
+            {
+                return new NeovimLaunchPlan(false, exe, null, null, null, [], new Dictionary<string, string>(), pathErr);
+            }
+            validatedFile = normFile;
+        }
+
+        string cwd;
+        if (!string.IsNullOrWhiteSpace(workingDirectory))
+        {
+            if (!TryValidateWorkingDirectory(workingDirectory, out string normDir, out string? dirErr))
+            {
+                return new NeovimLaunchPlan(false, exe, null, null, null, [], new Dictionary<string, string>(), dirErr);
+            }
+            cwd = normDir;
+        }
+        else if (validatedFile is not null)
+        {
+            string? parent = Directory.Exists(validatedFile) ? validatedFile : Path.GetDirectoryName(validatedFile);
+            cwd = !string.IsNullOrWhiteSpace(parent) && Directory.Exists(parent)
+                ? parent
+                : Environment.CurrentDirectory;
+        }
+        else
+        {
+            cwd = Environment.CurrentDirectory;
+        }
+
+        var args = new List<string>();
+        var env = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
+        string? initLua = null;
+        if (useWorkCtlConfig)
+        {
+            if (!string.IsNullOrWhiteSpace(explicitInitLuaPath))
+            {
+                if (!File.Exists(explicitInitLuaPath))
+                {
+                    return new NeovimLaunchPlan(
+                        false, exe, cwd, validatedFile, null, [], new Dictionary<string, string>(),
+                        $"Trusted WorkCtl Neovim configuration is unavailable (missing explicit init.lua: {explicitInitLuaPath}).");
+                }
+                initLua = Path.GetFullPath(explicitInitLuaPath);
+            }
+            else
+            {
+                initLua = ResolveWorkCtlInitLuaPath();
+            }
+            if (string.IsNullOrWhiteSpace(initLua))
+            {
+                return new NeovimLaunchPlan(
+                    false, exe, cwd, validatedFile, null, [], new Dictionary<string, string>(),
+                    "Trusted WorkCtl Neovim configuration is unavailable (missing packaged editor/neovim/init.lua).");
+            }
+            env["NVIM_APPNAME"] = IsolatedAppName;
+            args.Add("-u");
+            args.Add(initLua);
+        }
+
+        if (validatedFile is not null)
+        {
+            // '--' prevents filenames starting with '-' from being parsed as Neovim options.
+            args.Add("--");
+            args.Add(validatedFile);
+        }
+
+        if (extraEnvironmentVariables is not null)
+        {
+            foreach (KeyValuePair<string, string> kv in extraEnvironmentVariables)
+            {
+                if (!string.IsNullOrWhiteSpace(kv.Key))
+                    env[kv.Key] = kv.Value ?? string.Empty;
+            }
+        }
+
+        return new NeovimLaunchPlan(
+            Ready: true,
+            ExecutablePath: exe,
+            WorkingDirectory: cwd,
+            TargetFilePath: validatedFile,
+            WorkCtlInitLuaPath: initLua,
+            Arguments: args,
+            EnvironmentVariables: env);
+    }
+
+    /// <summary>
+    /// Formats an executable and structured argument list into a Win32 CreateProcessW command line
+    /// following standard Windows CommandLineToArgvW escaping rules (handles spaces, quotes, backslashes, Unicode).
+    /// </summary>
+    public static string BuildWin32CommandLine(string executablePath, IReadOnlyList<string> arguments)
+    {
+        var sb = new StringBuilder();
+        sb.Append(QuoteWin32Arg(executablePath));
+        foreach (string arg in arguments)
+        {
+            sb.Append(' ');
+            sb.Append(QuoteWin32Arg(arg));
+        }
+        return sb.ToString();
+    }
+
+    public static string QuoteWin32Arg(string arg)
+    {
+        if (string.IsNullOrEmpty(arg))
+            return "\"\"";
+
+        bool needsQuotes = arg.Any(c => char.IsWhiteSpace(c) || c == '"');
+        if (!needsQuotes)
+            return arg;
+
+        var sb = new StringBuilder(arg.Length + 4);
+        sb.Append('"');
+        int backslashes = 0;
+        foreach (char c in arg)
+        {
+            if (c == '\\')
+            {
+                backslashes++;
+            }
+            else if (c == '"')
+            {
+                sb.Append('\\', backslashes * 2 + 1);
+                sb.Append('"');
+                backslashes = 0;
+            }
+            else
+            {
+                if (backslashes > 0)
+                {
+                    sb.Append('\\', backslashes);
+                    backslashes = 0;
+                }
+                sb.Append(c);
+            }
+        }
+        if (backslashes > 0)
+            sb.Append('\\', backslashes * 2);
+        sb.Append('"');
+        return sb.ToString();
+    }
+}

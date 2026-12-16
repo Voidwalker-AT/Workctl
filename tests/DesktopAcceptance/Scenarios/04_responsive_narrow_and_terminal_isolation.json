@@ -1,0 +1,143 @@
+{
+  "schema_version": 1,
+  "id": "workctl_r3_responsive_narrow_and_terminal_isolation",
+  "name": "workctl_r3_responsive_narrow_and_terminal_isolation",
+  "description": "Resize WorkCtl to narrow width (820x620), open Files Explorer, close drawer via Esc, focus terminal, type shell command, and exit cleanly.",
+  "target": {
+    "product": "WorkCtl",
+    "kind": "desktop_application",
+    "executable": "E:\\Workspace\\Active\\WorkCtlNext\\src\\WorkCtlTerminal\\bin\\Release\\net10.0-windows\\workctl-terminal.exe",
+    "executable_sha256": "45887eb5cb7b321d683f766c82b310cce27d64bad80c939486b07c3742c3a4cc",
+    "args": [
+      "--cwd",
+      "{disposable_dir}",
+      "--settings-path",
+      "{disposable_dir}\\isolated_settings.json"
+    ]
+  },
+  "execution": {
+    "provider": "desktop",
+    "desktop_backend": "auto",
+    "session_mode": "qualification",
+    "step_timeout_seconds": 30.0,
+    "timeout_seconds": 120.0
+  },
+  "scope": {
+    "authority_level": "APPROVED_INTERACTION",
+    "disposable_state_required": true,
+    "network": "disabled",
+    "target_source_mutation": false
+  },
+  "steps": [
+    {
+      "id": "launch_app",
+      "action": "launch_application",
+      "params": {
+        "executable": "E:\\Workspace\\Active\\WorkCtlNext\\src\\WorkCtlTerminal\\bin\\Release\\net10.0-windows\\workctl-terminal.exe",
+        "args": [
+          "--cwd",
+          "{disposable_dir}",
+          "--settings-path",
+          "{disposable_dir}\\isolated_settings.json"
+        ],
+        "wait_seconds": 3.0
+      }
+    },
+    {
+      "id": "focus_app",
+      "action": "focus",
+      "params": {}
+    },
+    {
+      "id": "resize_narrow",
+      "action": "resize_window",
+      "params": {
+        "width": 820,
+        "height": 620
+      }
+    },
+    {
+      "id": "open_files_narrow",
+      "action": "send_keys",
+      "params": {
+        "keys": "Ctrl+Shift+E"
+      }
+    },
+    {
+      "id": "wait_narrow_files",
+      "action": "sleep",
+      "params": {
+        "seconds": 1.2
+      }
+    },
+    {
+      "id": "shot_narrow_files",
+      "action": "capture_screenshot",
+      "params": {
+        "name": "04_narrow_files_drawer"
+      }
+    },
+    {
+      "id": "close_drawer_esc",
+      "action": "send_keys",
+      "params": {
+        "keys": "Escape"
+      }
+    },
+    {
+      "id": "wait_terminal_focus",
+      "action": "sleep",
+      "params": {
+        "seconds": 0.6
+      }
+    },
+    {
+      "id": "type_shell_echo",
+      "action": "type_text",
+      "value": "echo WORKCTL_R3_TERMINAL_OK\n",
+      "params": {
+        "text": "echo WORKCTL_R3_TERMINAL_OK\n"
+      }
+    },
+    {
+      "id": "wait_shell_output",
+      "action": "sleep",
+      "params": {
+        "seconds": 1.0
+      }
+    },
+    {
+      "id": "shot_terminal_echo",
+      "action": "capture_screenshot",
+      "params": {
+        "name": "04_terminal_echo"
+      }
+    },
+    {
+      "id": "close_app",
+      "action": "close_application",
+      "params": {}
+    }
+  ],
+  "assertions": [
+    {
+      "id": "assert_shot_narrow",
+      "type": "screenshot_valid",
+      "params": {
+        "step_id": "shot_narrow_files"
+      }
+    },
+    {
+      "id": "assert_shot_terminal",
+      "type": "screenshot_valid",
+      "params": {
+        "step_id": "shot_terminal_echo"
+      }
+    },
+    {
+      "id": "assert_exited",
+      "type": "process_exited",
+      "params": {}
+    }
+  ]
+}

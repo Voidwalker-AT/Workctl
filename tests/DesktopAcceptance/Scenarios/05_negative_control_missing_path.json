@@ -1,0 +1,124 @@
+{
+  "schema_version": 1,
+  "id": "workctl_r3_negative_control_missing_path",
+  "name": "workctl_r3_negative_control_missing_path",
+  "description": "Negative control: navigate Files Explorer to a non-existent path and verify graceful inline error state without crash.",
+  "target": {
+    "product": "WorkCtl",
+    "kind": "desktop_application",
+    "executable": "E:\\Workspace\\Active\\WorkCtlNext\\src\\WorkCtlTerminal\\bin\\Release\\net10.0-windows\\workctl-terminal.exe",
+    "executable_sha256": "45887eb5cb7b321d683f766c82b310cce27d64bad80c939486b07c3742c3a4cc",
+    "args": [
+      "--cwd",
+      "{disposable_dir}",
+      "--settings-path",
+      "{disposable_dir}\\isolated_settings.json"
+    ]
+  },
+  "execution": {
+    "provider": "desktop",
+    "desktop_backend": "auto",
+    "session_mode": "qualification",
+    "step_timeout_seconds": 30.0,
+    "timeout_seconds": 120.0
+  },
+  "scope": {
+    "authority_level": "APPROVED_INTERACTION",
+    "disposable_state_required": true,
+    "network": "disabled",
+    "target_source_mutation": false
+  },
+  "steps": [
+    {
+      "id": "launch_app",
+      "action": "launch_application",
+      "params": {
+        "executable": "E:\\Workspace\\Active\\WorkCtlNext\\src\\WorkCtlTerminal\\bin\\Release\\net10.0-windows\\workctl-terminal.exe",
+        "args": [
+          "--cwd",
+          "{disposable_dir}",
+          "--settings-path",
+          "{disposable_dir}\\isolated_settings.json"
+        ],
+        "wait_seconds": 3.0
+      }
+    },
+    {
+      "id": "focus_app",
+      "action": "focus",
+      "params": {}
+    },
+    {
+      "id": "open_files_drawer",
+      "action": "send_keys",
+      "params": {
+        "keys": "Ctrl+Shift+E"
+      }
+    },
+    {
+      "id": "wait_files_drawer",
+      "action": "sleep",
+      "params": {
+        "seconds": 1.2
+      }
+    },
+    {
+      "id": "click_edit_path",
+      "action": "click",
+      "selector": {
+        "name": "Edit Path"
+      },
+      "params": {}
+    },
+    {
+      "id": "enter_missing_path",
+      "action": "enter_text",
+      "selector": {
+        "name": "Directory Path Input"
+      },
+      "params": {
+        "text": "Z:\\WorkCtl_NonExistent_Path_99999"
+      }
+    },
+    {
+      "id": "submit_missing_path",
+      "action": "send_keys",
+      "params": {
+        "keys": "Return"
+      }
+    },
+    {
+      "id": "wait_error_state",
+      "action": "sleep",
+      "params": {
+        "seconds": 1.0
+      }
+    },
+    {
+      "id": "shot_missing_path_error",
+      "action": "capture_screenshot",
+      "params": {
+        "name": "05_missing_path_error"
+      }
+    },
+    {
+      "id": "close_app",
+      "action": "close_application",
+      "params": {}
+    }
+  ],
+  "assertions": [
+    {
+      "id": "assert_shot_error",
+      "type": "screenshot_valid",
+      "params": {
+        "step_id": "shot_missing_path_error"
+      }
+    },
+    {
+      "id": "assert_exited",
+      "type": "process_exited",
+      "params": {}
+    }
+  ]
+}
