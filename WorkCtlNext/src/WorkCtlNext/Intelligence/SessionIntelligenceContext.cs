@@ -19,6 +19,29 @@ public enum RuntimeResolutionState
     Resolved
 }
 
+/// <summary>
+/// Authoritative project-to-provider mapping resolution state (R7.3A).
+/// Distinguishes exact matches, verified subdirectories, ambiguous nested mappings,
+/// unregistered directories, unavailable providers, and unknown mappings without
+/// ever substituting an arbitrary registered project ID.
+/// </summary>
+public enum ProjectMappingResolutionState
+{
+    ExactMatch,
+    VerifiedSubdirectory,
+    AmbiguousNested,
+    UnregisteredDirectory,
+    UnavailableProvider,
+    UnknownMapping
+}
+
+public sealed record AuthoritativeProjectMapping(
+    ProjectMappingResolutionState State,
+    string? OwningProjectId,
+    string? OwningProjectRoot,
+    string? VerificationProjectId,
+    string Reason);
+
 public sealed record SessionRuntimeBinding(
     string? Provider,
     string? RuntimeKind,
@@ -383,15 +406,26 @@ public sealed class WorkspaceFactsCache
 /// </summary>
 public sealed class SessionIntelligenceRegistry
 {
+    public const int MaxOutcomesPerSession = 25;
+
     private sealed class SessionEntry
     {
         public required byte[] TokenBytes { get; init; }
         public required string TokenString { get; init; }
         public volatile SessionIntelligenceContextSnapshot Snapshot = null!;
+        public object OutcomeLock { get; } = new();
+        public LinkedList<CommandOutcomeAssessment> RecentOutcomes { get; } = new();
     }
 
     private readonly ConcurrentDictionary<string, SessionEntry> _sessions = new(StringComparer.OrdinalIgnoreCase);
     private readonly WorkspaceFactsCache _factsCache;
+
+    /// <summary>
+    /// Raised in-memory when a bounded command outcome assessment is recorded for a live session.
+    /// Subscribers (Terminal, Verification, Projects, Assistant) read structured assessments from
+    /// this single shared registry without creating parallel engines or persisting raw output.
+    /// </summary>
+    public event Action<string, CommandOutcomeAssessment>? OutcomeRecorded;
 
     public WorkspaceFactsCache FactsCache => _factsCache;
 
@@ -559,6 +593,86 @@ public sealed class SessionIntelligenceRegistry
                 ContextGeneration = entry.Snapshot.ContextGeneration + 1,
                 UpdatedAtUtc = DateTimeOffset.UtcNow
             };
+            lock (entry.OutcomeLock)
+            {
+                entry.RecentOutcomes.Clear();
+            }
+        }
+    }
+
+    /// <summary>
+    /// Records a bounded in-memory command outcome assessment for a live session (R7.3B).
+    /// Rejects closed/unknown sessions and stale context generations so cross-session leakage is impossible.
+    /// Never persists raw output or command text to disk.
+    /// </summary>
+    public bool RecordSessionOutcome(string? sessionId, CommandOutcomeAssessment? assessment)
+    {
+        if (string.IsNullOrWhiteSpace(sessionId) || assessment is null)
+            return false;
+
+        string key = sessionId.Trim();
+        if (!_sessions.TryGetValue(key, out SessionEntry? entry))
+            return false;
+
+        SessionIntelligenceContextSnapshot snap = entry.Snapshot;
+        if (!snap.IsAlive)
+            return false;
+
+        if (!string.Equals(assessment.Outcome.SessionId, snap.SessionId, StringComparison.OrdinalIgnoreCase))
+            return false;
+
+        if (assessment.Outcome.ContextGeneration < snap.ContextGeneration)
+            return false;
+
+        lock (entry.OutcomeLock)
+        {
+            if (!entry.Snapshot.IsAlive)
+                return false;
+
+            entry.RecentOutcomes.AddLast(assessment);
+            while (entry.RecentOutcomes.Count > MaxOutcomesPerSession)
+            {
+                entry.RecentOutcomes.RemoveFirst();
+            }
+        }
+
+        try
+        {
+            OutcomeRecorded?.Invoke(key, assessment);
+        }
+        catch
+        {
+            // Never allow subscriber faults to disrupt session lifecycle.
+        }
+
+        return true;
+    }
+
+    public CommandOutcomeAssessment? GetLatestOutcome(string? sessionId)
+    {
+        if (string.IsNullOrWhiteSpace(sessionId) || !_sessions.TryGetValue(sessionId.Trim(), out SessionEntry? entry))
+            return null;
+
+        if (!entry.Snapshot.IsAlive)
+            return null;
+
+        lock (entry.OutcomeLock)
+        {
+            return entry.RecentOutcomes.Last?.Value;
+        }
+    }
+
+    public IReadOnlyList<CommandOutcomeAssessment> GetRecentOutcomes(string? sessionId)
+    {
+        if (string.IsNullOrWhiteSpace(sessionId) || !_sessions.TryGetValue(sessionId.Trim(), out SessionEntry? entry))
+            return [];
+
+        if (!entry.Snapshot.IsAlive)
+            return [];
+
+        lock (entry.OutcomeLock)
+        {
+            return entry.RecentOutcomes.ToArray();
         }
     }
 
@@ -599,6 +713,135 @@ public sealed class SessionIntelligenceRegistry
     }
 
     public int ActiveSessionCount => _sessions.Count;
+
+    /// <summary>
+    /// Authoritatively resolves owning project and UTAVO verification project ID for a directory (R7.3A).
+    /// Never falls back to an arbitrary first registered UTAVO project ID and never substitutes a WSCTL ID
+    /// without verified registration in KnownUtavoProjectIds.
+    /// </summary>
+    public static AuthoritativeProjectMapping ResolveAuthoritativeProjectMapping(
+        string? cwd,
+        IReadOnlyList<ProjectSummary>? knownProjects,
+        IReadOnlyList<string>? knownUtavoProjectIds,
+        bool utavoProviderAvailable = true)
+    {
+        if (string.IsNullOrWhiteSpace(cwd) || WorkspaceFactsCache.IsNetworkOrUncPath(cwd))
+        {
+            return new AuthoritativeProjectMapping(
+                ProjectMappingResolutionState.UnregisteredDirectory,
+                null,
+                null,
+                null,
+                "Directory is empty or non-local.");
+        }
+
+        string normalizedCwd;
+        try
+        {
+            normalizedCwd = Path.GetFullPath(cwd.Trim()).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        }
+        catch
+        {
+            return new AuthoritativeProjectMapping(
+                ProjectMappingResolutionState.UnknownMapping,
+                null,
+                null,
+                null,
+                "Directory path could not be normalized.");
+        }
+
+        IReadOnlyList<ProjectSummary> projects = knownProjects ?? [];
+        var matches = new List<(ProjectSummary Project, string NormalizedRoot, bool IsExact)>();
+        foreach (ProjectSummary proj in projects)
+        {
+            if (string.IsNullOrWhiteSpace(proj.FullPath))
+                continue;
+            string normRoot;
+            try
+            {
+                normRoot = Path.GetFullPath(proj.FullPath.Trim()).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            }
+            catch
+            {
+                continue;
+            }
+
+            if (string.Equals(normalizedCwd, normRoot, StringComparison.OrdinalIgnoreCase))
+            {
+                matches.Add((proj, normRoot, true));
+            }
+            else if (normalizedCwd.StartsWith(normRoot + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
+            {
+                matches.Add((proj, normRoot, false));
+            }
+        }
+
+        if (matches.Count == 0)
+        {
+            return new AuthoritativeProjectMapping(
+                ProjectMappingResolutionState.UnregisteredDirectory,
+                null,
+                null,
+                null,
+                "Directory does not belong to any registered project.");
+        }
+
+        // Select deepest matching root; if multiple distinct projects share that exact deepest root, treat as AmbiguousNested.
+        int maxRootLen = matches.Max(m => m.NormalizedRoot.Length);
+        var deepest = matches
+            .Where(m => m.NormalizedRoot.Length == maxRootLen)
+            .GroupBy(m => m.Project.Id, StringComparer.OrdinalIgnoreCase)
+            .Select(g => g.First())
+            .ToList();
+
+        if (deepest.Count > 1)
+        {
+            return new AuthoritativeProjectMapping(
+                ProjectMappingResolutionState.AmbiguousNested,
+                null,
+                null,
+                null,
+                $"Multiple registered projects match root '{deepest[0].NormalizedRoot}'; abstaining from automatic provider mapping.");
+        }
+
+        var winner = deepest[0];
+        ProjectMappingResolutionState baseState = winner.IsExact
+            ? ProjectMappingResolutionState.ExactMatch
+            : ProjectMappingResolutionState.VerifiedSubdirectory;
+
+        if (!utavoProviderAvailable)
+        {
+            return new AuthoritativeProjectMapping(
+                ProjectMappingResolutionState.UnavailableProvider,
+                winner.Project.Id,
+                winner.Project.FullPath,
+                null,
+                "UTAVO provider is unavailable; project root matched without verification ID.");
+        }
+
+        IReadOnlyList<string> utavoIds = knownUtavoProjectIds ?? [];
+        string? matchedUtavo = utavoIds.FirstOrDefault(id =>
+            string.Equals(id, winner.Project.Id, StringComparison.OrdinalIgnoreCase));
+
+        if (string.IsNullOrWhiteSpace(matchedUtavo))
+        {
+            return new AuthoritativeProjectMapping(
+                ProjectMappingResolutionState.UnknownMapping,
+                winner.Project.Id,
+                winner.Project.FullPath,
+                null,
+                $"Project '{winner.Project.Id}' has no verified UTAVO registration; abstaining rather than substituting another project ID.");
+        }
+
+        return new AuthoritativeProjectMapping(
+            baseState,
+            winner.Project.Id,
+            winner.Project.FullPath,
+            matchedUtavo,
+            baseState == ProjectMappingResolutionState.ExactMatch
+                ? $"Exact project and UTAVO mapping verified for '{matchedUtavo}'."
+                : $"Verified subdirectory project and UTAVO mapping for '{matchedUtavo}'.");
+    }
 
     public static SessionRuntimeBinding DeriveRuntimeBinding(SessionWorkspaceFacts facts)
     {

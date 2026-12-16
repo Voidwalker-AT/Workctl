@@ -143,19 +143,20 @@ public sealed class R7_1_HardeningAndEvaluationTests
     {
         string script = PowerShellIntegrationScripts.BuildSessionArgumentCompleterScript(@"C:\dummy\workctl-next.exe", 1200);
 
-        // R7.2 F-07 / MINOR-01: Warm Named Pipe IPC primary + bounded concurrent streaming 4KB chunk reader fallback (no unbounded ReadToEndAsync).
+        // R7.3A privacy hardening: Warm Named Pipe IPC ONLY with single end-to-end async deadline
+        // (zero subprocess fallback, zero ProcessStartInfo, zero unsubmitted buffer in process arguments).
         Assert.Contains("NamedPipeClientStream", script);
-        int boundedOutIdx = script.IndexOf("StandardOutput.ReadAsync($outChunk, 0, $outChunk.Length)", StringComparison.Ordinal);
-        int boundedErrIdx = script.IndexOf("StandardError.ReadAsync($errChunk, 0, $errChunk.Length)", StringComparison.Ordinal);
-        int waitIdx = script.IndexOf("WaitForExit(", StringComparison.Ordinal);
-        Assert.True(boundedOutIdx > 0, "Expected bounded StandardOutput.ReadAsync loop in completer fallback");
-        Assert.True(boundedErrIdx > 0, "Expected bounded StandardError.ReadAsync loop in completer fallback");
-        Assert.True(waitIdx > boundedOutIdx && waitIdx > boundedErrIdx, "Bounded stdout/stderr streaming reads MUST occur before WaitForExit()");
+        Assert.Contains("ConnectAsync", script);
+        Assert.Contains("WriteAsync", script);
+        Assert.Contains("ReadAsync", script);
+        Assert.Contains("CancellationTokenSource", script);
+        Assert.DoesNotContain("ProcessStartInfo", script);
+        Assert.DoesNotContain("Invoke-WorkCtlBoundedFallback", script);
         Assert.DoesNotContain("ReadToEndAsync()", script);
         Assert.DoesNotContain("ArgumentList.Add", script);
         Assert.Contains("WorkCtlMaxCompletionOutputChars", script);
         Assert.Contains("finally", script);
-        Assert.Contains("$proc.Dispose()", script);
+        Assert.Contains("$pipe.Dispose()", script);
     }
 
     [Fact]

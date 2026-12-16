@@ -651,11 +651,12 @@ public sealed class R7_2_NativeIntelligenceTests
         string? completerScript = PowerShellIntegrationScripts.BuildCombinedSessionIntelligenceScript(settings, @"C:\dummy\workctl-next.exe", isPowerShell7: false);
         Assert.NotNull(completerScript);
 
-        // MINOR-01: Concurrent bounded stdout + stderr draining with shared deadline and caps
-        Assert.Contains("StandardOutput.ReadAsync", completerScript);
-        Assert.Contains("StandardError.ReadAsync", completerScript);
-        Assert.Contains("Task]::WaitAny", completerScript);
-        Assert.Contains("$maxErrChars", completerScript);
+        // R7.3A privacy & deadline contract: warm IPC ONLY (zero subprocess fallback) + async end-to-end deadline
+        Assert.Contains("NamedPipeClientStream", completerScript);
+        Assert.Contains("ConnectAsync", completerScript);
+        Assert.Contains("ReadAsync", completerScript);
+        Assert.DoesNotContain("ProcessStartInfo", completerScript);
+        Assert.DoesNotContain("Invoke-WorkCtlBoundedFallback", completerScript);
         Assert.DoesNotContain("ReadToEndAsync", completerScript);
 
         // MINOR-02: Explicit native completer ownership boundary (git/npm/dotnet excluded from -Native registration)

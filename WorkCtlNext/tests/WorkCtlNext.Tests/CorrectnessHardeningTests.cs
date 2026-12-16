@@ -498,7 +498,18 @@ public sealed class CorrectnessHardeningTests
             string quotedDir = ConPtyTerminalSession.QuotePowerShellLiteral(unicodeDir);
             string quotedFile = ConPtyTerminalSession.QuotePowerShellLiteral(unicodeFile);
 
-            string[] shells = ["pwsh.exe", "powershell.exe"];
+            // Resolve trusted shell executables via WorkCtl's own discovery rather than relying on accidental runner PATH (R7.3A).
+            WorkctlPathsConfig pathsConfig = WorkctlPathsConfig.FromEnvironment();
+            var pwshRes = ConPtyTerminalSession.TryResolveShellProfile(
+                TerminalShellProfile.PowerShell, pathsConfig, allowSilentFallback: false);
+            var winPsRes = ConPtyTerminalSession.TryResolveShellProfile(
+                TerminalShellProfile.WindowsPowerShell, pathsConfig, allowSilentFallback: false);
+            Assert.True(pwshRes.Resolved && !string.IsNullOrWhiteSpace(pwshRes.ResolvedExecutable),
+                $"Trusted PowerShell 7 executable not found: {pwshRes.FallbackReason}");
+            Assert.True(winPsRes.Resolved && !string.IsNullOrWhiteSpace(winPsRes.ResolvedExecutable),
+                $"Trusted Windows PowerShell 5.1 executable not found: {winPsRes.FallbackReason}");
+
+            string[] shells = [pwshRes.ResolvedExecutable!, winPsRes.ResolvedExecutable!];
             int verifiedShells = 0;
 
             foreach (string shell in shells)

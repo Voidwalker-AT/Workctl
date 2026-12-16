@@ -10,7 +10,11 @@ public sealed record LocalUsageEvent(
     string DirectoryHash,
     bool Accepted,
     DateTimeOffset TimestampUtc,
-    string EventKind = "Accepted");
+    string EventKind = "Accepted",
+    string? CatalogCommandId = null,
+    string? CatalogSubcommandId = null,
+    string? SuggestionId = null,
+    string? SuggestionCategory = null);
 
 public sealed record LocalLearningStats(
     bool Enabled,
@@ -57,17 +61,23 @@ public sealed class LocalLearningStore
 
     /// <summary>
     /// Records opt-in normalized structural suggestion feedback distinguishing Returned, Displayed,
-    /// Accepted, and Executed lifecycle states without ever storing raw command buffers, arguments, or paths.
+    /// Accepted, Rejected, Submitted, Executed, Succeeded, and Failed lifecycle states using
+    /// validated catalog command/subcommand identifiers (never arbitrary positional arguments, raw buffers, or paths).
+    /// Only 'Accepted' counts as positive suggestion acceptance so acceptance + execution are never double-counted.
     /// </summary>
     public bool RecordStructuralFeedback(
         string commandTextOrStem,
         string eventKind,
         string contextKind,
-        string? workingDirectory)
+        string? workingDirectory,
+        string? catalogCommandId = null,
+        string? catalogSubcommandId = null,
+        string? suggestionId = null,
+        string? suggestionCategory = null)
     {
         lock (_lock)
         {
-            if (!_enabled || string.IsNullOrWhiteSpace(commandTextOrStem))
+            if (!_enabled)
                 return false;
 
             string normalizedKind = eventKind?.Trim().ToLowerInvariant() switch
@@ -75,23 +85,44 @@ public sealed class LocalLearningStore
                 "returned" => "Returned",
                 "displayed" => "Displayed",
                 "accepted" => "Accepted",
+                "rejected" => "Rejected",
+                "submitted" => "Submitted",
                 "executed" => "Executed",
-                _ => "Accepted"
+                "succeeded" => "Succeeded",
+                "failed" => "Failed",
+                _ => string.Empty
             };
-
-            string stem = ExtractSafeCommandStem(commandTextOrStem);
-            if (string.IsNullOrEmpty(stem))
+            if (string.IsNullOrEmpty(normalizedKind))
                 return false;
 
-            bool countsAsAccepted = normalizedKind is "Accepted" or "Executed";
+            if (!TryResolveValidatedStructuralIdentity(
+                    commandTextOrStem,
+                    catalogCommandId,
+                    catalogSubcommandId,
+                    out string validatedCommandId,
+                    out string? validatedSubcommandId,
+                    out string validatedStem))
+            {
+                return false;
+            }
+
+            string? safeSuggestionId = SanitizeIdentifier(suggestionId, 64);
+            string? safeCategory = SanitizeIdentifier(suggestionCategory, 40);
+
+            // Strictly count ONLY explicit 'Accepted' events as positive acceptance (never duplicate with Executed/Succeeded).
+            bool countsAsAccepted = normalizedKind == "Accepted";
             string dirHash = HashDirectory(workingDirectory);
             _events.Add(new LocalUsageEvent(
-                CommandStem: stem,
+                CommandStem: validatedStem,
                 ContextKind: contextKind ?? "general",
                 DirectoryHash: dirHash,
                 Accepted: countsAsAccepted,
                 TimestampUtc: DateTimeOffset.UtcNow,
-                EventKind: normalizedKind));
+                EventKind: normalizedKind,
+                CatalogCommandId: validatedCommandId,
+                CatalogSubcommandId: validatedSubcommandId,
+                SuggestionId: safeSuggestionId,
+                SuggestionCategory: safeCategory));
 
             if (_events.Count > MaxStoredEvents)
                 _events.RemoveRange(0, _events.Count - MaxStoredEvents);
@@ -99,6 +130,121 @@ public sealed class LocalLearningStore
             TryPersistLocked();
             return true;
         }
+    }
+
+    private static readonly Lazy<Dictionary<string, HashSet<string>>> ValidCatalogMap = new(() =>
+    {
+        var map = new Dictionary<string, HashSet<string>>(StringComparer.OrdinalIgnoreCase);
+        foreach (WorkCtlNext.Intelligence.CommandToolSpec tool in WorkCtlNext.Intelligence.CommandKnowledgeCatalog.All)
+        {
+            var subs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (WorkCtlNext.Intelligence.CommandSubcommandSpec sub in tool.Subcommands)
+            {
+                if (sub.Path.Count > 0)
+                {
+                    subs.Add(string.Join(' ', sub.Path).ToLowerInvariant());
+                    subs.Add(sub.Path[0].ToLowerInvariant());
+                }
+            }
+            map[tool.ToolId.ToLowerInvariant()] = subs;
+            foreach (string alias in tool.Aliases)
+            {
+                map[alias.ToLowerInvariant()] = subs;
+            }
+        }
+        return map;
+    });
+
+    /// <summary>
+    /// Validates that feedback maps strictly to a known CommandKnowledgeCatalog tool (and optional known subcommand).
+    /// Rejects arbitrary positional arguments, unknown executables, file paths, or secret-bearing text.
+    /// </summary>
+    public static bool TryResolveValidatedStructuralIdentity(
+        string? commandTextOrStem,
+        string? explicitCommandId,
+        string? explicitSubcommandId,
+        out string commandId,
+        out string? subcommandId,
+        out string canonicalStem)
+    {
+        commandId = string.Empty;
+        subcommandId = null;
+        canonicalStem = string.Empty;
+
+        Dictionary<string, HashSet<string>> map = ValidCatalogMap.Value;
+
+        if (!string.IsNullOrWhiteSpace(explicitCommandId))
+        {
+            string normCmd = explicitCommandId.Trim().ToLowerInvariant();
+            if (!map.TryGetValue(normCmd, out HashSet<string>? allowedSubs))
+                return false;
+
+            commandId = normCmd;
+            if (!string.IsNullOrWhiteSpace(explicitSubcommandId))
+            {
+                string normSub = explicitSubcommandId.Trim().ToLowerInvariant();
+                if (!allowedSubs.Contains(normSub))
+                    return false;
+                subcommandId = normSub;
+                canonicalStem = $"{commandId} {subcommandId}";
+            }
+            else
+            {
+                canonicalStem = commandId;
+            }
+            return true;
+        }
+
+        if (string.IsNullOrWhiteSpace(commandTextOrStem))
+            return false;
+
+        string[] parts = commandTextOrStem.Trim().Split([' ', '\t'], StringSplitOptions.RemoveEmptyEntries);
+        if (parts.Length == 0)
+            return false;
+
+        string tool = parts[0].Trim('"', '\'').ToLowerInvariant();
+        if (!map.TryGetValue(tool, out HashSet<string>? subs))
+            return false;
+
+        commandId = tool;
+        if (parts.Length >= 3)
+        {
+            string twoWordSub = $"{parts[1]} {parts[2]}".ToLowerInvariant();
+            if (subs.Contains(twoWordSub))
+            {
+                subcommandId = twoWordSub;
+                canonicalStem = $"{commandId} {subcommandId}";
+                return true;
+            }
+        }
+        if (parts.Length >= 2)
+        {
+            string oneWordSub = parts[1].ToLowerInvariant();
+            if (subs.Contains(oneWordSub))
+            {
+                subcommandId = oneWordSub;
+                canonicalStem = $"{commandId} {subcommandId}";
+                return true;
+            }
+        }
+
+        canonicalStem = commandId;
+        return true;
+    }
+
+    private static string? SanitizeIdentifier(string? value, int maxLen)
+    {
+        if (string.IsNullOrWhiteSpace(value))
+            return null;
+        string trimmed = value.Trim();
+        if (trimmed.Length > maxLen)
+            trimmed = trimmed[..maxLen];
+        foreach (char c in trimmed)
+        {
+            if (!(char.IsLetterOrDigit(c) || c is '-' or '_' or '.' or ':'))
+                return null;
+        }
+        return trimmed;
     }
 
     /// <summary>

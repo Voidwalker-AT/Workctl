@@ -6,11 +6,15 @@ using Xunit;
 
 namespace WorkCtlNext.Tests;
 
+[CollectionDefinition("ConPtySerial", DisableParallelization = true)]
+public sealed class ConPtySerialCollection;
+
 /// <summary>
 /// Real Windows ConPTY (CreatePseudoConsole) terminal lifecycle integration harness.
 /// Verifies same-tab alt-screen entry/exit, cursor visibility reset, resize stability,
 /// Ctrl+C termination cleanup, unchanged parent CWD, and bitwise ConsoleMode preservation.
 /// </summary>
+[Collection("ConPtySerial")]
 public sealed class ConPtyHostTests
 {
     private const uint ExtendedStartupInfoPresent = 0x00080000;
@@ -369,14 +373,18 @@ public sealed class ConPtyHostTests
 
         bool entered = await acc.WaitForSubstringAsync("WorkCtl Next", TimeSpan.FromSeconds(8), ct);
         Assert.True(entered, $"Timed out waiting for WorkCtl Next UI. Captured len={acc.Snapshot().Length}: {acc.Snapshot()}");
+        // Wait for full initial frame (including bottom status bar) before sending the single Ctrl+C byte.
+        bool frameReady = await acc.WaitForSubstringAsync("Ctrl+Q", TimeSpan.FromSeconds(4), ct);
+        Assert.True(frameReady, $"Timed out waiting for TUI ready footer. Captured len={acc.Snapshot().Length}");
 
-        // Strict single-press Ctrl+C experiment: allow initial frame paint to settle, send exactly one 0x03 byte, ZERO retries.
-        await Task.Delay(200, ct);
+        // Strict single-press Ctrl+C experiment: send exactly one 0x03 byte, ZERO retries.
+        await Task.Delay(250, ct);
         conpty.SendBytes([0x03]);
 
         bool exited = conpty.TryWaitForExit(5000, out uint exitCode);
         conpty.CloseConsole();
-        await drain.WaitAsync(TimeSpan.FromSeconds(3), ct);
+        readCts.Cancel();
+        try { await drain.WaitAsync(TimeSpan.FromSeconds(3), ct); } catch (TimeoutException) { }
         string captured = acc.Snapshot();
 
         Assert.True(exited, "Single Ctrl+C (0 retries) did not exit within 5000ms.");

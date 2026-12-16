@@ -346,7 +346,7 @@ public static class CommandKnowledgeCatalog
             ],
             Subcommands:
             [
-                new(["info"], "Display UTAVO version, database path, and provider metadata.", "utavo info [--json]", [jsonFlag], [], CommandRiskLevel.ReadOnly, CommandKnowledgeProvenance.StaticCatalog),
+                new(["info"], "Display UTAVO version, database path, and provider metadata.", "utavo info", [], [], CommandRiskLevel.ReadOnly, CommandKnowledgeProvenance.StaticCatalog),
                 new(["doctor"], "Run UTAVO diagnostic health checks and ULVO integration check.", "utavo doctor [--json]", [jsonFlag], [], CommandRiskLevel.ReadOnly, CommandKnowledgeProvenance.StaticCatalog),
                 new(["inspect"], "Inspect a repository's test architecture and verification capabilities.", "utavo inspect <path> [--json]", [jsonFlag], ["directory"], CommandRiskLevel.ReadOnly, CommandKnowledgeProvenance.StaticCatalog, Examples: ["utavo inspect . --json"]),
                 new(["suggest"], "Suggest verification suites for a repository.", "utavo suggest [path] [--json]", [jsonFlag], ["directory"], CommandRiskLevel.ReadOnly, CommandKnowledgeProvenance.StaticCatalog),

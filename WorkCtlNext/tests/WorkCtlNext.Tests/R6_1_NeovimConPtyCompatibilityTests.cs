@@ -5,6 +5,7 @@ using Xunit;
 
 namespace WorkCtlNext.Tests;
 
+[Collection("ConPtySerial")]
 public sealed class R6_1_NeovimConPtyCompatibilityTests
 {
     private static string CreateTempDir(string prefix)

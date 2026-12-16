@@ -1498,13 +1498,28 @@ public sealed class ConPtyTerminalSession : IDisposable
                                 $env:WORKCTL_SHIM_PS_COLLISIONS = ($__wcCollisions -join ';')
                             }
                             $script:__workctlOrigPrompt = $function:prompt
+                            $script:__wcCmdSubmitted = $false
+                            $script:__wcPreErrCount = $global:Error.Count
+                            $script:__wcCmdStartMs = 0L
                             function global:prompt {
-                                $ec = if ($global:LASTEXITCODE -is [int]) { $global:LASTEXITCODE } elseif ($?) { 0 } else { 1 }
+                                $__wcOk = $?
+                                $__wcNativeEc = $global:LASTEXITCODE
                                 $esc = [char]27
                                 $bel = [char]7
                                 $cwd = (Get-Location).ProviderPath
                                 [Environment]::SetEnvironmentVariable('WORKCTL_SESSION_CWD', $cwd)
-                                [Console]::Write("$esc]133;D;$ec$bel$esc]9;9;$cwd$bel$esc]133;A$bel")
+                                if (-not $script:__wcCmdSubmitted) {
+                                    [Console]::Write("$esc]133;D;empty$bel$esc]9;9;$cwd$bel$esc]133;A$bel")
+                                } else {
+                                    $script:__wcCmdSubmitted = $false
+                                    $__wcErrDelta = [Math]::Max(0, $global:Error.Count - $script:__wcPreErrCount)
+                                    $__wcNowMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+                                    $__wcElapsed = if ($script:__wcCmdStartMs -gt 0) { [Math]::Max(0, $__wcNowMs - $script:__wcCmdStartMs) } else { 0 }
+                                    # Never attach a stale non-zero $LASTEXITCODE to a succeeding PowerShell command ($? -eq $true and errDelta -eq 0).
+                                    $__wcEffectiveEc = if ($__wcOk -and $__wcErrDelta -eq 0) { 0 } elseif ($__wcNativeEc -is [int] -and $__wcNativeEc -ne 0 -and $__wcErrDelta -eq 0) { $__wcNativeEc } else { 1 }
+                                    $__wcOkInt = if ($__wcOk -and $__wcErrDelta -eq 0) { 1 } else { 0 }
+                                    [Console]::Write("$esc]133;D;$__wcEffectiveEc;ok=$__wcOkInt;err=$__wcErrDelta;ms=$__wcElapsed$bel$esc]9;9;$cwd$bel$esc]133;A$bel")
+                                }
                                 $out = if ($null -ne $script:__workctlOrigPrompt) { & $script:__workctlOrigPrompt } else { "PS $cwd> " }
                                 return "$out$esc]133;B$bel"
                             }
@@ -1512,6 +1527,9 @@ public sealed class ConPtyTerminalSession : IDisposable
                                 Set-PSReadLineKeyHandler -Key Enter -ScriptBlock {
                                     $esc = [char]27
                                     $bel = [char]7
+                                    $script:__wcCmdSubmitted = $true
+                                    $script:__wcPreErrCount = $global:Error.Count
+                                    $script:__wcCmdStartMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
                                     [Console]::Write("$esc]133;C$bel")
                                     [Microsoft.PowerShell.PSConsoleReadLine]::AcceptLine()
                                 }

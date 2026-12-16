@@ -1294,25 +1294,34 @@ public partial class MainWindow
 
     private void RenderIntelligencePage(WorkCtlSettings d)
     {
-        MakeSectionHeader("Unified Intelligence & Native Shell", "Single deterministic intelligence engine shared across Terminal, Files, Projects, Verification, Assistant, and Command Palette. Plain Terminal remains the default; native shell integration is strictly opt-in and never modifies $PROFILE or global PATH.");
+        MakeSectionHeader("Unified Intelligence & Native Shell", "Single deterministic intelligence engine shared across Terminal, Files, Projects, Verification, Assistant, and Command Palette. Plain Terminal remains the default; experimental native shell integration and outcome assistance are strictly opt-in and never modify $PROFILE or global PATH.");
 
-        AddSettingRow("Command Knowledge Catalog", "Authoritative command/subcommand/option contracts for workctl, ulvo, utavo, wsctl, git, dotnet, python, node, npm, and system tools.", "IMMEDIATE",
+        SettingsContentHost.Children.Add(MakeHelpText("SHELL SUGGESTIONS", "TextPrimaryBrush"));
+
+        AddSettingRow("Native PowerShell Autocomplete (Experimental · Opt-In)", "Session-scoped Register-ArgumentCompleter over warm local Named Pipe IPC ONLY (zero subprocess fallback; never modifies $PROFILE; PowerShell 7 & WinPS 5.1).", "NEW TABS",
+            MakeCheckBox("Enable native PowerShell argument completion (workctl, wctl, ulvo, utavo, wsctl)", d.Intelligence.EnableNativePowerShellCompletion, v => { d.Intelligence.EnableNativePowerShellCompletion = v; MarkSettingsDirty(); }));
+
+        AddSettingRow("Native Inline Ghost-Text Predictions (Experimental · Opt-In · pwsh 7+)", "Session-scoped dynamic ICommandPredictor via PSReadLine HistoryAndPlugin over warm local IPC (PowerShell 7+ only; never auto-executes; disabled by default).", "NEW TABS · PWSH 7+",
+            MakeCheckBox("Enable PowerShell 7 inline predictions (ICommandPredictor)", d.Intelligence.EnableNativePowerShellPredictor, v => { d.Intelligence.EnableNativePowerShellPredictor = v; MarkSettingsDirty(); }));
+
+        SettingsContentHost.Children.Add(MakeHelpText("CONTEXTUAL ASSISTANCE", "TextPrimaryBrush"));
+
+        AddSettingRow("Command Knowledge Catalog", "Authoritative version-aware command/subcommand/option contracts for workctl, ulvo, utavo, wsctl, git, dotnet, python, node, npm, and system tools.", "IMMEDIATE",
             MakeCheckBox("Enable unified command knowledge", d.Intelligence.EnableCommandKnowledge, v => { d.Intelligence.EnableCommandKnowledge = v; MarkSettingsDirty(); }));
 
-        AddSettingRow("Workspace Context Intelligence", "Use cached per-session Git branches, project manifests, runtime bindings, and UTAVO IDs without hot-path disk scans.", "IMMEDIATE",
+        AddSettingRow("Workspace Context Intelligence", "Use cached per-session Git branches, project manifests, runtime bindings, and authoritative UTAVO mappings without hot-path disk scans.", "IMMEDIATE",
             MakeCheckBox("Enable workspace context intelligence", d.Intelligence.EnableWorkspaceContextIntelligence, v => { d.Intelligence.EnableWorkspaceContextIntelligence = v; MarkSettingsDirty(); }));
 
         AddSettingRow("Contextual Ranking", "Rank safe, workspace-relevant commands and options higher while keeping destructive actions suppressed on broad prefixes.", "IMMEDIATE",
             MakeCheckBox("Enable contextual ranking", d.Intelligence.EnableContextualRanking, v => { d.Intelligence.EnableContextualRanking = v; MarkSettingsDirty(); }));
 
-        AddSettingRow("Native PowerShell Autocomplete (Experimental · Opt-In)", "Session-scoped Register-ArgumentCompleter over warm local Named Pipe IPC for new PowerShell tabs (disabled by default; never modifies $PROFILE).", "NEW TABS",
-            MakeCheckBox("Enable native PowerShell argument completion (workctl, wctl, ulvo, utavo, wsctl)", d.Intelligence.EnableNativePowerShellCompletion, v => { d.Intelligence.EnableNativePowerShellCompletion = v; MarkSettingsDirty(); }));
+        AddSettingRow("Command Outcome & Error Assistance (Opt-In)", "Capture session-scoped command lifecycle outcomes (OSC 133 / $? / $LASTEXITCODE) in a bounded in-memory ring buffer and offer insert-only contextual recovery advice on meaningful failures (never persists raw command buffers or raw stderr).", "IMMEDIATE · PWSH 7+",
+            MakeCheckBox("Enable command outcome and error assistance", d.Intelligence.EnableOutcomeAssistance, v => { d.Intelligence.EnableOutcomeAssistance = v; MarkSettingsDirty(); }));
 
-        AddSettingRow("Native Inline Ghost-Text Predictions (Experimental · Opt-In · pwsh 7+)", "Session-scoped dynamic ICommandPredictor via PSReadLine HistoryAndPlugin over warm local IPC (PowerShell 7+ only; never auto-executes; disabled by default).", "NEW TABS",
-            MakeCheckBox("Enable PowerShell 7 inline predictions (ICommandPredictor)", d.Intelligence.EnableNativePowerShellPredictor, v => { d.Intelligence.EnableNativePowerShellPredictor = v; MarkSettingsDirty(); }));
+        SettingsContentHost.Children.Add(MakeHelpText("LEARNING AND PRIVACY", "TextPrimaryBrush"));
 
-        AddSettingRow("Personalization & Suggestion Feedback (Opt-In)", "Record ONLY normalized structural command stems (Returned/Displayed/Accepted/Executed) for local ranking. Never stores raw command buffers, arguments, or paths.", "IMMEDIATE",
-            MakeCheckBox("Enable opt-in suggestion feedback capture", d.Intelligence.EnableSuggestionFeedbackCapture, v => { d.Intelligence.EnableSuggestionFeedbackCapture = v; MarkSettingsDirty(); }));
+        AddSettingRow("Save Structural Feedback (Opt-In)", "Record ONLY validated catalog command/subcommand IDs and correlated lifecycle events (Returned/Displayed/Accepted/Succeeded/Failed). Never stores arbitrary arguments, raw command buffers, or private paths.", "IMMEDIATE",
+            MakeCheckBox("Enable opt-in structural suggestion feedback", d.Intelligence.EnableSuggestionFeedbackCapture, v => { d.Intelligence.EnableSuggestionFeedbackCapture = v; MarkSettingsDirty(); }));
 
         AddSettingRow("Reviewed Training Export (Opt-In)", "Allow explicitly reviewed, redacted structural diagnostics export (disabled by default).", "FUTURE REQUESTS",
             MakeCheckBox("Enable reviewed training export", d.Intelligence.EnableReviewedTrainingExport, v => { d.Intelligence.EnableReviewedTrainingExport = v; MarkSettingsDirty(); }));
@@ -1323,7 +1332,7 @@ public partial class MainWindow
         string ipcStatus = _services.IsLiveControlRunning ? $"Warm IPC Active ({_services.ActivePipeName})" : "Warm IPC Standby (starts when LiveControl or Native Shell is enabled)";
         int liveSessions = _services.SessionIntelligence.ActiveSessionCount;
         SettingsContentHost.Children.Add(MakeHelpText($"• Runtime Status: {ipcStatus}  |  Registered Sessions: {liveSessions}", "TextPrimaryBrush"));
-        SettingsContentHost.Children.Add(MakeHelpText("• Privacy & Safety Invariants: Zero $PROFILE edits · Zero global PATH changes · Zero auto-execution · Sensitive paths (.env, keys, vault, reparse escapes) excluded · CMD/Neovim ownership preserved."));
+        SettingsContentHost.Children.Add(MakeHelpText("• Privacy & Safety Invariants: Zero subprocess fallback · Zero $PROFILE edits · Zero global PATH changes · Zero auto-execution · Zero raw buffer/stderr persistence · CMD/Neovim ownership preserved."));
     }
 
     private void RenderAssistantPage(WorkCtlSettings d)

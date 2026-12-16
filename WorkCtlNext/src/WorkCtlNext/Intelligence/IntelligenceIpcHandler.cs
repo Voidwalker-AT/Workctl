@@ -126,8 +126,19 @@ public sealed class IntelligenceIpcHandler : IWorkCtlLiveCommandHost
         SessionIntelligenceContextSnapshot snapshot,
         CancellationToken cancellationToken)
     {
-        // Strict bounded concurrency so rapid typing never piles up threads.
-        bool entered = await _concurrencyGate.WaitAsync(15, cancellationToken).ConfigureAwait(false);
+        // Single end-to-end request deadline covering queueing, context resolution, completion, and validation (R7.3A).
+        using var deadlineCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        deadlineCts.CancelAfter(IntelligenceIpcConstants.CompletionDeadlineMs);
+
+        bool entered;
+        try
+        {
+            entered = await _concurrencyGate.WaitAsync(15, deadlineCts.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            return Error(request, IpcErrorCodes.ServerBusy, "Intelligence completion deadline exceeded while queued.");
+        }
         if (!entered)
         {
             return Error(request, IpcErrorCodes.ServerBusy, "Intelligence completion handler is busy.");
@@ -167,12 +178,6 @@ public sealed class IntelligenceIpcHandler : IWorkCtlLiveCommandHost
             // against the registry's authoritative KnownProjects (never trusted from the client).
             string? effectiveCwd = snapshot.TerminalCwd;
             SessionWorkspaceFacts? effectiveFacts = snapshot.WorkspaceFacts;
-            string? effectiveProjectId = snapshot.OwningProjectId;
-            string? effectiveProjectRoot = snapshot.OwningProjectRoot;
-            string? effectiveVerificationProjectId = !string.IsNullOrWhiteSpace(effectiveProjectId) &&
-                snapshot.KnownUtavoProjectIds.Contains(effectiveProjectId, StringComparer.OrdinalIgnoreCase)
-                ? effectiveProjectId
-                : (!string.IsNullOrWhiteSpace(effectiveProjectId) ? snapshot.KnownUtavoProjectIds.FirstOrDefault() : null);
 
             if (args.TryGetValue("cwd", out string? callerCwd) &&
                 !string.IsNullOrWhiteSpace(callerCwd))
@@ -186,17 +191,18 @@ public sealed class IntelligenceIpcHandler : IWorkCtlLiveCommandHost
                     !string.Equals(trimmedCwd, snapshot.TerminalCwd, StringComparison.OrdinalIgnoreCase))
                 {
                     effectiveCwd = trimmedCwd;
-                    // Bounded single-directory cache/scan only (never scans E:\Workspace; handles deleted/unavailable/Unicode/spaced paths and linked worktrees safely).
-                    effectiveFacts = _registry.FactsCache.GetOrScan(effectiveCwd, cancellationToken);
-                    ProjectSummary? resolvedOwner = WorkstationContextBuilder.ResolveOwningProject(effectiveCwd, snapshot.KnownProjects);
-                    effectiveProjectId = resolvedOwner?.Id;
-                    effectiveProjectRoot = resolvedOwner?.FullPath;
-                    effectiveVerificationProjectId = !string.IsNullOrWhiteSpace(effectiveProjectId) &&
-                        snapshot.KnownUtavoProjectIds.Contains(effectiveProjectId, StringComparer.OrdinalIgnoreCase)
-                        ? effectiveProjectId
-                        : null;
+                    effectiveFacts = _registry.FactsCache.GetOrScan(effectiveCwd, deadlineCts.Token);
                 }
             }
+
+            // Authoritative project & UTAVO mapping without arbitrary first-project fallback (R7.3A).
+            AuthoritativeProjectMapping mapping = SessionIntelligenceRegistry.ResolveAuthoritativeProjectMapping(
+                effectiveCwd,
+                snapshot.KnownProjects,
+                snapshot.KnownUtavoProjectIds);
+            string? effectiveProjectId = mapping.OwningProjectId;
+            string? effectiveProjectRoot = mapping.OwningProjectRoot;
+            string? effectiveVerificationProjectId = mapping.VerificationProjectId;
 
             CompletionShellKind shell = snapshot.ShellKind;
             if (args.TryGetValue("shell", out string? rawShell) && !string.IsNullOrWhiteSpace(rawShell))
@@ -212,9 +218,6 @@ public sealed class IntelligenceIpcHandler : IWorkCtlLiveCommandHost
             }
 
             IntelligenceSettings settings = _getSettings();
-
-            using var deadlineCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            deadlineCts.CancelAfter(IntelligenceIpcConstants.CompletionDeadlineMs);
 
             IReadOnlyDictionary<string, CommandToolSpec>? runtimeOverrides = _discovery?.GetCachedRuntimeCatalogOverlay();
 
@@ -242,13 +245,24 @@ public sealed class IntelligenceIpcHandler : IWorkCtlLiveCommandHost
 
             StructuredCompletionResult result = _completion.Complete(compReq, settings);
 
-            // Re-verify live session authorization right before returning (MAJOR-02) so late responses
-            // after pane/workspace/window close or shutdown never leak stale context.
+            // Re-verify live session authorization AND exact identity + ContextGeneration right before returning (R7.3A).
+            // Discard stale results if CWD, project, generation, pane, workspace, or window changed mid-request.
             string? authToken = args.TryGetValue("sessionToken", out string? tok) ? tok : null;
-            if (!_registry.TryAuthorizeSession(snapshot.SessionId, authToken, out _))
+            if (!_registry.TryAuthorizeSession(snapshot.SessionId, authToken, out SessionIntelligenceContextSnapshot? postSnapshot) ||
+                postSnapshot is null)
             {
                 return Error(request, IpcErrorCodes.UnauthorizedSession,
                     "Session authorization was revoked before completion response could be returned.");
+            }
+
+            if (postSnapshot.ContextGeneration != snapshot.ContextGeneration ||
+                !string.Equals(postSnapshot.WindowId, snapshot.WindowId, StringComparison.OrdinalIgnoreCase) ||
+                !string.Equals(postSnapshot.WorkspaceId, snapshot.WorkspaceId, StringComparison.OrdinalIgnoreCase) ||
+                !string.Equals(postSnapshot.PaneId, snapshot.PaneId, StringComparison.OrdinalIgnoreCase) ||
+                !string.Equals(postSnapshot.TerminalCwd, snapshot.TerminalCwd, StringComparison.OrdinalIgnoreCase))
+            {
+                return Error(request, IpcErrorCodes.StaleContext,
+                    $"Session context changed during completion (gen {snapshot.ContextGeneration} -> {postSnapshot.ContextGeneration}); stale response discarded.");
             }
 
             var dtoCandidates = new List<IntelligenceIpcCandidateDto>(result.Candidates.Count);
@@ -316,13 +330,21 @@ public sealed class IntelligenceIpcHandler : IWorkCtlLiveCommandHost
             ? rawKind.Trim()
             : "Accepted";
         string commandStem = args.TryGetValue("commandStem", out string? rawStem) ? rawStem ?? string.Empty : string.Empty;
+        args.TryGetValue("catalogCommandId", out string? catalogCommandId);
+        args.TryGetValue("catalogSubcommandId", out string? catalogSubcommandId);
+        args.TryGetValue("suggestionId", out string? suggestionId);
+        args.TryGetValue("suggestionCategory", out string? suggestionCategory);
 
-        // Strictly record ONLY normalized structural command stem and lifecycle kind (never raw buffers/arguments/paths).
+        // Strictly record ONLY validated structural catalog identifiers and lifecycle kind (never raw buffers/arguments/paths).
         bool recorded = _learningStore.RecordStructuralFeedback(
             commandTextOrStem: commandStem,
             eventKind: eventKind,
             contextKind: CompletionSurfaceMode.NativeShell.ToString(),
-            workingDirectory: snapshot.TerminalCwd);
+            workingDirectory: snapshot.TerminalCwd,
+            catalogCommandId: catalogCommandId,
+            catalogSubcommandId: catalogSubcommandId,
+            suggestionId: suggestionId,
+            suggestionCategory: suggestionCategory);
 
         return new IpcResponseEnvelope(
             ProtocolVersion: IpcProtocol.ProtocolVersion,

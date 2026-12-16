@@ -306,6 +306,46 @@ public partial class MainWindow
             _services.SessionIntelligence.UpdateSessionContext(sessionId, newCwd: newCwd);
         };
 
+        buffer.CommandLifecycleSignaled += sig =>
+        {
+            if (!_effectiveSettings.Intelligence.EnableOutcomeAssistance)
+                return;
+            if (sig.Marker != 'D' || sig.IsEmptyPrompt)
+                return;
+            if (!_services.SessionIntelligence.TryGetSnapshot(sessionId, out SessionIntelligenceContextSnapshot? snap) || snap is null)
+                return;
+
+            AuthoritativeProjectMapping mapping = SessionIntelligenceRegistry.ResolveAuthoritativeProjectMapping(
+                snap.TerminalCwd,
+                snap.KnownProjects,
+                snap.KnownUtavoProjectIds);
+
+            bool wasInterrupted = sig.ExitCode is 130 or -1073741510;
+            bool? observedOk = sig.PowerShellOk ?? (sig.ExitCode.HasValue ? sig.ExitCode.Value == 0 : null);
+            var input = new CommandOutcomeClassificationInput(
+                SessionId: snap.SessionId,
+                WorkspaceId: snap.WorkspaceId,
+                ContextGeneration: snap.ContextGeneration,
+                LifecycleState: wasInterrupted ? CommandLifecycleState.Interrupted : CommandLifecycleState.Completed,
+                KnownCatalogCommandId: null,
+                ObservedSuccess: observedOk,
+                NativeExitCode: sig.ExitCode,
+                PowerShellSucceeded: sig.PowerShellOk,
+                NonTerminatingErrorCount: sig.NonTerminatingErrorCount,
+                WasInterrupted: wasInterrupted,
+                TransientEvidenceSnippet: null,
+                Provenance: OutcomeEvidenceProvenance.TerminalOsc133,
+                ElapsedMs: sig.ElapsedMs,
+                ProjectId: mapping.OwningProjectId,
+                ProjectRoot: mapping.OwningProjectRoot,
+                WorkspaceFacts: snap.WorkspaceFacts,
+                RuntimeBinding: snap.RuntimeBinding,
+                ProjectMapping: mapping);
+
+            CommandOutcomeAssessment assessment = _services.SharedIntelligence.AssessCommandOutcome(input);
+            _services.SessionIntelligence.RecordSessionOutcome(sessionId, assessment);
+        };
+
         var sessionEnvHints = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
         {
             [WorkCtlNext.Ipc.WorkCtlInstanceRegistry.InstanceIdEnvVar] = _services.InstanceId,

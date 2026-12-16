@@ -36,6 +36,19 @@ public enum TerminalMouseTrackingMode
 }
 
 /// <summary>
+/// Structured OSC 133 command-lifecycle signal emitted by the shell integration prompt hook (R7.3B).
+/// Contains only bounded execution telemetry (marker, exit code, $? ok flag, error delta, elapsed ms)
+/// and never stores raw command lines or raw terminal output.
+/// </summary>
+public sealed record VtCommandLifecycleSignal(
+    char Marker,
+    int? ExitCode,
+    bool? PowerShellOk,
+    int NonTerminatingErrorCount,
+    long? ElapsedMs,
+    bool IsEmptyPrompt);
+
+/// <summary>
 /// Thread-safe VT100/ANSI screen buffer with scrollback ring, SGR 16/256/TrueColor support,
 /// cursor movement, erase sequences, OSC title/CWD/133 shell-integration parsing, and clean resize.
 /// </summary>
@@ -122,6 +135,13 @@ public sealed class VtTerminalBuffer
     /// Raised outside the internal buffer lock whenever OSC 9;9 or OSC 7 reports a new working directory.
     /// </summary>
     public event Action<string>? WorkingDirectoryChanged;
+
+    /// <summary>
+    /// Raised outside the internal buffer lock whenever OSC 133;C or OSC 133;D reports a command lifecycle transition.
+    /// </summary>
+    public event Action<VtCommandLifecycleSignal>? CommandLifecycleSignaled;
+
+    private readonly List<VtCommandLifecycleSignal> _pendingLifecycleSignals = [];
     public bool CursorVisible { get { lock (_lock) return _cursorVisible; } }
     public bool IsAlternateScreen { get { lock (_lock) return _isAlternateScreen; } }
     public bool ApplicationCursorKeys { get { lock (_lock) return _applicationCursorKeys; } }
@@ -257,20 +277,35 @@ public sealed class VtTerminalBuffer
 
         string? cwdBefore;
         string? cwdAfter;
+        List<VtCommandLifecycleSignal>? emittedSignals = null;
         lock (_lock)
         {
             cwdBefore = _currentWorkingDirectory;
+            _pendingLifecycleSignals.Clear();
             foreach (char ch in text)
             {
                 ProcessChar(ch);
             }
             cwdAfter = _currentWorkingDirectory;
+            if (_pendingLifecycleSignals.Count > 0)
+            {
+                emittedSignals = [.. _pendingLifecycleSignals];
+                _pendingLifecycleSignals.Clear();
+            }
         }
 
         if (!string.IsNullOrWhiteSpace(cwdAfter) &&
             !string.Equals(cwdBefore, cwdAfter, StringComparison.OrdinalIgnoreCase))
         {
             WorkingDirectoryChanged?.Invoke(cwdAfter);
+        }
+
+        if (emittedSignals is not null)
+        {
+            foreach (VtCommandLifecycleSignal sig in emittedSignals)
+            {
+                CommandLifecycleSignaled?.Invoke(sig);
+            }
         }
     }
 
@@ -1021,13 +1056,45 @@ public sealed class VtTerminalBuffer
                     case 'C':
                         _promptState = ShellPromptState.CommandRunning;
                         _hasCommandInputStart = false;
+                        _pendingLifecycleSignals.Add(new VtCommandLifecycleSignal('C', null, null, 0, null, false));
                         break;
                     case 'D':
                         _promptState = ShellPromptState.PromptReady;
                         _hasCommandInputStart = false;
-                        int nextSemi = body.IndexOf(';');
-                        if (nextSemi > 0 && int.TryParse(body[(nextSemi + 1)..].Trim(), out int exitCode))
-                            _lastCommandExitCode = exitCode;
+                        int? parsedEc = null;
+                        bool? parsedOk = null;
+                        int parsedErrDelta = 0;
+                        long? parsedMs = null;
+                        bool isEmpty = false;
+                        string[] dParts = body.Split(';', StringSplitOptions.RemoveEmptyEntries);
+                        for (int i = 1; i < dParts.Length; i++)
+                        {
+                            string tok = dParts[i].Trim();
+                            if (tok.Equals("empty", StringComparison.OrdinalIgnoreCase))
+                            {
+                                isEmpty = true;
+                            }
+                            else if (i == 1 && int.TryParse(tok, out int exitCode))
+                            {
+                                parsedEc = exitCode;
+                                _lastCommandExitCode = exitCode;
+                            }
+                            else if (tok.StartsWith("ok=", StringComparison.OrdinalIgnoreCase))
+                            {
+                                string v = tok[3..];
+                                if (v == "1" || v.Equals("true", StringComparison.OrdinalIgnoreCase)) parsedOk = true;
+                                else if (v == "0" || v.Equals("false", StringComparison.OrdinalIgnoreCase)) parsedOk = false;
+                            }
+                            else if (tok.StartsWith("err=", StringComparison.OrdinalIgnoreCase) && int.TryParse(tok[4..], out int errVal))
+                            {
+                                parsedErrDelta = Math.Max(0, errVal);
+                            }
+                            else if (tok.StartsWith("ms=", StringComparison.OrdinalIgnoreCase) && long.TryParse(tok[3..], out long msVal))
+                            {
+                                parsedMs = Math.Max(0, msVal);
+                            }
+                        }
+                        _pendingLifecycleSignals.Add(new VtCommandLifecycleSignal('D', parsedEc, parsedOk, parsedErrDelta, parsedMs, isEmpty));
                         break;
                 }
             }

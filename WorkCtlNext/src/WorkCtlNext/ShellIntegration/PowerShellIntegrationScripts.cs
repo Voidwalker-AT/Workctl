@@ -117,9 +117,9 @@ public static class PowerShellIntegrationScripts
 
     /// <summary>
     /// Generates a self-contained, session-scoped PowerShell 7 / WinPS 5.1 script that registers native argument completers.
-    /// Primary transport: WorkCtl warm local Named Pipe IPC ('intelligence.complete') via NamedPipeClientStream.
-    /// Fallback transport: bounded streaming reader (fixed 4KB buffer loop capped at MaxCompletionOutputChars, no ReadToEndAsync,
-    /// no .NET Core-only ProcessStartInfo.ArgumentList so WinPS 5.1 stays compatible).
+    /// Transport: WorkCtl warm local Named Pipe IPC ('intelligence.complete') ONLY with a single end-to-end deadline.
+    /// R7.3A privacy guarantee: interactive Tab completion NEVER spawns a child process or passes unsubmitted command buffers
+    /// in process arguments; when warm IPC is unavailable, timed out, or returns empty, stock PowerShell completion is preserved.
     /// Never touches $PROFILE or global PATH.
     /// </summary>
     public static string BuildSessionArgumentCompleterScript(string workCtlExePath, int timeoutMs = 1500)
@@ -127,25 +127,26 @@ public static class PowerShellIntegrationScripts
         if (string.IsNullOrWhiteSpace(workCtlExePath))
             throw new ArgumentException("WorkCtl executable path is required.", nameof(workCtlExePath));
 
-        string escapedExe = workCtlExePath.Replace("'", "''", StringComparison.Ordinal);
-        int boundedTimeout = Math.Clamp(timeoutMs, 200, 4000);
+        int boundedDeadline = Math.Clamp(timeoutMs <= 200 ? timeoutMs : DefaultWarmIpcTimeoutMs, 15, 200);
 
         return $$"""
-# WorkCtl R7.2 Session-Scoped Native Argument Completer (Opt-In; Warm IPC + Bounded Fallback; never modifies $PROFILE)
-$script:WorkCtlExePath = '{{escapedExe}}'
-$script:WorkCtlCompletionTimeoutMs = {{boundedTimeout}}
-$script:WorkCtlWarmIpcTimeoutMs = {{DefaultWarmIpcTimeoutMs}}
+# WorkCtl R7.3A Session-Scoped Native Argument Completer (Opt-In; Warm IPC Only; Single End-to-End Deadline; zero subprocess fallback; never modifies $PROFILE)
+$script:WorkCtlWarmIpcDeadlineMs = {{boundedDeadline}}
 $script:WorkCtlMaxCompletionOutputChars = {{MaxCompletionOutputChars}}
 
-function script:Format-WorkCtlCmdArg([string]$value) {
-    if ($null -eq $value -or $value.Length -eq 0) { return '""' }
-    if ($value -notmatch '[\s"]') { return $value }
-    $escaped = $value -replace '(\\*)"', '$1$1\"'
-    $escaped = $escaped -replace '(\\+)$', '$1$1'
-    return '"' + $escaped + '"'
-}
-
 function script:Invoke-WorkCtlWarmComplete([string]$buffer, [int]$cursor, [string]$shellName, [string]$cwd) {
+    # In PowerShell 7+ when WorkCtlNativePredictor is loaded, reuse its compiled async end-to-end IPC helper
+    # (eliminates PowerShell script-layer marshaling overhead while enforcing one strict end-to-end deadline).
+    if ($PSVersionTable.PSVersion.Major -ge 7 -and ('WorkCtlNativePredictor' -as [type])) {
+        try {
+            $json = [WorkCtlNativePredictor]::QueryWarmIpcRaw($buffer, $cursor, $shellName, $cwd, 12, $script:WorkCtlWarmIpcDeadlineMs)
+            if ([string]::IsNullOrWhiteSpace($json)) { return $null }
+            return ($json | ConvertFrom-Json -ErrorAction Stop)
+        } catch {
+            return $null
+        }
+    }
+
     $pipeName = [System.Environment]::GetEnvironmentVariable('WORKCTL_IPC_PIPE')
     $sessionId = [System.Environment]::GetEnvironmentVariable('WORKCTL_SESSION_ID')
     $token = [System.Environment]::GetEnvironmentVariable('WORKCTL_INTELLIGENCE_TOKEN')
@@ -154,9 +155,16 @@ function script:Invoke-WorkCtlWarmComplete([string]$buffer, [int]$cursor, [strin
     }
 
     $pipe = $null
+    $cts = $null
     try {
-        $pipe = [System.IO.Pipes.NamedPipeClientStream]::new('.', $pipeName, [System.IO.Pipes.PipeDirection]::InOut, [System.IO.Pipes.PipeOptions]::None)
-        $pipe.Connect($script:WorkCtlWarmIpcTimeoutMs)
+        $sw = [System.Diagnostics.Stopwatch]::StartNew()
+        $cts = [System.Threading.CancellationTokenSource]::new($script:WorkCtlWarmIpcDeadlineMs)
+        $pipe = [System.IO.Pipes.NamedPipeClientStream]::new('.', $pipeName, [System.IO.Pipes.PipeDirection]::InOut, [System.IO.Pipes.PipeOptions]::Asynchronous)
+
+        $connTask = $pipe.ConnectAsync($cts.Token)
+        $rem = $script:WorkCtlWarmIpcDeadlineMs - [int]$sw.ElapsedMilliseconds
+        if ($rem -le 0 -or -not $connTask.Wait($rem)) { return $null }
+
         $reqObj = @{
             protocolVersion = 1
             requestId = ('ps-' + [Guid]::NewGuid().ToString('N').Substring(0, 12))
@@ -173,15 +181,22 @@ function script:Invoke-WorkCtlWarmComplete([string]$buffer, [int]$cursor, [strin
         }
         $reqJson = $reqObj | ConvertTo-Json -Compress -Depth 4
         $reqBytes = [System.Text.Encoding]::UTF8.GetBytes($reqJson)
-        $hdr = [System.BitConverter]::GetBytes([int]$reqBytes.Length)
-        $pipe.Write($hdr, 0, 4)
-        $pipe.Write($reqBytes, 0, $reqBytes.Length)
-        $pipe.Flush()
+        $frame = New-Object byte[] ($reqBytes.Length + 4)
+        [System.Buffer]::BlockCopy([System.BitConverter]::GetBytes([int]$reqBytes.Length), 0, $frame, 0, 4)
+        [System.Buffer]::BlockCopy($reqBytes, 0, $frame, 4, $reqBytes.Length)
+
+        $writeTask = $pipe.WriteAsync($frame, 0, $frame.Length, $cts.Token)
+        $rem = $script:WorkCtlWarmIpcDeadlineMs - [int]$sw.ElapsedMilliseconds
+        if ($rem -le 0 -or -not $writeTask.Wait($rem)) { return $null }
 
         $respHdr = New-Object byte[] 4
         $hdrRead = 0
         while ($hdrRead -lt 4) {
-            $n = $pipe.Read($respHdr, $hdrRead, 4 - $hdrRead)
+            $rem = $script:WorkCtlWarmIpcDeadlineMs - [int]$sw.ElapsedMilliseconds
+            if ($rem -le 0) { return $null }
+            $rt = $pipe.ReadAsync($respHdr, $hdrRead, 4 - $hdrRead, $cts.Token)
+            if (-not $rt.Wait($rem)) { return $null }
+            $n = $rt.GetAwaiter().GetResult()
             if ($n -le 0) { return $null }
             $hdrRead += $n
         }
@@ -191,7 +206,11 @@ function script:Invoke-WorkCtlWarmComplete([string]$buffer, [int]$cursor, [strin
         $respBuf = New-Object byte[] $respLen
         $bodyRead = 0
         while ($bodyRead -lt $respLen) {
-            $n = $pipe.Read($respBuf, $bodyRead, $respLen - $bodyRead)
+            $rem = $script:WorkCtlWarmIpcDeadlineMs - [int]$sw.ElapsedMilliseconds
+            if ($rem -le 0) { return $null }
+            $rt = $pipe.ReadAsync($respBuf, $bodyRead, $respLen - $bodyRead, $cts.Token)
+            if (-not $rt.Wait($rem)) { return $null }
+            $n = $rt.GetAwaiter().GetResult()
             if ($n -le 0) { return $null }
             $bodyRead += $n
         }
@@ -200,104 +219,8 @@ function script:Invoke-WorkCtlWarmComplete([string]$buffer, [int]$cursor, [strin
     } catch {
         return $null
     } finally {
+        if ($null -ne $cts) { try { $cts.Cancel() } catch {}; try { $cts.Dispose() } catch {} }
         if ($null -ne $pipe) { try { $pipe.Dispose() } catch {} }
-    }
-}
-
-function script:Invoke-WorkCtlBoundedFallback([string]$buffer, [int]$cursor, [string]$shellName, [string]$cwd) {
-    if (-not (Test-Path -LiteralPath $script:WorkCtlExePath)) { return $null }
-    $proc = $null
-    try {
-        $argParts = @(
-            'complete',
-            '--query', (Format-WorkCtlCmdArg $buffer),
-            '--cursor', [string]$cursor,
-            '--shell', $shellName,
-            '--cwd', (Format-WorkCtlCmdArg $cwd),
-            '--json'
-        )
-        $psi = [System.Diagnostics.ProcessStartInfo]::new()
-        $psi.FileName = $script:WorkCtlExePath
-        $psi.Arguments = ($argParts -join ' ')
-        $psi.UseShellExecute = $false
-        $psi.CreateNoWindow = $true
-        $psi.RedirectStandardOutput = $true
-        $psi.RedirectStandardError = $true
-        $psi.StandardOutputEncoding = [System.Text.Encoding]::UTF8
-        $psi.StandardErrorEncoding = [System.Text.Encoding]::UTF8
-
-        $proc = [System.Diagnostics.Process]::Start($psi)
-        if ($null -eq $proc) { return $null }
-
-        # Bounded concurrent stdout + stderr streaming reader (F-07 / MINOR-01):
-        # Fixed 4KB char chunks on both streams drained concurrently via Task.WaitAny so >pipe-buffer stderr
-        # can never deadlock the child process, with strict stdout/stderr character caps and shared deadline.
-        $sb = [System.Text.StringBuilder]::new(4096)
-        $outChunk = New-Object char[] 4096
-        $errChunk = New-Object char[] 4096
-        $outTask = $proc.StandardOutput.ReadAsync($outChunk, 0, $outChunk.Length)
-        $errTask = $proc.StandardError.ReadAsync($errChunk, 0, $errChunk.Length)
-        $errCharsDrained = 0
-        $maxErrChars = 65536
-        $deadline = [System.Diagnostics.Stopwatch]::StartNew()
-
-        while ($null -ne $outTask -or $null -ne $errTask) {
-            $remaining = $script:WorkCtlCompletionTimeoutMs - [int]$deadline.ElapsedMilliseconds
-            if ($remaining -le 0) {
-                try { $proc.Kill() } catch {}
-                return $null
-            }
-            $waitList = New-Object 'System.Collections.Generic.List[System.Threading.Tasks.Task]'
-            if ($null -ne $outTask) { [void]$waitList.Add($outTask) }
-            if ($null -ne $errTask) { [void]$waitList.Add($errTask) }
-            $completedIdx = [System.Threading.Tasks.Task]::WaitAny($waitList.ToArray(), $remaining)
-            if ($completedIdx -lt 0) {
-                try { $proc.Kill() } catch {}
-                return $null
-            }
-            if ($null -ne $outTask -and $outTask.IsCompleted) {
-                $readCount = $outTask.GetAwaiter().GetResult()
-                if ($readCount -le 0) {
-                    $outTask = $null
-                } else {
-                    if (($sb.Length + $readCount) -gt $script:WorkCtlMaxCompletionOutputChars) {
-                        try { $proc.Kill() } catch {}
-                        return $null
-                    }
-                    [void]$sb.Append($outChunk, 0, $readCount)
-                    $outTask = $proc.StandardOutput.ReadAsync($outChunk, 0, $outChunk.Length)
-                }
-            }
-            if ($null -ne $errTask -and $errTask.IsCompleted) {
-                $errCount = $errTask.GetAwaiter().GetResult()
-                if ($errCount -le 0) {
-                    $errTask = $null
-                } else {
-                    $errCharsDrained += $errCount
-                    if ($errCharsDrained -gt $maxErrChars) {
-                        try { $proc.Kill() } catch {}
-                        return $null
-                    }
-                    $errTask = $proc.StandardError.ReadAsync($errChunk, 0, $errChunk.Length)
-                }
-            }
-        }
-
-        if (-not $proc.WaitForExit([Math]::Max(50, $script:WorkCtlCompletionTimeoutMs - [int]$deadline.ElapsedMilliseconds))) {
-            try { $proc.Kill() } catch {}
-            return $null
-        }
-        if ($proc.ExitCode -ne 0) { return $null }
-        $raw = $sb.ToString()
-        if ([string]::IsNullOrWhiteSpace($raw)) { return $null }
-        return ($raw | ConvertFrom-Json -ErrorAction Stop)
-    } catch {
-        return $null
-    } finally {
-        if ($null -ne $proc) {
-            try { if (-not $proc.HasExited) { $proc.Kill() } } catch {}
-            try { $proc.Dispose() } catch {}
-        }
     }
 }
 
@@ -317,10 +240,8 @@ $script:WorkCtlCompleterBlock = {
         }
         $cwd = (Get-Location).ProviderPath
 
+        # R7.3A: Warm IPC ONLY. Never spawn workctl-next.exe with unsubmitted command buffer in process args.
         $envObj = Invoke-WorkCtlWarmComplete -buffer $buffer -cursor $relCursor -shellName $shellName -cwd $cwd
-        if ($null -eq $envObj) {
-            $envObj = Invoke-WorkCtlBoundedFallback -buffer $buffer -cursor $relCursor -shellName $shellName -cwd $cwd
-        }
         if ($null -eq $envObj -or -not $envObj.ok -or $null -eq $envObj.data -or $null -eq $envObj.data.candidates) { return }
 
         foreach ($cand in $envObj.data.candidates) {
@@ -381,27 +302,12 @@ using System.Threading.Tasks;
 public sealed class WorkCtlNativePredictor : ICommandPredictor
 {
     private static readonly Guid PredictorId = new Guid("{{PredictorGuid}}");
-    private const int WarmConnectTimeoutMs = 35;
+    private const int DefaultEndToEndDeadlineMs = {{DefaultWarmIpcTimeoutMs}};
     private const int MaxResponseBytes = 65536;
     private readonly bool _feedbackEnabled;
-
-    private static readonly (string Suggestion, string Tooltip)[] FallbackEntries = new[]
-    {
-        ("workctl context --json", "WorkCtl workstation & project context"),
-        ("workctl capabilities --compact --json", "WorkCtl registered capabilities"),
-        ("workctl project list --json", "List registered WSCTL projects"),
-        ("workctl knowledge --json", "Inspect WorkCtl command knowledge"),
-        ("ulvo inspect . --json", "Inspect project ULVO manifest & runtimes"),
-        ("ulvo ls --json", "List managed ULVO environments"),
-        ("ulvo project status --json", "Check ULVO project runtime binding"),
-        ("utavo info --json", "Show UTAVO version and DB identity"),
-        ("utavo doctor --json", "Run UTAVO diagnostic health checks"),
-        ("utavo project list --json", "List registered UTAVO projects"),
-        ("utavo verify plan ", "Compute UTAVO verification plan (read-only)"),
-        ("dotnet build -c Release", "Build .NET solution in Release"),
-        ("dotnet test -c Release", "Run .NET unit tests in Release"),
-        ("git status -sb", "Compact Git branch and working tree status")
-    };
+    private readonly object _corrLock = new object();
+    private readonly Dictionary<string, (string SuggestionId, string ToolId, string Category)> _returnedSuggestions = new Dictionary<string, (string, string, string)>(StringComparer.OrdinalIgnoreCase);
+    private (string CommandLine, string SuggestionId, string ToolId, string Category)? _lastAccepted;
 
     public WorkCtlNativePredictor() : this(false) { }
     public WorkCtlNativePredictor(bool feedbackEnabled)
@@ -411,7 +317,7 @@ public sealed class WorkCtlNativePredictor : ICommandPredictor
 
     public Guid Id => PredictorId;
     public string Name => "{{PredictorName}}";
-    public string Description => "WorkCtl R7.2 dynamic opt-in inline command predictor (warm local IPC)";
+    public string Description => "WorkCtl R7.3A dynamic opt-in inline command predictor (warm local IPC; single knowledge authority)";
 
     public SuggestionPackage GetSuggestion(PredictionClient client, PredictionContext context, CancellationToken cancellationToken)
     {
@@ -425,77 +331,114 @@ public sealed class WorkCtlNativePredictor : ICommandPredictor
         if (input.IndexOf('\n') >= 0 || input.IndexOf('\r') >= 0)
             return default;
 
+        // R7.3A: Single command knowledge authority via warm IPC ONLY.
+        // Never use a duplicate static fallback list; valid empty result remains empty.
         List<PredictiveSuggestion> results = QueryWarmIpc(input, cancellationToken);
-        if (results.Count == 0 && !cancellationToken.IsCancellationRequested)
-        {
-            foreach (var entry in FallbackEntries)
-            {
-                if (cancellationToken.IsCancellationRequested) break;
-                if (entry.Suggestion.StartsWith(input, StringComparison.OrdinalIgnoreCase) &&
-                    entry.Suggestion.Length > input.Length)
-                {
-                    results.Add(new PredictiveSuggestion(entry.Suggestion, entry.Tooltip));
-                    if (results.Count >= 4) break;
-                }
-            }
-        }
-
         return results.Count > 0 ? new SuggestionPackage(results) : default;
     }
 
-    private static List<PredictiveSuggestion> QueryWarmIpc(string input, CancellationToken ct)
+    /// <summary>
+    /// Shared compiled async Named Pipe client with ONE strict end-to-end deadline covering
+    /// connect, serialize, write, server processing, response header read, and response body read.
+    /// Reused by both WorkCtlNativePredictor and PowerShell 7 Register-ArgumentCompleter.
+    /// </summary>
+    public static string QueryWarmIpcRaw(
+        string input,
+        int cursor,
+        string shellName,
+        string cwd,
+        int maxItems,
+        int deadlineMs,
+        CancellationToken ct = default)
     {
-        var list = new List<PredictiveSuggestion>(4);
         string pipeName = Environment.GetEnvironmentVariable("WORKCTL_IPC_PIPE");
         string sessionId = Environment.GetEnvironmentVariable("WORKCTL_SESSION_ID");
         string token = Environment.GetEnvironmentVariable("WORKCTL_INTELLIGENCE_TOKEN");
         if (string.IsNullOrWhiteSpace(pipeName) || string.IsNullOrWhiteSpace(sessionId) || string.IsNullOrWhiteSpace(token))
+            return null;
+
+        int boundedDeadline = Math.Clamp(deadlineMs, 10, 500);
+        using var deadlineCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        deadlineCts.CancelAfter(boundedDeadline);
+        CancellationToken dTok = deadlineCts.Token;
+
+        try
+        {
+            return QueryWarmIpcRawAsync(pipeName, sessionId, token, input, cursor, shellName, cwd, maxItems, dTok)
+                .GetAwaiter()
+                .GetResult();
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static async Task<string> QueryWarmIpcRawAsync(
+        string pipeName,
+        string sessionId,
+        string token,
+        string input,
+        int cursor,
+        string shellName,
+        string cwd,
+        int maxItems,
+        CancellationToken dTok)
+    {
+        using var pipe = new NamedPipeClientStream(".", pipeName, PipeDirection.InOut, PipeOptions.Asynchronous);
+        await pipe.ConnectAsync(dTok).ConfigureAwait(false);
+        if (dTok.IsCancellationRequested) return null;
+
+        var reqArgs = new Dictionary<string, string>
+        {
+            ["sessionToken"] = token,
+            ["buffer"] = input ?? string.Empty,
+            ["cursor"] = cursor.ToString(),
+            ["shell"] = string.IsNullOrWhiteSpace(shellName) ? "pwsh7" : shellName,
+            ["maxItems"] = Math.Clamp(maxItems, 1, 24).ToString()
+        };
+        string effectiveCwd = !string.IsNullOrWhiteSpace(cwd) ? cwd : Environment.GetEnvironmentVariable("WORKCTL_SESSION_CWD");
+        if (!string.IsNullOrWhiteSpace(effectiveCwd))
+        {
+            reqArgs["cwd"] = effectiveCwd;
+        }
+
+        string reqJson = JsonSerializer.Serialize(new
+        {
+            protocolVersion = 1,
+            requestId = "pred-" + Guid.NewGuid().ToString("N").Substring(0, 10),
+            command = "intelligence.complete",
+            targetSessionId = sessionId,
+            arguments = reqArgs
+        });
+
+        byte[] reqBytes = Encoding.UTF8.GetBytes(reqJson);
+        byte[] frame = new byte[4 + reqBytes.Length];
+        Buffer.BlockCopy(BitConverter.GetBytes(reqBytes.Length), 0, frame, 0, 4);
+        Buffer.BlockCopy(reqBytes, 0, frame, 4, reqBytes.Length);
+        await pipe.WriteAsync(frame, 0, frame.Length, dTok).ConfigureAwait(false);
+
+        byte[] respHdr = new byte[4];
+        if (!await ReadExactAsync(pipe, respHdr, 4, dTok).ConfigureAwait(false)) return null;
+        int respLen = BitConverter.ToInt32(respHdr, 0);
+        if (respLen <= 0 || respLen > MaxResponseBytes) return null;
+
+        byte[] respBuf = new byte[respLen];
+        if (!await ReadExactAsync(pipe, respBuf, respLen, dTok).ConfigureAwait(false)) return null;
+        return Encoding.UTF8.GetString(respBuf);
+    }
+
+    private List<PredictiveSuggestion> QueryWarmIpc(string input, CancellationToken ct)
+    {
+        var list = new List<PredictiveSuggestion>(4);
+        string sessionCwd = Environment.GetEnvironmentVariable("WORKCTL_SESSION_CWD");
+        string respJson = QueryWarmIpcRaw(input, input.Length, "pwsh7", sessionCwd, 6, DefaultEndToEndDeadlineMs, ct);
+        if (string.IsNullOrWhiteSpace(respJson))
             return list;
 
         try
         {
-            using var pipe = new NamedPipeClientStream(".", pipeName, PipeDirection.InOut, PipeOptions.None);
-            pipe.Connect(WarmConnectTimeoutMs);
-            if (ct.IsCancellationRequested) return list;
-
-            var reqArgs = new Dictionary<string, string>
-            {
-                ["sessionToken"] = token,
-                ["buffer"] = input,
-                ["cursor"] = input.Length.ToString(),
-                ["shell"] = "pwsh7",
-                ["maxItems"] = "6"
-            };
-            string sessionCwd = Environment.GetEnvironmentVariable("WORKCTL_SESSION_CWD");
-            if (!string.IsNullOrWhiteSpace(sessionCwd))
-            {
-                reqArgs["cwd"] = sessionCwd;
-            }
-
-            string reqJson = JsonSerializer.Serialize(new
-            {
-                protocolVersion = 1,
-                requestId = "pred-" + Guid.NewGuid().ToString("N").Substring(0, 10),
-                command = "intelligence.complete",
-                targetSessionId = sessionId,
-                arguments = reqArgs
-            });
-
-            byte[] reqBytes = Encoding.UTF8.GetBytes(reqJson);
-            byte[] hdr = BitConverter.GetBytes(reqBytes.Length);
-            pipe.Write(hdr, 0, 4);
-            pipe.Write(reqBytes, 0, reqBytes.Length);
-            pipe.Flush();
-
-            byte[] respHdr = new byte[4];
-            if (!ReadExact(pipe, respHdr, 4)) return list;
-            int respLen = BitConverter.ToInt32(respHdr, 0);
-            if (respLen <= 0 || respLen > MaxResponseBytes) return list;
-
-            byte[] respBuf = new byte[respLen];
-            if (!ReadExact(pipe, respBuf, respLen)) return list;
-
-            using JsonDocument doc = JsonDocument.Parse(respBuf);
+            using JsonDocument doc = JsonDocument.Parse(respJson);
             JsonElement root = doc.RootElement;
             if (!root.TryGetProperty("ok", out JsonElement okEl) || !okEl.GetBoolean())
                 return list;
@@ -509,6 +452,12 @@ public sealed class WorkCtlNativePredictor : ICommandPredictor
 
             if (dataEl.TryGetProperty("candidates", out JsonElement cands) && cands.ValueKind == JsonValueKind.Array)
             {
+                lock (_corrLock)
+                {
+                    if (_returnedSuggestions.Count > 32) _returnedSuggestions.Clear();
+                }
+
+                int idx = 0;
                 foreach (JsonElement cand in cands.EnumerateArray())
                 {
                     if (ct.IsCancellationRequested || list.Count >= 4) break;
@@ -529,6 +478,15 @@ public sealed class WorkCtlNativePredictor : ICommandPredictor
                         string tip = cand.TryGetProperty("description", out JsonElement descEl) && descEl.ValueKind == JsonValueKind.String
                             ? descEl.GetString()
                             : (cand.TryGetProperty("reason", out JsonElement rEl) && rEl.ValueKind == JsonValueKind.String ? rEl.GetString() : "WorkCtl");
+                        string toolId = cand.TryGetProperty("toolId", out JsonElement tEl) && tEl.ValueKind == JsonValueKind.String ? tEl.GetString() : "";
+                        string category = cand.TryGetProperty("category", out JsonElement catEl) && catEl.ValueKind == JsonValueKind.String ? catEl.GetString() : "Command";
+                        string sugId = "sug-" + idx.ToString();
+                        idx++;
+
+                        lock (_corrLock)
+                        {
+                            _returnedSuggestions[candidateLine] = (sugId, toolId, category);
+                        }
                         list.Add(new PredictiveSuggestion(candidateLine, tip));
                     }
                 }
@@ -541,34 +499,21 @@ public sealed class WorkCtlNativePredictor : ICommandPredictor
         return list;
     }
 
-    private static bool ReadExact(System.IO.Stream stream, byte[] buffer, int count)
+    private static async Task<bool> ReadExactAsync(System.IO.Stream stream, byte[] buffer, int count, CancellationToken ct)
     {
         int offset = 0;
         while (offset < count)
         {
-            int n = stream.Read(buffer, offset, count - offset);
+            int n = await stream.ReadAsync(buffer, offset, count - offset, ct).ConfigureAwait(false);
             if (n <= 0) return false;
             offset += n;
         }
         return true;
     }
 
-    private static string ExtractStem(string text)
+    private void SendStructuralFeedbackAsync(string eventKind, string catalogCommandId, string suggestionId, string category)
     {
-        if (string.IsNullOrWhiteSpace(text)) return string.Empty;
-        string[] parts = text.Trim().Split(new[] { ' ', '\t' }, StringSplitOptions.RemoveEmptyEntries);
-        if (parts.Length == 0) return string.Empty;
-        string first = parts[0].Trim('"', '\'');
-        if (parts.Length >= 2 && !parts[1].StartsWith("-") && parts[1].IndexOfAny(new[] { '\\', '/', '=', ':', '@' }) < 0 && parts[1].Length <= 24)
-            return (first + " " + parts[1]).ToLowerInvariant();
-        return first.ToLowerInvariant();
-    }
-
-    private void SendFeedbackAsync(string eventKind, string commandText)
-    {
-        if (!_feedbackEnabled) return;
-        string stem = ExtractStem(commandText);
-        if (string.IsNullOrEmpty(stem)) return;
+        if (!_feedbackEnabled || string.IsNullOrWhiteSpace(catalogCommandId)) return;
 
         string pipeName = Environment.GetEnvironmentVariable("WORKCTL_IPC_PIPE");
         string sessionId = Environment.GetEnvironmentVariable("WORKCTL_SESSION_ID");
@@ -576,12 +521,13 @@ public sealed class WorkCtlNativePredictor : ICommandPredictor
         if (string.IsNullOrWhiteSpace(pipeName) || string.IsNullOrWhiteSpace(sessionId) || string.IsNullOrWhiteSpace(token))
             return;
 
-        _ = Task.Run(() =>
+        _ = Task.Run(async () =>
         {
+            using var cts = new CancellationTokenSource(35);
             try
             {
-                using var pipe = new NamedPipeClientStream(".", pipeName, PipeDirection.InOut, PipeOptions.None);
-                pipe.Connect(30);
+                using var pipe = new NamedPipeClientStream(".", pipeName, PipeDirection.InOut, PipeOptions.Asynchronous);
+                await pipe.ConnectAsync(cts.Token).ConfigureAwait(false);
                 string reqJson = JsonSerializer.Serialize(new
                 {
                     protocolVersion = 1,
@@ -592,14 +538,16 @@ public sealed class WorkCtlNativePredictor : ICommandPredictor
                     {
                         ["sessionToken"] = token,
                         ["eventKind"] = eventKind,
-                        ["commandStem"] = stem
+                        ["catalogCommandId"] = catalogCommandId,
+                        ["suggestionId"] = suggestionId ?? string.Empty,
+                        ["suggestionCategory"] = category ?? string.Empty
                     }
                 });
                 byte[] reqBytes = Encoding.UTF8.GetBytes(reqJson);
-                byte[] hdr = BitConverter.GetBytes(reqBytes.Length);
-                pipe.Write(hdr, 0, 4);
-                pipe.Write(reqBytes, 0, reqBytes.Length);
-                pipe.Flush();
+                byte[] frame = new byte[4 + reqBytes.Length];
+                Buffer.BlockCopy(BitConverter.GetBytes(reqBytes.Length), 0, frame, 0, 4);
+                Buffer.BlockCopy(reqBytes, 0, frame, 4, reqBytes.Length);
+                await pipe.WriteAsync(frame, 0, frame.Length, cts.Token).ConfigureAwait(false);
             }
             catch { }
         });
@@ -609,12 +557,32 @@ public sealed class WorkCtlNativePredictor : ICommandPredictor
     public void OnSuggestionDisplayed(PredictionClient client, uint session, int countOrIndex) { }
     public void OnSuggestionAccepted(PredictionClient client, uint session, string acceptedSuggestion)
     {
-        if (_feedbackEnabled) SendFeedbackAsync("Accepted", acceptedSuggestion);
+        if (!_feedbackEnabled || string.IsNullOrWhiteSpace(acceptedSuggestion)) return;
+        (string SuggestionId, string ToolId, string Category) meta;
+        lock (_corrLock)
+        {
+            if (!_returnedSuggestions.TryGetValue(acceptedSuggestion, out meta))
+                return; // Only attribute suggestions actually returned by WorkCtlNativePredictor.
+            _lastAccepted = (acceptedSuggestion, meta.SuggestionId, meta.ToolId, meta.Category);
+        }
+        SendStructuralFeedbackAsync("Accepted", meta.ToolId, meta.SuggestionId, meta.Category);
     }
     public void OnCommandLineAccepted(PredictionClient client, IReadOnlyList<string> history) { }
     public void OnCommandLineExecuted(PredictionClient client, string commandLine, bool success)
     {
-        if (_feedbackEnabled && success) SendFeedbackAsync("Executed", commandLine);
+        if (!_feedbackEnabled || string.IsNullOrWhiteSpace(commandLine)) return;
+        (string CommandLine, string SuggestionId, string ToolId, string Category)? corr;
+        lock (_corrLock)
+        {
+            corr = _lastAccepted;
+            _lastAccepted = null;
+        }
+        // Only correlate execution when it matches the actively accepted WorkCtl suggestion;
+        // never attribute arbitrary user shell commands as accepted predictions.
+        if (corr.HasValue && commandLine.StartsWith(corr.Value.CommandLine, StringComparison.OrdinalIgnoreCase))
+        {
+            SendStructuralFeedbackAsync(success ? "Succeeded" : "Failed", corr.Value.ToolId, corr.Value.SuggestionId, corr.Value.Category);
+        }
     }
 }
 '@

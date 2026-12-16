@@ -5,6 +5,7 @@ using Xunit;
 
 namespace WorkCtlNext.Tests;
 
+[Collection("ConPtySerial")]
 public sealed class KeyboardProductivityTests
 {
     [Fact]

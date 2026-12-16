@@ -47,6 +47,13 @@ public sealed class SharedIntelligenceService
         _completion = completion ?? throw new ArgumentNullException(nameof(completion));
     }
 
+    /// <summary>
+    /// Shared deterministic command outcome classification and grounded recovery advisor (R7.3B).
+    /// Consumed by Terminal, Editor, Files, Projects, Verification, Preview, Assistant, and Command Palette.
+    /// </summary>
+    public CommandOutcomeAssessment AssessCommandOutcome(CommandOutcomeClassificationInput input)
+        => CommandOutcomeIntelligence.Assess(input);
+
     public FileIntelligenceAdvice InspectFileAdvice(
         string filePath,
         IReadOnlyList<ProjectSummary>? knownProjects = null,

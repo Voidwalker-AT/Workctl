@@ -181,6 +181,7 @@ public sealed class IntelligenceSettings
     public bool EnableContextualRanking { get; set; } = true;
     public bool EnableNativePowerShellCompletion { get; set; }
     public bool EnableNativePowerShellPredictor { get; set; }
+    public bool EnableOutcomeAssistance { get; set; }
     public bool EnableSuggestionFeedbackCapture { get; set; }
     public bool EnableReviewedTrainingExport { get; set; }
     public bool EnableDiagnosticIntelligenceTelemetry { get; set; }
