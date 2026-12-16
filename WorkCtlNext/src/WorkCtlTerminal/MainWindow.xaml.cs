@@ -1022,18 +1022,46 @@ public partial class MainWindow : Window
                 .FirstOrDefault(g => string.Equals(g.GroupId, activeWs.ActiveGroupId, StringComparison.OrdinalIgnoreCase));
             contextFile = activeGroup?.ActivePane?.TargetFilePath;
         }
+        // F-02: Keep Workspace Project, Terminal CWD, Selected File Ownership, and Verification Result strictly separate.
+        // Never attach an unrelated project's verification headline as if it belonged to the active workspace project.
+        string? activeWsProject = activeWs?.ProjectId;
         string? latestVerifyHeadline = null;
+        string? latestVerifyProject = null;
         if (activeWs is not null)
         {
-            latestVerifyHeadline = DynamicWorkspaceEngine.EnumerateGroups(activeWs.Root)
-                .SelectMany(g => g.Tabs)
-                .Where(t => t.PaneType == WorkspacePaneType.Verification)
-                .Select(t => _paneRegistry.GetSurface(t.PaneId)?.VerificationControl?.LastReceipt?.DisplayHeadline
-                    ?? _paneRegistry.GetSurface(t.PaneId)?.VerificationControl?.LastVerificationSummary)
-                .FirstOrDefault(s => !string.IsNullOrWhiteSpace(s));
+            foreach (PaneTabGroup g in DynamicWorkspaceEngine.EnumerateGroups(activeWs.Root))
+            {
+                foreach (WorkspacePaneDescriptor t in g.Tabs)
+                {
+                    if (t.PaneType != WorkspacePaneType.Verification) continue;
+                    VerificationPaneControl? vc = _paneRegistry.GetSurface(t.PaneId)?.VerificationControl;
+                    if (vc is null) continue;
+                    string? headline = vc.LastReceipt?.DisplayHeadline ?? vc.LastVerificationSummary;
+                    if (string.IsNullOrWhiteSpace(headline)) continue;
+                    string? vProj = vc.LastReceipt?.ProjectId ?? t.ProjectId;
+                    bool matchesWs = !string.IsNullOrWhiteSpace(activeWsProject)
+                        ? string.Equals(vProj, activeWsProject, StringComparison.OrdinalIgnoreCase)
+                        : (string.IsNullOrWhiteSpace(vProj) && string.Equals(vc.WorkingDirectory?.TrimEnd('\\', '/'), cwd.TrimEnd('\\', '/'), StringComparison.OrdinalIgnoreCase));
+                    if (matchesWs)
+                    {
+                        latestVerifyHeadline = headline;
+                        latestVerifyProject = vProj;
+                        break;
+                    }
+                }
+                if (latestVerifyHeadline is not null) break;
+            }
         }
+        var ctxParts = new List<string>
+        {
+            $"Workspace: {activeWsProject ?? activeWs?.Name ?? "Default"}",
+            $"Shell CWD: {Path.GetFileName(cwd.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar))}"
+        };
+        if (!string.IsNullOrWhiteSpace(contextFile))
+            ctxParts.Add($"File: {Path.GetFileName(contextFile)}");
         if (!string.IsNullOrWhiteSpace(latestVerifyHeadline))
-            TxtAssistantRuntime.Text = $"Context: {activeWs?.ProjectId ?? activeWs?.Name ?? "Workspace"} · Verify: {latestVerifyHeadline}";
+            ctxParts.Add($"Tests ({latestVerifyProject ?? activeWsProject ?? "active"}): {latestVerifyHeadline}");
+        TxtAssistantRuntime.Text = string.Join(" · ", ctxParts);
 
         AssistantResponse resp;
         try

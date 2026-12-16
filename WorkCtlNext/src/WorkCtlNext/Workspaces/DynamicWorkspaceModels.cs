@@ -45,7 +45,6 @@ public enum WorkspaceAdaptiveMode
 public enum PaneContextSyncMode
 {
     FollowWorkspace,
-    FollowSelection,
     Independent
 }
 
@@ -79,7 +78,10 @@ public sealed record WorkspacePaneDescriptor(
     string? ShellExecutable = null,
     string? TargetFilePath = null,
     PaneContextSyncMode ContextSyncMode = PaneContextSyncMode.FollowWorkspace,
-    string? PreviewRunId = null);
+    string? PreviewRunId = null,
+    string? PreviewProjectRoot = null,
+    string? PreviewL4RunId = null,
+    long PreviewContextGeneration = 0);
 
 /// <summary>
 /// Single-level internal tab group inside a layout leaf. Arbitrary recursive tab nesting is disallowed.

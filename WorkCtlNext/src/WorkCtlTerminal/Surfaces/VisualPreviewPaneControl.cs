@@ -29,14 +29,21 @@ public sealed class VisualPreviewPaneControl : UserControl
 
     private string? _currentPath;
     private string? _projectId;
+    private string? _projectRoot;
     private string? _previewRunId;
+    private string? _previewL4RunId;
+    private long _contextGeneration;
     private long _activeSeq;
     private CancellationTokenSource? _loadCts;
     private bool _fitMode = true;
     private double _zoom = 1.0;
 
     public string? CurrentFilePath => _currentPath;
+    public string? PreviewProjectId => _projectId;
+    public string? PreviewProjectRoot => _projectRoot;
     public string? PreviewRunId => _previewRunId;
+    public string? PreviewL4RunId => _previewL4RunId;
+    public long PreviewContextGeneration => _contextGeneration;
     public PreviewLifecycleState State { get; private set; } = PreviewLifecycleState.Requested;
     public string? LastError { get; private set; }
     public int? RenderedWidthPx { get; private set; }
@@ -210,17 +217,67 @@ public sealed class VisualPreviewPaneControl : UserControl
             State = PreviewLifecycleState.Cancelled;
     }
 
-    public Task LoadFileAsync(string filePath, string? projectId = null, string? runId = null)
-        => LoadCoreAsync(filePath, preloaded: null, projectId: projectId, runId: runId);
+    public Task LoadFileAsync(
+        string filePath,
+        string? projectId = null,
+        string? runId = null,
+        string? projectRoot = null,
+        string? l4RunId = null,
+        long contextGeneration = 0)
+        => LoadCoreAsync(filePath, preloaded: null, projectId: projectId, runId: runId, projectRoot: projectRoot, l4RunId: l4RunId, contextGeneration: contextGeneration);
 
-    public Task LoadPreloadedAsync(VisualPreviewResult preloaded, string? projectId = null, string? runId = null)
-        => LoadCoreAsync(preloaded.FilePath, preloaded: preloaded, projectId: projectId, runId: runId);
+    public Task LoadPreloadedAsync(
+        VisualPreviewResult preloaded,
+        string? projectId = null,
+        string? runId = null,
+        string? projectRoot = null,
+        string? l4RunId = null,
+        long contextGeneration = 0)
+        => LoadCoreAsync(preloaded.FilePath, preloaded: preloaded, projectId: projectId, runId: runId, projectRoot: projectRoot, l4RunId: l4RunId, contextGeneration: contextGeneration);
 
-    private async Task LoadCoreAsync(string filePath, VisualPreviewResult? preloaded, string? projectId, string? runId)
+    /// <summary>
+    /// F-01/F-02: Clears stale preview content when a FollowWorkspace preview pane's workspace switches
+    /// to a different project so Project A artifacts are never displayed under Project B identity.
+    /// </summary>
+    public void ClearForProjectContextChange(string? newProjectId, string? newProjectRoot, long contextGeneration)
+    {
+        CancelPendingLoad();
+        _currentPath = null;
+        _projectId = newProjectId;
+        _projectRoot = newProjectRoot;
+        _previewRunId = null;
+        _previewL4RunId = null;
+        _contextGeneration = contextGeneration;
+        LastError = null;
+        RenderedWidthPx = null;
+        RenderedHeightPx = null;
+        State = PreviewLifecycleState.Requested;
+        _titleText.Text = "Visual Preview";
+        _metaText.Text = string.IsNullOrWhiteSpace(newProjectId)
+            ? "No artifact selected"
+            : $"Project: {newProjectId} · Select a file or verification artifact to preview";
+        _stateText.Text = "Context switched. Select an artifact from the active project.";
+        _stateText.Visibility = Visibility.Visible;
+        _imageScroller.Visibility = Visibility.Collapsed;
+        _textPreview.Visibility = Visibility.Collapsed;
+        SetImageControlsEnabled(false);
+    }
+
+    private async Task LoadCoreAsync(
+        string filePath,
+        VisualPreviewResult? preloaded,
+        string? projectId,
+        string? runId,
+        string? projectRoot,
+        string? l4RunId,
+        long contextGeneration)
     {
         _currentPath = filePath;
-        _projectId = projectId;
+        _projectId = string.IsNullOrWhiteSpace(projectId) ? null : projectId.Trim();
+        _projectRoot = string.IsNullOrWhiteSpace(projectRoot) ? null : projectRoot.Trim();
         _previewRunId = string.IsNullOrWhiteSpace(runId) ? null : runId.Trim();
+        _previewL4RunId = string.IsNullOrWhiteSpace(l4RunId) ? null : l4RunId.Trim();
+        _contextGeneration = contextGeneration;
         LastError = null;
         RenderedWidthPx = null;
         RenderedHeightPx = null;
@@ -231,9 +288,11 @@ public sealed class VisualPreviewPaneControl : UserControl
         try { prevCts?.Cancel(); prevCts?.Dispose(); } catch { }
         CancellationToken ct = nextCts.Token;
 
+        string projSuffix = string.IsNullOrWhiteSpace(_projectId) ? string.Empty : $" · proj={_projectId}";
         string runSuffix = string.IsNullOrWhiteSpace(_previewRunId) ? string.Empty : $" · run={_previewRunId}";
+        string l4Suffix = string.IsNullOrWhiteSpace(_previewL4RunId) ? string.Empty : $" · l4={_previewL4RunId}";
         _titleText.Text = Path.GetFileName(filePath);
-        _metaText.Text = $"Validating preview...{runSuffix}";
+        _metaText.Text = $"Validating preview...{projSuffix}{runSuffix}{l4Suffix}";
         _stateText.Text = "Loading...";
         _stateText.Visibility = Visibility.Visible;
         _imageScroller.Visibility = Visibility.Collapsed;

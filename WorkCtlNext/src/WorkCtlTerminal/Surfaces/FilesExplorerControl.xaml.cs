@@ -445,6 +445,28 @@ public partial class FilesExplorerControl : UserControl, IManagementSurfaceConte
         }
     }
 
+    /// <summary>
+    /// F-01: Clears old directory contents when a workspace switches to a project whose root
+    /// does not exist on disk, preventing Project A files from appearing under Project B identity.
+    /// </summary>
+    public void ShowMissingProjectRoot(string? projectId, string? missingPath)
+    {
+        if (_disposed) return;
+        _gate.CancelCurrent();
+        _currentEntries = [];
+        _selection.CurrentDirectory = string.Empty;
+        _failedNavigationTarget = missingPath;
+        RebuildBreadcrumbs(missingPath ?? string.Empty);
+        string projLabel = string.IsNullOrWhiteSpace(projectId) ? "Active project" : $"Project '{projectId}'";
+        ShowStateOverlay(
+            "Project Root Unavailable",
+            $"{projLabel} root does not exist on disk: {missingPath ?? "(none)"}",
+            showUp: false,
+            showRetry: !string.IsNullOrWhiteSpace(missingPath),
+            primaryLabel: "Retry");
+        StatusMessageRequested?.Invoke($"{projLabel} root unavailable.");
+    }
+
     public void NavigateTo(string rawTarget, bool pushHistory = true)
     {
         if (_disposed) return;

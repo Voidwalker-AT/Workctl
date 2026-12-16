@@ -93,7 +93,8 @@ public sealed class R6_2_UnifiedModuleIntegrationTests : IDisposable
             SelectedSuiteIds: ["pytest_unit"],
             Policy: "strict",
             Seed: 42,
-            ContextGeneration: 3);
+            ContextGeneration: 3,
+            ExecutableSha256: "deadbeef0123456789abcdef");
 
         Assert.True(baseline.Matches(baseline with { }, out string? noErr));
         Assert.Null(noErr);

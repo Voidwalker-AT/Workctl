@@ -49,6 +49,7 @@ public sealed class VerificationPaneControl : UserControl
     private readonly Button _btnUtavoVerify;
     private readonly Button _btnUtavoResults;
     private readonly Button _btnCancelRun;
+    private readonly ComboBox _failureSelector;
     private readonly Button _btnOpenFailure;
     private readonly Button _btnOpenEvidence;
     private readonly Button _btnRefreshUlvo;
@@ -67,6 +68,7 @@ public sealed class VerificationPaneControl : UserControl
     private bool _isRunning;
     private bool _isStopping;
     private bool _stopUnconfirmed;
+    private Task? _unconfirmedPreviousRunTask;
     private bool _initialRefreshStarted;
     private long _contextGeneration = 1;
     private long _ulvoRefreshSeq;
@@ -84,6 +86,18 @@ public sealed class VerificationPaneControl : UserControl
     public VerificationOperationState OperationState { get; private set; } = VerificationOperationState.Idle;
     public PaneContextSyncMode ContextSyncMode { get; set; } = PaneContextSyncMode.FollowWorkspace;
     public long ContextGeneration => Volatile.Read(ref _contextGeneration);
+    public bool HasUnconfirmedPreviousProcess => _unconfirmedPreviousRunTask is not null && !_unconfirmedPreviousRunTask.IsCompleted;
+    public UtavoFailureLocation? SelectedFailureLocation
+    {
+        get
+        {
+            IReadOnlyList<UtavoFailureLocation>? locs = _lastReceipt?.FailureLocations;
+            if (locs is null || locs.Count == 0) return null;
+            int idx = _failureSelector.SelectedIndex;
+            return (idx >= 0 && idx < locs.Count) ? locs[idx] : locs[0];
+        }
+    }
+    public string? SelectedFailureL4RunId => SelectedFailureLocation?.RunId ?? _lastReceipt?.L4RunIds?.FirstOrDefault();
     public TimeSpan VerificationRunTimeout { get; set; } = TimeSpan.FromSeconds(180);
     public TimeSpan CancelGraceWindow { get; set; } = TimeSpan.FromSeconds(3);
     public string WorkingDirectory => _workingDirectory;
@@ -177,6 +191,16 @@ public sealed class VerificationPaneControl : UserControl
         _btnCancelRun = MakeButton("Cancel", "Verification Cancel", () => _ = CancelActiveRunAsync());
         _btnCancelRun.IsEnabled = false;
         _btnCancelRun.Visibility = Visibility.Collapsed;
+        _failureSelector = new ComboBox
+        {
+            Margin = new Thickness(0, 0, 5, 3),
+            Padding = new Thickness(6, 2, 6, 2),
+            FontSize = 11,
+            MaxWidth = 240,
+            Visibility = Visibility.Collapsed
+        };
+        AutomationProperties.SetName(_failureSelector, "Verification Failure Selector");
+        _failureSelector.SelectionChanged += (_, _) => UpdateSelectedFailureEvidence();
         _btnOpenFailure = MakeButton("Open Failure", "Verification Open Failure Location", OnOpenFailureLocationClick);
         _btnOpenFailure.IsEnabled = false;
         _btnOpenFailure.Visibility = Visibility.Collapsed;
@@ -189,6 +213,7 @@ public sealed class VerificationPaneControl : UserControl
         buttons.Children.Add(_btnUtavoVerify);
         buttons.Children.Add(_btnUtavoResults);
         buttons.Children.Add(_btnCancelRun);
+        buttons.Children.Add(_failureSelector);
         buttons.Children.Add(_btnOpenFailure);
         buttons.Children.Add(_btnOpenEvidence);
         buttons.Children.Add(_btnToggleDiagnostics);
@@ -329,10 +354,31 @@ public sealed class VerificationPaneControl : UserControl
         _approvedPlanBinding = null;
         _lastReceipt = null;
         _previewableEvidenceFilePath = null;
+        _failureSelector.Items.Clear();
+        _failureSelector.Visibility = Visibility.Collapsed;
         LastVerificationSummary = null;
         LastOperationKind = null;
         _pinnedUtavoExe = null;
         _pinnedUtavoIdentityKey = null;
+
+        // F-05: If an earlier project's verification process has not confirmed termination yet,
+        // track it so conflicting verification runs are blocked until the prior process actually exits.
+        if (_activeUtavoTask is not null && !_activeUtavoTask.IsCompleted)
+        {
+            Task priorTask = _activeUtavoTask;
+            _unconfirmedPreviousRunTask = priorTask;
+            _ = priorTask.ContinueWith(_ =>
+            {
+                Dispatcher.BeginInvoke(() =>
+                {
+                    if (ReferenceEquals(_unconfirmedPreviousRunTask, priorTask))
+                    {
+                        _unconfirmedPreviousRunTask = null;
+                        SetRunning(_isRunning);
+                    }
+                });
+            }, TaskScheduler.Default);
+        }
 
         // Invalidate any in-flight ULVO probe, UTAVO command, or unconfirmed-stop continuation for the prior project context.
         Interlocked.Increment(ref _ulvoRefreshSeq);
@@ -353,9 +399,26 @@ public sealed class VerificationPaneControl : UserControl
         SetRunning(false);
     }
 
+    private void UpdateSelectedFailureEvidence()
+    {
+        if (_lastReceipt is null) return;
+        string? runScoped = ResolvePreviewableEvidencePath(_lastReceipt, SelectedFailureLocation?.RunId);
+        if (!string.IsNullOrWhiteSpace(runScoped))
+            _previewableEvidenceFilePath = runScoped;
+    }
+
+    public void SelectFailureIndex(int index)
+    {
+        if (index >= 0 && index < _failureSelector.Items.Count)
+        {
+            _failureSelector.SelectedIndex = index;
+            UpdateSelectedFailureEvidence();
+        }
+    }
+
     private void OnOpenFailureLocationClick()
     {
-        UtavoFailureLocation? loc = _lastReceipt?.FailureLocations?.FirstOrDefault();
+        UtavoFailureLocation? loc = SelectedFailureLocation;
         if (loc is null || string.IsNullOrWhiteSpace(loc.FilePath))
             return;
         OpenFailureLocationRequested?.Invoke(loc.FilePath, loc.LineNumber, loc.TestName);
@@ -363,6 +426,7 @@ public sealed class VerificationPaneControl : UserControl
 
     private void OnOpenEvidenceInPreviewClick()
     {
+        UpdateSelectedFailureEvidence();
         if (string.IsNullOrWhiteSpace(_previewableEvidenceFilePath) || !File.Exists(_previewableEvidenceFilePath))
             return;
         OpenEvidenceInPreviewRequested?.Invoke(_previewableEvidenceFilePath, _lastReceipt?.RunId, _resolvedUtavoProjectId ?? _projectId);
@@ -461,7 +525,7 @@ public sealed class VerificationPaneControl : UserControl
     private void SetRunning(bool running)
     {
         _isRunning = running;
-        bool blockedByStop = _isStopping || _stopUnconfirmed;
+        bool blockedByStop = _isStopping || _stopUnconfirmed || HasUnconfirmedPreviousProcess;
         bool canRunGlobal = !running && !blockedByStop;
         bool canRunProject = canRunGlobal && _hasValidWorkingDirectory;
         bool hasPlanForCurrentDir = canRunProject
@@ -657,6 +721,12 @@ public sealed class VerificationPaneControl : UserControl
     public async Task PlanVerificationAsync()
     {
         if (_isRunning || _isStopping || _stopUnconfirmed) return;
+        if (HasUnconfirmedPreviousProcess)
+        {
+            _statusLineText.Text = "Blocked: Previous project verification process has not confirmed termination yet. Wait for it to exit.";
+            SetRunning(false);
+            return;
+        }
         if (!_hasValidWorkingDirectory || !Directory.Exists(_workingDirectory))
         {
             OperationState = VerificationOperationState.Unavailable;
@@ -753,9 +823,15 @@ public sealed class VerificationPaneControl : UserControl
                 if (string.IsNullOrWhiteSpace(_cachedUtavoVersion) && !string.IsNullOrWhiteSpace(utavoExe) && File.Exists(utavoExe))
                 {
                     SubprocessResult verRes = await _runner.RunAsync(utavoExe, ["--version"], workingDirectory: null, timeout: TimeSpan.FromSeconds(10), cancellationToken: ct).ConfigureAwait(true);
+                    if (runSeq != Volatile.Read(ref _utavoRunSeq) || _contextGeneration != capturedContextGen || ct.IsCancellationRequested)
+                        return;
                     if (!verRes.StartFailed && verRes.ExitCode == 0 && !string.IsNullOrWhiteSpace(verRes.Stdout))
                         _cachedUtavoVersion = verRes.Stdout.Trim();
                 }
+                string? exeSha = await UtavoProvider.ComputeBoundedExecutableSha256Async(utavoExe, ct).ConfigureAwait(true);
+                if (runSeq != Volatile.Read(ref _utavoRunSeq) || _contextGeneration != capturedContextGen || ct.IsCancellationRequested)
+                    return;
+
                 _resolvedUtavoProjectId = project.ProjectId;
                 _resolvedProjectName = project.Name;
                 _resolvedConsolidatedPlanId = summary.ConsolidatedPlanId;
@@ -770,7 +846,8 @@ public sealed class VerificationPaneControl : UserControl
                     SelectedSuiteIds: selectedSuiteIds,
                     Policy: summary.Policy,
                     Seed: summary.Seed,
-                    ContextGeneration: capturedContextGen);
+                    ContextGeneration: capturedContextGen,
+                    ExecutableSha256: exeSha);
                 OperationState = VerificationOperationState.PlanReady;
                 string statusWord = FormatOutcomeLabel(VerificationOperationKind.VerificationPlanning, 0, false, receiptPassed: true);
                 LastOperationKind = VerificationOperationKind.VerificationPlanning;
@@ -828,6 +905,13 @@ public sealed class VerificationPaneControl : UserControl
             return;
         }
 
+        if (HasUnconfirmedPreviousProcess)
+        {
+            _statusLineText.Text = "Blocked: Previous project verification process has not confirmed termination yet. Wait for it to exit.";
+            SetRunning(false);
+            return;
+        }
+
         if (_approvedPlanBinding is null
             || string.IsNullOrWhiteSpace(_resolvedUtavoProjectId)
             || string.IsNullOrWhiteSpace(_resolvedConsolidatedPlanId)
@@ -838,8 +922,24 @@ public sealed class VerificationPaneControl : UserControl
             return;
         }
 
+        // F-04: Never fall back to an unrelated directory if the approved canonical root disappeared.
+        if (string.IsNullOrWhiteSpace(_approvedPlanBinding.CanonicalProjectRoot) || !Directory.Exists(_approvedPlanBinding.CanonicalProjectRoot))
+        {
+            _approvedPlanBinding = null;
+            _resolvedConsolidatedPlanId = null;
+            OperationState = VerificationOperationState.Unavailable;
+            _statusLineText.Text = "Plan invalidated: Approved canonical project root no longer exists on disk. Run 'Plan Verify' again.";
+            SetRunning(false);
+            return;
+        }
+
         string? utavoExe = ResolvePinnedUtavoExe();
         if (utavoExe is null) return;
+
+        long preProbeGen = _contextGeneration;
+        string? currentExeSha = await UtavoProvider.ComputeBoundedExecutableSha256Async(utavoExe, CancellationToken.None).ConfigureAwait(true);
+        if (_contextGeneration != preProbeGen || _approvedPlanBinding is null)
+            return;
 
         (string effectiveDbPath, _, _) = UtavoProvider.ResolveEffectiveDatabasePath();
         var currentBinding = new UtavoPlanBinding(
@@ -852,7 +952,8 @@ public sealed class VerificationPaneControl : UserControl
             SelectedSuiteIds: _approvedPlanBinding.SelectedSuiteIds,
             Policy: _approvedPlanBinding.Policy,
             Seed: _approvedPlanBinding.Seed,
-            ContextGeneration: _contextGeneration);
+            ContextGeneration: _contextGeneration,
+            ExecutableSha256: currentExeSha);
 
         if (!_approvedPlanBinding.Matches(currentBinding, out string? mismatchReason))
         {
@@ -867,7 +968,7 @@ public sealed class VerificationPaneControl : UserControl
         UtavoPlanBinding boundPlan = _approvedPlanBinding;
         string projectId = boundPlan.RegisteredProjectId;
         string planId = boundPlan.ConsolidatedPlanId;
-        string executionRoot = Directory.Exists(boundPlan.CanonicalProjectRoot) ? boundPlan.CanonicalProjectRoot : _workingDirectory;
+        string executionRoot = boundPlan.CanonicalProjectRoot;
         IReadOnlyList<string> args = UtavoVerificationContract.BuildVerifyRunArgs(projectId, planId);
         string displayCommand = $"utavo verify run {projectId} --approve --plan-id {planId} --json";
 
@@ -912,12 +1013,29 @@ public sealed class VerificationPaneControl : UserControl
                 res.Stderr ?? string.Empty,
                 expectedProjectId: boundPlan.RegisteredProjectId,
                 expectedPlanId: boundPlan.ConsolidatedPlanId,
-                canonicalProjectRoot: boundPlan.CanonicalProjectRoot);
+                canonicalProjectRoot: boundPlan.CanonicalProjectRoot,
+                expectedSuiteIds: boundPlan.SelectedSuiteIds,
+                expectedPolicy: boundPlan.Policy,
+                expectedSeed: boundPlan.Seed);
 
             _lastReceipt = receipt;
-            _previewableEvidenceFilePath = ResolvePreviewableEvidencePath(receipt);
+            _failureSelector.Items.Clear();
+            if (receipt.FailureLocations is { Count: > 0 })
+            {
+                foreach (UtavoFailureLocation loc in receipt.FailureLocations)
+                    _failureSelector.Items.Add($"{Path.GetFileName(loc.FilePath)}:{loc.LineNumber}");
+                _failureSelector.SelectedIndex = 0;
+                _failureSelector.Visibility = receipt.FailureLocations.Count > 1 ? Visibility.Visible : Visibility.Collapsed;
+            }
+            else
+            {
+                _failureSelector.Visibility = Visibility.Collapsed;
+            }
+            _previewableEvidenceFilePath = ResolvePreviewableEvidencePath(receipt, SelectedFailureLocation?.RunId);
 
-            string statusWord = FormatOutcomeLabel(VerificationOperationKind.ProjectVerification, res.ExitCode, res.TimedOut, receiptPassed: receipt.Passed);
+            string statusWord = receipt.VerdictKind == UtavoVerificationVerdictKind.QualificationPassedNoProjectSuite
+                ? "QUALIFICATION ONLY — NO PROJECT SUITE EXECUTED"
+                : FormatOutcomeLabel(VerificationOperationKind.ProjectVerification, res.ExitCode, res.TimedOut, receiptPassed: receipt.Passed);
             string headline = receipt.DisplayHeadline ?? statusWord;
             OperationState = (!res.TimedOut && receipt.Passed) ? VerificationOperationState.Completed : VerificationOperationState.Failed;
             LastOperationKind = VerificationOperationKind.ProjectVerification;
@@ -955,11 +1073,16 @@ public sealed class VerificationPaneControl : UserControl
         }
     }
 
-    private static string? ResolvePreviewableEvidencePath(UtavoVerifyReceiptSummary receipt)
+    private static string? ResolvePreviewableEvidencePath(UtavoVerifyReceiptSummary receipt, string? preferredL4RunId = null)
     {
         if (receipt.L4EvidenceDirsByRunId is not null)
         {
-            foreach (string dir in receipt.L4EvidenceDirsByRunId.Values)
+            IEnumerable<string> orderedDirs = !string.IsNullOrWhiteSpace(preferredL4RunId)
+                && receipt.L4EvidenceDirsByRunId.TryGetValue(preferredL4RunId, out string? exactDir)
+                ? new[] { exactDir }.Concat(receipt.L4EvidenceDirsByRunId.Values.Where(d => !string.Equals(d, exactDir, StringComparison.OrdinalIgnoreCase)))
+                : receipt.L4EvidenceDirsByRunId.Values;
+
+            foreach (string dir in orderedDirs)
             {
                 if (string.IsNullOrWhiteSpace(dir) || !Directory.Exists(dir)) continue;
                 string stdout = Path.Combine(dir, "stdout.log");
@@ -994,6 +1117,12 @@ public sealed class VerificationPaneControl : UserControl
     public async Task LoadVerificationResultsAsync()
     {
         if (_isRunning || _isStopping || _stopUnconfirmed) return;
+        if (HasUnconfirmedPreviousProcess)
+        {
+            _statusLineText.Text = "Blocked: Previous project verification process has not confirmed termination yet. Wait for it to exit.";
+            SetRunning(false);
+            return;
+        }
         if (!_hasValidWorkingDirectory || !Directory.Exists(_workingDirectory))
         {
             OperationState = VerificationOperationState.Unavailable;
@@ -1142,6 +1271,12 @@ public sealed class VerificationPaneControl : UserControl
         VerificationOperationKind operationKind = VerificationOperationKind.ProviderDiagnostics)
     {
         if (_isRunning || _isStopping || _stopUnconfirmed) return;
+        if (HasUnconfirmedPreviousProcess)
+        {
+            _statusLineText.Text = "Blocked: Previous project verification process has not confirmed termination yet. Wait for it to exit.";
+            SetRunning(false);
+            return;
+        }
         string? utavoExe = ResolvePinnedUtavoExe();
         if (utavoExe is null) return;
 

@@ -1,3 +1,5 @@
+using System.Collections.Concurrent;
+using System.Security.Cryptography;
 using WorkCtlNext.Core;
 
 namespace WorkCtlNext.Providers;
@@ -16,6 +18,49 @@ public sealed record UtavoStatusResult(
 public sealed class UtavoProvider
 {
     private readonly IProcessRunner _runner;
+    private static readonly ConcurrentDictionary<string, (long MtimeTicks, long Length, string Sha256)> s_exeShaCache = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// F-04: Bounded off-UI-thread SHA-256 identity computation keyed by (path, mtime, length)
+    /// so replacing a provider binary at the same path invalidates the bound plan immediately.
+    /// </summary>
+    public static async Task<string?> ComputeBoundedExecutableSha256Async(string? exePath, CancellationToken cancellationToken = default)
+    {
+        if (string.IsNullOrWhiteSpace(exePath))
+            return null;
+        string full;
+        try { full = Path.GetFullPath(exePath); }
+        catch { return null; }
+        if (!File.Exists(full))
+            return null;
+
+        try
+        {
+            var fi = new FileInfo(full);
+            long mtime = fi.LastWriteTimeUtc.Ticks;
+            long len = fi.Length;
+            if (s_exeShaCache.TryGetValue(full, out var cached) && cached.MtimeTicks == mtime && cached.Length == len)
+                return cached.Sha256;
+
+            if (s_exeShaCache.Count > 16)
+                s_exeShaCache.Clear();
+
+            string sha = await Task.Run(() =>
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                using FileStream fs = new(full, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                byte[] hash = SHA256.HashData(fs);
+                return Convert.ToHexString(hash).ToLowerInvariant();
+            }, cancellationToken).ConfigureAwait(false);
+
+            s_exeShaCache[full] = (mtime, len, sha);
+            return sha;
+        }
+        catch
+        {
+            return null;
+        }
+    }
 
     public UtavoProvider(IProcessRunner runner)
     {
@@ -224,7 +269,8 @@ public sealed record UtavoPlanBinding(
     IReadOnlyList<string> SelectedSuiteIds,
     string? Policy,
     long? Seed,
-    long ContextGeneration)
+    long ContextGeneration,
+    string? ExecutableSha256 = null)
 {
     public bool Matches(UtavoPlanBinding? other, out string? mismatchReason)
     {
@@ -237,6 +283,16 @@ public sealed record UtavoPlanBinding(
         if (!string.Equals(RealExecutablePath, other.RealExecutablePath, StringComparison.OrdinalIgnoreCase))
         {
             mismatchReason = "UTAVO provider executable changed since planning.";
+            return false;
+        }
+        if (string.IsNullOrWhiteSpace(ExecutableSha256) || string.IsNullOrWhiteSpace(other.ExecutableSha256))
+        {
+            mismatchReason = "UTAVO provider executable binary identity (SHA-256) is unavailable and cannot be verified.";
+            return false;
+        }
+        if (!string.Equals(ExecutableSha256.Trim(), other.ExecutableSha256.Trim(), StringComparison.OrdinalIgnoreCase))
+        {
+            mismatchReason = "UTAVO provider executable binary identity (SHA-256) changed since planning.";
             return false;
         }
         if (!string.Equals(ProviderVersion ?? string.Empty, other.ProviderVersion ?? string.Empty, StringComparison.OrdinalIgnoreCase))
@@ -628,7 +684,10 @@ public static class UtavoVerificationContract
         string stderr,
         string? expectedProjectId = null,
         string? expectedPlanId = null,
-        string? canonicalProjectRoot = null)
+        string? canonicalProjectRoot = null,
+        IReadOnlyList<string>? expectedSuiteIds = null,
+        string? expectedPolicy = null,
+        long? expectedSeed = null)
     {
         if (string.IsNullOrWhiteSpace(stdout))
             return new UtavoVerifyReceiptSummary(
@@ -774,6 +833,36 @@ public static class UtavoVerificationContract
                 }
             }
 
+            if (verdictKind == UtavoVerificationVerdictKind.Unknown && expectedSuiteIds is { Count: > 0 })
+            {
+                var expSet = new HashSet<string>(expectedSuiteIds.Where(s => !string.IsNullOrWhiteSpace(s)), StringComparer.OrdinalIgnoreCase);
+                var gotSet = new HashSet<string>(selectedSuiteIds.Where(s => !string.IsNullOrWhiteSpace(s)), StringComparer.OrdinalIgnoreCase);
+                if (!expSet.SetEquals(gotSet))
+                {
+                    validationErrors.Add($"selected_suite_ids mismatch (expected [{string.Join(",", expSet)}], got [{string.Join(",", gotSet)}])");
+                    verdictKind = UtavoVerificationVerdictKind.WrongPlan;
+                }
+            }
+
+            if (verdictKind == UtavoVerificationVerdictKind.Unknown && !string.IsNullOrWhiteSpace(expectedPolicy))
+            {
+                if (string.IsNullOrWhiteSpace(policy)
+                    || !string.Equals(expectedPolicy.Trim(), policy.Trim(), StringComparison.OrdinalIgnoreCase))
+                {
+                    validationErrors.Add($"policy missing or mismatch (expected '{expectedPolicy.Trim()}', got '{policy?.Trim() ?? "<missing>"}')");
+                    verdictKind = UtavoVerificationVerdictKind.WrongPlan;
+                }
+            }
+
+            if (verdictKind == UtavoVerificationVerdictKind.Unknown && expectedSeed.HasValue)
+            {
+                if (!seed.HasValue || expectedSeed.Value != seed.Value)
+                {
+                    validationErrors.Add($"seed missing or mismatch (expected {expectedSeed.Value}, got {(seed.HasValue ? seed.Value.ToString() : "<missing>")})");
+                    verdictKind = UtavoVerificationVerdictKind.WrongPlan;
+                }
+            }
+
             if (string.IsNullOrWhiteSpace(runId))
             {
                 validationErrors.Add("missing run_id/id");
@@ -815,10 +904,18 @@ public static class UtavoVerificationContract
                     }
                     else if (l4Pass && overallPass)
                     {
-                        if (l4RunIds.Count > 0 && l4EvidenceDirs.Count == 0 && string.IsNullOrWhiteSpace(primaryEvidence))
+                        // F-03: Strict L4 project-suite evidence contract.
+                        // Never accept selected suites with zero L4 run IDs, and never accept central qualification
+                        // evidence as a substitute for actual L4 run evidence directories.
+                        if (selectedSuiteIds.Count > 0 && l4RunIds.Count == 0)
                         {
                             verdictKind = UtavoVerificationVerdictKind.IncompleteEvidence;
-                            validationErrors.Add("L4 run completed without evidence directory reference");
+                            validationErrors.Add("selected project suites reported zero executed L4 run IDs");
+                        }
+                        else if (l4RunIds.Count > 0 && (l4EvidenceDirs.Count == 0 || !l4RunIds.All(id => l4EvidenceDirs.TryGetValue(id, out string? evDir) && !string.IsNullOrWhiteSpace(evDir))))
+                        {
+                            verdictKind = UtavoVerificationVerdictKind.IncompleteEvidence;
+                            validationErrors.Add("one or more executed L4 runs lack matching L4 evidence directory references");
                         }
                         else
                         {
@@ -948,9 +1045,10 @@ public static class UtavoVerificationContract
         var ansiRegex = new System.Text.RegularExpressions.Regex(
             @"\x1B\[[0-9;?]*[ -/]*[@-~]",
             System.Text.RegularExpressions.RegexOptions.Compiled);
-        // Matches pytest traceback lines like: tests\test_app.py:14: AssertionError or src/app.py:42: ValueError
+        // F-06: Supports relative paths, absolute Windows drive paths (C:\...), spaces, and Unicode filenames.
+        // Captures path ending in a supported source extension immediately followed by :<line>(: <msg>)?
         var fileLineRegex = new System.Text.RegularExpressions.Regex(
-            @"(?<file>[A-Za-z0-9_.\-\\/]+\.(?:py|cs|ts|tsx|js|jsx|cpp|h|rs|go|java)):(?<line>\d+)(?::\s*(?<msg>.*))?$",
+            @"(?:^|[\s""'\[(])(?<file>(?:[A-Za-z]:[\\/])?[^:*?""<>|\r\n]+?\.(?:py|cs|ts|tsx|js|jsx|cpp|h|rs|go|java)):(?<line>\d+)(?::\s*(?<msg>.*))?$",
             System.Text.RegularExpressions.RegexOptions.Compiled);
 
         foreach (KeyValuePair<string, string> kv in l4EvidenceDirsByRunId)

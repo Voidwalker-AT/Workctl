@@ -13,7 +13,11 @@ public sealed record SubprocessResult(
     bool Cancelled,
     bool StartFailed,
     string? StartError = null,
-    bool OutputTruncated = false);
+    bool OutputTruncated = false,
+    int? ProcessId = null,
+    DateTimeOffset? ProcessStartTimeUtc = null,
+    bool TerminationAttempted = false,
+    bool TerminationConfirmed = false);
 
 public interface IProcessRunner
 {
@@ -95,7 +99,9 @@ public sealed class ProcessRunner : IProcessRunner
         }
 
         int pid = 0;
+        DateTimeOffset? startTimeUtc = null;
         try { pid = process.Id; } catch { }
+        try { startTimeUtc = new DateTimeOffset(process.StartTime.ToUniversalTime(), TimeSpan.Zero); } catch { }
         if (pid > 0) _activeProcesses[pid] = process;
 
         try
@@ -117,16 +123,20 @@ public sealed class ProcessRunner : IProcessRunner
 
             bool timedOut = false;
             bool cancelled = false;
+            bool terminationAttempted = false;
+            bool terminationConfirmed = false;
 
             try
             {
                 await process.WaitForExitAsync(timeoutCts.Token).ConfigureAwait(false);
+                terminationConfirmed = true;
             }
             catch (OperationCanceledException)
             {
                 timedOut = !cancellationToken.IsCancellationRequested;
                 cancelled = cancellationToken.IsCancellationRequested;
-                TryKillProcessTree(process);
+                terminationAttempted = true;
+                terminationConfirmed = TryKillProcessTree(process);
             }
 
             (string stdout, string stderr, bool outputTruncated) = await DrainOutputsBoundedAsync(
@@ -136,7 +146,20 @@ public sealed class ProcessRunner : IProcessRunner
             int exitCode = timedOut || cancelled ? -1 : SafeExitCode(process);
             sw.Stop();
 
-            return new SubprocessResult(exitCode, stdout, stderr, sw.ElapsedMilliseconds, timedOut, cancelled, false, null, outputTruncated);
+            return new SubprocessResult(
+                exitCode,
+                stdout,
+                stderr,
+                sw.ElapsedMilliseconds,
+                timedOut,
+                cancelled,
+                false,
+                null,
+                outputTruncated,
+                ProcessId: pid > 0 ? pid : null,
+                ProcessStartTimeUtc: startTimeUtc,
+                TerminationAttempted: terminationAttempted,
+                TerminationConfirmed: terminationConfirmed);
         }
         finally
         {
@@ -188,16 +211,22 @@ public sealed class ProcessRunner : IProcessRunner
         return null;
     }
 
-    private static void TryKillProcessTree(Process process)
+    private static bool TryKillProcessTree(Process process)
     {
         try
         {
-            if (!process.HasExited)
-                process.Kill(entireProcessTree: true);
+            if (process.HasExited)
+                return true;
+            process.Kill(entireProcessTree: true);
+            return process.WaitForExit(1500) || process.HasExited;
+        }
+        catch (InvalidOperationException)
+        {
+            return true;
         }
         catch
         {
-            // Ignore race if child exited cleanly right before kill.
+            try { return process.HasExited; } catch { return false; }
         }
     }
 

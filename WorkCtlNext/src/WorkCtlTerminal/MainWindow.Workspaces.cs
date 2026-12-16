@@ -440,13 +440,24 @@ public partial class MainWindow
     private SurfacePaneRuntime CreateVisualPreviewPaneRuntime(WorkspaceTabState ws, WorkspacePaneDescriptor pane)
     {
         var previewControl = new VisualPreviewPaneControl();
+        string? effectiveProjectId = pane.ProjectId ?? ws.ProjectId;
+        string? effectiveProjectRoot = !string.IsNullOrWhiteSpace(pane.PreviewProjectRoot)
+            ? pane.PreviewProjectRoot
+            : (!string.IsNullOrWhiteSpace(pane.WorkingDirectory) ? pane.WorkingDirectory : ws.ProjectRootPath);
+        long effectiveGen = pane.PreviewContextGeneration > 0 ? pane.PreviewContextGeneration : ws.ContextGeneration;
         if (_pendingPreloadedPreviewByPaneId.Remove(pane.PaneId, out VisualPreviewResult? preloaded))
         {
-            _ = previewControl.LoadPreloadedAsync(preloaded, pane.ProjectId ?? ws.ProjectId, pane.PreviewRunId);
+            _ = previewControl.LoadPreloadedAsync(preloaded, effectiveProjectId, pane.PreviewRunId);
         }
         else if (!string.IsNullOrWhiteSpace(pane.TargetFilePath))
         {
-            _ = previewControl.LoadFileAsync(pane.TargetFilePath, pane.ProjectId ?? ws.ProjectId, pane.PreviewRunId);
+            _ = previewControl.LoadFileAsync(
+                pane.TargetFilePath,
+                effectiveProjectId,
+                pane.PreviewRunId,
+                effectiveProjectRoot,
+                pane.PreviewL4RunId,
+                effectiveGen);
         }
 
         var runtime = new SurfacePaneRuntime(pane.PaneId, ws.WorkspaceId, WorkspacePaneType.VisualPreview, previewControl, previewControl: previewControl);
@@ -466,9 +477,20 @@ public partial class MainWindow
         {
             OpenEditorPaneInWorkspace(capturedWorkspaceId, filePath, targetLineNumber: lineNum);
         };
-        verificationControl.OpenEvidenceInPreviewRequested += (filePath, runId, _) =>
+        verificationControl.OpenEvidenceInPreviewRequested += (filePath, runId, projectId) =>
         {
-            OpenPreviewPaneInWorkspace(capturedWorkspaceId, filePath, runId: runId);
+            WorkspaceTabState? wsNow = _workspaceEngine.Workspaces.FirstOrDefault(w => string.Equals(w.WorkspaceId, capturedWorkspaceId, StringComparison.OrdinalIgnoreCase));
+            string? effectiveRoot = verificationControl.ContextSyncMode == PaneContextSyncMode.Independent
+                ? (!string.IsNullOrWhiteSpace(verificationControl.WorkingDirectory) ? verificationControl.WorkingDirectory : wsNow?.ProjectRootPath)
+                : (wsNow?.ProjectRootPath ?? verificationControl.WorkingDirectory);
+            OpenPreviewPaneInWorkspace(
+                capturedWorkspaceId,
+                filePath,
+                runId: runId,
+                projectId: projectId ?? wsNow?.ProjectId,
+                projectRoot: effectiveRoot,
+                l4RunId: verificationControl.SelectedFailureL4RunId,
+                contextGeneration: wsNow?.ContextGeneration ?? 0);
         };
         // Initial ULVO refresh is triggered once on VerificationPaneControl.Loaded (avoiding duplicate probes).
         var runtime = new SurfacePaneRuntime(pane.PaneId, ws.WorkspaceId, WorkspacePaneType.Verification, verificationControl, verificationControl: verificationControl);
@@ -577,10 +599,18 @@ public partial class MainWindow
                     _workspaceEngine.UpdatePaneMetadata(targetWs, p.PaneId, projectId: projectId, workingDirectory: projectRootPath);
                     _paneRegistry.GetSurface(p.PaneId)?.VerificationControl?.ApplyWorkspaceProjectContext(projectId, projectRootPath, generation);
                 }
-                else if (p.PaneType == WorkspacePaneType.Files && !string.IsNullOrWhiteSpace(projectRootPath) && Directory.Exists(projectRootPath))
+                else if (p.PaneType == WorkspacePaneType.Files)
                 {
                     _workspaceEngine.UpdatePaneMetadata(targetWs, p.PaneId, projectId: projectId, workingDirectory: projectRootPath);
-                    _paneRegistry.GetSurface(p.PaneId)?.FilesControl?.NavigateTo(projectRootPath, pushHistory: true);
+                    if (!string.IsNullOrWhiteSpace(projectRootPath) && Directory.Exists(projectRootPath))
+                        _paneRegistry.GetSurface(p.PaneId)?.FilesControl?.NavigateTo(projectRootPath, pushHistory: true);
+                    else
+                        _paneRegistry.GetSurface(p.PaneId)?.FilesControl?.ShowMissingProjectRoot(projectId, projectRootPath);
+                }
+                else if (p.PaneType == WorkspacePaneType.VisualPreview)
+                {
+                    _workspaceEngine.UpdatePaneMetadata(targetWs, p.PaneId, projectId: projectId, workingDirectory: projectRootPath, clearPreviewRunId: true);
+                    _paneRegistry.GetSurface(p.PaneId)?.PreviewControl?.ClearForProjectContextChange(projectId, projectRootPath, generation);
                 }
             }
         }
@@ -965,11 +995,22 @@ public partial class MainWindow
             TargetFilePath: liveEditor.Session.EditorTargetFilePath ?? validatedTarget);
     }
 
-    private (bool Ok, string? Error, string? PaneId, string? PreviewKindName) OpenPreviewPaneInWorkspace(string workspaceId, string filePath, string? runId = null)
+    private (bool Ok, string? Error, string? PaneId, string? PreviewKindName) OpenPreviewPaneInWorkspace(
+        string workspaceId,
+        string filePath,
+        string? runId = null,
+        string? projectId = null,
+        string? projectRoot = null,
+        string? l4RunId = null,
+        long contextGeneration = 0)
     {
         WorkspaceTabState? ws = _workspaceEngine.Workspaces.FirstOrDefault(w => string.Equals(w.WorkspaceId, workspaceId, StringComparison.OrdinalIgnoreCase));
         if (ws is null)
             return (false, $"Workspace '{workspaceId}' not found.", null, null);
+
+        string? effectiveProjectId = !string.IsNullOrWhiteSpace(projectId) ? projectId : ws.ProjectId;
+        string? effectiveProjectRoot = !string.IsNullOrWhiteSpace(projectRoot) ? projectRoot : ws.ProjectRootPath;
+        long effectiveGen = contextGeneration > 0 ? contextGeneration : ws.ContextGeneration;
 
         if (string.IsNullOrWhiteSpace(filePath))
             return (false, "Preview file path is required.", null, null);
@@ -998,24 +1039,31 @@ public partial class MainWindow
                 _workspaceEngine.UpdatePaneMetadata(
                     ws,
                     existingPreview.PaneId,
+                    projectId: effectiveProjectId,
+                    workingDirectory: effectiveProjectRoot,
                     targetFilePath: fullPath,
                     previewRunId: runId,
-                    clearPreviewRunId: string.IsNullOrWhiteSpace(runId));
+                    clearPreviewRunId: string.IsNullOrWhiteSpace(runId),
+                    previewProjectRoot: effectiveProjectRoot,
+                    clearPreviewProjectRoot: string.IsNullOrWhiteSpace(effectiveProjectRoot),
+                    previewL4RunId: l4RunId,
+                    clearPreviewL4RunId: string.IsNullOrWhiteSpace(l4RunId),
+                    previewContextGeneration: effectiveGen);
                 _workspaceEngine.SwitchInternalTab(ws, group.GroupId, existingPreview.PaneId);
                 if (isActiveWs)
                 {
                     SyncActiveWorkspaceView(focusActivePane: false);
                     SurfacePaneRuntime? surf = _paneRegistry.GetSurface(existingPreview.PaneId);
                     if (surf?.PreviewControl is not null)
-                        _ = surf.PreviewControl.LoadFileAsync(fullPath, existingPreview.ProjectId ?? ws.ProjectId, runId);
+                        _ = surf.PreviewControl.LoadFileAsync(fullPath, effectiveProjectId, runId, effectiveProjectRoot, l4RunId, effectiveGen);
                 }
                 else
                 {
                     // Inactive workspace: never disturb active workspace view; dispatch async load if already mounted,
-                    // otherwise TargetFilePath metadata will trigger async load when first mounted.
+                    // otherwise TargetFilePath + Preview* metadata will trigger async load with full ownership when first mounted.
                     SurfacePaneRuntime? surf = _paneRegistry.GetSurface(existingPreview.PaneId);
                     if (surf?.PreviewControl is not null)
-                        _ = surf.PreviewControl.LoadFileAsync(fullPath, existingPreview.ProjectId ?? ws.ProjectId, runId);
+                        _ = surf.PreviewControl.LoadFileAsync(fullPath, effectiveProjectId, runId, effectiveProjectRoot, l4RunId, effectiveGen);
                     RebuildTabStrip();
                     _services.NotifyLiveStateChanged();
                 }
@@ -1025,7 +1073,8 @@ public partial class MainWindow
         }
 
         string? dir = Path.GetDirectoryName(fullPath);
-        WorkspaceOperationResult res = _workspaceEngine.SplitActiveGroup(ws, SplitOrientation.Vertical, WorkspacePaneType.VisualPreview, workingDirectory: dir);
+        string? paneWorkingDir = !string.IsNullOrWhiteSpace(effectiveProjectRoot) ? effectiveProjectRoot : dir;
+        WorkspaceOperationResult res = _workspaceEngine.SplitActiveGroup(ws, SplitOrientation.Vertical, WorkspacePaneType.VisualPreview, workingDirectory: paneWorkingDir);
         if (!res.Succeeded || string.IsNullOrWhiteSpace(res.AffectedPaneId))
         {
             string msg = res.Message ?? "Could not open Visual Preview pane.";
@@ -1038,9 +1087,16 @@ public partial class MainWindow
             ws,
             res.AffectedPaneId,
             title: "Preview",
+            projectId: effectiveProjectId,
+            workingDirectory: paneWorkingDir,
             targetFilePath: fullPath,
             previewRunId: runId,
-            clearPreviewRunId: string.IsNullOrWhiteSpace(runId));
+            clearPreviewRunId: string.IsNullOrWhiteSpace(runId),
+            previewProjectRoot: effectiveProjectRoot,
+            clearPreviewProjectRoot: string.IsNullOrWhiteSpace(effectiveProjectRoot),
+            previewL4RunId: l4RunId,
+            clearPreviewL4RunId: string.IsNullOrWhiteSpace(l4RunId),
+            previewContextGeneration: effectiveGen);
         if (isActiveWs)
         {
             SyncActiveWorkspaceView(focusActivePane: false);

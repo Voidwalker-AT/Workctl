@@ -253,7 +253,12 @@ public sealed class DynamicWorkspaceEngine
         string? targetFilePath = null,
         PaneContextSyncMode? contextSyncMode = null,
         string? previewRunId = null,
-        bool clearPreviewRunId = false)
+        bool clearPreviewRunId = false,
+        string? previewProjectRoot = null,
+        bool clearPreviewProjectRoot = false,
+        string? previewL4RunId = null,
+        bool clearPreviewL4RunId = false,
+        long? previewContextGeneration = null)
     {
         foreach (PaneTabGroup group in EnumerateGroups(ws.Root))
         {
@@ -269,7 +274,10 @@ public sealed class DynamicWorkspaceEngine
                 ShellExecutable = shellExecutable ?? cur.ShellExecutable,
                 TargetFilePath = targetFilePath ?? cur.TargetFilePath,
                 ContextSyncMode = contextSyncMode ?? cur.ContextSyncMode,
-                PreviewRunId = clearPreviewRunId ? null : (previewRunId ?? cur.PreviewRunId)
+                PreviewRunId = clearPreviewRunId ? null : (previewRunId ?? cur.PreviewRunId),
+                PreviewProjectRoot = clearPreviewProjectRoot ? null : (previewProjectRoot ?? cur.PreviewProjectRoot),
+                PreviewL4RunId = clearPreviewL4RunId ? null : (previewL4RunId ?? cur.PreviewL4RunId),
+                PreviewContextGeneration = previewContextGeneration ?? cur.PreviewContextGeneration
             };
             return true;
         }

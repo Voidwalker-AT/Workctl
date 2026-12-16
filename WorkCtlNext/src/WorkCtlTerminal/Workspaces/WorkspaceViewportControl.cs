@@ -33,6 +33,8 @@ public sealed class WorkspaceViewportControl : Grid
         public string? MountedPaneId { get; set; }
     }
 
+    private double _laptopSplitRatio = 0.54;
+    public double LaptopSplitRatio => _laptopSplitRatio;
     private readonly Dictionary<string, GroupChromeHost> _groupHosts = new(StringComparer.OrdinalIgnoreCase);
     private readonly ContentControl _bareSingleHost = new() { Focusable = false };
     private readonly HashSet<string> _lastVisiblePaneIds = new(StringComparer.OrdinalIgnoreCase);
@@ -213,9 +215,13 @@ public sealed class WorkspaceViewportControl : Grid
                 AutomationProperties.SetName(switcherBar, "Laptop Coding Role Switcher");
 
                 var splitGrid = new Grid { SnapsToDevicePixels = true, UseLayoutRounding = true };
-                splitGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(0.54, GridUnitType.Star), MinWidth = WorkspaceLayoutLimits.MinPaneWidthPx });
-                splitGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(6) });
-                splitGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(0.46, GridUnitType.Star), MinWidth = WorkspaceLayoutLimits.MinPaneWidthPx });
+                double primaryRatio = Math.Clamp(_laptopSplitRatio, 0.25, 0.75);
+                var colPrimary = new ColumnDefinition { Width = new GridLength(primaryRatio, GridUnitType.Star), MinWidth = WorkspaceLayoutLimits.MinPaneWidthPx };
+                var colSplitter = new ColumnDefinition { Width = new GridLength(6) };
+                var colSecondary = new ColumnDefinition { Width = new GridLength(1.0 - primaryRatio, GridUnitType.Star), MinWidth = WorkspaceLayoutLimits.MinPaneWidthPx };
+                splitGrid.ColumnDefinitions.Add(colPrimary);
+                splitGrid.ColumnDefinitions.Add(colSplitter);
+                splitGrid.ColumnDefinitions.Add(colSecondary);
 
                 GroupChromeHost primaryHost = CreateGroupChromeHost(ws, primaryGroup, paneIndex: allGroups.IndexOf(primaryGroup) + 1, isMaximizedView: false);
                 GroupChromeHost secondaryHost = CreateGroupChromeHost(ws, secondaryGroup, paneIndex: allGroups.IndexOf(secondaryGroup) + 1, isMaximizedView: false);
@@ -231,8 +237,31 @@ public sealed class WorkspaceViewportControl : Grid
                     ResizeDirection = GridResizeDirection.Columns,
                     ResizeBehavior = GridResizeBehavior.PreviousAndNext,
                     ShowsPreview = false,
-                    Focusable = false,
+                    Focusable = true,
+                    IsTabStop = true,
+                    KeyboardIncrement = 24,
                     Cursor = Cursors.SizeWE
+                };
+                void PersistLaptopSplitRatio()
+                {
+                    double totalActual = colPrimary.ActualWidth + colSecondary.ActualWidth;
+                    if (totalActual > 1.0)
+                    {
+                        _laptopSplitRatio = Math.Clamp(colPrimary.ActualWidth / totalActual, 0.25, 0.75);
+                        return;
+                    }
+                    if (colPrimary.Width.IsStar && colSecondary.Width.IsStar)
+                    {
+                        double totalStar = colPrimary.Width.Value + colSecondary.Width.Value;
+                        if (totalStar > 0.001)
+                            _laptopSplitRatio = Math.Clamp(colPrimary.Width.Value / totalStar, 0.25, 0.75);
+                    }
+                }
+                laptopSplitter.DragCompleted += (_, _) => PersistLaptopSplitRatio();
+                laptopSplitter.KeyUp += (_, e) =>
+                {
+                    if (e.Key is Key.Left or Key.Right)
+                        PersistLaptopSplitRatio();
                 };
                 laptopSplitter.SetResourceReference(Control.BackgroundProperty, "BorderSubtleBrush");
                 AutomationProperties.SetName(laptopSplitter, "Laptop Split Divider");
@@ -281,7 +310,20 @@ public sealed class WorkspaceViewportControl : Grid
             PaneTabGroup g = groups[i];
             bool isActive = string.Equals(g.GroupId, ws.ActiveGroupId, StringComparison.OrdinalIgnoreCase);
             bool isMounted = _groupHosts.ContainsKey(g.GroupId);
-            string label = g.ActivePane?.Title ?? $"Pane {i + 1}";
+            WorkspacePaneDescriptor? ap = g.ActivePane;
+            string conciseRole = ap?.PaneType switch
+            {
+                WorkspacePaneType.Editor => "Editor",
+                WorkspacePaneType.Terminal => "Terminal",
+                WorkspacePaneType.Files => "Files",
+                WorkspacePaneType.Verification => "Tests",
+                WorkspacePaneType.VisualPreview => "Preview",
+                _ => ap?.Title ?? $"Pane {i + 1}"
+            };
+            string indepTag = ap is not null && ap.ContextSyncMode == PaneContextSyncMode.Independent && !string.IsNullOrWhiteSpace(ap.ProjectId)
+                ? $" [{ap.ProjectId}]"
+                : string.Empty;
+            string label = conciseRole + indepTag;
             string suffix = isLaptopMode && !isMounted ? " \u2022" : string.Empty;
             string capturedGroupId = g.GroupId;
 
@@ -292,7 +334,8 @@ public sealed class WorkspaceViewportControl : Grid
                 FontWeight = isActive ? FontWeights.SemiBold : FontWeights.Normal,
                 Padding = new Thickness(6, 1, 6, 1),
                 Margin = new Thickness(0, 0, 4, 0),
-                Focusable = false,
+                Focusable = true,
+                IsTabStop = true,
                 ToolTip = isLaptopMode
                     ? (isMounted ? $"Focus visible Pane {i + 1} ({label})" : $"Reveal offscreen Pane {i + 1} ({label})")
                     : $"Switch compact view to Pane {i + 1} ({label})"
