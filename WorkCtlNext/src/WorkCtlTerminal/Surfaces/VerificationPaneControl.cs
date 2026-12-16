@@ -89,6 +89,16 @@ public sealed class VerificationPaneControl : UserControl
     public event Action<string, int, string?>? OpenFailureLocationRequested;
     public event Action<string, string?, string?>? OpenEvidenceInPreviewRequested;
 
+    public WorkCtlNext.Intelligence.SharedIntelligenceService? SharedIntelligence { get; set; }
+
+    public WorkCtlNext.Intelligence.VerificationIntelligenceAdvice? GetCurrentVerificationAdvice()
+        => SharedIntelligence?.InspectVerificationNextActions(
+            projectId: _resolvedUtavoProjectId ?? _projectId ?? string.Empty,
+            planId: _resolvedConsolidatedPlanId,
+            runId: _lastReceipt?.RunId,
+            hasFailures: _lastReceipt is { Passed: false },
+            hasVerifiedEvidencePath: !string.IsNullOrWhiteSpace(_previewableEvidenceFilePath));
+
     public VerificationOperationState OperationState { get; private set; } = VerificationOperationState.Idle;
     public PaneContextSyncMode ContextSyncMode { get; set; } = PaneContextSyncMode.FollowWorkspace;
     public long ContextGeneration => Volatile.Read(ref _contextGeneration);

@@ -4,7 +4,9 @@ using System.Windows.Automation;
 using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
 using WorkCtlNext.Core;
+using WorkCtlNext.Intelligence;
 using WorkCtlNext.Observability;
+using WorkCtlNext.ShellIntegration;
 using WorkCtlNext.TerminalEngine;
 using WorkCtlNext.Workspace;
 using WorkCtlNext.Workspaces;
@@ -284,6 +286,26 @@ public partial class MainWindow
         string sessionId = !string.IsNullOrWhiteSpace(pane.SessionId) ? pane.SessionId : $"term-{Guid.NewGuid():N}"[..13];
         string? startDir = ResolvePaneDirectory(ws, pane);
         var buffer = new VtTerminalBuffer(120, 32, _effectiveSettings.Terminal.ScrollbackCapacity);
+        CompletionShellKind intelShellKind = profile switch
+        {
+            TerminalShellProfile.PowerShell => CompletionShellKind.PowerShell7,
+            TerminalShellProfile.WindowsPowerShell => CompletionShellKind.WindowsPowerShell51,
+            TerminalShellProfile.Cmd => CompletionShellKind.Cmd,
+            _ => CompletionShellKind.PowerShell7
+        };
+        (string intelAuthToken, _) = _services.SessionIntelligence.RegisterSession(
+            windowId: _windowId,
+            workspaceId: ws.WorkspaceId,
+            paneId: pane.PaneId,
+            sessionId: sessionId,
+            shellKind: intelShellKind,
+            terminalCwd: startDir);
+
+        buffer.WorkingDirectoryChanged += newCwd =>
+        {
+            _services.SessionIntelligence.UpdateSessionContext(sessionId, newCwd: newCwd);
+        };
+
         var sessionEnvHints = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
         {
             [WorkCtlNext.Ipc.WorkCtlInstanceRegistry.InstanceIdEnvVar] = _services.InstanceId,
@@ -291,8 +313,24 @@ public partial class MainWindow
             [WorkCtlNext.Ipc.WorkCtlInstanceRegistry.WorkspaceIdEnvVar] = ws.WorkspaceId,
             [WorkCtlNext.Ipc.WorkCtlInstanceRegistry.PaneIdEnvVar] = pane.PaneId,
             [WorkCtlNext.Ipc.WorkCtlInstanceRegistry.SessionIdEnvVar] = sessionId,
-            [WorkCtlNext.Ipc.WorkCtlInstanceRegistry.IpcDirEnvVar] = _services.InstanceRegistry.RegistryDirectory
+            [WorkCtlNext.Ipc.WorkCtlInstanceRegistry.IpcDirEnvVar] = _services.InstanceRegistry.RegistryDirectory,
+            [IntelligenceIpcConstants.SessionAuthTokenEnvVar] = intelAuthToken
         };
+        if (!string.IsNullOrWhiteSpace(_services.ActivePipeName))
+        {
+            sessionEnvHints[IntelligenceIpcConstants.PipeNameEnvVar] = _services.ActivePipeName;
+        }
+
+        string? nativeIntelScript = null;
+        if (profile is TerminalShellProfile.PowerShell or TerminalShellProfile.WindowsPowerShell)
+        {
+            string? cliExe = ConPtyTerminalSession.ResolveWorkctlCliExecutable();
+            nativeIntelScript = PowerShellIntegrationScripts.BuildCombinedSessionIntelligenceScript(
+                _effectiveSettings.Intelligence,
+                cliExe,
+                isPowerShell7: profile == TerminalShellProfile.PowerShell);
+        }
+
         var session = ConPtyTerminalSession.Start(
             profile,
             _config,
@@ -304,7 +342,8 @@ public partial class MainWindow
             enableShortWcAlias: _effectiveSettings.Terminal.EnableShortWcAlias,
             savedShellExecutable: validatedShellExe,
             allowSilentFallback: false,
-            extraEnvironmentVariables: sessionEnvHints);
+            extraEnvironmentVariables: sessionEnvHints,
+            nativeIntelligenceScript: nativeIntelScript);
 
         var canvas = new TerminalCanvasControl
         {
@@ -323,6 +362,7 @@ public partial class MainWindow
             capturedPaneId, capturedWorkspaceId, numericTabId, sessionId, session.Profile, buffer, session, canvas,
             onExited: code => Dispatcher.BeginInvoke(() =>
             {
+                _services.SessionIntelligence.UnregisterSession(sessionId);
                 if (_windowClosed || !_paneRegistry.TryGet(capturedPaneId, out _)) return;
                 StatusText.Text = $"Terminal #{numericTabId} exited (code {code}).";
                 RequestClosePane(capturedPaneId, bypassRunningConfirm: true);
@@ -477,7 +517,8 @@ public partial class MainWindow
         string? dir = ResolvePaneDirectory(ws, pane);
         var verificationControl = new VerificationPaneControl(_runner, _utavoProvider, _ulvoProvider, pane.ProjectId ?? ws.ProjectId, dir)
         {
-            ContextSyncMode = pane.ContextSyncMode
+            ContextSyncMode = pane.ContextSyncMode,
+            SharedIntelligence = _services.SharedIntelligence
         };
         verificationControl.OpenFailureLocationRequested += (filePath, lineNum, _) =>
         {
@@ -508,7 +549,10 @@ public partial class MainWindow
     {
         string capturedWorkspaceId = ws.WorkspaceId;
         string capturedPaneId = pane.PaneId;
-        var filesControl = new FilesExplorerControl(_fileSystemService, _sharedWorkspaceContext, _telemetryLogger);
+        var filesControl = new FilesExplorerControl(_fileSystemService, _sharedWorkspaceContext, _telemetryLogger)
+        {
+            SharedIntelligence = _services.SharedIntelligence
+        };
         filesControl.ConfigureHostCallbacks(
             getWorkspaceRoot: () => ResolveWorkspaceRootForPane(capturedWorkspaceId),
             getTerminalCwd: () => GetPreferredTerminalForWorkspace(capturedWorkspaceId)?.CurrentWorkingDirectory,
@@ -543,7 +587,8 @@ public partial class MainWindow
         var projectsControl = new ProjectsSurfaceControl(_sharedWorkspaceContext, _telemetryLogger)
         {
             ScopedProjectId = pane.ProjectId ?? ws.ProjectId,
-            PropagateSelectionToSharedContext = false
+            PropagateSelectionToSharedContext = false,
+            SharedIntelligence = _services.SharedIntelligence
         };
         projectsControl.ConfigureHostCallbacks(
             getWorkspaceSettings: () => _effectiveSettings.Workspace,
@@ -1323,6 +1368,8 @@ public partial class MainWindow
         if (!closed) return;
         _pendingPreloadedPreviewByPaneId.Remove(paneId);
         _pendingEditorLineByPaneId.Remove(paneId);
+        if (_paneRegistry.GetTerminal(paneId) is TerminalPaneRuntime closingTerm)
+            _services.SessionIntelligence.UnregisterSession(closingTerm.SessionId);
         _paneRegistry.GetSurface(paneId)?.PreviewControl?.CancelPendingLoad();
         _paneRegistry.DisposePane(paneId);
         if (removed is not null && string.Equals(_activeTerminalRuntime?.PaneId, removed.PaneId, StringComparison.OrdinalIgnoreCase))
@@ -1378,6 +1425,7 @@ public partial class MainWindow
             }
         }
         _workspaceEngine.CloseWorkspace(workspaceId);
+        _services.SessionIntelligence.UnregisterWorkspace(workspaceId);
         _paneRegistry.DisposeWorkspace(workspaceId);
         _lastActiveTerminalByWorkspace.Remove(workspaceId);
         if (_activeTerminalRuntime is not null && string.Equals(_activeTerminalRuntime.WorkspaceId, workspaceId, StringComparison.OrdinalIgnoreCase))

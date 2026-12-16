@@ -24,6 +24,7 @@ public partial class MainWindow
         new("appearance", "APPEARANCE", "Theme & Font", "AccentNeutralBrush"),
         new("terminal", "TERMINAL", "Behavior & I/O", "AccentNeutralBrush"),
         new("shortcuts", "SHORTCUTS", "Keybindings", "AccentNeutralBrush"),
+        new("intelligence", "AI ASSISTANT", "Intelligence", "AccentAiBrush"),
         new("assistant", "AI ASSISTANT", "Local Model", "AccentAiBrush"),
         new("learning", "AI ASSISTANT", "Learning", "AccentAiBrush"),
         new("security", "AI ASSISTANT", "Privacy & Safety", "AccentWarningBrush"),
@@ -75,7 +76,8 @@ public partial class MainWindow
         }
 
         _taskSortMode = s.Modules.TaskManagerDefaultSort;
-        _learningStore.Enabled = s.Learning.Enabled;
+        _services.UpdateActiveIntelligenceSettings(s.Intelligence);
+        _learningStore.Enabled = s.Learning.Enabled || s.Intelligence.EnableSuggestionFeedbackCapture;
         if (_learningStore.Enabled)
             _learningStore.LoadFromDisk();
 
@@ -85,7 +87,10 @@ public partial class MainWindow
 
         ApplyModuleVisibilitySettings(s.Modules);
         UpdateTopBarTooltips(s.Shortcuts);
-        _services.ApplyLiveControlEnabled(s.LiveControl.Enabled, s.LiveControl.AllowMutations);
+        bool needReadOnlyIpc = s.LiveControl.Enabled
+            || s.Intelligence.EnableNativePowerShellCompletion
+            || s.Intelligence.EnableNativePowerShellPredictor;
+        _services.ApplyLiveControlEnabled(needReadOnlyIpc, s.LiveControl.Enabled && s.LiveControl.AllowMutations);
     }
 
     private static bool IsEffectiveHighContrast(AppearanceSettings a)
@@ -820,6 +825,7 @@ public partial class MainWindow
             case "shortcuts": RenderShortcutsPage(d, searchQuery); break;
             case "modules": RenderModulesPage(d); break;
             case "integrations": RenderIntegrationsPage(); break;
+            case "intelligence": RenderIntelligencePage(d); break;
             case "assistant": RenderAssistantPage(d); break;
             case "learning": RenderLearningPage(d); break;
             case "performance": RenderPerformancePage(d); break;
@@ -1284,6 +1290,40 @@ public partial class MainWindow
 
         SettingsContentHost.Children.Add(checkBtn);
         SettingsContentHost.Children.Add(statusOutput);
+    }
+
+    private void RenderIntelligencePage(WorkCtlSettings d)
+    {
+        MakeSectionHeader("Unified Intelligence & Native Shell", "Single deterministic intelligence engine shared across Terminal, Files, Projects, Verification, Assistant, and Command Palette. Plain Terminal remains the default; native shell integration is strictly opt-in and never modifies $PROFILE or global PATH.");
+
+        AddSettingRow("Command Knowledge Catalog", "Authoritative command/subcommand/option contracts for workctl, ulvo, utavo, wsctl, git, dotnet, python, node, npm, and system tools.", "IMMEDIATE",
+            MakeCheckBox("Enable unified command knowledge", d.Intelligence.EnableCommandKnowledge, v => { d.Intelligence.EnableCommandKnowledge = v; MarkSettingsDirty(); }));
+
+        AddSettingRow("Workspace Context Intelligence", "Use cached per-session Git branches, project manifests, runtime bindings, and UTAVO IDs without hot-path disk scans.", "IMMEDIATE",
+            MakeCheckBox("Enable workspace context intelligence", d.Intelligence.EnableWorkspaceContextIntelligence, v => { d.Intelligence.EnableWorkspaceContextIntelligence = v; MarkSettingsDirty(); }));
+
+        AddSettingRow("Contextual Ranking", "Rank safe, workspace-relevant commands and options higher while keeping destructive actions suppressed on broad prefixes.", "IMMEDIATE",
+            MakeCheckBox("Enable contextual ranking", d.Intelligence.EnableContextualRanking, v => { d.Intelligence.EnableContextualRanking = v; MarkSettingsDirty(); }));
+
+        AddSettingRow("Native PowerShell Autocomplete (Experimental · Opt-In)", "Session-scoped Register-ArgumentCompleter over warm local Named Pipe IPC for new PowerShell tabs (disabled by default; never modifies $PROFILE).", "NEW TABS",
+            MakeCheckBox("Enable native PowerShell argument completion (workctl, wctl, ulvo, utavo, wsctl)", d.Intelligence.EnableNativePowerShellCompletion, v => { d.Intelligence.EnableNativePowerShellCompletion = v; MarkSettingsDirty(); }));
+
+        AddSettingRow("Native Inline Ghost-Text Predictions (Experimental · Opt-In · pwsh 7+)", "Session-scoped dynamic ICommandPredictor via PSReadLine HistoryAndPlugin over warm local IPC (PowerShell 7+ only; never auto-executes; disabled by default).", "NEW TABS",
+            MakeCheckBox("Enable PowerShell 7 inline predictions (ICommandPredictor)", d.Intelligence.EnableNativePowerShellPredictor, v => { d.Intelligence.EnableNativePowerShellPredictor = v; MarkSettingsDirty(); }));
+
+        AddSettingRow("Personalization & Suggestion Feedback (Opt-In)", "Record ONLY normalized structural command stems (Returned/Displayed/Accepted/Executed) for local ranking. Never stores raw command buffers, arguments, or paths.", "IMMEDIATE",
+            MakeCheckBox("Enable opt-in suggestion feedback capture", d.Intelligence.EnableSuggestionFeedbackCapture, v => { d.Intelligence.EnableSuggestionFeedbackCapture = v; MarkSettingsDirty(); }));
+
+        AddSettingRow("Reviewed Training Export (Opt-In)", "Allow explicitly reviewed, redacted structural diagnostics export (disabled by default).", "FUTURE REQUESTS",
+            MakeCheckBox("Enable reviewed training export", d.Intelligence.EnableReviewedTrainingExport, v => { d.Intelligence.EnableReviewedTrainingExport = v; MarkSettingsDirty(); }));
+
+        AddSettingRow("Diagnostic Intelligence Telemetry (Opt-In)", "Emit bounded local latency/availability counters without raw command buffers or sensitive paths (disabled by default).", "IMMEDIATE",
+            MakeCheckBox("Enable diagnostic intelligence telemetry", d.Intelligence.EnableDiagnosticIntelligenceTelemetry, v => { d.Intelligence.EnableDiagnosticIntelligenceTelemetry = v; MarkSettingsDirty(); }));
+
+        string ipcStatus = _services.IsLiveControlRunning ? $"Warm IPC Active ({_services.ActivePipeName})" : "Warm IPC Standby (starts when LiveControl or Native Shell is enabled)";
+        int liveSessions = _services.SessionIntelligence.ActiveSessionCount;
+        SettingsContentHost.Children.Add(MakeHelpText($"• Runtime Status: {ipcStatus}  |  Registered Sessions: {liveSessions}", "TextPrimaryBrush"));
+        SettingsContentHost.Children.Add(MakeHelpText("• Privacy & Safety Invariants: Zero $PROFILE edits · Zero global PATH changes · Zero auto-execution · Sensitive paths (.env, keys, vault, reparse escapes) excluded · CMD/Neovim ownership preserved."));
     }
 
     private void RenderAssistantPage(WorkCtlSettings d)

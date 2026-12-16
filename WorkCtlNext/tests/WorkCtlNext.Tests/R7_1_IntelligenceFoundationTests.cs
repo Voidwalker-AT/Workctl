@@ -166,7 +166,8 @@ public sealed class R7_1_IntelligenceFoundationTests
 
         FileIntelligenceAdvice pyAdvice = shared.InspectFileAdvice(@"E:\ProjA\my script.py", shell: CompletionShellKind.PowerShell7);
         Assert.False(pyAdvice.PrivacyExcluded);
-        Assert.Equal("python", pyAdvice.RuntimeHint);
+        Assert.Equal("python (unverified)", pyAdvice.RuntimeHint);
+        Assert.Equal(RuntimeResolutionState.Inferred, pyAdvice.RuntimeState);
         Assert.Equal("python 'E:\\ProjA\\my script.py'", pyAdvice.SuggestedRunCommand);
 
         VerificationIntelligenceAdvice verAdvice = shared.InspectVerificationNextActions("proj_1", "plan_1", "run_9", hasFailures: true, hasVerifiedEvidencePath: false);

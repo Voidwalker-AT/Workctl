@@ -105,7 +105,10 @@ public partial class MainWindow : Window
             ? initialCwd
             : (Directory.Exists(_config.WorkspaceRoot) ? _config.WorkspaceRoot : Environment.CurrentDirectory);
 
-        _filesSurface = new FilesExplorerControl(_fileSystemService, _sharedWorkspaceContext, _telemetryLogger);
+        _filesSurface = new FilesExplorerControl(_fileSystemService, _sharedWorkspaceContext, _telemetryLogger)
+        {
+            SharedIntelligence = _services.SharedIntelligence
+        };
         _filesSurface.ConfigureHostCallbacks(
             getWorkspaceRoot: () => Directory.Exists(_config.WorkspaceRoot) ? _config.WorkspaceRoot : _currentFileBrowserDir,
             getTerminalCwd: () => _activeTerminalRuntime?.CurrentWorkingDirectory,
@@ -132,7 +135,10 @@ public partial class MainWindow : Window
         _filesSurface.CopyTextRequested += SafeCopyToClipboard;
         _filesSurface.StatusMessageRequested += msg => StatusText.Text = msg;
 
-        _projectsSurface = new ProjectsSurfaceControl(_sharedWorkspaceContext, _telemetryLogger);
+        _projectsSurface = new ProjectsSurfaceControl(_sharedWorkspaceContext, _telemetryLogger)
+        {
+            SharedIntelligence = _services.SharedIntelligence
+        };
         _projectsSurface.ConfigureHostCallbacks(
             getWorkspaceSettings: () => _effectiveSettings.Workspace,
             getWorkspaceRoot: () => Directory.Exists(_config.WorkspaceRoot) ? _config.WorkspaceRoot : _currentFileBrowserDir);
@@ -1779,6 +1785,35 @@ public partial class MainWindow : Window
                 i.Category.Contains(filter, StringComparison.OrdinalIgnoreCase) ||
                 i.Shortcut.Contains(filter, StringComparison.OrdinalIgnoreCase) ||
                 i.SearchAliases.Contains(filter, StringComparison.OrdinalIgnoreCase)).ToList();
+
+        // Shared Intelligence Command Knowledge suggestions (read-only copy; never auto-executes).
+        if (!string.IsNullOrWhiteSpace(filter) && _effectiveSettings.Intelligence.EnableCommandKnowledge)
+        {
+            var intelResult = _services.SharedIntelligence.SearchCommandPalette(
+                query: filter,
+                terminalCwd: _activeTerminalRuntime?.CurrentWorkingDirectory,
+                activeProjectId: _workspaceEngine.ActiveWorkspace?.ProjectId,
+                knownProjects: null,
+                runtimeOverrides: _services.ProviderDiscovery.GetCachedRuntimeCatalogOverlay(),
+                maxItems: 5);
+
+            foreach (var cand in intelResult.Candidates)
+            {
+                if (cand.IsDestructive) continue;
+                string cmdText = cand.InsertText;
+                _paletteFilteredItems.Add(new CommandPaletteItem(
+                    Category: "INTELLIGENCE",
+                    Label: $"{cand.Label} — {cand.Description ?? cand.Reason}",
+                    Shortcut: "COPY",
+                    SearchAliases: $"{cand.ToolId} {cand.InsertText}",
+                    Execute: () =>
+                    {
+                        SafeCopyToClipboard(cmdText);
+                        if (_effectiveSettings.Intelligence.EnableSuggestionFeedbackCapture)
+                            _learningStore.RecordStructuralFeedback(cmdText, "Accepted", "CommandPalette", _activeTerminalRuntime?.CurrentWorkingDirectory);
+                    }));
+            }
+        }
 
         var view = new System.Windows.Data.ListCollectionView(_paletteFilteredItems);
         view.GroupDescriptions.Add(new System.Windows.Data.PropertyGroupDescription(nameof(CommandPaletteItem.Category)));

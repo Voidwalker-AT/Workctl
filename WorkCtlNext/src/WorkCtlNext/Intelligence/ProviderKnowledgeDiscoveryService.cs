@@ -144,14 +144,18 @@ public sealed class ProviderKnowledgeDiscoveryService
             CommandToolSpec? baseSpec = CommandKnowledgeCatalog.FindTool(snap.ToolId);
             if (baseSpec is null) continue;
 
+            // Keep syntax provenance honest: --version probing verifies binary availability & version,
+            // not full subcommand/option syntax (which remains StaticCatalog or BuiltInContract).
             CommandToolSpec updated = baseSpec with
             {
                 Availability = snap.Availability,
                 VerifiedVersion = snap.Availability == CommandAvailabilityState.Installed ? snap.DetectedVersion : null,
                 ExecutablePath = snap.ExecutablePath,
                 ResolvedRealPath = snap.ResolvedRealPath,
-                ResolutionKind = snap.ResolutionKind,
-                Provenance = snap.Provenance
+                ResolutionKind = snap.Provenance == CommandKnowledgeProvenance.VerifiedCliProbe
+                    ? $"{snap.ResolutionKind}:VersionProbed"
+                    : snap.ResolutionKind,
+                Provenance = baseSpec.Provenance
             };
             overlay[updated.ToolId] = updated;
             foreach (string alias in updated.Aliases)
@@ -178,14 +182,18 @@ public sealed class ProviderKnowledgeDiscoveryService
             CommandToolSpec? baseSpec = CommandKnowledgeCatalog.FindTool(snap.ToolId);
             if (baseSpec is null) continue;
 
+            // Keep syntax provenance honest: --version probing verifies binary availability & version,
+            // not full subcommand/option syntax (which remains StaticCatalog or BuiltInContract).
             CommandToolSpec updated = baseSpec with
             {
                 Availability = snap.Availability,
                 VerifiedVersion = snap.Availability == CommandAvailabilityState.Installed ? snap.DetectedVersion : null,
                 ExecutablePath = snap.ExecutablePath,
                 ResolvedRealPath = snap.ResolvedRealPath,
-                ResolutionKind = snap.ResolutionKind,
-                Provenance = snap.Provenance
+                ResolutionKind = snap.Provenance == CommandKnowledgeProvenance.VerifiedCliProbe
+                    ? $"{snap.ResolutionKind}:VersionProbed"
+                    : snap.ResolutionKind,
+                Provenance = baseSpec.Provenance
             };
             overlay[updated.ToolId] = updated;
             foreach (string alias in updated.Aliases)

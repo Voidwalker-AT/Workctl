@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.Runtime.Versioning;
 using System.Windows;
 using WorkCtlNext.Core;
+using WorkCtlNext.Intelligence;
 using WorkCtlNext.Ipc;
 using WorkCtlNext.TerminalEngine;
 
@@ -53,6 +54,14 @@ public sealed class TerminalIpcActionHost : IWorkCtlLiveCommandHost
         IpcClientIdentity client,
         CancellationToken cancellationToken)
     {
+        // Fast path: read-only warm intelligence completion & opt-in structural feedback execute
+        // directly on the threadpool against immutable per-session snapshots with ZERO WPF dispatcher hop
+        // and NEVER require AllowMutations.
+        if (IntelligenceIpcHandler.IsIntelligenceCommand(request.Command))
+        {
+            return await _services.IntelligenceIpcHandler.HandleAsync(request, cancellationToken).ConfigureAwait(false);
+        }
+
         IpcCommandKind kind = IpcProtocol.ClassifyCommand(request.Command);
         long capturedPolicyEpoch = 0;
         if (kind == IpcCommandKind.Mutating)

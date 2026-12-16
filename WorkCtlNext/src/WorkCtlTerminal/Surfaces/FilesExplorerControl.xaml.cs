@@ -81,6 +81,13 @@ public sealed class FileRowViewModel
 
 public partial class FilesExplorerControl : UserControl, IManagementSurfaceContent, ISurfaceLifecycle, IDisposable
 {
+    public WorkCtlNext.Intelligence.SharedIntelligenceService? SharedIntelligence { get; set; }
+
+    public WorkCtlNext.Intelligence.FileIntelligenceAdvice? InspectPathAdvice(
+        string path,
+        WorkCtlNext.Intelligence.CompletionShellKind shell = WorkCtlNext.Intelligence.CompletionShellKind.PowerShell7)
+        => SharedIntelligence?.InspectFileAdvice(path, shell: shell);
+
     private enum PendingInlineAction
     {
         None,

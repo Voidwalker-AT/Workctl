@@ -44,7 +44,10 @@ public sealed record StructuredCompletionRequest(
     WorkspaceContextResolution? WorkspaceContext = null,
     bool EnableCommandKnowledge = true,
     bool IncludeWorkspaceContext = true,
-    bool EnableContextualRanking = true);
+    bool EnableContextualRanking = true,
+    SessionWorkspaceFacts? WorkspaceFacts = null,
+    IReadOnlyList<string>? KnownUtavoProjectIds = null,
+    CancellationToken CancellationToken = default);
 
 public sealed record CompletionScoreBreakdown(
     double MatchScore,
@@ -95,13 +98,16 @@ public sealed class StructuredCompletionService
 {
     private readonly LocalLearningStore? _learningStore;
     private readonly Func<bool>? _isLearningEnabled;
+    private readonly WorkspaceFactsCache _workspaceFactsCache;
 
     public StructuredCompletionService(
         LocalLearningStore? learningStore = null,
-        Func<bool>? isLearningEnabled = null)
+        Func<bool>? isLearningEnabled = null,
+        WorkspaceFactsCache? workspaceFactsCache = null)
     {
         _learningStore = learningStore;
         _isLearningEnabled = isLearningEnabled;
+        _workspaceFactsCache = workspaceFactsCache ?? new WorkspaceFactsCache();
     }
 
     public StructuredCompletionResult Complete(StructuredCompletionRequest request, IntelligenceSettings? settings)
@@ -251,18 +257,45 @@ public sealed class StructuredCompletionService
         if (string.IsNullOrEmpty(rawValue))
             return rawValue;
 
-        bool needsQuoting = rawValue.Any(c => char.IsWhiteSpace(c) || c is '&' or '(' or ')' or ';' or '|' or '<' or '>' or '$' or '`' or '"' or '\'');
+        // Strip ASCII control characters (CR/LF/NUL) so a completion candidate can never inject newlines or execute commands.
+        string sanitized = rawValue.Any(char.IsControl)
+            ? new string(rawValue.Where(c => !char.IsControl(c)).ToArray())
+            : rawValue;
+
+        if (string.IsNullOrEmpty(sanitized))
+            return sanitized;
+
+        bool needsQuoting = sanitized.Any(static c =>
+            char.IsWhiteSpace(c) ||
+            c is '&' or '(' or ')' or ';' or '|' or '<' or '>' or '$' or '`' or '"' or '\''
+                or ',' or '{' or '}' or '@' or '#' or '%' or '^' or '!' or '~' or '=' or '*' or '?' or '[' or ']'
+                or '\u2018' or '\u2019' or '\u201A' or '\u201B' or '\u201C' or '\u201D');
+
         if (!needsQuoting)
-            return rawValue;
+            return sanitized;
 
         if (shell is CompletionShellKind.PowerShell7 or CompletionShellKind.WindowsPowerShell51)
         {
-            // PowerShell single-quoted string preserves literal characters, spaces, and Unicode; single quotes double-escape.
-            return "'" + rawValue.Replace("'", "''", StringComparison.Ordinal) + "'";
+            // PowerShell treats ASCII single quotes AND Unicode curly single quotes (U+2018..U+201B)
+            // as single-quoted string delimiters. Double each to prevent string breakout.
+            var sb = new System.Text.StringBuilder(sanitized.Length + 4);
+            sb.Append('\'');
+            foreach (char c in sanitized)
+            {
+                sb.Append(c);
+                if (c is '\'' or '\u2018' or '\u2019' or '\u201A' or '\u201B')
+                    sb.Append(c);
+            }
+            sb.Append('\'');
+            return sb.ToString();
         }
 
-        // CMD and WorkCtlTui use double quotes (CMD does NOT treat single quotes as quoting delimiters).
-        return "\"" + rawValue.Replace("\"", "\\\"", StringComparison.Ordinal) + "\"";
+        // CMD and WorkCtlTui: double-quote delimiters (CMD does not treat single quotes as delimiters).
+        // Double embedded quotes and escape trailing backslash before closing quote.
+        string escaped = sanitized.Replace("\"", "\\\"", StringComparison.Ordinal);
+        if (escaped.EndsWith('\\'))
+            escaped += "\\";
+        return "\"" + escaped + "\"";
     }
 
     private void CollectCommandPositionCandidates(
@@ -474,12 +507,18 @@ public sealed class StructuredCompletionService
                         IsDestructive: sub.Risk == CommandRiskLevel.Destructive));
                 }
 
-                // Offer positional argument completions (project IDs, files/dirs in TerminalCwd) when an exact subcommand matches.
+                // Offer positional argument completions (project IDs, UTAVO IDs, Git branches, npm scripts, files/dirs in TerminalCwd) when an exact subcommand matches.
                 if (exactSub is not null && exactSub.PositionalArgKinds.Count > 0)
                 {
                     string argKind = exactSub.PositionalArgKinds[0];
                     if (string.Equals(argKind, "project", StringComparison.OrdinalIgnoreCase))
                         CollectProjectIdCandidates(tool.ToolId, prefix, replaceStart, replaceLen, request, output);
+                    else if (string.Equals(argKind, "utavo_project", StringComparison.OrdinalIgnoreCase))
+                        CollectUtavoProjectIdCandidates(tool.ToolId, prefix, replaceStart, replaceLen, request, output);
+                    else if (string.Equals(argKind, "branch", StringComparison.OrdinalIgnoreCase))
+                        CollectGitBranchCandidates(tool.ToolId, prefix, replaceStart, replaceLen, request, output);
+                    else if (tool.ToolId == "npm" && string.Equals(exactSub.FullPath, "run", StringComparison.OrdinalIgnoreCase))
+                        CollectDeclaredActionCandidates(tool.ToolId, prefix, replaceStart, replaceLen, request, output);
                     else if (argKind is "path" or "directory" or "file")
                         CollectFilesystemCandidates(tool.ToolId, prefix, replaceStart, replaceLen, directoriesOnly: argKind == "directory", request, output);
                 }
@@ -588,6 +627,18 @@ public sealed class StructuredCompletionService
             return;
         }
 
+        if (opt.ValueKind == CommandOptionValueKind.UtavoProjectId)
+        {
+            CollectUtavoProjectIdCandidates(tool.ToolId, prefix, replaceStart, replaceLen, request, output);
+            return;
+        }
+
+        if (opt.ValueKind == CommandOptionValueKind.Branch)
+        {
+            CollectGitBranchCandidates(tool.ToolId, prefix, replaceStart, replaceLen, request, output);
+            return;
+        }
+
         if (opt.ValueKind is CommandOptionValueKind.Path or CommandOptionValueKind.Directory or CommandOptionValueKind.File)
         {
             CollectFilesystemCandidates(tool.ToolId, prefix, replaceStart, replaceLen, directoriesOnly: opt.ValueKind == CommandOptionValueKind.Directory, request, output);
@@ -650,11 +701,175 @@ public sealed class StructuredCompletionService
         }
     }
 
+    private void CollectUtavoProjectIdCandidates(
+        string toolId,
+        string prefix,
+        int replaceStart,
+        int replaceLen,
+        StructuredCompletionRequest request,
+        List<StructuredCompletionCandidate> output)
+    {
+        // Strict provider authority: NEVER substitute WSCTL project IDs for UTAVO project IDs.
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        if (request.IncludeWorkspaceContext && !string.IsNullOrWhiteSpace(request.VerificationProjectId))
+        {
+            string activeUtavo = request.VerificationProjectId!;
+            double match = ScoreTextMatch(activeUtavo, prefix);
+            if ((string.IsNullOrEmpty(prefix) || match > 0) && seen.Add(activeUtavo))
+            {
+                var bd = BuildBreakdown(
+                    string.IsNullOrEmpty(prefix) ? 65.0 : match,
+                    request.EnableContextualRanking ? 16.0 : 0.0,
+                    request.EnableContextualRanking ? 22.0 : 0.0,
+                    0.0,
+                    CommandRiskLevel.ReadOnly,
+                    CommandAvailabilityState.Available,
+                    !string.IsNullOrEmpty(prefix),
+                    request.EnableContextualRanking);
+                string insert = QuoteArgumentForShell(activeUtavo, request.Shell);
+                output.Add(new StructuredCompletionCandidate(activeUtavo, insert, replaceStart, replaceLen, CompletionCategory.Project, toolId, bd.Total, bd, CommandKnowledgeProvenance.VerifiedCliProbe, CommandAvailabilityState.Available, CommandRiskLevel.ReadOnly, "Bound UTAVO verification project ID"));
+            }
+        }
+
+        if (request.KnownUtavoProjectIds is not null)
+        {
+            foreach (string utavoId in request.KnownUtavoProjectIds)
+            {
+                if (string.IsNullOrWhiteSpace(utavoId) || !seen.Add(utavoId)) continue;
+                double match = ScoreTextMatch(utavoId, prefix);
+                if (!string.IsNullOrEmpty(prefix) && match <= 0) continue;
+
+                var bd = BuildBreakdown(
+                    string.IsNullOrEmpty(prefix) ? 48.0 : match,
+                    request.EnableContextualRanking ? 8.0 : 0.0,
+                    0.0,
+                    0.0,
+                    CommandRiskLevel.ReadOnly,
+                    CommandAvailabilityState.Available,
+                    !string.IsNullOrEmpty(prefix),
+                    request.EnableContextualRanking);
+                string insert = QuoteArgumentForShell(utavoId, request.Shell);
+                output.Add(new StructuredCompletionCandidate(utavoId, insert, replaceStart, replaceLen, CompletionCategory.Project, toolId, bd.Total, bd, CommandKnowledgeProvenance.VerifiedCliProbe, CommandAvailabilityState.Available, CommandRiskLevel.ReadOnly, "Registered UTAVO project ID"));
+            }
+        }
+    }
+
+    private void CollectGitBranchCandidates(
+        string toolId,
+        string prefix,
+        int replaceStart,
+        int replaceLen,
+        StructuredCompletionRequest request,
+        List<StructuredCompletionCandidate> output)
+    {
+        SessionWorkspaceFacts facts = ResolveWorkspaceFacts(request);
+        if (!facts.HasGitRepo || facts.GitBranches.Count == 0)
+            return;
+
+        foreach (string branch in facts.GitBranches)
+        {
+            double match = ScoreTextMatch(branch, prefix);
+            if (!string.IsNullOrEmpty(prefix) && match <= 0) continue;
+
+            bool isCurrent = string.Equals(branch, facts.CurrentGitBranch, StringComparison.OrdinalIgnoreCase);
+            var bd = BuildBreakdown(
+                string.IsNullOrEmpty(prefix) ? 55.0 : match,
+                request.EnableContextualRanking ? (isCurrent ? 4.0 : 12.0) : 0.0,
+                request.IncludeWorkspaceContext ? 14.0 : 0.0,
+                0.0,
+                CommandRiskLevel.ReadOnly,
+                CommandAvailabilityState.Available,
+                !string.IsNullOrEmpty(prefix),
+                request.EnableContextualRanking);
+            string insert = QuoteArgumentForShell(branch, request.Shell);
+            string reason = isCurrent
+                ? (facts.IsLinkedWorktree ? "Current Git branch (linked worktree)" : "Current Git branch")
+                : (facts.IsLinkedWorktree ? "Local Git branch (linked worktree)" : "Local Git branch");
+            output.Add(new StructuredCompletionCandidate(branch, insert, replaceStart, replaceLen, CompletionCategory.Action, toolId, bd.Total, bd, CommandKnowledgeProvenance.WorkspaceManifest, CommandAvailabilityState.Available, CommandRiskLevel.ReadOnly, reason));
+        }
+    }
+
+    private void CollectDeclaredActionCandidates(
+        string toolId,
+        string prefix,
+        int replaceStart,
+        int replaceLen,
+        StructuredCompletionRequest request,
+        List<StructuredCompletionCandidate> output)
+    {
+        SessionWorkspaceFacts facts = ResolveWorkspaceFacts(request);
+        if (facts.DeclaredActions.Count == 0)
+            return;
+
+        foreach (string action in facts.DeclaredActions)
+        {
+            double match = ScoreTextMatch(action, prefix);
+            if (!string.IsNullOrEmpty(prefix) && match <= 0) continue;
+
+            var bd = BuildBreakdown(
+                string.IsNullOrEmpty(prefix) ? 58.0 : match,
+                request.EnableContextualRanking ? 10.0 : 0.0,
+                request.IncludeWorkspaceContext ? 16.0 : 0.0,
+                0.0,
+                CommandRiskLevel.Interactive,
+                CommandAvailabilityState.Available,
+                !string.IsNullOrEmpty(prefix),
+                request.EnableContextualRanking);
+            string insert = QuoteArgumentForShell(action, request.Shell);
+            output.Add(new StructuredCompletionCandidate(action, insert, replaceStart, replaceLen, CompletionCategory.Action, toolId, bd.Total, bd, CommandKnowledgeProvenance.WorkspaceManifest, CommandAvailabilityState.Available, CommandRiskLevel.Interactive, "Declared package.json script"));
+        }
+    }
+
     /// <summary>
-    /// F-01: Mandatory privacy and security exclusion check for filesystem completion and intelligence surfaces.
+    /// Walks ancestor path components up to stopAtRoot (or drive root) to detect junctions/symlinks.
+    /// </summary>
+    public static bool HasReparsePointInPath(string fullPath, string? stopAtRoot = null)
+    {
+        if (string.IsNullOrWhiteSpace(fullPath) || WorkspaceFactsCache.IsNetworkOrUncPath(fullPath))
+            return true;
+
+        try
+        {
+            string normStop = !string.IsNullOrWhiteSpace(stopAtRoot)
+                ? Path.GetFullPath(stopAtRoot).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
+                : string.Empty;
+
+            string? current = Path.GetFullPath(fullPath).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            int guard = 0;
+            while (!string.IsNullOrWhiteSpace(current) && ++guard <= 64)
+            {
+                if (File.Exists(current) || Directory.Exists(current))
+                {
+                    FileAttributes attrs = File.GetAttributes(current);
+                    if ((attrs & FileAttributes.ReparsePoint) != 0)
+                        return true;
+                }
+
+                if (!string.IsNullOrEmpty(normStop) &&
+                    string.Equals(current, normStop, StringComparison.OrdinalIgnoreCase))
+                {
+                    break;
+                }
+
+                DirectoryInfo? parent = Directory.GetParent(current);
+                if (parent is null || string.Equals(parent.FullName, current, StringComparison.OrdinalIgnoreCase))
+                    break;
+                current = parent.FullName.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            }
+        }
+        catch
+        {
+            return true;
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// F-01 / F-06: Mandatory privacy and security exclusion check for filesystem completion and intelligence surfaces.
     /// Excludes sensitive files (.env, keys, tokens, credentials, shell history), mandatory security-excluded
-    /// directories (.git, .env, .ssh, .aws, .kube, .gnupg, vault, .ulvo-vault, secrets), and reparse points
-    /// that escape the base directory or target sensitive locations.
+    /// directories (.git, .env, .ssh, .aws, .kube, .gnupg, vault, .ulvo-vault, secrets), UNC/network paths,
+    /// and reparse points on the target OR any ancestor directory that escape baseRoot or target sensitive locations.
     /// </summary>
     public static bool IsExcludedSensitivePath(string? candidatePath, string? baseRoot = null)
     {
@@ -665,6 +880,9 @@ public sealed class StructuredCompletionService
         if (string.IsNullOrWhiteSpace(normalized))
             return false;
 
+        if (WorkspaceFactsCache.IsNetworkOrUncPath(normalized))
+            return true;
+
         if (IsSensitivePathCore(normalized))
             return true;
 
@@ -674,30 +892,50 @@ public sealed class StructuredCompletionService
             if (IsSensitivePathCore(fullPath))
                 return true;
 
-            if (File.Exists(fullPath) || Directory.Exists(fullPath))
+            string? normBase = !string.IsNullOrWhiteSpace(baseRoot)
+                ? Path.GetFullPath(baseRoot).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
+                : null;
+
+            // Walk fullPath and every ancestor up to baseRoot (or drive root) checking reparse points.
+            string? probe = fullPath.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            int depthGuard = 0;
+            while (!string.IsNullOrWhiteSpace(probe) && ++depthGuard <= 64)
             {
-                FileAttributes attrs = File.GetAttributes(fullPath);
-                if ((attrs & FileAttributes.ReparsePoint) != 0)
+                if (File.Exists(probe) || Directory.Exists(probe))
                 {
-                    FileSystemInfo? target = Directory.Exists(fullPath)
-                        ? Directory.ResolveLinkTarget(fullPath, returnFinalTarget: true)
-                        : File.ResolveLinkTarget(fullPath, returnFinalTarget: true);
-                    if (target is null)
-                        return true;
-
-                    string targetFull = Path.GetFullPath(target.FullName);
-                    if (IsSensitivePathCore(targetFull))
-                        return true;
-
-                    if (!string.IsNullOrWhiteSpace(baseRoot))
+                    FileAttributes attrs = File.GetAttributes(probe);
+                    if ((attrs & FileAttributes.ReparsePoint) != 0)
                     {
-                        string normBase = Path.GetFullPath(baseRoot).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
-                        bool insideBase = string.Equals(targetFull, normBase, StringComparison.OrdinalIgnoreCase)
-                            || targetFull.StartsWith(normBase + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase);
-                        if (!insideBase)
+                        FileSystemInfo? target = Directory.Exists(probe)
+                            ? Directory.ResolveLinkTarget(probe, returnFinalTarget: true)
+                            : File.ResolveLinkTarget(probe, returnFinalTarget: true);
+                        if (target is null)
                             return true;
+
+                        string targetFull = Path.GetFullPath(target.FullName);
+                        if (IsSensitivePathCore(targetFull))
+                            return true;
+
+                        if (!string.IsNullOrEmpty(normBase))
+                        {
+                            bool insideBase = string.Equals(targetFull, normBase, StringComparison.OrdinalIgnoreCase)
+                                || targetFull.StartsWith(normBase + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase);
+                            if (!insideBase)
+                                return true;
+                        }
                     }
                 }
+
+                if (!string.IsNullOrEmpty(normBase) &&
+                    string.Equals(probe, normBase, StringComparison.OrdinalIgnoreCase))
+                {
+                    break;
+                }
+
+                DirectoryInfo? parent = Directory.GetParent(probe);
+                if (parent is null || string.Equals(parent.FullName, probe, StringComparison.OrdinalIgnoreCase))
+                    break;
+                probe = parent.FullName.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
             }
         }
         catch
@@ -751,14 +989,19 @@ public sealed class StructuredCompletionService
         StructuredCompletionRequest request,
         List<StructuredCompletionCandidate> output)
     {
-        // Strict context ownership: filesystem path completion ONLY reads TerminalCwd (never another project's directory!).
+        // Strict context ownership: filesystem path completion ONLY reads local TerminalCwd (never UNC/network or another project's directory).
         string? baseDir = request.TerminalCwd;
-        if (string.IsNullOrWhiteSpace(baseDir) || !Directory.Exists(baseDir))
+        if (string.IsNullOrWhiteSpace(baseDir) || WorkspaceFactsCache.IsNetworkOrUncPath(baseDir) || !Directory.Exists(baseDir))
+            return;
+
+        if (request.CancellationToken.IsCancellationRequested)
             return;
 
         try
         {
             string normalizedPrefix = (prefix ?? string.Empty).Trim('"', '\'');
+            if (WorkspaceFactsCache.IsNetworkOrUncPath(normalizedPrefix))
+                return;
             string searchDir = baseDir;
             string leafPrefix = normalizedPrefix;
             string dirPrefix = string.Empty;
@@ -769,20 +1012,22 @@ public sealed class StructuredCompletionService
                 dirPrefix = normalizedPrefix[..(lastSep + 1)];
                 leafPrefix = normalizedPrefix[(lastSep + 1)..];
                 string combined = Path.IsPathRooted(dirPrefix) ? dirPrefix : Path.Combine(baseDir, dirPrefix);
+                if (WorkspaceFactsCache.IsNetworkOrUncPath(combined))
+                    return;
                 if (Directory.Exists(combined))
                     searchDir = combined;
                 else
                     return;
             }
 
-            // F-01: Never enumerate inside a sensitive/security-excluded directory or escaping reparse target.
+            // F-01/F-06: Never enumerate inside a sensitive/security-excluded directory or escaping reparse target.
             if (IsExcludedSensitivePath(searchDir, baseDir))
                 return;
 
             int count = 0;
             foreach (string entry in Directory.EnumerateFileSystemEntries(searchDir))
             {
-                if (count >= 80) break;
+                if (request.CancellationToken.IsCancellationRequested || count >= 80) break;
 
                 // F-01: Apply mandatory sensitive-path exclusions BEFORE matching, ranking, or returning.
                 if (IsExcludedSensitivePath(entry, baseDir))
@@ -837,46 +1082,54 @@ public sealed class StructuredCompletionService
         }
     }
 
+    private SessionWorkspaceFacts ResolveWorkspaceFacts(StructuredCompletionRequest request)
+    {
+        if (!request.IncludeWorkspaceContext)
+            return SessionWorkspaceFacts.Empty;
+
+        if (request.WorkspaceFacts is not null)
+            return request.WorkspaceFacts;
+
+        string? cwd = request.TerminalCwd ?? request.ActiveProjectRoot;
+        if (string.IsNullOrWhiteSpace(cwd) || WorkspaceFactsCache.IsNetworkOrUncPath(cwd))
+            return SessionWorkspaceFacts.Empty;
+
+        return _workspaceFactsCache.GetOrScan(cwd, request.CancellationToken);
+    }
+
     private double ComputeToolWorkspaceBoost(string toolId, StructuredCompletionRequest request)
     {
-        // F-07: Mode C (IncludeWorkspaceContext=true, EnableContextualRanking=false) MUST consume workspace context
-        // independently of Mode D (EnableContextualRanking=true).
+        // F-07 / F-04: Mode C (IncludeWorkspaceContext=true, EnableContextualRanking=false) consumes cached workspace facts
+        // without hot-path synchronous filesystem manifest scans.
         if (!request.IncludeWorkspaceContext)
             return 0.0;
 
-        string? cwd = request.TerminalCwd ?? request.ActiveProjectRoot;
-        if (string.IsNullOrWhiteSpace(cwd) || !Directory.Exists(cwd))
-            return 0.0;
-
+        SessionWorkspaceFacts facts = ResolveWorkspaceFacts(request);
         double boost = 0.0;
-        try
-        {
-            if (toolId == "dotnet" && (Directory.EnumerateFiles(cwd, "*.sln").Any() || Directory.EnumerateFiles(cwd, "*.csproj").Any()))
-                boost += 24.0;
-            if (toolId == "python" && (File.Exists(Path.Combine(cwd, "pyproject.toml")) || File.Exists(Path.Combine(cwd, "requirements.txt"))))
-                boost += 24.0;
-            if (toolId == "node" && File.Exists(Path.Combine(cwd, "package.json")))
-                boost += 24.0;
-            if (toolId == "git" && Directory.Exists(Path.Combine(cwd, ".git")))
-                boost += 18.0;
-            if (toolId == "ulvo" && File.Exists(Path.Combine(cwd, ".ulvo", "manifest.toml")))
-                boost += 22.0;
-            if (toolId == "utavo" && !string.IsNullOrWhiteSpace(request.VerificationProjectId))
-                boost += 26.0;
-        }
-        catch
-        {
-            // Ignore filesystem access errors
-        }
+
+        if (toolId == "dotnet" && facts.HasDotnetProject)
+            boost += 24.0;
+        if (toolId == "python" && facts.HasPythonProject)
+            boost += 24.0;
+        if (toolId is "node" or "npm" && facts.HasNodeProject)
+            boost += 24.0;
+        if (toolId == "git" && facts.HasGitRepo)
+            boost += 18.0;
+        if (toolId == "ulvo" && facts.HasUlvoManifest)
+            boost += 22.0;
+        if (toolId == "utavo" && !string.IsNullOrWhiteSpace(request.VerificationProjectId))
+            boost += 26.0;
 
         return boost;
     }
 
-    private static double ComputeSubcommandWorkspaceBoost(string toolId, CommandSubcommandSpec sub, StructuredCompletionRequest request)
+    private double ComputeSubcommandWorkspaceBoost(string toolId, CommandSubcommandSpec sub, StructuredCompletionRequest request)
     {
-        // F-07: Workspace-derived boosts belong to Mode C (IncludeWorkspaceContext) independently of Mode D.
+        // F-07 / F-04: Workspace-derived boosts belong to Mode C (IncludeWorkspaceContext) via cached SessionWorkspaceFacts.
         if (!request.IncludeWorkspaceContext)
             return 0.0;
+
+        SessionWorkspaceFacts facts = ResolveWorkspaceFacts(request);
 
         if (toolId == "utavo" && !string.IsNullOrWhiteSpace(request.VerificationProjectId))
         {
@@ -884,20 +1137,17 @@ public sealed class StructuredCompletionService
             if (sub.FullPath == "verify run") return 10.0;
         }
 
-        if (toolId == "ulvo" && !string.IsNullOrWhiteSpace(request.TerminalCwd) &&
-            File.Exists(Path.Combine(request.TerminalCwd, ".ulvo", "manifest.toml")))
+        if (toolId == "ulvo" && facts.HasUlvoManifest)
         {
             if (sub.FullPath is "inspect" or "project status" or "run") return 16.0;
         }
 
-        if (toolId == "dotnet" && !string.IsNullOrWhiteSpace(request.TerminalCwd) &&
-            (Directory.EnumerateFiles(request.TerminalCwd, "*.sln").Any() || Directory.EnumerateFiles(request.TerminalCwd, "*.csproj").Any()))
+        if (toolId == "dotnet" && facts.HasDotnetProject)
         {
             if (sub.FullPath is "build" or "test") return 16.0;
         }
 
-        if (toolId == "node" && !string.IsNullOrWhiteSpace(request.TerminalCwd) &&
-            File.Exists(Path.Combine(request.TerminalCwd, "package.json")))
+        if (toolId == "npm" && facts.HasNodeProject)
         {
             if (sub.FullPath is "test" or "run") return 16.0;
         }

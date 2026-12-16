@@ -117,6 +117,11 @@ public sealed class VtTerminalBuffer
     public long BufferGeneration { get { lock (_lock) return _bufferGeneration; } }
     public string WindowTitle { get { lock (_lock) return _windowTitle; } }
     public string? CurrentWorkingDirectory { get { lock (_lock) return _currentWorkingDirectory; } }
+
+    /// <summary>
+    /// Raised outside the internal buffer lock whenever OSC 9;9 or OSC 7 reports a new working directory.
+    /// </summary>
+    public event Action<string>? WorkingDirectoryChanged;
     public bool CursorVisible { get { lock (_lock) return _cursorVisible; } }
     public bool IsAlternateScreen { get { lock (_lock) return _isAlternateScreen; } }
     public bool ApplicationCursorKeys { get { lock (_lock) return _applicationCursorKeys; } }
@@ -250,12 +255,22 @@ public sealed class VtTerminalBuffer
         if (string.IsNullOrEmpty(text))
             return;
 
+        string? cwdBefore;
+        string? cwdAfter;
         lock (_lock)
         {
+            cwdBefore = _currentWorkingDirectory;
             foreach (char ch in text)
             {
                 ProcessChar(ch);
             }
+            cwdAfter = _currentWorkingDirectory;
+        }
+
+        if (!string.IsNullOrWhiteSpace(cwdAfter) &&
+            !string.Equals(cwdBefore, cwdAfter, StringComparison.OrdinalIgnoreCase))
+        {
+            WorkingDirectoryChanged?.Invoke(cwdAfter);
         }
     }
 

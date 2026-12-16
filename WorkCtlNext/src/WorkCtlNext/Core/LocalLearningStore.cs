@@ -9,7 +9,8 @@ public sealed record LocalUsageEvent(
     string ContextKind,
     string DirectoryHash,
     bool Accepted,
-    DateTimeOffset TimestampUtc);
+    DateTimeOffset TimestampUtc,
+    string EventKind = "Accepted");
 
 public sealed record LocalLearningStats(
     bool Enabled,
@@ -51,21 +52,52 @@ public sealed class LocalLearningStore
 
     public void RecordSelection(string commandText, string contextKind, string? workingDirectory, bool accepted)
     {
+        RecordStructuralFeedback(commandText, accepted ? "Accepted" : "Returned", contextKind, workingDirectory);
+    }
+
+    /// <summary>
+    /// Records opt-in normalized structural suggestion feedback distinguishing Returned, Displayed,
+    /// Accepted, and Executed lifecycle states without ever storing raw command buffers, arguments, or paths.
+    /// </summary>
+    public bool RecordStructuralFeedback(
+        string commandTextOrStem,
+        string eventKind,
+        string contextKind,
+        string? workingDirectory)
+    {
         lock (_lock)
         {
-            if (!_enabled || string.IsNullOrWhiteSpace(commandText))
-                return;
+            if (!_enabled || string.IsNullOrWhiteSpace(commandTextOrStem))
+                return false;
 
-            string stem = ExtractSafeCommandStem(commandText);
+            string normalizedKind = eventKind?.Trim().ToLowerInvariant() switch
+            {
+                "returned" => "Returned",
+                "displayed" => "Displayed",
+                "accepted" => "Accepted",
+                "executed" => "Executed",
+                _ => "Accepted"
+            };
+
+            string stem = ExtractSafeCommandStem(commandTextOrStem);
             if (string.IsNullOrEmpty(stem))
-                return;
+                return false;
 
+            bool countsAsAccepted = normalizedKind is "Accepted" or "Executed";
             string dirHash = HashDirectory(workingDirectory);
-            _events.Add(new LocalUsageEvent(stem, contextKind ?? "general", dirHash, accepted, DateTimeOffset.UtcNow));
+            _events.Add(new LocalUsageEvent(
+                CommandStem: stem,
+                ContextKind: contextKind ?? "general",
+                DirectoryHash: dirHash,
+                Accepted: countsAsAccepted,
+                TimestampUtc: DateTimeOffset.UtcNow,
+                EventKind: normalizedKind));
+
             if (_events.Count > MaxStoredEvents)
                 _events.RemoveRange(0, _events.Count - MaxStoredEvents);
 
             TryPersistLocked();
+            return true;
         }
     }
 

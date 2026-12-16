@@ -1,0 +1,657 @@
+using System.Collections.Concurrent;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using WorkCtlNext.Assistant;
+using WorkCtlNext.Core;
+
+namespace WorkCtlNext.Intelligence;
+
+/// <summary>
+/// Explicit runtime resolution state so WorkCtl never conflates an inferred or PATH runtime
+/// with a verified ULVO-bound project runtime.
+/// </summary>
+public enum RuntimeResolutionState
+{
+    Unknown,
+    Unavailable,
+    Inferred,
+    Resolved
+}
+
+public sealed record SessionRuntimeBinding(
+    string? Provider,
+    string? RuntimeKind,
+    string? BindingSummary,
+    RuntimeResolutionState State,
+    bool IsUlvoBound,
+    string? RecommendedExecPrefix);
+
+/// <summary>
+/// Bounded, cached workspace/repository facts captured off the keystroke completion path.
+/// </summary>
+public sealed record SessionWorkspaceFacts(
+    string? RootDirectory,
+    bool HasGitRepo,
+    bool IsLinkedWorktree,
+    string? CurrentGitBranch,
+    IReadOnlyList<string> GitBranches,
+    bool HasUlvoManifest,
+    bool HasDotnetProject,
+    bool HasPythonProject,
+    bool HasNodeProject,
+    IReadOnlyList<string> DeclaredActions,
+    DateTimeOffset CapturedAtUtc)
+{
+    public static readonly SessionWorkspaceFacts Empty = new(
+        RootDirectory: null,
+        HasGitRepo: false,
+        IsLinkedWorktree: false,
+        CurrentGitBranch: null,
+        GitBranches: [],
+        HasUlvoManifest: false,
+        HasDotnetProject: false,
+        HasPythonProject: false,
+        HasNodeProject: false,
+        DeclaredActions: [],
+        CapturedAtUtc: DateTimeOffset.MinValue);
+}
+
+/// <summary>
+/// Immutable per-session intelligence context snapshot.
+/// Never falls back to active window/pane state; every session owns its own snapshot and generation.
+/// </summary>
+public sealed record SessionIntelligenceContextSnapshot(
+    string WindowId,
+    string WorkspaceId,
+    string PaneId,
+    string SessionId,
+    CompletionShellKind ShellKind,
+    string? TerminalCwd,
+    string? OwningProjectId,
+    string? OwningProjectRoot,
+    SessionWorkspaceFacts WorkspaceFacts,
+    SessionRuntimeBinding RuntimeBinding,
+    IReadOnlyList<ProjectSummary> KnownProjects,
+    IReadOnlyList<string> KnownUtavoProjectIds,
+    long ContextGeneration,
+    bool IsAlive,
+    DateTimeOffset UpdatedAtUtc);
+
+/// <summary>
+/// Bounded, zero-subprocess, UNC-safe workspace & Git metadata scanner with TTL caching.
+/// Designed to run off the hot keystroke path and feed immutable SessionWorkspaceFacts snapshots.
+/// </summary>
+public sealed class WorkspaceFactsCache
+{
+    private const int MaxGitBranches = 64;
+    private const int MaxDeclaredActions = 32;
+    private const int MaxProjectProbeEntries = 32;
+    private const long MaxPackageJsonBytes = 64 * 1024;
+
+    private sealed record CacheItem(SessionWorkspaceFacts Facts, DateTimeOffset ExpiresAtUtc);
+
+    private readonly ConcurrentDictionary<string, CacheItem> _cache = new(StringComparer.OrdinalIgnoreCase);
+    private readonly TimeSpan _ttl;
+
+    public WorkspaceFactsCache(TimeSpan? ttl = null)
+    {
+        _ttl = ttl ?? TimeSpan.FromSeconds(15);
+    }
+
+    public void Invalidate(string? directory = null)
+    {
+        if (string.IsNullOrWhiteSpace(directory))
+        {
+            _cache.Clear();
+            return;
+        }
+        _cache.TryRemove(NormalizeKey(directory), out _);
+    }
+
+    public SessionWorkspaceFacts GetOrScan(string? directory, CancellationToken cancellationToken = default)
+    {
+        if (string.IsNullOrWhiteSpace(directory) || IsNetworkOrUncPath(directory))
+            return SessionWorkspaceFacts.Empty;
+
+        string key = NormalizeKey(directory);
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+        if (_cache.TryGetValue(key, out CacheItem? existing) && now < existing.ExpiresAtUtc)
+            return existing.Facts;
+
+        SessionWorkspaceFacts scanned = ScanDirectoryBounded(key, cancellationToken);
+        _cache[key] = new CacheItem(scanned, now.Add(_ttl));
+        return scanned;
+    }
+
+    public SessionWorkspaceFacts? TryGetCached(string? directory)
+    {
+        if (string.IsNullOrWhiteSpace(directory) || IsNetworkOrUncPath(directory))
+            return null;
+
+        string key = NormalizeKey(directory);
+        if (_cache.TryGetValue(key, out CacheItem? existing) && DateTimeOffset.UtcNow < existing.ExpiresAtUtc)
+            return existing.Facts;
+
+        return null;
+    }
+
+    public static bool IsNetworkOrUncPath(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path))
+            return false;
+
+        string p = path.Trim();
+        return p.StartsWith(@"\\", StringComparison.Ordinal) ||
+               p.StartsWith("//", StringComparison.Ordinal) ||
+               p.StartsWith(@"\\?\UNC\", StringComparison.OrdinalIgnoreCase);
+    }
+
+    public static SessionWorkspaceFacts ScanDirectoryBounded(string directory, CancellationToken cancellationToken = default)
+    {
+        if (string.IsNullOrWhiteSpace(directory) || IsNetworkOrUncPath(directory))
+            return SessionWorkspaceFacts.Empty;
+
+        if (cancellationToken.IsCancellationRequested)
+            return SessionWorkspaceFacts.Empty;
+
+        try
+        {
+            string fullDir = Path.GetFullPath(directory);
+            if (!Directory.Exists(fullDir))
+                return SessionWorkspaceFacts.Empty;
+
+            if (StructuredCompletionService.HasReparsePointInPath(fullDir))
+                return SessionWorkspaceFacts.Empty;
+
+            bool hasUlvo = File.Exists(Path.Combine(fullDir, ".ulvo", "manifest.toml"));
+            bool hasPython = File.Exists(Path.Combine(fullDir, "pyproject.toml")) ||
+                             File.Exists(Path.Combine(fullDir, "requirements.txt"));
+            string packageJsonPath = Path.Combine(fullDir, "package.json");
+            bool hasNode = File.Exists(packageJsonPath);
+
+            bool hasDotnet = false;
+            int probed = 0;
+            foreach (string entry in Directory.EnumerateFiles(fullDir))
+            {
+                if (cancellationToken.IsCancellationRequested || ++probed > MaxProjectProbeEntries)
+                    break;
+                if (entry.EndsWith(".sln", StringComparison.OrdinalIgnoreCase) ||
+                    entry.EndsWith(".csproj", StringComparison.OrdinalIgnoreCase))
+                {
+                    hasDotnet = true;
+                    break;
+                }
+            }
+
+            (bool hasGit, bool isWorktree, string? currentBranch, List<string> branches) =
+                ReadGitMetadataBounded(fullDir, cancellationToken);
+
+            List<string> actions = hasNode
+                ? ReadNpmScriptsBounded(packageJsonPath, cancellationToken)
+                : [];
+
+            return new SessionWorkspaceFacts(
+                RootDirectory: fullDir,
+                HasGitRepo: hasGit,
+                IsLinkedWorktree: isWorktree,
+                CurrentGitBranch: currentBranch,
+                GitBranches: branches,
+                HasUlvoManifest: hasUlvo,
+                HasDotnetProject: hasDotnet,
+                HasPythonProject: hasPython,
+                HasNodeProject: hasNode,
+                DeclaredActions: actions,
+                CapturedAtUtc: DateTimeOffset.UtcNow);
+        }
+        catch
+        {
+            return SessionWorkspaceFacts.Empty;
+        }
+    }
+
+    private static (bool HasGit, bool IsWorktree, string? CurrentBranch, List<string> Branches) ReadGitMetadataBounded(
+        string startDir,
+        CancellationToken cancellationToken)
+    {
+        var branches = new List<string>();
+        try
+        {
+            // Walk up at most 6 parent levels to find .git directory or linked-worktree .git file.
+            string? probe = startDir;
+            string? gitDir = null;
+            string? commonDir = null;
+            bool isWorktree = false;
+
+            for (int depth = 0; depth < 6 && !string.IsNullOrWhiteSpace(probe); depth++)
+            {
+                if (cancellationToken.IsCancellationRequested)
+                    return (false, false, null, branches);
+
+                string dotGit = Path.Combine(probe, ".git");
+                if (Directory.Exists(dotGit))
+                {
+                    gitDir = dotGit;
+                    commonDir = dotGit;
+                    break;
+                }
+                if (File.Exists(dotGit))
+                {
+                    // Linked Git worktree: .git is a text file containing "gitdir: <path>"
+                    string line = File.ReadLines(dotGit).FirstOrDefault()?.Trim() ?? string.Empty;
+                    if (line.StartsWith("gitdir:", StringComparison.OrdinalIgnoreCase))
+                    {
+                        string rawTarget = line["gitdir:".Length..].Trim();
+                        string resolved = Path.IsPathRooted(rawTarget)
+                            ? Path.GetFullPath(rawTarget)
+                            : Path.GetFullPath(Path.Combine(probe, rawTarget));
+                        if (!IsNetworkOrUncPath(resolved) && Directory.Exists(resolved))
+                        {
+                            gitDir = resolved;
+                            isWorktree = true;
+                            string commondirFile = Path.Combine(resolved, "commondir");
+                            if (File.Exists(commondirFile))
+                            {
+                                string relCommon = File.ReadAllText(commondirFile).Trim();
+                                string candidateCommon = Path.IsPathRooted(relCommon)
+                                    ? Path.GetFullPath(relCommon)
+                                    : Path.GetFullPath(Path.Combine(resolved, relCommon));
+                                if (!IsNetworkOrUncPath(candidateCommon) && Directory.Exists(candidateCommon))
+                                    commonDir = candidateCommon;
+                            }
+                            commonDir ??= resolved;
+                            break;
+                        }
+                    }
+                }
+
+                DirectoryInfo? parent = Directory.GetParent(probe);
+                probe = parent?.FullName;
+            }
+
+            if (string.IsNullOrWhiteSpace(gitDir))
+                return (false, false, null, branches);
+
+            string? currentBranch = null;
+            string headFile = Path.Combine(gitDir, "HEAD");
+            if (File.Exists(headFile))
+            {
+                string headLine = File.ReadLines(headFile).FirstOrDefault()?.Trim() ?? string.Empty;
+                const string refPrefix = "ref: refs/heads/";
+                if (headLine.StartsWith(refPrefix, StringComparison.Ordinal))
+                    currentBranch = headLine[refPrefix.Length..].Trim();
+            }
+
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            if (!string.IsNullOrWhiteSpace(currentBranch) && seen.Add(currentBranch))
+                branches.Add(currentBranch);
+
+            // Read loose refs under refs/heads
+            string refsHeadsDir = Path.Combine(commonDir ?? gitDir, "refs", "heads");
+            if (Directory.Exists(refsHeadsDir))
+            {
+                foreach (string refFile in Directory.EnumerateFiles(refsHeadsDir, "*", SearchOption.AllDirectories))
+                {
+                    if (cancellationToken.IsCancellationRequested || branches.Count >= MaxGitBranches)
+                        break;
+                    string rel = Path.GetRelativePath(refsHeadsDir, refFile).Replace('\\', '/');
+                    if (!string.IsNullOrWhiteSpace(rel) && seen.Add(rel))
+                        branches.Add(rel);
+                }
+            }
+
+            // Read packed-refs (bounded)
+            string packedRefs = Path.Combine(commonDir ?? gitDir, "packed-refs");
+            if (branches.Count < MaxGitBranches && File.Exists(packedRefs))
+            {
+                var fi = new FileInfo(packedRefs);
+                if (fi.Length <= 512 * 1024)
+                {
+                    int lineCount = 0;
+                    foreach (string line in File.ReadLines(packedRefs))
+                    {
+                        if (cancellationToken.IsCancellationRequested || branches.Count >= MaxGitBranches || ++lineCount > 2000)
+                            break;
+                        if (string.IsNullOrWhiteSpace(line) || line.StartsWith('#') || line.StartsWith('^'))
+                            continue;
+                        int sp = line.IndexOf(' ');
+                        if (sp <= 0) continue;
+                        string refName = line[(sp + 1)..].Trim();
+                        const string headsPrefix = "refs/heads/";
+                        if (refName.StartsWith(headsPrefix, StringComparison.Ordinal))
+                        {
+                            string b = refName[headsPrefix.Length..];
+                            if (!string.IsNullOrWhiteSpace(b) && seen.Add(b))
+                                branches.Add(b);
+                        }
+                    }
+                }
+            }
+
+            return (true, isWorktree, currentBranch, branches);
+        }
+        catch
+        {
+            return (false, false, null, branches);
+        }
+    }
+
+    private static List<string> ReadNpmScriptsBounded(string packageJsonPath, CancellationToken cancellationToken)
+    {
+        var actions = new List<string>();
+        try
+        {
+            if (cancellationToken.IsCancellationRequested)
+                return actions;
+            var fi = new FileInfo(packageJsonPath);
+            if (!fi.Exists || fi.Length > MaxPackageJsonBytes)
+                return actions;
+
+            using FileStream fs = File.OpenRead(packageJsonPath);
+            using JsonDocument doc = JsonDocument.Parse(fs);
+            if (doc.RootElement.ValueKind == JsonValueKind.Object &&
+                doc.RootElement.TryGetProperty("scripts", out JsonElement scripts) &&
+                scripts.ValueKind == JsonValueKind.Object)
+            {
+                foreach (JsonProperty prop in scripts.EnumerateObject())
+                {
+                    if (actions.Count >= MaxDeclaredActions)
+                        break;
+                    if (!string.IsNullOrWhiteSpace(prop.Name) && !prop.Name.Any(char.IsControl))
+                        actions.Add(prop.Name);
+                }
+            }
+        }
+        catch
+        {
+            // Ignore malformed package.json
+        }
+        return actions;
+    }
+
+    private static string NormalizeKey(string dir)
+    {
+        try { return Path.GetFullPath(dir).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar); }
+        catch { return dir.Trim(); }
+    }
+}
+
+/// <summary>
+/// Thread-safe, per-session intelligence context and cryptographic authorization token registry.
+/// Enables warm Named Pipe completion without any WPF UI dispatcher hop and strictly rejects
+/// unauthorized, unknown, or closed sessions without falling back to the active pane.
+/// </summary>
+public sealed class SessionIntelligenceRegistry
+{
+    private sealed class SessionEntry
+    {
+        public required byte[] TokenBytes { get; init; }
+        public required string TokenString { get; init; }
+        public volatile SessionIntelligenceContextSnapshot Snapshot = null!;
+    }
+
+    private readonly ConcurrentDictionary<string, SessionEntry> _sessions = new(StringComparer.OrdinalIgnoreCase);
+    private readonly WorkspaceFactsCache _factsCache;
+
+    public WorkspaceFactsCache FactsCache => _factsCache;
+
+    public SessionIntelligenceRegistry(WorkspaceFactsCache? factsCache = null)
+    {
+        _factsCache = factsCache ?? new WorkspaceFactsCache();
+    }
+
+    /// <summary>
+    /// Registers a live terminal session and returns its process-private cryptographic authorization token
+    /// plus initial immutable context snapshot.
+    /// </summary>
+    public (string AuthToken, SessionIntelligenceContextSnapshot Snapshot) RegisterSession(
+        string windowId,
+        string workspaceId,
+        string paneId,
+        string sessionId,
+        CompletionShellKind shellKind,
+        string? terminalCwd,
+        IReadOnlyList<ProjectSummary>? knownProjects = null,
+        IReadOnlyList<string>? knownUtavoProjectIds = null,
+        SessionRuntimeBinding? runtimeBinding = null)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(sessionId);
+
+        byte[] tokenBytes = RandomNumberGenerator.GetBytes(32);
+        string tokenString = Convert.ToBase64String(tokenBytes)
+            .Replace('+', '-')
+            .Replace('/', '_')
+            .TrimEnd('=');
+
+        IReadOnlyList<ProjectSummary> projects = knownProjects ?? [];
+        IReadOnlyList<string> utavoIds = knownUtavoProjectIds ?? [];
+        SessionWorkspaceFacts facts = _factsCache.GetOrScan(terminalCwd);
+        ProjectSummary? owner = !string.IsNullOrWhiteSpace(terminalCwd)
+            ? WorkstationContextBuilder.ResolveOwningProject(terminalCwd, projects)
+            : null;
+
+        SessionRuntimeBinding effectiveRuntime = runtimeBinding ?? DeriveRuntimeBinding(facts);
+
+        var snapshot = new SessionIntelligenceContextSnapshot(
+            WindowId: windowId,
+            WorkspaceId: workspaceId,
+            PaneId: paneId,
+            SessionId: sessionId,
+            ShellKind: shellKind,
+            TerminalCwd: terminalCwd,
+            OwningProjectId: owner?.Id,
+            OwningProjectRoot: owner?.FullPath,
+            WorkspaceFacts: facts,
+            RuntimeBinding: effectiveRuntime,
+            KnownProjects: projects,
+            KnownUtavoProjectIds: utavoIds,
+            ContextGeneration: 1,
+            IsAlive: true,
+            UpdatedAtUtc: DateTimeOffset.UtcNow);
+
+        var entry = new SessionEntry
+        {
+            TokenBytes = tokenBytes,
+            TokenString = tokenString,
+            Snapshot = snapshot
+        };
+        _sessions[sessionId] = entry;
+        return (tokenString, snapshot);
+    }
+
+    /// <summary>
+    /// Updates a live session's working directory and cached workspace facts, incrementing ContextGeneration.
+    /// </summary>
+    public SessionIntelligenceContextSnapshot? UpdateSessionContext(
+        string sessionId,
+        string? newCwd = null,
+        IReadOnlyList<ProjectSummary>? knownProjects = null,
+        IReadOnlyList<string>? knownUtavoProjectIds = null,
+        SessionRuntimeBinding? runtimeBinding = null)
+    {
+        if (string.IsNullOrWhiteSpace(sessionId) || !_sessions.TryGetValue(sessionId, out SessionEntry? entry))
+            return null;
+
+        SessionIntelligenceContextSnapshot prev = entry.Snapshot;
+        if (!prev.IsAlive)
+            return null;
+
+        string? effectiveCwd = newCwd ?? prev.TerminalCwd;
+        IReadOnlyList<ProjectSummary> projects = knownProjects ?? prev.KnownProjects;
+        IReadOnlyList<string> utavoIds = knownUtavoProjectIds ?? prev.KnownUtavoProjectIds;
+        SessionWorkspaceFacts facts = !string.Equals(effectiveCwd, prev.TerminalCwd, StringComparison.OrdinalIgnoreCase)
+            ? _factsCache.GetOrScan(effectiveCwd)
+            : prev.WorkspaceFacts;
+
+        ProjectSummary? owner = !string.IsNullOrWhiteSpace(effectiveCwd)
+            ? WorkstationContextBuilder.ResolveOwningProject(effectiveCwd, projects)
+            : null;
+
+        SessionRuntimeBinding effectiveRuntime = runtimeBinding ?? DeriveRuntimeBinding(facts);
+
+        var updated = prev with
+        {
+            TerminalCwd = effectiveCwd,
+            OwningProjectId = owner?.Id,
+            OwningProjectRoot = owner?.FullPath,
+            WorkspaceFacts = facts,
+            RuntimeBinding = effectiveRuntime,
+            KnownProjects = projects,
+            KnownUtavoProjectIds = utavoIds,
+            ContextGeneration = prev.ContextGeneration + 1,
+            UpdatedAtUtc = DateTimeOffset.UtcNow
+        };
+        entry.Snapshot = updated;
+        return updated;
+    }
+
+    /// <summary>
+    /// Authorizes a completion/feedback request strictly by (sessionId, sessionAuthToken).
+    /// Returns false if session is unknown, closed, or token does not match (constant-time comparison).
+    /// Never falls back to any other session or active pane.
+    /// </summary>
+    public bool TryAuthorizeSession(string? sessionId, string? authToken, out SessionIntelligenceContextSnapshot? snapshot)
+    {
+        snapshot = null;
+        if (string.IsNullOrWhiteSpace(sessionId) || string.IsNullOrWhiteSpace(authToken))
+            return false;
+
+        if (!_sessions.TryGetValue(sessionId.Trim(), out SessionEntry? entry))
+            return false;
+
+        byte[] supplied = Encoding.UTF8.GetBytes(authToken.Trim());
+        byte[] expected = Encoding.UTF8.GetBytes(entry.TokenString);
+        if (supplied.Length != expected.Length || !CryptographicOperations.FixedTimeEquals(supplied, expected))
+            return false;
+
+        SessionIntelligenceContextSnapshot snap = entry.Snapshot;
+        if (!snap.IsAlive)
+            return false;
+
+        snapshot = snap;
+        return true;
+    }
+
+    public bool TryGetSnapshot(string? sessionId, out SessionIntelligenceContextSnapshot? snapshot)
+    {
+        snapshot = null;
+        if (string.IsNullOrWhiteSpace(sessionId) || !_sessions.TryGetValue(sessionId.Trim(), out SessionEntry? entry))
+            return false;
+
+        SessionIntelligenceContextSnapshot snap = entry.Snapshot;
+        if (!snap.IsAlive)
+            return false;
+
+        snapshot = snap;
+        return true;
+    }
+
+    public void UnregisterSession(string? sessionId)
+    {
+        if (string.IsNullOrWhiteSpace(sessionId))
+            return;
+
+        if (_sessions.TryRemove(sessionId.Trim(), out SessionEntry? entry))
+        {
+            entry.Snapshot = entry.Snapshot with
+            {
+                IsAlive = false,
+                ContextGeneration = entry.Snapshot.ContextGeneration + 1,
+                UpdatedAtUtc = DateTimeOffset.UtcNow
+            };
+        }
+    }
+
+    public void UnregisterWindow(string? windowId)
+    {
+        if (string.IsNullOrWhiteSpace(windowId))
+            return;
+
+        foreach (KeyValuePair<string, SessionEntry> kv in _sessions)
+        {
+            if (string.Equals(kv.Value.Snapshot.WindowId, windowId, StringComparison.OrdinalIgnoreCase))
+            {
+                UnregisterSession(kv.Key);
+            }
+        }
+    }
+
+    public void UnregisterWorkspace(string? workspaceId)
+    {
+        if (string.IsNullOrWhiteSpace(workspaceId))
+            return;
+
+        foreach (KeyValuePair<string, SessionEntry> kv in _sessions)
+        {
+            if (string.Equals(kv.Value.Snapshot.WorkspaceId, workspaceId, StringComparison.OrdinalIgnoreCase))
+            {
+                UnregisterSession(kv.Key);
+            }
+        }
+    }
+
+    public void UnregisterAll()
+    {
+        foreach (string key in _sessions.Keys.ToArray())
+        {
+            UnregisterSession(key);
+        }
+    }
+
+    public int ActiveSessionCount => _sessions.Count;
+
+    public static SessionRuntimeBinding DeriveRuntimeBinding(SessionWorkspaceFacts facts)
+    {
+        if (facts.HasUlvoManifest)
+        {
+            return new SessionRuntimeBinding(
+                Provider: "ulvo",
+                RuntimeKind: facts.HasPythonProject ? "python" : (facts.HasNodeProject ? "node" : "ulvo-managed"),
+                BindingSummary: "ULVO project manifest detected (.ulvo/manifest.toml); use 'ulvo run' or 'ulvo exec' for bound execution.",
+                State: RuntimeResolutionState.Resolved,
+                IsUlvoBound: true,
+                RecommendedExecPrefix: "ulvo run . --");
+        }
+
+        if (facts.HasPythonProject)
+        {
+            return new SessionRuntimeBinding(
+                Provider: null,
+                RuntimeKind: "python",
+                BindingSummary: "Python project markers detected without verified ULVO manifest (inferred; verify bound interpreter with 'ulvo inspect .').",
+                State: RuntimeResolutionState.Inferred,
+                IsUlvoBound: false,
+                RecommendedExecPrefix: null);
+        }
+
+        if (facts.HasDotnetProject)
+        {
+            return new SessionRuntimeBinding(
+                Provider: "dotnet",
+                RuntimeKind: "dotnet",
+                BindingSummary: ".NET project markers detected (.sln/.csproj).",
+                State: RuntimeResolutionState.Inferred,
+                IsUlvoBound: false,
+                RecommendedExecPrefix: null);
+        }
+
+        if (facts.HasNodeProject)
+        {
+            return new SessionRuntimeBinding(
+                Provider: "node",
+                RuntimeKind: "node",
+                BindingSummary: "Node.js package.json detected.",
+                State: RuntimeResolutionState.Inferred,
+                IsUlvoBound: false,
+                RecommendedExecPrefix: null);
+        }
+
+        return new SessionRuntimeBinding(
+            Provider: null,
+            RuntimeKind: null,
+            BindingSummary: null,
+            State: RuntimeResolutionState.Unknown,
+            IsUlvoBound: false,
+            RecommendedExecPrefix: null);
+    }
+}

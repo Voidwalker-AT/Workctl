@@ -56,6 +56,12 @@ public partial class ProjectsSurfaceControl : UserControl, IManagementSurfaceCon
 
     public string? ScopedProjectId { get; set; }
     public bool PropagateSelectionToSharedContext { get; set; }
+    public WorkCtlNext.Intelligence.SharedIntelligenceService? SharedIntelligence { get; set; }
+
+    public WorkCtlNext.Intelligence.ProjectIntelligenceSummary? GetSelectedProjectIntelligence()
+        => _selectedProject is null
+            ? null
+            : SharedIntelligence?.InspectProjectAdvice(_selectedProject.ProjectId, _selectedProject.RootPath);
 
     public ProjectsSurfaceControl(
         SharedWorkspaceContextService workspaceContext,

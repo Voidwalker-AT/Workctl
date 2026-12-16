@@ -1,6 +1,7 @@
 using System.IO;
 using WorkCtlNext.Assistant;
 using WorkCtlNext.Core;
+using WorkCtlNext.Intelligence;
 using WorkCtlNext.Ipc;
 using WorkCtlNext.Observability;
 using WorkCtlNext.Providers;
@@ -47,6 +48,19 @@ public sealed class AppServices : IDisposable
     public GitProvider GitProvider { get; }
     public SharedWorkspaceContextService SharedWorkspaceContext { get; }
     public LocalLearningStore LearningStore { get; }
+    public ProviderKnowledgeDiscoveryService ProviderDiscovery { get; }
+    public SessionIntelligenceRegistry SessionIntelligence { get; }
+    public StructuredCompletionService StructuredCompletion { get; }
+    public SharedIntelligenceService SharedIntelligence { get; }
+    public IntelligenceIpcHandler IntelligenceIpcHandler { get; }
+    private volatile IntelligenceSettings _activeIntelligenceSettings = new();
+
+    public IntelligenceSettings ActiveIntelligenceSettings => _activeIntelligenceSettings;
+
+    public void UpdateActiveIntelligenceSettings(IntelligenceSettings settings)
+    {
+        _activeIntelligenceSettings = settings ?? new IntelligenceSettings();
+    }
 
     public bool IsLiveControlRunning
     {
@@ -93,6 +107,20 @@ public sealed class AppServices : IDisposable
             GitProvider,
             TelemetryLogger);
         LearningStore = new LocalLearningStore(enabled: false, storagePath: explicitLearningPath);
+        ProviderDiscovery = new ProviderKnowledgeDiscoveryService(Runner);
+        SessionIntelligence = new SessionIntelligenceRegistry();
+        StructuredCompletion = new StructuredCompletionService(
+            LearningStore,
+            isLearningEnabled: () => LearningStore.Enabled,
+            workspaceFactsCache: SessionIntelligence.FactsCache);
+        SharedIntelligence = new SharedIntelligenceService(StructuredCompletion);
+        IntelligenceIpcHandler = new IntelligenceIpcHandler(
+            instanceId: InstanceId,
+            registry: SessionIntelligence,
+            completion: StructuredCompletion,
+            discovery: ProviderDiscovery,
+            learningStore: LearningStore,
+            getSettings: () => _activeIntelligenceSettings);
     }
 
     public void ConfigureLiveControlHost(
@@ -158,6 +186,7 @@ public sealed class AppServices : IDisposable
 
     public void UnregisterWindow(MainWindow window)
     {
+        SessionIntelligence.UnregisterWindow(window.WindowId);
         lock (_windowsLock)
         {
             _openWindows.Remove(window);
@@ -179,6 +208,7 @@ public sealed class AppServices : IDisposable
     {
         if (Interlocked.Exchange(ref _disposed, 1) != 0)
             return;
+        SessionIntelligence.UnregisterAll();
         lock (_ipcLock)
         {
             _ipcServer?.Dispose();

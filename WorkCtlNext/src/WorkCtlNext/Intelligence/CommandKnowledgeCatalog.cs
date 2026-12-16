@@ -36,6 +36,8 @@ public enum CommandOptionValueKind
     Directory,
     File,
     ProjectId,
+    UtavoProjectId,
+    Branch,
     Enum,
     Number
 }
@@ -166,6 +168,7 @@ public static class CommandKnowledgeCatalog
         BuildGitSpec(),
         BuildPythonSpec(),
         BuildNodeSpec(),
+        BuildNpmSpec(),
         BuildDotnetSpec(),
         BuildNeovimSpec(),
         BuildScoopSpec(),
@@ -283,17 +286,28 @@ public static class CommandKnowledgeCatalog
                 new(["project", "list"], "List ULVO-tracked projects.", "ulvo project list [--json]", [jsonFlag], [], CommandRiskLevel.ReadOnly, CommandKnowledgeProvenance.StaticCatalog),
                 new(["project", "init"], "Initialize ULVO manifest in a project.", "ulvo project init [path]", [jsonFlag], ["directory"], CommandRiskLevel.Mutating, CommandKnowledgeProvenance.StaticCatalog),
                 new(["workspace"], "Inspect or manage multi-project ULVO workspaces.", "ulvo workspace <subcommand>", [jsonFlag], [], CommandRiskLevel.ReadOnly, CommandKnowledgeProvenance.StaticCatalog),
-                new(["run"], "Run a command inside a project's bound ULVO runtime.", "ulvo run [--] <command>", [jsonFlag], ["string"], CommandRiskLevel.Interactive, CommandKnowledgeProvenance.StaticCatalog),
-                new(["exec"], "Execute a command in a specific ULVO environment.", "ulvo exec <env> [--] <command>", [jsonFlag], ["string"], CommandRiskLevel.Interactive, CommandKnowledgeProvenance.StaticCatalog),
-                new(["env"], "Inspect or manage ULVO language environments.", "ulvo env <list|status|create|remove>", [jsonFlag], [], CommandRiskLevel.ReadOnly, CommandKnowledgeProvenance.StaticCatalog),
-                new(["env", "list"], "List ULVO environments.", "ulvo env list [--json]", [jsonFlag], [], CommandRiskLevel.ReadOnly, CommandKnowledgeProvenance.StaticCatalog),
+                new(["run"], "Run a command inside a project's bound ULVO runtime.", "ulvo run [OPTIONS] [PROJECT_PATH] <COMMAND>...", [new("--keep-env", [], CommandOptionValueKind.Flag, "Preserve materialized ULVO runtime environment after exit."), new("--session", [], CommandOptionValueKind.String, "Associate execution with a ULVO session identifier."), new("--receipt-file", [], CommandOptionValueKind.File, "Write execution receipt JSON to file."), new("--execution-id", [], CommandOptionValueKind.String, "Explicit execution identifier."), new("--mode", [], CommandOptionValueKind.Enum, "ULVO execution mode.", ["auto", "runtime-only", "dependency-dependent", "build", "interactive-session", "persistent-app"]), jsonFlag], ["string"], CommandRiskLevel.Interactive, CommandKnowledgeProvenance.StaticCatalog, Examples: ["ulvo run . -- python -m pytest"]),
+                new(["exec"], "Execute a command inside a ULVO-resolved tool/toolchain environment.", "ulvo exec [OPTIONS] <COMMAND>...", [new("--tool", [], CommandOptionValueKind.String, "Target ULVO-managed tool (e.g. python, node)."), new("--toolchain", [], CommandOptionValueKind.String, "Target ULVO-managed toolchain identifier."), jsonFlag], ["string"], CommandRiskLevel.Interactive, CommandKnowledgeProvenance.StaticCatalog, Examples: ["ulvo exec --tool python -- python --version"]),
+                new(["env"], "Inspect or maintain ULVO language environments.", "ulvo env <status|audit|reclaim|prune|reclaim-plan>", [jsonFlag], [], CommandRiskLevel.ReadOnly, CommandKnowledgeProvenance.StaticCatalog),
                 new(["env", "status"], "Show ULVO environment status.", "ulvo env status [--json]", [jsonFlag], [], CommandRiskLevel.ReadOnly, CommandKnowledgeProvenance.StaticCatalog),
+                new(["env", "audit"], "Audit recorded ULVO environments (aliases: ls, list).", "ulvo env audit [--json]", [jsonFlag], [], CommandRiskLevel.ReadOnly, CommandKnowledgeProvenance.StaticCatalog),
+                new(["env", "list"], "List ULVO environments (alias for ulvo env audit).", "ulvo env list [--json]", [jsonFlag], [], CommandRiskLevel.ReadOnly, CommandKnowledgeProvenance.StaticCatalog),
+                new(["env", "ls"], "List ULVO environments (alias for ulvo env audit).", "ulvo env ls [--json]", [jsonFlag], [], CommandRiskLevel.ReadOnly, CommandKnowledgeProvenance.StaticCatalog),
+                new(["env", "reclaim-plan"], "Preview reclaimable ULVO environments without deleting.", "ulvo env reclaim-plan [--json]", [jsonFlag], [], CommandRiskLevel.ReadOnly, CommandKnowledgeProvenance.StaticCatalog),
+                new(["env", "reclaim"], "Reclaim unused ULVO environments.", "ulvo env reclaim [--json]", [jsonFlag], [], CommandRiskLevel.Mutating, CommandKnowledgeProvenance.StaticCatalog),
+                new(["env", "prune"], "Prune stale ULVO environments.", "ulvo env prune [--json]", [jsonFlag], [], CommandRiskLevel.Mutating, CommandKnowledgeProvenance.StaticCatalog),
                 new(["inventory"], "Inspect local ULVO runtime inventory.", "ulvo inventory [--json]", [jsonFlag], [], CommandRiskLevel.ReadOnly, CommandKnowledgeProvenance.StaticCatalog),
                 new(["vault"], "Inspect or verify ULVO vault integrity.", "ulvo vault <status|verify>", [jsonFlag], [], CommandRiskLevel.ReadOnly, CommandKnowledgeProvenance.StaticCatalog),
                 new(["toolchain", "list"], "List managed ULVO toolchains.", "ulvo toolchain list [--json]", [jsonFlag], [], CommandRiskLevel.ReadOnly, CommandKnowledgeProvenance.StaticCatalog),
                 new(["catalog"], "Browse available ULVO runtime catalog entries.", "ulvo catalog [--json]", [jsonFlag], [], CommandRiskLevel.ReadOnly, CommandKnowledgeProvenance.StaticCatalog),
                 new(["resource"], "Inspect ULVO resource allocations.", "ulvo resource [--json]", [jsonFlag], [], CommandRiskLevel.ReadOnly, CommandKnowledgeProvenance.StaticCatalog),
-                new(["cache"], "Inspect or prune ULVO caches.", "ulvo cache <status|prune>", [jsonFlag], [], CommandRiskLevel.ReadOnly, CommandKnowledgeProvenance.StaticCatalog),
+                new(["cache"], "Inspect or clear ULVO caches.", "ulvo cache <list|status|history|clear>", [jsonFlag], [], CommandRiskLevel.ReadOnly, CommandKnowledgeProvenance.StaticCatalog),
+                new(["cache", "list"], "List ULVO cache entries (alias: ls).", "ulvo cache list [--json]", [jsonFlag], [], CommandRiskLevel.ReadOnly, CommandKnowledgeProvenance.StaticCatalog),
+                new(["cache", "ls"], "List ULVO cache entries.", "ulvo cache ls [--json]", [jsonFlag], [], CommandRiskLevel.ReadOnly, CommandKnowledgeProvenance.StaticCatalog),
+                new(["cache", "status"], "Show ULVO cache status.", "ulvo cache status [--json]", [jsonFlag], [], CommandRiskLevel.ReadOnly, CommandKnowledgeProvenance.StaticCatalog),
+                new(["cache", "history"], "Show ULVO cache history.", "ulvo cache history [--json]", [jsonFlag], [], CommandRiskLevel.ReadOnly, CommandKnowledgeProvenance.StaticCatalog),
+                new(["cache", "clear"], "Clear ULVO caches (alias: clean).", "ulvo cache clear [--json]", [jsonFlag], [], CommandRiskLevel.Mutating, CommandKnowledgeProvenance.StaticCatalog),
+                new(["cache", "clean"], "Clear ULVO caches (alias for ulvo cache clear).", "ulvo cache clean [--json]", [jsonFlag], [], CommandRiskLevel.Mutating, CommandKnowledgeProvenance.StaticCatalog),
                 new(["storage"], "Inspect ULVO vault storage usage.", "ulvo storage [--json]", [jsonFlag], [], CommandRiskLevel.ReadOnly, CommandKnowledgeProvenance.StaticCatalog),
                 new(["status"], "Show compact ULVO status.", "ulvo status [--json]", [jsonFlag], [], CommandRiskLevel.ReadOnly, CommandKnowledgeProvenance.StaticCatalog),
                 new(["logs"], "View ULVO operational logs.", "ulvo logs [--json]", [jsonFlag], [], CommandRiskLevel.ReadOnly, CommandKnowledgeProvenance.StaticCatalog),
@@ -312,7 +326,7 @@ public static class CommandKnowledgeCatalog
     {
         CommandOptionSpec jsonFlag = new("--json", [], CommandOptionValueKind.Flag, "Emit structured JSON output.");
         CommandOptionSpec dbPathOpt = new("--db-path", ["-d"], CommandOptionValueKind.File, "Override UTAVO SQLite database path.");
-        CommandOptionSpec projectIdOpt = new("--project-id", [], CommandOptionValueKind.ProjectId, "Registered UTAVO project ID.");
+        CommandOptionSpec projectIdOpt = new("--project-id", [], CommandOptionValueKind.UtavoProjectId, "Registered UTAVO project ID.");
 
         // Static contract baseline grounded in UTAVO 1.3.x CLI help; live availability and version come from ProviderKnowledgeDiscoveryService.
         return new CommandToolSpec(
@@ -338,13 +352,13 @@ public static class CommandKnowledgeCatalog
                 new(["suggest"], "Suggest verification suites for a repository.", "utavo suggest [path] [--json]", [jsonFlag], ["directory"], CommandRiskLevel.ReadOnly, CommandKnowledgeProvenance.StaticCatalog),
                 new(["project", "list"], "List registered UTAVO projects.", "utavo project list [--json]", [jsonFlag], [], CommandRiskLevel.ReadOnly, CommandKnowledgeProvenance.StaticCatalog),
                 new(["project", "add"], "Register a project directory in UTAVO.", "utavo project add <path> --name <name>", [new("--name", [], CommandOptionValueKind.String, "Display name for registered project."), jsonFlag], ["directory"], CommandRiskLevel.Mutating, CommandKnowledgeProvenance.StaticCatalog),
-                new(["project", "analyze"], "Analyze a registered project (read-only static discovery).", "utavo project analyze <project_id> [--json]", [jsonFlag], ["project"], CommandRiskLevel.ReadOnly, CommandKnowledgeProvenance.StaticCatalog),
-                new(["project", "show"], "Show details of a registered project.", "utavo project show <project_id> [--json]", [jsonFlag], ["project"], CommandRiskLevel.ReadOnly, CommandKnowledgeProvenance.StaticCatalog),
-                new(["verify", "plan"], "Compute a consolidated verification plan without executing suites.", "utavo verify plan <project_id> [--json]", [jsonFlag], ["project"], CommandRiskLevel.ReadOnly, CommandKnowledgeProvenance.StaticCatalog, Examples: ["utavo verify plan <project_id> --json"]),
-                new(["verify", "run"], "Execute an explicitly approved verification plan.", "utavo verify run <project_id> --approve --plan-id <plan_id> [--json]", [new("--approve", [], CommandOptionValueKind.Flag, "Explicit approval gate required to execute verification."), new("--plan-id", [], CommandOptionValueKind.String, "Consolidated plan ID returned by utavo verify plan."), jsonFlag], ["project"], CommandRiskLevel.Mutating, CommandKnowledgeProvenance.StaticCatalog),
+                new(["project", "analyze"], "Analyze a registered project (read-only static discovery).", "utavo project analyze <project_id> [--json]", [jsonFlag], ["utavo_project"], CommandRiskLevel.ReadOnly, CommandKnowledgeProvenance.StaticCatalog),
+                new(["project", "show"], "Show details of a registered project.", "utavo project show <project_id> [--json]", [jsonFlag], ["utavo_project"], CommandRiskLevel.ReadOnly, CommandKnowledgeProvenance.StaticCatalog),
+                new(["verify", "plan"], "Compute a consolidated verification plan without executing suites.", "utavo verify plan <project_id> [--json]", [jsonFlag], ["utavo_project"], CommandRiskLevel.ReadOnly, CommandKnowledgeProvenance.StaticCatalog, Examples: ["utavo verify plan <project_id> --json"]),
+                new(["verify", "run"], "Execute an explicitly approved verification plan.", "utavo verify run <project_id> --approve --plan-id <plan_id> [--json]", [new("--approve", [], CommandOptionValueKind.Flag, "Explicit approval gate required to execute verification."), new("--plan-id", [], CommandOptionValueKind.String, "Consolidated plan ID returned by utavo verify plan."), jsonFlag], ["utavo_project"], CommandRiskLevel.Mutating, CommandKnowledgeProvenance.StaticCatalog),
                 new(["verify", "list"], "List past verification runs for a project.", "utavo verify list --project-id <project_id> [--json]", [projectIdOpt, jsonFlag], [], CommandRiskLevel.ReadOnly, CommandKnowledgeProvenance.StaticCatalog),
                 new(["verify", "show"], "Inspect a saved consolidated verification receipt.", "utavo verify show <receipt_id> [--json]", [jsonFlag], ["string"], CommandRiskLevel.ReadOnly, CommandKnowledgeProvenance.StaticCatalog),
-                new(["qualify", "classify"], "Classify a project's qualification profile.", "utavo qualify classify <project_id>", [jsonFlag], ["project"], CommandRiskLevel.Mutating, CommandKnowledgeProvenance.StaticCatalog),
+                new(["qualify", "classify"], "Classify a project's qualification profile.", "utavo qualify classify <project_id>", [jsonFlag], ["utavo_project"], CommandRiskLevel.Mutating, CommandKnowledgeProvenance.StaticCatalog),
                 new(["suite", "list"], "List verification suites.", "utavo suite list [--json]", [jsonFlag], [], CommandRiskLevel.ReadOnly, CommandKnowledgeProvenance.StaticCatalog),
                 new(["run", "list"], "List L4 execution runs.", "utavo run list [--json]", [jsonFlag], [], CommandRiskLevel.ReadOnly, CommandKnowledgeProvenance.StaticCatalog),
                 new(["def", "list"], "List verification definitions.", "utavo def list [--json]", [jsonFlag], [], CommandRiskLevel.ReadOnly, CommandKnowledgeProvenance.StaticCatalog),
@@ -415,8 +429,8 @@ public static class CommandKnowledgeCatalog
                 new(["diff"], "Show changes between commits or working tree.", "git diff [--stat] [--staged]", [new("--stat", [], CommandOptionValueKind.Flag, "Generate a diffstat."), new("--staged", ["--cached"], CommandOptionValueKind.Flag, "Show staged changes."), new("--name-only", [], CommandOptionValueKind.Flag, "Show only changed file names.")], ["path"], CommandRiskLevel.ReadOnly),
                 new(["log"], "Show commit logs.", "git log --oneline -n 15", [new("--oneline", [], CommandOptionValueKind.Flag, "Compact single-line commits."), new("--graph", [], CommandOptionValueKind.Flag, "Draw ASCII branch graph."), new("-n", ["--max-count"], CommandOptionValueKind.Number, "Limit number of commits.")], [], CommandRiskLevel.ReadOnly),
                 new(["branch"], "List, create, or manage branches.", "git branch [-a]", [new("-a", ["--all"], CommandOptionValueKind.Flag, "List local and remote branches."), new("-D", [], CommandOptionValueKind.Flag, "Force delete a branch.", Risk: CommandRiskLevel.Destructive)], [], CommandRiskLevel.ReadOnly),
-                new(["checkout"], "Switch branches or restore working tree files.", "git checkout <branch>", [new("-b", [], CommandOptionValueKind.String, "Create and switch to new branch.")], ["string"], CommandRiskLevel.Mutating),
-                new(["switch"], "Switch branches cleanly.", "git switch <branch>", [new("-c", [], CommandOptionValueKind.String, "Create and switch to new branch.")], ["string"], CommandRiskLevel.Mutating),
+                new(["checkout"], "Switch branches or restore working tree files.", "git checkout <branch>", [new("-b", [], CommandOptionValueKind.String, "Create and switch to new branch.")], ["branch"], CommandRiskLevel.Mutating),
+                new(["switch"], "Switch branches cleanly.", "git switch <branch>", [new("-c", [], CommandOptionValueKind.String, "Create and switch to new branch.")], ["branch"], CommandRiskLevel.Mutating),
                 new(["add"], "Stage file contents for commit.", "git add <path>", [new("-p", ["--patch"], CommandOptionValueKind.Flag, "Interactively stage hunks.")], ["path"], CommandRiskLevel.Mutating),
                 new(["commit"], "Record changes to the repository.", "git commit -m <msg>", [new("-m", ["--message"], CommandOptionValueKind.String, "Commit message.")], [], CommandRiskLevel.Mutating),
                 new(["reset"], "Reset current HEAD to specified state.", "git reset [--hard] <ref>", [new("--soft", [], CommandOptionValueKind.Flag, "Keep index and working tree.", MutuallyExclusiveGroup: "resetmode"), new("--hard", [], CommandOptionValueKind.Flag, "Discard all uncommitted changes.", MutuallyExclusiveGroup: "resetmode", Risk: CommandRiskLevel.Destructive)], [], CommandRiskLevel.Destructive),
@@ -445,21 +459,42 @@ public static class CommandKnowledgeCatalog
         new(
             ToolId: "node",
             DisplayName: "Node.js",
-            Aliases: ["npm"],
+            Aliases: [],
             Priority: 2,
-            Summary: "Node.js JavaScript runtime and npm package runner.",
+            Summary: "Node.js JavaScript runtime.",
             VerifiedVersion: null,
             Availability: CommandAvailabilityState.Unknown,
             Provenance: CommandKnowledgeProvenance.StaticCatalog,
             GlobalOptions:
             [
                 new("--version", ["-v"], CommandOptionValueKind.Flag, "Print Node.js version."),
-                new("--check", ["-c"], CommandOptionValueKind.Flag, "Syntax check script without executing.")
+                new("--check", ["-c"], CommandOptionValueKind.Flag, "Syntax check script without executing."),
+                new("-e", ["--eval"], CommandOptionValueKind.String, "Evaluate JavaScript string.", Risk: CommandRiskLevel.Interactive)
+            ],
+            Subcommands: []);
+
+    private static CommandToolSpec BuildNpmSpec() =>
+        new(
+            ToolId: "npm",
+            DisplayName: "npm",
+            Aliases: [],
+            Priority: 2,
+            Summary: "Node.js package manager and script runner.",
+            VerifiedVersion: null,
+            Availability: CommandAvailabilityState.Unknown,
+            Provenance: CommandKnowledgeProvenance.StaticCatalog,
+            GlobalOptions:
+            [
+                new("--version", ["-v"], CommandOptionValueKind.Flag, "Print npm version."),
+                new("--help", ["-h"], CommandOptionValueKind.Flag, "Print npm help.")
             ],
             Subcommands:
             [
-                new(["run"], "Run a script declared in package.json (npm run).", "npm run <script>", [], ["string"], CommandRiskLevel.Interactive),
-                new(["test"], "Run package.json test script (npm test).", "npm test", [], [], CommandRiskLevel.ReadOnly)
+                new(["run"], "Run a script declared in package.json.", "npm run <script>", [], ["string"], CommandRiskLevel.Interactive, CommandKnowledgeProvenance.StaticCatalog),
+                new(["test"], "Run package.json test script (executes project test code).", "npm test", [], [], CommandRiskLevel.Interactive, CommandKnowledgeProvenance.StaticCatalog),
+                new(["install"], "Install project dependencies from package.json.", "npm install [package]", [], ["string"], CommandRiskLevel.Mutating, CommandKnowledgeProvenance.StaticCatalog),
+                new(["ci"], "Clean-install project dependencies from package-lock.json.", "npm ci", [], [], CommandRiskLevel.Mutating, CommandKnowledgeProvenance.StaticCatalog),
+                new(["list"], "List installed packages in the current project.", "npm list [--depth <n>]", [new("--depth", [], CommandOptionValueKind.Number, "Max display depth of dependency tree.")], [], CommandRiskLevel.ReadOnly, CommandKnowledgeProvenance.StaticCatalog)
             ]);
 
     private static CommandToolSpec BuildDotnetSpec() =>
@@ -480,7 +515,7 @@ public static class CommandKnowledgeCatalog
             Subcommands:
             [
                 new(["build"], "Build a .NET project or solution.", "dotnet build [-c Release|Debug]", [new("-c", ["--configuration"], CommandOptionValueKind.Enum, "Build configuration.", ["Debug", "Release"]), new("--no-restore", [], CommandOptionValueKind.Flag, "Skip NuGet restore.")], ["path"], CommandRiskLevel.Mutating, Examples: ["dotnet build -c Release"]),
-                new(["test"], "Run unit tests in a .NET project or solution.", "dotnet test [-c Release|Debug] [--filter <expr>]", [new("-c", ["--configuration"], CommandOptionValueKind.Enum, "Build configuration.", ["Debug", "Release"]), new("--no-build", [], CommandOptionValueKind.Flag, "Skip building before testing."), new("--filter", [], CommandOptionValueKind.String, "Filter test cases by expression."), new("--verbosity", ["-v"], CommandOptionValueKind.Enum, "Logger verbosity.", ["quiet", "minimal", "normal", "detailed"])], ["path"], CommandRiskLevel.ReadOnly, Examples: ["dotnet test -c Release --no-build"]),
+                new(["test"], "Run unit tests in a .NET project or solution (executes project test code).", "dotnet test [-c Release|Debug] [--filter <expr>]", [new("-c", ["--configuration"], CommandOptionValueKind.Enum, "Build configuration.", ["Debug", "Release"]), new("--no-build", [], CommandOptionValueKind.Flag, "Skip building before testing."), new("--filter", [], CommandOptionValueKind.String, "Filter test cases by expression."), new("--verbosity", ["-v"], CommandOptionValueKind.Enum, "Logger verbosity.", ["quiet", "minimal", "normal", "detailed"])], ["path"], CommandRiskLevel.Interactive, Examples: ["dotnet test -c Release --no-build"]),
                 new(["run"], "Build and run a .NET project output.", "dotnet run [--project <path>]", [new("--project", [], CommandOptionValueKind.Path, "Path to project file."), new("-c", ["--configuration"], CommandOptionValueKind.Enum, "Build configuration.", ["Debug", "Release"])], [], CommandRiskLevel.Interactive),
                 new(["clean"], "Clean build outputs.", "dotnet clean [-c Release|Debug]", [new("-c", ["--configuration"], CommandOptionValueKind.Enum, "Build configuration.", ["Debug", "Release"])], ["path"], CommandRiskLevel.Mutating),
                 new(["restore"], "Restore NuGet dependencies.", "dotnet restore", [], ["path"], CommandRiskLevel.Mutating)

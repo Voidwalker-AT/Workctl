@@ -13,7 +13,8 @@ public sealed record FileIntelligenceAdvice(
     CommandRiskLevel Risk,
     CommandKnowledgeProvenance Provenance,
     bool PrivacyExcluded,
-    string Summary);
+    string Summary,
+    RuntimeResolutionState RuntimeState = RuntimeResolutionState.Unknown);
 
 public sealed record ProjectIntelligenceSummary(
     string ProjectId,
@@ -49,14 +50,15 @@ public sealed class SharedIntelligenceService
     public FileIntelligenceAdvice InspectFileAdvice(
         string filePath,
         IReadOnlyList<ProjectSummary>? knownProjects = null,
-        CompletionShellKind shell = CompletionShellKind.PowerShell7)
+        CompletionShellKind shell = CompletionShellKind.PowerShell7,
+        SessionRuntimeBinding? runtimeBinding = null)
     {
         if (string.IsNullOrWhiteSpace(filePath))
         {
             return new FileIntelligenceAdvice(
                 "", "Unknown", null, null, null,
                 CommandRiskLevel.ReadOnly, CommandKnowledgeProvenance.Inferred, false,
-                "No file selected.");
+                "No file selected.", RuntimeResolutionState.Unknown);
         }
 
         if (StructuredCompletionService.IsExcludedSensitivePath(filePath))
@@ -64,84 +66,121 @@ public sealed class SharedIntelligenceService
             return new FileIntelligenceAdvice(
                 filePath, "Sensitive/Excluded", null, null, null,
                 CommandRiskLevel.ReadOnly, CommandKnowledgeProvenance.BuiltInContract, true,
-                "Excluded by privacy policy (secrets/credentials/keys are never inspected or run automatically).");
+                "Excluded by privacy policy (secrets/credentials/keys are never inspected or run automatically).",
+                RuntimeResolutionState.Unknown);
         }
 
         ProjectSummary? owner = WorkstationContextBuilder.ResolveOwningProject(filePath, knownProjects);
         string ext = Path.GetExtension(filePath).ToLowerInvariant();
         string quotedPath = StructuredCompletionService.QuoteArgumentForShell(filePath, shell);
 
+        // Determine runtime binding state explicitly without ever mislabeling PATH Python as verified ULVO-bound.
+        bool projectHasUlvo = !string.IsNullOrWhiteSpace(owner?.FullPath) &&
+                              !WorkspaceFactsCache.IsNetworkOrUncPath(owner.FullPath) &&
+                              File.Exists(Path.Combine(owner.FullPath, ".ulvo", "manifest.toml"));
+        bool isUlvoBound = (runtimeBinding?.IsUlvoBound == true && runtimeBinding.State == RuntimeResolutionState.Resolved) ||
+                           (runtimeBinding is null && projectHasUlvo);
+
+        if (ext == ".py")
+        {
+            if (runtimeBinding?.State == RuntimeResolutionState.Unavailable)
+            {
+                return new FileIntelligenceAdvice(
+                    filePath, "Python Script", owner?.Id, "ulvo:python (unavailable)", "ulvo inspect . --json",
+                    CommandRiskLevel.ReadOnly, CommandKnowledgeProvenance.VerifiedCliProbe, false,
+                    "Bound Python runtime is currently unavailable. Inspect ULVO runtime status before running.",
+                    RuntimeResolutionState.Unavailable);
+            }
+
+            if (isUlvoBound)
+            {
+                return new FileIntelligenceAdvice(
+                    filePath, "Python Script", owner?.Id, "ulvo:python", $"ulvo run . -- python {quotedPath}",
+                    CommandRiskLevel.Interactive, CommandKnowledgeProvenance.WorkspaceManifest, false,
+                    "Python source file in ULVO-bound project. Run through ULVO's bound interpreter (not raw PATH Python).",
+                    RuntimeResolutionState.Resolved);
+            }
+
+            return new FileIntelligenceAdvice(
+                filePath, "Python Script", owner?.Id, "python (unverified)", $"python {quotedPath}",
+                CommandRiskLevel.Interactive, CommandKnowledgeProvenance.Inferred, false,
+                "Python source file (no verified ULVO binding detected; verify runtime with 'ulvo inspect .' rather than assuming ULVO-bound PATH Python).",
+                RuntimeResolutionState.Inferred);
+        }
+
         return ext switch
         {
-            ".py" => new FileIntelligenceAdvice(
-                filePath, "Python Script", owner?.Id, "python", $"python {quotedPath}",
-                CommandRiskLevel.Interactive, CommandKnowledgeProvenance.BuiltInContract, false,
-                "Python source file. Run with the active or ULVO-bound Python interpreter."),
             ".cs" or ".csproj" or ".sln" => new FileIntelligenceAdvice(
                 filePath, ".NET Source/Project", owner?.Id, "dotnet", "dotnet build -c Release",
                 CommandRiskLevel.Mutating, CommandKnowledgeProvenance.BuiltInContract, false,
-                ".NET project artifact. Use dotnet build or dotnet test from the project root."),
+                ".NET project artifact. Use dotnet build or dotnet test from the project root.",
+                RuntimeResolutionState.Inferred),
             ".js" or ".mjs" or ".cjs" => new FileIntelligenceAdvice(
                 filePath, "JavaScript Module", owner?.Id, "node", $"node {quotedPath}",
                 CommandRiskLevel.Interactive, CommandKnowledgeProvenance.BuiltInContract, false,
-                "Node.js JavaScript file."),
+                "Node.js JavaScript file.",
+                RuntimeResolutionState.Inferred),
             ".ps1" => new FileIntelligenceAdvice(
                 filePath, "PowerShell Script", owner?.Id, "pwsh", $"pwsh -NoProfile -File {quotedPath}",
                 CommandRiskLevel.Interactive, CommandKnowledgeProvenance.BuiltInContract, false,
-                "PowerShell script. Inspect before running."),
+                "PowerShell script. Inspect before running.",
+                RuntimeResolutionState.Inferred),
             ".md" or ".txt" or ".json" or ".toml" or ".yaml" or ".yml" or ".log" => new FileIntelligenceAdvice(
                 filePath, "Text/Config/Evidence", owner?.Id, null, $"nvim -R {quotedPath}",
                 CommandRiskLevel.ReadOnly, CommandKnowledgeProvenance.BuiltInContract, false,
-                "Read-only inspectable text or configuration file."),
+                "Read-only inspectable text or configuration file.",
+                RuntimeResolutionState.Unknown),
             _ => new FileIntelligenceAdvice(
                 filePath, string.IsNullOrEmpty(ext) ? "File" : $"{ext} File", owner?.Id, null, null,
                 CommandRiskLevel.ReadOnly, CommandKnowledgeProvenance.StaticCatalog, false,
-                "Inspect metadata or open in editor/preview.")
+                "Inspect metadata or open in editor/preview.",
+                RuntimeResolutionState.Unknown)
         };
     }
 
-    public ProjectIntelligenceSummary InspectProjectAdvice(string projectId, string projectRoot)
+    public ProjectIntelligenceSummary InspectProjectAdvice(string projectId, string projectRoot, string? utavoProjectId = null)
     {
         var runtimes = new List<string>();
         var commands = new List<string>();
-        bool hasUlvo = false;
-        bool hasGit = false;
+        SessionWorkspaceFacts facts = WorkspaceFactsCache.ScanDirectoryBounded(projectRoot);
+        bool hasUlvo = facts.HasUlvoManifest;
+        bool hasGit = facts.HasGitRepo;
 
-        if (!string.IsNullOrWhiteSpace(projectRoot) && Directory.Exists(projectRoot))
+        if (hasUlvo)
         {
-            hasUlvo = File.Exists(Path.Combine(projectRoot, ".ulvo", "manifest.toml"));
-            hasGit = Directory.Exists(Path.Combine(projectRoot, ".git"));
-
-            if (hasUlvo)
-            {
-                runtimes.Add("ulvo");
-                commands.Add("ulvo inspect . --json");
-            }
-            if (Directory.EnumerateFiles(projectRoot, "*.sln").Any() || Directory.EnumerateFiles(projectRoot, "*.csproj").Any())
-            {
-                runtimes.Add("dotnet");
-                commands.Add("dotnet build -c Release");
-                commands.Add("dotnet test -c Release");
-            }
-            if (File.Exists(Path.Combine(projectRoot, "pyproject.toml")) || File.Exists(Path.Combine(projectRoot, "requirements.txt")))
-            {
-                runtimes.Add("python");
-                commands.Add("python -m pytest");
-            }
-            if (File.Exists(Path.Combine(projectRoot, "package.json")))
-            {
-                runtimes.Add("node");
-                commands.Add("npm test");
-            }
-            if (hasGit)
-            {
-                commands.Add("git status -sb");
-            }
+            runtimes.Add("ulvo");
+            commands.Add("ulvo inspect . --json");
+        }
+        if (facts.HasDotnetProject)
+        {
+            runtimes.Add("dotnet");
+            commands.Add("dotnet build -c Release");
+            commands.Add("dotnet test -c Release");
+        }
+        if (facts.HasPythonProject)
+        {
+            runtimes.Add(hasUlvo ? "ulvo:python" : "python");
+            commands.Add(hasUlvo ? "ulvo run . -- python -m pytest" : "python -m pytest");
+        }
+        if (facts.HasNodeProject)
+        {
+            runtimes.Add("node");
+            commands.Add("npm test");
+        }
+        if (hasGit)
+        {
+            commands.Add("git status -sb");
         }
 
-        if (!string.IsNullOrWhiteSpace(projectId))
+        // Only emit utavo verify plan when an explicit UTAVO project ID is provided (never assume WSCTL ID == UTAVO ID).
+        string? effectiveUtavoId = !string.IsNullOrWhiteSpace(utavoProjectId) ? utavoProjectId : null;
+        if (!string.IsNullOrWhiteSpace(effectiveUtavoId))
         {
-            commands.Add($"utavo verify plan {projectId} --json");
+            commands.Add($"utavo verify plan {effectiveUtavoId} --json");
+        }
+        else if (!string.IsNullOrWhiteSpace(projectRoot) && !WorkspaceFactsCache.IsNetworkOrUncPath(projectRoot))
+        {
+            commands.Add("utavo inspect . --json");
         }
 
         return new ProjectIntelligenceSummary(

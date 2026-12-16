@@ -101,6 +101,7 @@ public sealed class ConPtyTerminalSession : IDisposable
     public short Rows { get; private set; }
     public bool HasExited => _exited;
     public int ExitCode => _exitCode;
+    public bool NativeIntelligenceInjected { get; private set; }
 
     /// <summary>
     /// Non-blocking cached indicator of whether a non-infrastructure foreground child process
@@ -896,7 +897,8 @@ public sealed class ConPtyTerminalSession : IDisposable
         bool enableShortWcAlias = false,
         string? savedShellExecutable = null,
         bool allowSilentFallback = false,
-        IReadOnlyDictionary<string, string>? extraEnvironmentVariables = null)
+        IReadOnlyDictionary<string, string>? extraEnvironmentVariables = null,
+        string? nativeIntelligenceScript = null)
     {
         if (!OperatingSystem.IsWindows())
             throw new PlatformNotSupportedException("ConPtyTerminalSession requires Windows 10 1809+.");
@@ -912,7 +914,7 @@ public sealed class ConPtyTerminalSession : IDisposable
         var session = new ConPtyTerminalSession(resolved.ResolvedProfile, resolved.ResolvedExecutable, cwd, cols, rows);
         if (onOutput is not null)
             session.OutputReceived += onOutput;
-        session.StartInternal(profile, resolved.ResolvedProfile, resolved.ResolvedExecutable, workctlCliExecutable, enableShellIntegration, enableShortWcAlias, extraEnvironmentVariables);
+        session.StartInternal(profile, resolved.ResolvedProfile, resolved.ResolvedExecutable, workctlCliExecutable, enableShellIntegration, enableShortWcAlias, extraEnvironmentVariables, nativeIntelligenceScript: nativeIntelligenceScript);
         return session;
     }
 
@@ -961,7 +963,8 @@ public sealed class ConPtyTerminalSession : IDisposable
         bool enableShortWcAlias,
         IReadOnlyDictionary<string, string>? extraEnvironmentVariables,
         string? explicitCommandLine = null,
-        bool skipSessionShim = false)
+        bool skipSessionShim = false,
+        string? nativeIntelligenceScript = null)
     {
         if (!CreatePipe(out SafeFileHandle ptyInRead, out SafeFileHandle ptyInWrite, nint.Zero, 0))
             throw new Win32Exception(Marshal.GetLastWin32Error(), "CreatePipe (stdin) failed.");
@@ -990,17 +993,20 @@ public sealed class ConPtyTerminalSession : IDisposable
         _inputStream = new FileStream(_inputWrite, FileAccess.Write, bufferSize: 4096, isAsync: false);
         _outputStream = new FileStream(_outputRead, FileAccess.Read, bufferSize: 8192, isAsync: false);
 
-        // Prepare session-scoped workctl shim + optional OSC 133 init script (never touches global PATH or user profiles).
+        // Prepare session-scoped workctl shim + optional OSC 133 init script + opt-in native intelligence script (never touches global PATH or user profiles).
         string? cliExe = skipSessionShim ? null : ResolveWorkctlCliExecutable(workctlCliExecutable);
         string? envBlock = BuildSessionEnvironmentBlock(
             cliExe,
             !skipSessionShim && enableShellIntegration && profile != TerminalShellProfile.Cmd,
             !skipSessionShim && enableShortWcAlias,
             extraEnvironmentVariables,
+            !skipSessionShim && profile is TerminalShellProfile.PowerShell or TerminalShellProfile.WindowsPowerShell ? nativeIntelligenceScript : null,
             out _sessionShimDir,
             out string? initScriptPath,
             out SessionShimPlan shimPlan,
-            out string pathInjectionMode);
+            out string pathInjectionMode,
+            out bool intelInjected);
+        NativeIntelligenceInjected = intelInjected;
 
         string effectiveWorkctl = shimPlan.CreateWorkctlShim && !string.IsNullOrWhiteSpace(_sessionShimDir)
             ? $"Session shim ({Path.Combine(_sessionShimDir, "workctl.cmd")})"
@@ -1401,7 +1407,7 @@ public sealed class ConPtyTerminalSession : IDisposable
         _readCts.Dispose();
     }
 
-    private static string? ResolveWorkctlCliExecutable(string? explicitPath)
+    public static string? ResolveWorkctlCliExecutable(string? explicitPath = null)
     {
         if (!string.IsNullOrWhiteSpace(explicitPath) && File.Exists(explicitPath))
             return explicitPath;
@@ -1426,15 +1432,18 @@ public sealed class ConPtyTerminalSession : IDisposable
         bool createPsShellIntegrationScript,
         bool enableShortWcAlias,
         IReadOnlyDictionary<string, string>? extraEnvironmentVariables,
+        string? nativeIntelligenceScript,
         out string? shimDir,
         out string? initScriptPath,
         out SessionShimPlan shimPlan,
-        out string pathInjectionMode)
+        out string pathInjectionMode,
+        out bool nativeIntelligenceInjected)
     {
         shimDir = null;
         initScriptPath = null;
         shimPlan = new SessionShimPlan(false, false, false, "CLI executable unavailable", "CLI executable unavailable", "CLI executable unavailable");
         pathInjectionMode = "Unmodified";
+        nativeIntelligenceInjected = false;
 
         try
         {
@@ -1494,6 +1503,7 @@ public sealed class ConPtyTerminalSession : IDisposable
                                 $esc = [char]27
                                 $bel = [char]7
                                 $cwd = (Get-Location).ProviderPath
+                                [Environment]::SetEnvironmentVariable('WORKCTL_SESSION_CWD', $cwd)
                                 [Console]::Write("$esc]133;D;$ec$bel$esc]9;9;$cwd$bel$esc]133;A$bel")
                                 $out = if ($null -ne $script:__workctlOrigPrompt) { & $script:__workctlOrigPrompt } else { "PS $cwd> " }
                                 return "$out$esc]133;B$bel"
@@ -1508,7 +1518,20 @@ public sealed class ConPtyTerminalSession : IDisposable
                             }
                         } catch { }
                         """;
-                    File.WriteAllText(psInit, initScript, new UTF8Encoding(false));
+                    string effectiveInit = initScript;
+                    if (!string.IsNullOrWhiteSpace(nativeIntelligenceScript))
+                    {
+                        string intelPath = Path.Combine(dir, "workctl-intelligence.ps1");
+                        File.WriteAllText(intelPath, nativeIntelligenceScript, new UTF8Encoding(false));
+                        effectiveInit += Environment.NewLine + """
+                            try {
+                                $__wcIntel = Join-Path $PSScriptRoot 'workctl-intelligence.ps1'
+                                if (Test-Path -LiteralPath $__wcIntel) { . $__wcIntel }
+                            } catch { }
+                            """;
+                        nativeIntelligenceInjected = true;
+                    }
+                    File.WriteAllText(psInit, effectiveInit, new UTF8Encoding(false));
                     initScriptPath = psInit;
                 }
             }

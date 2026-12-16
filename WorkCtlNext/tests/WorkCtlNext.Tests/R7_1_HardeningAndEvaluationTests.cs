@@ -143,14 +143,16 @@ public sealed class R7_1_HardeningAndEvaluationTests
     {
         string script = PowerShellIntegrationScripts.BuildSessionArgumentCompleterScript(@"C:\dummy\workctl-next.exe", 1200);
 
-        int stdoutAsyncIdx = script.IndexOf("StandardOutput.ReadToEndAsync()", StringComparison.Ordinal);
-        int stderrAsyncIdx = script.IndexOf("StandardError.ReadToEndAsync()", StringComparison.Ordinal);
-        int waitIdx = script.IndexOf("WaitForExit($script:WorkCtlCompletionTimeoutMs)", StringComparison.Ordinal);
-
-        Assert.True(stdoutAsyncIdx > 0, "Expected StandardOutput.ReadToEndAsync() in completer script");
-        Assert.True(stderrAsyncIdx > 0, "Expected StandardError.ReadToEndAsync() in completer script");
-        Assert.True(waitIdx > stdoutAsyncIdx, "ReadToEndAsync() for stdout MUST occur before WaitForExit()");
-        Assert.True(waitIdx > stderrAsyncIdx, "ReadToEndAsync() for stderr MUST occur before WaitForExit()");
+        // R7.2 F-07 / MINOR-01: Warm Named Pipe IPC primary + bounded concurrent streaming 4KB chunk reader fallback (no unbounded ReadToEndAsync).
+        Assert.Contains("NamedPipeClientStream", script);
+        int boundedOutIdx = script.IndexOf("StandardOutput.ReadAsync($outChunk, 0, $outChunk.Length)", StringComparison.Ordinal);
+        int boundedErrIdx = script.IndexOf("StandardError.ReadAsync($errChunk, 0, $errChunk.Length)", StringComparison.Ordinal);
+        int waitIdx = script.IndexOf("WaitForExit(", StringComparison.Ordinal);
+        Assert.True(boundedOutIdx > 0, "Expected bounded StandardOutput.ReadAsync loop in completer fallback");
+        Assert.True(boundedErrIdx > 0, "Expected bounded StandardError.ReadAsync loop in completer fallback");
+        Assert.True(waitIdx > boundedOutIdx && waitIdx > boundedErrIdx, "Bounded stdout/stderr streaming reads MUST occur before WaitForExit()");
+        Assert.DoesNotContain("ReadToEndAsync()", script);
+        Assert.DoesNotContain("ArgumentList.Add", script);
         Assert.Contains("WorkCtlMaxCompletionOutputChars", script);
         Assert.Contains("finally", script);
         Assert.Contains("$proc.Dispose()", script);

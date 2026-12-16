@@ -11,6 +11,9 @@ public static class IpcErrorCodes
     public const string PayloadTooLarge = "PAYLOAD_TOO_LARGE";
     public const string UnsupportedProtocolVersion = "UNSUPPORTED_PROTOCOL_VERSION";
     public const string UnauthorizedClient = "UNAUTHORIZED_CLIENT";
+    public const string UnauthorizedSession = "UNAUTHORIZED_SESSION";
+    public const string StaleContext = "STALE_CONTEXT";
+    public const string FeatureDisabled = "FEATURE_DISABLED";
     public const string InvalidRequest = "INVALID_REQUEST";
     public const string UnknownCommand = "UNKNOWN_COMMAND";
     public const string MutationDisabled = "MUTATION_DISABLED";
@@ -105,7 +108,9 @@ public static class IpcProtocol
         "session.list",
         "session.inspect",
         "capabilities",
-        "version"
+        "version",
+        "intelligence.complete",
+        "intelligence.feedback"
     };
 
     private static readonly HashSet<string> MutatingCommands = new(StringComparer.OrdinalIgnoreCase)
