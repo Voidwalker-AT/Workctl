@@ -207,7 +207,8 @@ public static class NeovimEditorService
         bool useWorkCtlConfig = true,
         string? explicitNeovimExecutable = null,
         string? explicitInitLuaPath = null,
-        IReadOnlyDictionary<string, string>? extraEnvironmentVariables = null)
+        IReadOnlyDictionary<string, string>? extraEnvironmentVariables = null,
+        int? targetLineNumber = null)
     {
         string? exe;
         if (!string.IsNullOrWhiteSpace(explicitNeovimExecutable))
@@ -295,6 +296,10 @@ public static class NeovimEditorService
 
         if (validatedFile is not null)
         {
+            if (targetLineNumber is > 0)
+            {
+                args.Add($"+{targetLineNumber.Value}");
+            }
             // '--' prevents filenames starting with '-' from being parsed as Neovim options.
             args.Add("--");
             args.Add(validatedFile);

@@ -223,13 +223,24 @@ public sealed class WorkspaceViewportControl : Grid
                 _groupHosts[secondaryGroup.GroupId] = secondaryHost;
 
                 Grid.SetColumn(primaryHost.OuterBorder, 0);
-                var divider = new Border { Width = 1, HorizontalAlignment = HorizontalAlignment.Center };
-                divider.SetResourceReference(Border.BackgroundProperty, "BorderSubtleBrush");
-                Grid.SetColumn(divider, 1);
+                var laptopSplitter = new GridSplitter
+                {
+                    Width = 6,
+                    HorizontalAlignment = HorizontalAlignment.Stretch,
+                    VerticalAlignment = VerticalAlignment.Stretch,
+                    ResizeDirection = GridResizeDirection.Columns,
+                    ResizeBehavior = GridResizeBehavior.PreviousAndNext,
+                    ShowsPreview = false,
+                    Focusable = false,
+                    Cursor = Cursors.SizeWE
+                };
+                laptopSplitter.SetResourceReference(Control.BackgroundProperty, "BorderSubtleBrush");
+                AutomationProperties.SetName(laptopSplitter, "Laptop Split Divider");
+                Grid.SetColumn(laptopSplitter, 1);
                 Grid.SetColumn(secondaryHost.OuterBorder, 2);
 
                 splitGrid.Children.Add(primaryHost.OuterBorder);
-                splitGrid.Children.Add(divider);
+                splitGrid.Children.Add(laptopSplitter);
                 splitGrid.Children.Add(secondaryHost.OuterBorder);
 
                 laptopDock.Children.Add(switcherBar);
@@ -269,24 +280,47 @@ public sealed class WorkspaceViewportControl : Grid
         {
             PaneTabGroup g = groups[i];
             bool isActive = string.Equals(g.GroupId, ws.ActiveGroupId, StringComparison.OrdinalIgnoreCase);
+            bool isMounted = _groupHosts.ContainsKey(g.GroupId);
             string label = g.ActivePane?.Title ?? $"Pane {i + 1}";
+            string suffix = isLaptopMode && !isMounted ? " \u2022" : string.Empty;
             string capturedGroupId = g.GroupId;
 
             var btn = new Button
             {
-                Content = $"{i + 1}: {label}",
+                Content = $"{i + 1}: {label}{suffix}",
                 FontSize = 10,
                 FontWeight = isActive ? FontWeights.SemiBold : FontWeights.Normal,
                 Padding = new Thickness(6, 1, 6, 1),
                 Margin = new Thickness(0, 0, 4, 0),
                 Focusable = false,
-                ToolTip = $"Switch compact view to Pane {i + 1} ({label})"
+                ToolTip = isLaptopMode
+                    ? (isMounted ? $"Focus visible Pane {i + 1} ({label})" : $"Reveal offscreen Pane {i + 1} ({label})")
+                    : $"Switch compact view to Pane {i + 1} ({label})"
             };
             btn.SetResourceReference(Control.BackgroundProperty, isActive ? "SurfaceSelectedBrush" : "SurfaceControlBrush");
             btn.SetResourceReference(Control.ForegroundProperty, isActive ? "TextPrimaryBrush" : "TextSecondaryBrush");
             AutomationProperties.SetName(btn, $"Compact Switch Pane {i + 1}: {label}");
             btn.Click += (_, _) => PaneFocused?.Invoke(capturedGroupId);
             _compactGroupSwitcherPanel.Children.Add(btn);
+        }
+
+        if (isLaptopMode && !string.IsNullOrWhiteSpace(ws.ActiveGroupId))
+        {
+            string activeGroupId = ws.ActiveGroupId;
+            var btnFullWidth = new Button
+            {
+                Content = "Full Width",
+                FontSize = 10,
+                Padding = new Thickness(6, 1, 6, 1),
+                Margin = new Thickness(6, 0, 0, 0),
+                Focusable = false,
+                ToolTip = "Expand active pane to full width (toggle maximize)"
+            };
+            btnFullWidth.SetResourceReference(Control.BackgroundProperty, "SurfaceControlBrush");
+            btnFullWidth.SetResourceReference(Control.ForegroundProperty, "TextPrimaryBrush");
+            AutomationProperties.SetName(btnFullWidth, "Toggle Laptop Full Width");
+            btnFullWidth.Click += (_, _) => ToggleMaximizeRequested?.Invoke(activeGroupId);
+            _compactGroupSwitcherPanel.Children.Add(btnFullWidth);
         }
     }
 

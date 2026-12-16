@@ -1008,10 +1008,32 @@ public partial class MainWindow : Window
 
         TerminalPaneRuntime? boundTab = _activeTerminalRuntime;
         TerminalShellProfile profile = boundTab?.Profile ?? TerminalShellProfile.PowerShell;
-        string cwd = boundTab?.Buffer.CurrentWorkingDirectory ?? boundTab?.Session.InitialWorkingDirectory ?? _currentFileBrowserDir;
+        WorkspaceTabState? activeWs = _workspaceEngine.ActiveWorkspace;
+        string cwd = boundTab?.Buffer.CurrentWorkingDirectory
+            ?? boundTab?.Session.InitialWorkingDirectory
+            ?? activeWs?.ProjectRootPath
+            ?? _currentFileBrowserDir;
         bool settingsAllowsLlm = !_effectiveSettings.Assistant.Mode.Equals("DeterministicOnly", StringComparison.OrdinalIgnoreCase);
         bool useLlm = settingsAllowsLlm && (ChkUseLocalLlm.IsChecked == true);
         string? contextFile = _assistantContextFile;
+        if (string.IsNullOrWhiteSpace(contextFile) && activeWs is not null)
+        {
+            PaneTabGroup? activeGroup = DynamicWorkspaceEngine.EnumerateGroups(activeWs.Root)
+                .FirstOrDefault(g => string.Equals(g.GroupId, activeWs.ActiveGroupId, StringComparison.OrdinalIgnoreCase));
+            contextFile = activeGroup?.ActivePane?.TargetFilePath;
+        }
+        string? latestVerifyHeadline = null;
+        if (activeWs is not null)
+        {
+            latestVerifyHeadline = DynamicWorkspaceEngine.EnumerateGroups(activeWs.Root)
+                .SelectMany(g => g.Tabs)
+                .Where(t => t.PaneType == WorkspacePaneType.Verification)
+                .Select(t => _paneRegistry.GetSurface(t.PaneId)?.VerificationControl?.LastReceipt?.DisplayHeadline
+                    ?? _paneRegistry.GetSurface(t.PaneId)?.VerificationControl?.LastVerificationSummary)
+                .FirstOrDefault(s => !string.IsNullOrWhiteSpace(s));
+        }
+        if (!string.IsNullOrWhiteSpace(latestVerifyHeadline))
+            TxtAssistantRuntime.Text = $"Context: {activeWs?.ProjectId ?? activeWs?.Name ?? "Workspace"} · Verify: {latestVerifyHeadline}";
 
         AssistantResponse resp;
         try
@@ -1659,6 +1681,7 @@ public partial class MainWindow : Window
             new("WORKSPACE", "Preset: Development (Files + Terminal)", string.Empty, "workspace layout dev", () => OpenPresetWorkspace(WorkspacePresetKind.Development)),
             new("WORKSPACE", "Preset: Project Workspace", string.Empty, "workspace layout projects files", () => OpenPresetWorkspace(WorkspacePresetKind.ProjectWorkspace)),
             new("WORKSPACE", "Duplicate Workspace Layout", string.Empty, "clone workspace", DuplicateActiveWorkspaceLayout),
+            new("WORKSPACE", "Focus Verification for Project", string.Empty, "verify utavo test plan editor", () => { if (_workspaceEngine.ActiveWorkspaceId is { } id) OpenOrFocusVerificationForWorkspace(id); }),
             new("WORKSPACE", "Save Workspace Layout", string.Empty, "persist named layout", () => SaveWorkspaceLayoutsToSettings(silent: false)),
             new("WORKSPACE", "New Independent Window", Chord("window.new"), "window spawn", OpenNewIndependentWindow),
 

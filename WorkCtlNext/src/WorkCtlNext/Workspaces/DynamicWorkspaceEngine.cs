@@ -230,6 +230,17 @@ public sealed class DynamicWorkspaceEngine
         return (null, null);
     }
 
+    public long SetWorkspaceProjectContext(WorkspaceTabState ws, string? projectId, string? projectRootPath)
+    {
+        bool changed = !string.Equals(ws.ProjectId, projectId, StringComparison.OrdinalIgnoreCase)
+            || !string.Equals(ws.ProjectRootPath, projectRootPath, StringComparison.OrdinalIgnoreCase);
+        ws.ProjectId = string.IsNullOrWhiteSpace(projectId) ? null : projectId.Trim();
+        ws.ProjectRootPath = string.IsNullOrWhiteSpace(projectRootPath) ? null : projectRootPath.Trim();
+        if (changed)
+            ws.ContextGeneration++;
+        return ws.ContextGeneration;
+    }
+
     public bool UpdatePaneMetadata(
         WorkspaceTabState ws,
         string paneId,
@@ -239,7 +250,10 @@ public sealed class DynamicWorkspaceEngine
         bool clearProjectId = false,
         string? shellProfileId = null,
         string? shellExecutable = null,
-        string? targetFilePath = null)
+        string? targetFilePath = null,
+        PaneContextSyncMode? contextSyncMode = null,
+        string? previewRunId = null,
+        bool clearPreviewRunId = false)
     {
         foreach (PaneTabGroup group in EnumerateGroups(ws.Root))
         {
@@ -253,7 +267,9 @@ public sealed class DynamicWorkspaceEngine
                 WorkingDirectory = workingDirectory ?? cur.WorkingDirectory,
                 ShellProfileId = shellProfileId ?? cur.ShellProfileId,
                 ShellExecutable = shellExecutable ?? cur.ShellExecutable,
-                TargetFilePath = targetFilePath ?? cur.TargetFilePath
+                TargetFilePath = targetFilePath ?? cur.TargetFilePath,
+                ContextSyncMode = contextSyncMode ?? cur.ContextSyncMode,
+                PreviewRunId = clearPreviewRunId ? null : (previewRunId ?? cur.PreviewRunId)
             };
             return true;
         }
@@ -602,7 +618,8 @@ public sealed class DynamicWorkspaceEngine
 
     /// <summary>
     /// Switches an existing workspace between Focused Coding ("CodingWorkspace") and Quad ("QuadWorkspace") layouts
-    /// while preserving all existing pane descriptors, PaneIds, live SessionIds, and working directories.
+    /// while preserving all existing pane descriptors, PaneIds, live SessionIds, working directories,
+    /// active internal tabs (e.g., Editor B instead of resetting to Editor A), focused role, and compatible maximize state.
     /// </summary>
     public WorkspaceOperationResult SwitchWorkspacePresetPreservingPanes(WorkspaceTabState ws, string targetPreset)
     {
@@ -611,8 +628,16 @@ public sealed class DynamicWorkspaceEngine
             || string.Equals(targetPreset, "Coding4Pane", StringComparison.OrdinalIgnoreCase);
         string normalizedPreset = toQuad ? "QuadWorkspace" : "CodingWorkspace";
 
-        List<WorkspacePaneDescriptor> existing = EnumerateGroups(ws.Root).SelectMany(g => g.Tabs).ToList();
-        string? sharedDir = existing.FirstOrDefault(p => !string.IsNullOrWhiteSpace(p.WorkingDirectory))?.WorkingDirectory;
+        List<PaneTabGroup> priorGroups = EnumerateGroups(ws.Root).ToList();
+        PaneTabGroup? priorActiveGroup = priorGroups.FirstOrDefault(g => string.Equals(g.GroupId, ws.ActiveGroupId, StringComparison.OrdinalIgnoreCase));
+        string? priorFocusedPaneId = priorActiveGroup?.ActivePane?.PaneId;
+        string? priorMaximizedPaneId = ws.MaximizedPaneId;
+        var priorActivePaneIds = new HashSet<string>(
+            priorGroups.Select(g => g.ActivePane?.PaneId).Where(id => !string.IsNullOrWhiteSpace(id))!,
+            StringComparer.OrdinalIgnoreCase);
+
+        List<WorkspacePaneDescriptor> existing = priorGroups.SelectMany(g => g.Tabs).ToList();
+        string? sharedDir = ws.ProjectRootPath ?? existing.FirstOrDefault(p => !string.IsNullOrWhiteSpace(p.WorkingDirectory))?.WorkingDirectory;
         string? sharedProject = ws.ProjectId ?? existing.FirstOrDefault(p => !string.IsNullOrWhiteSpace(p.ProjectId))?.ProjectId;
 
         WorkspacePaneDescriptor TakeOrCreate(WorkspacePaneType type, string defaultTitle)
@@ -643,11 +668,27 @@ public sealed class DynamicWorkspaceEngine
             return g;
         }
 
+        void RestoreGroupActiveTab(PaneTabGroup group)
+        {
+            if (group.Tabs.Count == 0) return;
+            if (!string.IsNullOrWhiteSpace(priorFocusedPaneId)
+                && group.Tabs.Any(t => string.Equals(t.PaneId, priorFocusedPaneId, StringComparison.OrdinalIgnoreCase)))
+            {
+                group.ActivePaneId = priorFocusedPaneId;
+                return;
+            }
+            WorkspacePaneDescriptor? matchedActive = group.Tabs.FirstOrDefault(t => priorActivePaneIds.Contains(t.PaneId));
+            group.ActivePaneId = matchedActive?.PaneId ?? group.Tabs[0].PaneId;
+        }
+
         WorkspacePaneDescriptor editor = TakeOrCreate(WorkspacePaneType.Editor, "Editor");
         WorkspacePaneDescriptor terminal = TakeOrCreate(WorkspacePaneType.Terminal, "Terminal");
         WorkspacePaneDescriptor files = TakeOrCreate(WorkspacePaneType.Files, "Files");
         WorkspacePaneDescriptor verification = TakeOrCreate(WorkspacePaneType.Verification, "Verification");
         WorkspacePaneDescriptor preview = TakeOrCreate(WorkspacePaneType.VisualPreview, "Preview");
+
+        PaneTabGroup[] rebuiltGroups;
+        PaneTabGroup fallbackActiveGroup;
 
         if (toQuad)
         {
@@ -669,12 +710,14 @@ public sealed class DynamicWorkspaceEngine
                 }
             }
 
+            rebuiltGroups = [topLeft, topRight, bottomLeft, bottomRight];
+            fallbackActiveGroup = topLeft;
+
             WorkspaceLayoutNode topRow = WorkspaceLayoutNode.CreateSplit(
                 SplitOrientation.Vertical, WorkspaceLayoutNode.CreateLeaf(topLeft), WorkspaceLayoutNode.CreateLeaf(topRight), ratio: 0.56);
             WorkspaceLayoutNode bottomRow = WorkspaceLayoutNode.CreateSplit(
                 SplitOrientation.Vertical, WorkspaceLayoutNode.CreateLeaf(bottomLeft), WorkspaceLayoutNode.CreateLeaf(bottomRight), ratio: 0.50);
             ws.Root = WorkspaceLayoutNode.CreateSplit(SplitOrientation.Horizontal, topRow, bottomRow, ratio: 0.64);
-            ws.ActiveGroupId = topLeft.GroupId;
         }
         else
         {
@@ -693,22 +736,38 @@ public sealed class DynamicWorkspaceEngine
                 }
             }
 
+            rebuiltGroups = [leftNav, mainEditor, bottomTools];
+            fallbackActiveGroup = mainEditor;
+
             WorkspaceLayoutNode rightStack = WorkspaceLayoutNode.CreateSplit(
                 SplitOrientation.Horizontal, WorkspaceLayoutNode.CreateLeaf(mainEditor), WorkspaceLayoutNode.CreateLeaf(bottomTools), ratio: 0.68);
             ws.Root = WorkspaceLayoutNode.CreateSplit(
                 SplitOrientation.Vertical, WorkspaceLayoutNode.CreateLeaf(leftNav), rightStack, ratio: 0.22);
-            ws.ActiveGroupId = mainEditor.GroupId;
         }
 
+        foreach (PaneTabGroup group in rebuiltGroups)
+            RestoreGroupActiveTab(group);
+
+        PaneTabGroup? preservedActiveGroup = !string.IsNullOrWhiteSpace(priorFocusedPaneId)
+            ? rebuiltGroups.FirstOrDefault(g => g.Tabs.Any(t => string.Equals(t.PaneId, priorFocusedPaneId, StringComparison.OrdinalIgnoreCase)))
+            : null;
+        PaneTabGroup chosenActiveGroup = preservedActiveGroup ?? fallbackActiveGroup;
+        ws.ActiveGroupId = chosenActiveGroup.GroupId;
         ws.PresetName = normalizedPreset;
-        ws.MaximizedPaneId = null;
+
+        bool maximizedStillPresent = !string.IsNullOrWhiteSpace(priorMaximizedPaneId)
+            && rebuiltGroups.Any(g => g.Tabs.Any(t => string.Equals(t.PaneId, priorMaximizedPaneId, StringComparison.OrdinalIgnoreCase)));
+        ws.MaximizedPaneId = maximizedStillPresent ? priorMaximizedPaneId : null;
+
+        string activePaneId = chosenActiveGroup.ActivePane?.PaneId ?? editor.PaneId;
         Emit("workspace.preset_switched", "ok", new Dictionary<string, string>
         {
             ["workspace_id"] = ws.WorkspaceId,
             ["preset"] = normalizedPreset,
-            ["pane_count"] = CountPanes(ws.Root).ToString()
+            ["pane_count"] = CountPanes(ws.Root).ToString(),
+            ["active_pane_id"] = activePaneId
         });
-        return new WorkspaceOperationResult(true, editor.PaneId, ws.ActiveGroupId, $"Switched layout to {normalizedPreset} (live sessions preserved).");
+        return new WorkspaceOperationResult(true, activePaneId, ws.ActiveGroupId, $"Switched layout to {normalizedPreset} (working position and live sessions preserved).");
     }
 
     public WorkspaceOperationResult SplitActiveGroup(
@@ -1014,6 +1073,7 @@ public sealed class DynamicWorkspaceEngine
     {
         WorkspaceName = ws.Name,
         ProjectId = ws.ProjectId,
+        ProjectRootPath = ws.ProjectRootPath,
         PresetName = ws.PresetName,
         Root = CloneNode(ws.Root, stripLiveSessions: true),
         ActiveGroupId = ws.ActiveGroupId
@@ -1072,6 +1132,7 @@ public sealed class DynamicWorkspaceEngine
         {
             Name = string.IsNullOrWhiteSpace(persisted.WorkspaceName) ? "Workspace" : persisted.WorkspaceName.Trim(),
             ProjectId = persisted.ProjectId,
+            ProjectRootPath = persisted.ProjectRootPath,
             PresetName = persisted.PresetName,
             Root = freshRoot,
             ActiveGroupId = activeGroup,

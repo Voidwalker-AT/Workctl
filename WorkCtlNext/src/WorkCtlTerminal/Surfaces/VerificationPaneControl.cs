@@ -6,6 +6,7 @@ using System.Windows.Controls;
 using System.Windows.Media;
 using WorkCtlNext.Core;
 using WorkCtlNext.Providers;
+using WorkCtlNext.Workspaces;
 
 namespace WorkCtlTerminal.Surfaces;
 
@@ -15,8 +16,9 @@ public enum VerificationOperationState
     Planning,
     PlanReady,
     Running,
-    Cancelling,
-    Cancelled,
+    Stopping,
+    Stopped,
+    StopUnconfirmed,
     Completed,
     Failed,
     Unavailable
@@ -47,6 +49,8 @@ public sealed class VerificationPaneControl : UserControl
     private readonly Button _btnUtavoVerify;
     private readonly Button _btnUtavoResults;
     private readonly Button _btnCancelRun;
+    private readonly Button _btnOpenFailure;
+    private readonly Button _btnOpenEvidence;
     private readonly Button _btnRefreshUlvo;
     private readonly Button _btnToggleDiagnostics;
 
@@ -57,9 +61,14 @@ public sealed class VerificationPaneControl : UserControl
     private string? _resolvedProjectName;
     private string? _resolvedConsolidatedPlanId;
     private string? _planWorkingDirectory;
+    private UtavoPlanBinding? _approvedPlanBinding;
+    private UtavoVerifyReceiptSummary? _lastReceipt;
+    private string? _previewableEvidenceFilePath;
     private bool _isRunning;
-    private bool _isCancelling;
+    private bool _isStopping;
+    private bool _stopUnconfirmed;
     private bool _initialRefreshStarted;
+    private long _contextGeneration = 1;
     private long _ulvoRefreshSeq;
     private long _utavoRunSeq;
     private CancellationTokenSource? _ulvoCts;
@@ -69,12 +78,20 @@ public sealed class VerificationPaneControl : UserControl
     private string? _pinnedUtavoIdentityKey;
     private string? _cachedUtavoVersion;
 
+    public event Action<string, int, string?>? OpenFailureLocationRequested;
+    public event Action<string, string?, string?>? OpenEvidenceInPreviewRequested;
+
     public VerificationOperationState OperationState { get; private set; } = VerificationOperationState.Idle;
+    public PaneContextSyncMode ContextSyncMode { get; set; } = PaneContextSyncMode.FollowWorkspace;
+    public long ContextGeneration => Volatile.Read(ref _contextGeneration);
     public TimeSpan VerificationRunTimeout { get; set; } = TimeSpan.FromSeconds(180);
+    public TimeSpan CancelGraceWindow { get; set; } = TimeSpan.FromSeconds(3);
     public string WorkingDirectory => _workingDirectory;
     public bool HasValidWorkingDirectory => _hasValidWorkingDirectory;
     public string? LastVerificationSummary { get; private set; }
     public VerificationOperationKind? LastOperationKind { get; private set; }
+    public UtavoVerifyReceiptSummary? LastReceipt => _lastReceipt;
+    public UtavoPlanBinding? ApprovedPlanBinding => _approvedPlanBinding;
     public string? ResolvedUlvoRuntimeSummary { get; private set; }
     public string? ResolvedUtavoIdentitySummary { get; private set; }
     public string? ResolvedUtavoProjectId => _resolvedUtavoProjectId;
@@ -160,12 +177,20 @@ public sealed class VerificationPaneControl : UserControl
         _btnCancelRun = MakeButton("Cancel", "Verification Cancel", () => _ = CancelActiveRunAsync());
         _btnCancelRun.IsEnabled = false;
         _btnCancelRun.Visibility = Visibility.Collapsed;
+        _btnOpenFailure = MakeButton("Open Failure", "Verification Open Failure Location", OnOpenFailureLocationClick);
+        _btnOpenFailure.IsEnabled = false;
+        _btnOpenFailure.Visibility = Visibility.Collapsed;
+        _btnOpenEvidence = MakeButton("Open Evidence", "Verification Open Evidence in Preview", OnOpenEvidenceInPreviewClick);
+        _btnOpenEvidence.IsEnabled = false;
+        _btnOpenEvidence.Visibility = Visibility.Collapsed;
         _btnToggleDiagnostics = MakeButton("Details \u25BE", "Verification Toggle Diagnostics", ToggleDiagnosticsPanel);
 
         buttons.Children.Add(_btnUtavoPlan);
         buttons.Children.Add(_btnUtavoVerify);
         buttons.Children.Add(_btnUtavoResults);
         buttons.Children.Add(_btnCancelRun);
+        buttons.Children.Add(_btnOpenFailure);
+        buttons.Children.Add(_btnOpenEvidence);
         buttons.Children.Add(_btnToggleDiagnostics);
 
         _statusLineText = new TextBlock
@@ -280,30 +305,42 @@ public sealed class VerificationPaneControl : UserControl
         _btnToggleDiagnostics.Content = show ? "Details \u25B4" : "Details \u25BE";
     }
 
-    public void UpdateProjectContext(string? projectId, string? workingDirectory)
+    public void ApplyWorkspaceProjectContext(string? projectId, string? workingDirectory, long contextGeneration)
+    {
+        if (ContextSyncMode != PaneContextSyncMode.FollowWorkspace)
+            return;
+        UpdateProjectContext(projectId, workingDirectory, contextGeneration);
+    }
+
+    public void UpdateProjectContext(string? projectId, string? workingDirectory, long? contextGeneration = null)
     {
         _projectId = string.IsNullOrWhiteSpace(projectId) ? null : projectId.Trim();
         _hasValidWorkingDirectory = !string.IsNullOrWhiteSpace(workingDirectory) && Directory.Exists(workingDirectory);
         _workingDirectory = _hasValidWorkingDirectory
             ? Path.GetFullPath(workingDirectory!.Trim())
             : (workingDirectory?.Trim() ?? string.Empty);
+        _contextGeneration = contextGeneration ?? (_contextGeneration + 1);
 
-        // Clear all state, output, and resolved plans from the prior project context so Project A cannot leak into Project B.
+        // Clear all state, output, bindings, and receipts from the prior project context so Project A cannot leak into Project B.
         _resolvedUtavoProjectId = null;
         _resolvedProjectName = null;
         _resolvedConsolidatedPlanId = null;
         _planWorkingDirectory = null;
+        _approvedPlanBinding = null;
+        _lastReceipt = null;
+        _previewableEvidenceFilePath = null;
         LastVerificationSummary = null;
         LastOperationKind = null;
         _pinnedUtavoExe = null;
         _pinnedUtavoIdentityKey = null;
 
-        // Invalidate any in-flight ULVO probe or UTAVO command for the prior project context.
+        // Invalidate any in-flight ULVO probe, UTAVO command, or unconfirmed-stop continuation for the prior project context.
         Interlocked.Increment(ref _ulvoRefreshSeq);
         Interlocked.Increment(ref _utavoRunSeq);
         try { _ulvoCts?.Cancel(); } catch { }
         try { _utavoCts?.Cancel(); } catch { }
-        _isCancelling = false;
+        _isStopping = false;
+        _stopUnconfirmed = false;
 
         OperationState = _hasValidWorkingDirectory ? VerificationOperationState.Idle : VerificationOperationState.Unavailable;
         _projectHeaderText.Text = FormatHeaderTitle();
@@ -314,6 +351,21 @@ public sealed class VerificationPaneControl : UserControl
             ? $"Context switched to {_workingDirectory}.\nClick 'Plan Verify' to resolve a registered UTAVO project and plan."
             : "Verification unavailable: active project directory is empty or does not exist.";
         SetRunning(false);
+    }
+
+    private void OnOpenFailureLocationClick()
+    {
+        UtavoFailureLocation? loc = _lastReceipt?.FailureLocations?.FirstOrDefault();
+        if (loc is null || string.IsNullOrWhiteSpace(loc.FilePath))
+            return;
+        OpenFailureLocationRequested?.Invoke(loc.FilePath, loc.LineNumber, loc.TestName);
+    }
+
+    private void OnOpenEvidenceInPreviewClick()
+    {
+        if (string.IsNullOrWhiteSpace(_previewableEvidenceFilePath) || !File.Exists(_previewableEvidenceFilePath))
+            return;
+        OpenEvidenceInPreviewRequested?.Invoke(_previewableEvidenceFilePath, _lastReceipt?.RunId, _resolvedUtavoProjectId ?? _projectId);
     }
 
     private static Button MakeButton(string label, string automationName, Action onClick)
@@ -336,43 +388,94 @@ public sealed class VerificationPaneControl : UserControl
 
     public async Task CancelActiveRunAsync()
     {
-        if (!_isRunning || _isCancelling) return;
-        _isCancelling = true;
-        OperationState = VerificationOperationState.Cancelling;
-        SetRunning(true);
-        _statusLineText.Text = $"Cancelling \u00B7 Waiting for UTAVO process exit ({ShortenPath(_workingDirectory)})...";
+        if (!_isRunning || _isStopping) return;
 
-        Interlocked.Increment(ref _utavoRunSeq);
+        long capturedContextGen = _contextGeneration;
+        _isStopping = true;
+        _stopUnconfirmed = false;
+        OperationState = VerificationOperationState.Stopping;
+        SetRunning(true);
+        _statusLineText.Text = $"Stopping \u00B7 Waiting for UTAVO process exit ({ShortenPath(_workingDirectory)})...";
+
+        long cancelSeq = Interlocked.Increment(ref _utavoRunSeq);
         try { _utavoCts?.Cancel(); } catch { }
 
         Task? runningTask = _activeUtavoTask;
-        if (runningTask is not null && !runningTask.IsCompleted)
+        bool confirmedExited = runningTask is null || runningTask.IsCompleted;
+        if (runningTask is not null && !confirmedExited)
         {
             try
             {
-                await Task.WhenAny(runningTask, Task.Delay(TimeSpan.FromSeconds(3))).ConfigureAwait(true);
+                Task completed = await Task.WhenAny(runningTask, Task.Delay(CancelGraceWindow)).ConfigureAwait(true);
+                confirmedExited = ReferenceEquals(completed, runningTask) || runningTask.IsCompleted;
             }
             catch
             {
-                // Cancellation already requested; ignore child exception
+                confirmedExited = runningTask.IsCompleted;
             }
         }
 
-        _isCancelling = false;
-        OperationState = _hasValidWorkingDirectory ? VerificationOperationState.Cancelled : VerificationOperationState.Unavailable;
+        // Generation-bound guard: if the user switched to Project B (or started a new context) while stopping Project A,
+        // never overwrite Project B's status or operation state.
+        if (_contextGeneration != capturedContextGen || Volatile.Read(ref _utavoRunSeq) != cancelSeq)
+            return;
+
+        _isStopping = false;
+        if (confirmedExited)
+        {
+            _stopUnconfirmed = false;
+            OperationState = _hasValidWorkingDirectory ? VerificationOperationState.Stopped : VerificationOperationState.Unavailable;
+            SetRunning(false);
+            _statusLineText.Text = $"Stopped \u00B7 {ShortenPath(_workingDirectory)}";
+            return;
+        }
+
+        // Process exit was NOT confirmed within the grace window: enter StopUnconfirmed and keep conflicting actions disabled.
+        _stopUnconfirmed = true;
+        OperationState = VerificationOperationState.StopUnconfirmed;
         SetRunning(false);
-        _statusLineText.Text = $"Cancelled \u00B7 {ShortenPath(_workingDirectory)}";
+        _statusLineText.Text = $"Stop Unconfirmed \u00B7 UTAVO process has not confirmed exit ({ShortenPath(_workingDirectory)})";
+
+        if (runningTask is not null)
+        {
+            _ = runningTask.ContinueWith(_ =>
+            {
+                void FinalizeLateExit()
+                {
+                    if (_contextGeneration != capturedContextGen || Volatile.Read(ref _utavoRunSeq) != cancelSeq || !_stopUnconfirmed)
+                        return;
+                    _stopUnconfirmed = false;
+                    OperationState = _hasValidWorkingDirectory ? VerificationOperationState.Stopped : VerificationOperationState.Unavailable;
+                    SetRunning(false);
+                    _statusLineText.Text = $"Stopped \u00B7 Process exit confirmed ({ShortenPath(_workingDirectory)})";
+                }
+
+                if (Dispatcher.CheckAccess())
+                    FinalizeLateExit();
+                else
+                    Dispatcher.BeginInvoke(FinalizeLateExit);
+            }, TaskScheduler.Default);
+        }
     }
 
     private void SetRunning(bool running)
     {
         _isRunning = running;
-        bool canRunGlobal = !running && !_isCancelling;
+        bool blockedByStop = _isStopping || _stopUnconfirmed;
+        bool canRunGlobal = !running && !blockedByStop;
         bool canRunProject = canRunGlobal && _hasValidWorkingDirectory;
         bool hasPlanForCurrentDir = canRunProject
+            && _approvedPlanBinding is not null
             && !string.IsNullOrWhiteSpace(_resolvedUtavoProjectId)
             && !string.IsNullOrWhiteSpace(_resolvedConsolidatedPlanId)
-            && string.Equals(_planWorkingDirectory, _workingDirectory, StringComparison.OrdinalIgnoreCase);
+            && string.Equals(_planWorkingDirectory, _workingDirectory, StringComparison.OrdinalIgnoreCase)
+            && _approvedPlanBinding.ContextGeneration == _contextGeneration;
+
+        bool hasFailureLocation = canRunGlobal
+            && _lastReceipt?.FailureLocations is { Count: > 0 };
+        bool hasPreviewableEvidence = canRunGlobal
+            && !string.IsNullOrWhiteSpace(_previewableEvidenceFilePath)
+            && File.Exists(_previewableEvidenceFilePath);
 
         _btnUtavoInfo.IsEnabled = canRunGlobal;
         _btnUtavoDoctor.IsEnabled = canRunGlobal;
@@ -381,16 +484,30 @@ public sealed class VerificationPaneControl : UserControl
         _btnUtavoPlan.IsEnabled = canRunProject;
         _btnUtavoVerify.IsEnabled = hasPlanForCurrentDir;
         _btnUtavoResults.IsEnabled = canRunProject;
-        _btnCancelRun.IsEnabled = running && !_isCancelling;
+        _btnCancelRun.IsEnabled = running && !_isStopping;
+        _btnOpenFailure.IsEnabled = hasFailureLocation;
+        _btnOpenFailure.Visibility = hasFailureLocation ? Visibility.Visible : Visibility.Collapsed;
+        _btnOpenEvidence.IsEnabled = hasPreviewableEvidence;
+        _btnOpenEvidence.Visibility = hasPreviewableEvidence ? Visibility.Visible : Visibility.Collapsed;
 
-        // Strictly operation-state-driven primary action bar (2-3 relevant controls per state)
-        if (_isCancelling || OperationState == VerificationOperationState.Cancelling)
+        // Strictly operation-state-driven primary action bar (1 primary action + relevant secondary controls)
+        if (_isStopping || OperationState == VerificationOperationState.Stopping)
         {
             _btnUtavoPlan.Visibility = Visibility.Collapsed;
             _btnUtavoVerify.Visibility = Visibility.Collapsed;
             _btnUtavoResults.Visibility = Visibility.Collapsed;
             _btnCancelRun.Visibility = Visibility.Visible;
-            _btnCancelRun.Content = "Cancelling...";
+            _btnCancelRun.Content = "Stopping...";
+            return;
+        }
+
+        if (_stopUnconfirmed || OperationState == VerificationOperationState.StopUnconfirmed)
+        {
+            _btnUtavoPlan.Visibility = Visibility.Visible;
+            _btnUtavoPlan.Content = "Plan Verify";
+            _btnUtavoVerify.Visibility = Visibility.Collapsed;
+            _btnUtavoResults.Visibility = Visibility.Visible;
+            _btnCancelRun.Visibility = Visibility.Collapsed;
             return;
         }
 
@@ -433,7 +550,7 @@ public sealed class VerificationPaneControl : UserControl
                 _btnUtavoResults.Visibility = Visibility.Visible;
                 break;
 
-            default: // Idle, Cancelled, Unavailable
+            default: // Idle, Stopped, Unavailable
                 _btnUtavoPlan.Visibility = Visibility.Visible;
                 _btnUtavoPlan.Content = "Plan Verify";
                 _btnUtavoVerify.Visibility = Visibility.Collapsed;
@@ -539,7 +656,7 @@ public sealed class VerificationPaneControl : UserControl
 
     public async Task PlanVerificationAsync()
     {
-        if (_isRunning || _isCancelling) return;
+        if (_isRunning || _isStopping || _stopUnconfirmed) return;
         if (!_hasValidWorkingDirectory || !Directory.Exists(_workingDirectory))
         {
             OperationState = VerificationOperationState.Unavailable;
@@ -553,16 +670,17 @@ public sealed class VerificationPaneControl : UserControl
         if (utavoExe is null) return;
 
         long runSeq = BeginUtavoRun(VerificationOperationState.Planning, out CancellationToken ct, out string capturedDir);
+        long capturedContextGen = _contextGeneration;
         var sw = Stopwatch.StartNew();
         _statusLineText.Text = $"Planning · utavo project list + verify plan ({ShortenPath(capturedDir)})...";
         _outputBox.Text = $"[VerificationPlanning] {utavoExe}\n$ utavo project list --json\n(resolving registered UTAVO project for {capturedDir}...)\n";
 
-        Task runTask = PlanVerificationCoreAsync(utavoExe, runSeq, capturedDir, sw, ct);
+        Task runTask = PlanVerificationCoreAsync(utavoExe, runSeq, capturedContextGen, capturedDir, sw, ct);
         _activeUtavoTask = runTask;
         await runTask.ConfigureAwait(true);
     }
 
-    private async Task PlanVerificationCoreAsync(string utavoExe, long runSeq, string capturedDir, Stopwatch sw, CancellationToken ct)
+    private async Task PlanVerificationCoreAsync(string utavoExe, long runSeq, long capturedContextGen, string capturedDir, Stopwatch sw, CancellationToken ct)
     {
         try
         {
@@ -573,7 +691,7 @@ public sealed class VerificationPaneControl : UserControl
                 timeout: TimeSpan.FromSeconds(25),
                 cancellationToken: ct).ConfigureAwait(true);
 
-            if (runSeq != Volatile.Read(ref _utavoRunSeq) || ct.IsCancellationRequested)
+            if (runSeq != Volatile.Read(ref _utavoRunSeq) || _contextGeneration != capturedContextGen || ct.IsCancellationRequested)
                 return;
 
             if (listRes.TimedOut || listRes.ExitCode != 0)
@@ -596,6 +714,7 @@ public sealed class VerificationPaneControl : UserControl
                 _resolvedProjectName = null;
                 _resolvedConsolidatedPlanId = null;
                 _planWorkingDirectory = null;
+                _approvedPlanBinding = null;
                 bool cfgRequired = resolution.MatchKind is UtavoProjectMatchKind.Unregistered or UtavoProjectMatchKind.Ambiguous;
                 OperationState = resolution.MatchKind == UtavoProjectMatchKind.InvalidDirectory
                     ? VerificationOperationState.Unavailable
@@ -609,16 +728,17 @@ public sealed class VerificationPaneControl : UserControl
             }
 
             UtavoRegisteredProject project = resolution.MatchedProject;
+            string canonicalProjectRoot = Directory.Exists(project.Path) ? Path.GetFullPath(project.Path) : capturedDir;
             _statusLineText.Text = $"Planning · utavo verify plan {project.ProjectId} --json ({resolution.MatchKind})...";
             SubprocessResult planRes = await _runner.RunAsync(
                 utavoExe,
                 UtavoVerificationContract.BuildVerifyPlanArgs(project.ProjectId),
-                workingDirectory: project.Path,
+                workingDirectory: canonicalProjectRoot,
                 timeout: TimeSpan.FromSeconds(30),
                 cancellationToken: ct).ConfigureAwait(true);
             sw.Stop();
 
-            if (runSeq != Volatile.Read(ref _utavoRunSeq) || ct.IsCancellationRequested)
+            if (runSeq != Volatile.Read(ref _utavoRunSeq) || _contextGeneration != capturedContextGen || ct.IsCancellationRequested)
                 return;
 
             UtavoVerifyPlanSummary summary = UtavoVerificationContract.ParseVerifyPlanOutput(
@@ -626,16 +746,40 @@ public sealed class VerificationPaneControl : UserControl
 
             if (summary.Succeeded && !string.IsNullOrWhiteSpace(summary.ConsolidatedPlanId))
             {
+                (string effectiveDbPath, _, _) = UtavoProvider.ResolveEffectiveDatabasePath();
+                IReadOnlyList<string> selectedSuiteIds = summary.SelectedSuites?.Select(s => s.SuiteId).ToList() ?? [];
+                // Resolve provider version before binding if startup probe has not cached it yet,
+                // preventing a spurious version-mismatch drift invalidation on Run Approved Plan.
+                if (string.IsNullOrWhiteSpace(_cachedUtavoVersion) && !string.IsNullOrWhiteSpace(utavoExe) && File.Exists(utavoExe))
+                {
+                    SubprocessResult verRes = await _runner.RunAsync(utavoExe, ["--version"], workingDirectory: null, timeout: TimeSpan.FromSeconds(10), cancellationToken: ct).ConfigureAwait(true);
+                    if (!verRes.StartFailed && verRes.ExitCode == 0 && !string.IsNullOrWhiteSpace(verRes.Stdout))
+                        _cachedUtavoVersion = verRes.Stdout.Trim();
+                }
                 _resolvedUtavoProjectId = project.ProjectId;
                 _resolvedProjectName = project.Name;
                 _resolvedConsolidatedPlanId = summary.ConsolidatedPlanId;
                 _planWorkingDirectory = capturedDir;
+                _approvedPlanBinding = new UtavoPlanBinding(
+                    RealExecutablePath: utavoExe,
+                    ProviderVersion: _cachedUtavoVersion,
+                    EffectiveDatabasePath: effectiveDbPath,
+                    RegisteredProjectId: project.ProjectId,
+                    CanonicalProjectRoot: canonicalProjectRoot,
+                    ConsolidatedPlanId: summary.ConsolidatedPlanId,
+                    SelectedSuiteIds: selectedSuiteIds,
+                    Policy: summary.Policy,
+                    Seed: summary.Seed,
+                    ContextGeneration: capturedContextGen);
                 OperationState = VerificationOperationState.PlanReady;
                 string statusWord = FormatOutcomeLabel(VerificationOperationKind.VerificationPlanning, 0, false, receiptPassed: true);
                 LastOperationKind = VerificationOperationKind.VerificationPlanning;
-                LastVerificationSummary = $"[VerificationPlanning] {statusWord} · project={project.Name} plan={summary.ConsolidatedPlanId} ({sw.ElapsedMilliseconds}ms)";
+                string suiteNote = selectedSuiteIds.Count > 0
+                    ? $"suites={string.Join(",", selectedSuiteIds)}"
+                    : "suites=none (qualification only)";
+                LastVerificationSummary = $"[VerificationPlanning] {statusWord} · project={project.Name} plan={summary.ConsolidatedPlanId} · {suiteNote} ({sw.ElapsedMilliseconds}ms)";
                 _statusLineText.Text = LastVerificationSummary;
-                _outputBox.Text = $"[VerificationPlanning] {utavoExe}\n$ utavo verify plan {project.ProjectId} --json\n[{statusWord} · {sw.ElapsedMilliseconds}ms]\nProject: {project.Name} ({project.ProjectId})\nMatch: {resolution.MatchKind} ({project.Path})\nConsolidated Plan ID: {summary.ConsolidatedPlanId}\nClick 'Run Verified Plan' to execute with explicit approval.\n\n{CombineOutput(planRes)}";
+                _outputBox.Text = $"[VerificationPlanning] {utavoExe}\n$ utavo verify plan {project.ProjectId} --json\n[{statusWord} · {sw.ElapsedMilliseconds}ms]\nProject: {project.Name} ({project.ProjectId})\nCanonical Root: {canonicalProjectRoot}\nMatch: {resolution.MatchKind}\nConsolidated Plan ID: {summary.ConsolidatedPlanId}\nSelected Suites: {(selectedSuiteIds.Count > 0 ? string.Join(", ", selectedSuiteIds) : "(none)")}\nClick 'Run Verified Plan' to execute with explicit approval.\n\n{CombineOutput(planRes)}";
             }
             else
             {
@@ -643,6 +787,7 @@ public sealed class VerificationPaneControl : UserControl
                 _resolvedProjectName = project.Name;
                 _resolvedConsolidatedPlanId = null;
                 _planWorkingDirectory = null;
+                _approvedPlanBinding = null;
                 OperationState = VerificationOperationState.Failed;
                 string statusWord = FormatOutcomeLabel(VerificationOperationKind.VerificationPlanning, planRes.ExitCode, planRes.TimedOut, receiptPassed: false, configurationRequired: summary.ConfigurationRequired);
                 LastOperationKind = VerificationOperationKind.VerificationPlanning;
@@ -657,7 +802,7 @@ public sealed class VerificationPaneControl : UserControl
         }
         catch (Exception ex)
         {
-            if (runSeq != Volatile.Read(ref _utavoRunSeq)) return;
+            if (runSeq != Volatile.Read(ref _utavoRunSeq) || _contextGeneration != capturedContextGen) return;
             sw.Stop();
             OperationState = VerificationOperationState.Failed;
             LastOperationKind = VerificationOperationKind.VerificationPlanning;
@@ -667,14 +812,14 @@ public sealed class VerificationPaneControl : UserControl
         }
         finally
         {
-            if (runSeq == Volatile.Read(ref _utavoRunSeq))
+            if (runSeq == Volatile.Read(ref _utavoRunSeq) && _contextGeneration == capturedContextGen)
                 SetRunning(false);
         }
     }
 
     public async Task ExecuteApprovedVerificationAsync()
     {
-        if (_isRunning || _isCancelling) return;
+        if (_isRunning || _isStopping || _stopUnconfirmed) return;
         if (!_hasValidWorkingDirectory || !Directory.Exists(_workingDirectory))
         {
             OperationState = VerificationOperationState.Unavailable;
@@ -683,40 +828,68 @@ public sealed class VerificationPaneControl : UserControl
             return;
         }
 
-        if (string.IsNullOrWhiteSpace(_resolvedUtavoProjectId)
+        if (_approvedPlanBinding is null
+            || string.IsNullOrWhiteSpace(_resolvedUtavoProjectId)
             || string.IsNullOrWhiteSpace(_resolvedConsolidatedPlanId)
             || !string.Equals(_planWorkingDirectory, _workingDirectory, StringComparison.OrdinalIgnoreCase))
         {
             _statusLineText.Text = "CONFIGURATION REQUIRED: Run 'Plan Verify' for the active project before executing verification.";
+            SetRunning(false);
             return;
         }
 
         string? utavoExe = ResolvePinnedUtavoExe();
         if (utavoExe is null) return;
 
-        string projectId = _resolvedUtavoProjectId;
-        string planId = _resolvedConsolidatedPlanId;
+        (string effectiveDbPath, _, _) = UtavoProvider.ResolveEffectiveDatabasePath();
+        var currentBinding = new UtavoPlanBinding(
+            RealExecutablePath: utavoExe,
+            ProviderVersion: _cachedUtavoVersion,
+            EffectiveDatabasePath: effectiveDbPath,
+            RegisteredProjectId: _resolvedUtavoProjectId,
+            CanonicalProjectRoot: _approvedPlanBinding.CanonicalProjectRoot,
+            ConsolidatedPlanId: _resolvedConsolidatedPlanId,
+            SelectedSuiteIds: _approvedPlanBinding.SelectedSuiteIds,
+            Policy: _approvedPlanBinding.Policy,
+            Seed: _approvedPlanBinding.Seed,
+            ContextGeneration: _contextGeneration);
+
+        if (!_approvedPlanBinding.Matches(currentBinding, out string? mismatchReason))
+        {
+            _approvedPlanBinding = null;
+            _resolvedConsolidatedPlanId = null;
+            OperationState = VerificationOperationState.Idle;
+            _statusLineText.Text = $"Plan invalidated: {mismatchReason ?? "provider or project context changed."} Run 'Plan Verify' again.";
+            SetRunning(false);
+            return;
+        }
+
+        UtavoPlanBinding boundPlan = _approvedPlanBinding;
+        string projectId = boundPlan.RegisteredProjectId;
+        string planId = boundPlan.ConsolidatedPlanId;
+        string executionRoot = Directory.Exists(boundPlan.CanonicalProjectRoot) ? boundPlan.CanonicalProjectRoot : _workingDirectory;
         IReadOnlyList<string> args = UtavoVerificationContract.BuildVerifyRunArgs(projectId, planId);
         string displayCommand = $"utavo verify run {projectId} --approve --plan-id {planId} --json";
 
-        long runSeq = BeginUtavoRun(VerificationOperationState.Running, out CancellationToken ct, out string capturedDir);
+        long runSeq = BeginUtavoRun(VerificationOperationState.Running, out CancellationToken ct, out _);
+        long capturedContextGen = _contextGeneration;
         var sw = Stopwatch.StartNew();
         _statusLineText.Text = $"Running · {displayCommand} (timeout {(int)VerificationRunTimeout.TotalSeconds}s)...";
-        _outputBox.Text = $"[ProjectVerification] {utavoExe}\n$ {displayCommand}\n(running approved verification plan; timeout {(int)VerificationRunTimeout.TotalSeconds}s...)\n";
+        _outputBox.Text = $"[ProjectVerification] {utavoExe}\n$ {displayCommand}\nCanonical Root: {executionRoot}\n(running approved verification plan; timeout {(int)VerificationRunTimeout.TotalSeconds}s...)\n";
 
-        Task runTask = ExecuteApprovedVerificationCoreAsync(utavoExe, projectId, planId, args, displayCommand, runSeq, capturedDir, sw, ct);
+        Task runTask = ExecuteApprovedVerificationCoreAsync(utavoExe, boundPlan, args, displayCommand, runSeq, capturedContextGen, executionRoot, sw, ct);
         _activeUtavoTask = runTask;
         await runTask.ConfigureAwait(true);
     }
 
     private async Task ExecuteApprovedVerificationCoreAsync(
         string utavoExe,
-        string projectId,
-        string planId,
+        UtavoPlanBinding boundPlan,
         IReadOnlyList<string> args,
         string displayCommand,
         long runSeq,
-        string capturedDir,
+        long capturedContextGen,
+        string executionRoot,
         Stopwatch sw,
         CancellationToken ct)
     {
@@ -725,22 +898,41 @@ public sealed class VerificationPaneControl : UserControl
             SubprocessResult res = await _runner.RunAsync(
                 utavoExe,
                 args,
-                workingDirectory: capturedDir,
+                workingDirectory: executionRoot,
                 timeout: VerificationRunTimeout,
                 cancellationToken: ct).ConfigureAwait(true);
             sw.Stop();
 
-            if (runSeq != Volatile.Read(ref _utavoRunSeq) || ct.IsCancellationRequested)
+            if (runSeq != Volatile.Read(ref _utavoRunSeq) || _contextGeneration != capturedContextGen || ct.IsCancellationRequested)
                 return;
 
             UtavoVerifyReceiptSummary receipt = UtavoVerificationContract.ParseVerifyRunOutput(
-                res.ExitCode, res.Stdout ?? string.Empty, res.Stderr ?? string.Empty, expectedProjectId: projectId, expectedPlanId: planId);
+                res.ExitCode,
+                res.Stdout ?? string.Empty,
+                res.Stderr ?? string.Empty,
+                expectedProjectId: boundPlan.RegisteredProjectId,
+                expectedPlanId: boundPlan.ConsolidatedPlanId,
+                canonicalProjectRoot: boundPlan.CanonicalProjectRoot);
+
+            _lastReceipt = receipt;
+            _previewableEvidenceFilePath = ResolvePreviewableEvidencePath(receipt);
+
             string statusWord = FormatOutcomeLabel(VerificationOperationKind.ProjectVerification, res.ExitCode, res.TimedOut, receiptPassed: receipt.Passed);
+            string headline = receipt.DisplayHeadline ?? statusWord;
             OperationState = (!res.TimedOut && receipt.Passed) ? VerificationOperationState.Completed : VerificationOperationState.Failed;
             LastOperationKind = VerificationOperationKind.ProjectVerification;
-            LastVerificationSummary = $"[ProjectVerification] {statusWord} · {receipt.Summary} ({sw.ElapsedMilliseconds}ms)";
+            LastVerificationSummary = $"[ProjectVerification] {headline} · {receipt.Summary} ({sw.ElapsedMilliseconds}ms)";
             _statusLineText.Text = LastVerificationSummary;
-            _outputBox.Text = $"[ProjectVerification] {utavoExe}\n$ {displayCommand}\n[{statusWord} · {sw.ElapsedMilliseconds}ms]\nReceipt: {receipt.Summary}\n\n{CombineOutput(res)}";
+
+            string failureSection = receipt.FailureLocations is { Count: > 0 }
+                ? "\nFailure Locations:\n" + string.Join("\n", receipt.FailureLocations.Select(f =>
+                    $"  - {Path.GetFileName(f.FilePath)}:{f.LineNumber}{(string.IsNullOrWhiteSpace(f.Summary) ? "" : $" · {f.Summary}")}"))
+                : string.Empty;
+            string evidenceSection = !string.IsNullOrWhiteSpace(_previewableEvidenceFilePath)
+                ? $"\nPreviewable Evidence: {_previewableEvidenceFilePath}"
+                : string.Empty;
+
+            _outputBox.Text = $"[ProjectVerification] {utavoExe}\n$ {displayCommand}\n[{statusWord} · {sw.ElapsedMilliseconds}ms]\nVerdict: {headline}\nReceipt: {receipt.Summary}{failureSection}{evidenceSection}\n\n{CombineOutput(res)}";
         }
         catch (OperationCanceledException)
         {
@@ -748,7 +940,7 @@ public sealed class VerificationPaneControl : UserControl
         }
         catch (Exception ex)
         {
-            if (runSeq != Volatile.Read(ref _utavoRunSeq)) return;
+            if (runSeq != Volatile.Read(ref _utavoRunSeq) || _contextGeneration != capturedContextGen) return;
             sw.Stop();
             OperationState = VerificationOperationState.Failed;
             LastOperationKind = VerificationOperationKind.ProjectVerification;
@@ -758,14 +950,50 @@ public sealed class VerificationPaneControl : UserControl
         }
         finally
         {
-            if (runSeq == Volatile.Read(ref _utavoRunSeq))
+            if (runSeq == Volatile.Read(ref _utavoRunSeq) && _contextGeneration == capturedContextGen)
                 SetRunning(false);
         }
     }
 
+    private static string? ResolvePreviewableEvidencePath(UtavoVerifyReceiptSummary receipt)
+    {
+        if (receipt.L4EvidenceDirsByRunId is not null)
+        {
+            foreach (string dir in receipt.L4EvidenceDirsByRunId.Values)
+            {
+                if (string.IsNullOrWhiteSpace(dir) || !Directory.Exists(dir)) continue;
+                string stdout = Path.Combine(dir, "stdout.log");
+                if (File.Exists(stdout)) return stdout;
+                string stderr = Path.Combine(dir, "stderr.log");
+                if (File.Exists(stderr)) return stderr;
+                string? firstText = Directory.EnumerateFiles(dir)
+                    .FirstOrDefault(f => f.EndsWith(".log", StringComparison.OrdinalIgnoreCase)
+                        || f.EndsWith(".txt", StringComparison.OrdinalIgnoreCase)
+                        || f.EndsWith(".json", StringComparison.OrdinalIgnoreCase)
+                        || f.EndsWith(".md", StringComparison.OrdinalIgnoreCase));
+                if (!string.IsNullOrWhiteSpace(firstText)) return firstText;
+            }
+        }
+        if (!string.IsNullOrWhiteSpace(receipt.EvidencePath))
+        {
+            if (File.Exists(receipt.EvidencePath)) return receipt.EvidencePath;
+            if (Directory.Exists(receipt.EvidencePath))
+            {
+                string stdout = Path.Combine(receipt.EvidencePath, "stdout.log");
+                if (File.Exists(stdout)) return stdout;
+                string? firstText = Directory.EnumerateFiles(receipt.EvidencePath)
+                    .FirstOrDefault(f => f.EndsWith(".log", StringComparison.OrdinalIgnoreCase)
+                        || f.EndsWith(".txt", StringComparison.OrdinalIgnoreCase)
+                        || f.EndsWith(".json", StringComparison.OrdinalIgnoreCase));
+                if (!string.IsNullOrWhiteSpace(firstText)) return firstText;
+            }
+        }
+        return null;
+    }
+
     public async Task LoadVerificationResultsAsync()
     {
-        if (_isRunning || _isCancelling) return;
+        if (_isRunning || _isStopping || _stopUnconfirmed) return;
         if (!_hasValidWorkingDirectory || !Directory.Exists(_workingDirectory))
         {
             OperationState = VerificationOperationState.Unavailable;
@@ -913,7 +1141,7 @@ public sealed class VerificationPaneControl : UserControl
         string displayCommand,
         VerificationOperationKind operationKind = VerificationOperationKind.ProviderDiagnostics)
     {
-        if (_isRunning || _isCancelling) return;
+        if (_isRunning || _isStopping || _stopUnconfirmed) return;
         string? utavoExe = ResolvePinnedUtavoExe();
         if (utavoExe is null) return;
 

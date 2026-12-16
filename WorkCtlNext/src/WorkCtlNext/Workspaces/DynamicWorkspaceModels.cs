@@ -41,6 +41,14 @@ public enum WorkspaceAdaptiveMode
     Compact
 }
 
+[JsonConverter(typeof(JsonStringEnumConverter))]
+public enum PaneContextSyncMode
+{
+    FollowWorkspace,
+    FollowSelection,
+    Independent
+}
+
 public static class WorkspaceLayoutLimits
 {
     public const int MaxSplitDepth = 4;
@@ -69,7 +77,9 @@ public sealed record WorkspacePaneDescriptor(
     DateTimeOffset? CreatedUtc = null,
     string? ShellProfileId = null,
     string? ShellExecutable = null,
-    string? TargetFilePath = null);
+    string? TargetFilePath = null,
+    PaneContextSyncMode ContextSyncMode = PaneContextSyncMode.FollowWorkspace,
+    string? PreviewRunId = null);
 
 /// <summary>
 /// Single-level internal tab group inside a layout leaf. Arbitrary recursive tab nesting is disallowed.
@@ -119,6 +129,8 @@ public sealed class WorkspaceTabState
     public string WorkspaceId { get; init; } = $"ws-{Guid.NewGuid():N}"[..11];
     public string Name { get; set; } = "Terminal";
     public string? ProjectId { get; set; }
+    public string? ProjectRootPath { get; set; }
+    public long ContextGeneration { get; set; } = 1;
     public string? PresetName { get; set; }
     public WorkspaceLayoutNode Root { get; set; } = null!;
     public string ActiveGroupId { get; set; } = string.Empty;
@@ -133,6 +145,7 @@ public sealed class PersistedWorkspaceLayout
 {
     public string WorkspaceName { get; set; } = "Default";
     public string? ProjectId { get; set; }
+    public string? ProjectRootPath { get; set; }
     public string? PresetName { get; set; }
     public WorkspaceLayoutNode? Root { get; set; }
     public string? ActiveGroupId { get; set; }

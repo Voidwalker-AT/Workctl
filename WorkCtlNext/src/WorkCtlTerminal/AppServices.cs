@@ -185,6 +185,7 @@ public sealed class AppServices : IDisposable
             _ipcServer = null;
         }
         SharedWorkspaceContext.Dispose();
+        Runner.TerminateActiveSubprocesses();
         TelemetryLogger.Dispose();
     }
 }

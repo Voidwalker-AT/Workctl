@@ -29,12 +29,14 @@ public sealed class VisualPreviewPaneControl : UserControl
 
     private string? _currentPath;
     private string? _projectId;
+    private string? _previewRunId;
     private long _activeSeq;
     private CancellationTokenSource? _loadCts;
     private bool _fitMode = true;
     private double _zoom = 1.0;
 
     public string? CurrentFilePath => _currentPath;
+    public string? PreviewRunId => _previewRunId;
     public PreviewLifecycleState State { get; private set; } = PreviewLifecycleState.Requested;
     public string? LastError { get; private set; }
     public int? RenderedWidthPx { get; private set; }
@@ -87,7 +89,7 @@ public sealed class VisualPreviewPaneControl : UserControl
         _btnActual = MakeButton("100%", () => { _fitMode = false; _zoom = 1.0; ApplyImageZoom(); });
         _btnZoomOut = MakeButton("−", () => { _fitMode = false; _zoom = Math.Max(0.25, _zoom - 0.25); ApplyImageZoom(); });
         _btnZoomIn = MakeButton("+", () => { _fitMode = false; _zoom = Math.Min(4.0, _zoom + 0.25); ApplyImageZoom(); });
-        Button btnReload = MakeButton("Reload", () => { if (!string.IsNullOrWhiteSpace(_currentPath)) _ = LoadFileAsync(_currentPath, _projectId); });
+        Button btnReload = MakeButton("Reload", () => { if (!string.IsNullOrWhiteSpace(_currentPath)) _ = LoadFileAsync(_currentPath, _projectId, _previewRunId); });
         controls.Children.Add(_btnFit);
         controls.Children.Add(_btnActual);
         controls.Children.Add(_btnZoomOut);
@@ -199,16 +201,26 @@ public sealed class VisualPreviewPaneControl : UserControl
         }
     }
 
-    public Task LoadFileAsync(string filePath, string? projectId = null)
-        => LoadCoreAsync(filePath, preloaded: null, projectId: projectId);
+    public void CancelPendingLoad()
+    {
+        Interlocked.Increment(ref _activeSeq);
+        CancellationTokenSource? prevCts = Interlocked.Exchange(ref _loadCts, null);
+        try { prevCts?.Cancel(); prevCts?.Dispose(); } catch { }
+        if (State is PreviewLifecycleState.Requested or PreviewLifecycleState.Validating or PreviewLifecycleState.Loading)
+            State = PreviewLifecycleState.Cancelled;
+    }
 
-    public Task LoadPreloadedAsync(VisualPreviewResult preloaded, string? projectId = null)
-        => LoadCoreAsync(preloaded.FilePath, preloaded: preloaded, projectId: projectId);
+    public Task LoadFileAsync(string filePath, string? projectId = null, string? runId = null)
+        => LoadCoreAsync(filePath, preloaded: null, projectId: projectId, runId: runId);
 
-    private async Task LoadCoreAsync(string filePath, VisualPreviewResult? preloaded, string? projectId)
+    public Task LoadPreloadedAsync(VisualPreviewResult preloaded, string? projectId = null, string? runId = null)
+        => LoadCoreAsync(preloaded.FilePath, preloaded: preloaded, projectId: projectId, runId: runId);
+
+    private async Task LoadCoreAsync(string filePath, VisualPreviewResult? preloaded, string? projectId, string? runId)
     {
         _currentPath = filePath;
         _projectId = projectId;
+        _previewRunId = string.IsNullOrWhiteSpace(runId) ? null : runId.Trim();
         LastError = null;
         RenderedWidthPx = null;
         RenderedHeightPx = null;
@@ -219,8 +231,9 @@ public sealed class VisualPreviewPaneControl : UserControl
         try { prevCts?.Cancel(); prevCts?.Dispose(); } catch { }
         CancellationToken ct = nextCts.Token;
 
+        string runSuffix = string.IsNullOrWhiteSpace(_previewRunId) ? string.Empty : $" · run={_previewRunId}";
         _titleText.Text = Path.GetFileName(filePath);
-        _metaText.Text = "Validating preview...";
+        _metaText.Text = $"Validating preview...{runSuffix}";
         _stateText.Text = "Loading...";
         _stateText.Visibility = Visibility.Visible;
         _imageScroller.Visibility = Visibility.Collapsed;
@@ -230,6 +243,16 @@ public sealed class VisualPreviewPaneControl : UserControl
         long seq = _previewService.BeginRequest();
         _activeSeq = seq;
         State = preloaded is null ? PreviewLifecycleState.Validating : PreviewLifecycleState.Loading;
+
+        if (preloaded is null && !File.Exists(filePath))
+        {
+            State = PreviewLifecycleState.Failed;
+            LastError = $"Target file no longer exists on disk: {filePath}";
+            _metaText.Text = $"Missing file · Recovery needed{runSuffix}";
+            _stateText.Text = $"Preview target is missing.\n{filePath}\n\nRestore or recreate the file and click Reload, or select another file from Files.";
+            _stateText.Visibility = Visibility.Visible;
+            return;
+        }
 
         try
         {
@@ -247,7 +270,7 @@ public sealed class VisualPreviewPaneControl : UserControl
             {
                 State = PreviewLifecycleState.Failed;
                 LastError = result.ErrorMessage ?? "Preview unavailable.";
-                _metaText.Text = $"Failed · {result.Kind} · {LastError}";
+                _metaText.Text = $"Failed · {result.Kind} · {LastError}{runSuffix}";
                 _stateText.Text = LastError;
                 _stateText.Visibility = Visibility.Visible;
                 return;
@@ -260,7 +283,7 @@ public sealed class VisualPreviewPaneControl : UserControl
                 {
                     State = PreviewLifecycleState.Failed;
                     LastError = "Validated image buffer was empty.";
-                    _metaText.Text = "Failed · Image decode error";
+                    _metaText.Text = $"Failed · Image decode error{runSuffix}";
                     _stateText.Text = LastError;
                     _stateText.Visibility = Visibility.Visible;
                     return;
@@ -298,7 +321,7 @@ public sealed class VisualPreviewPaneControl : UserControl
                 {
                     State = PreviewLifecycleState.Failed;
                     LastError = decodeErr ?? "Could not decode image.";
-                    _metaText.Text = "Failed · Image decode error";
+                    _metaText.Text = $"Failed · Image decode error{runSuffix}";
                     _stateText.Text = $"Could not decode image: {LastError}";
                     _stateText.Visibility = Visibility.Visible;
                     return;
@@ -313,7 +336,7 @@ public sealed class VisualPreviewPaneControl : UserControl
                 RenderedHeightPx = bmp.PixelHeight;
                 State = PreviewLifecycleState.Rendered;
                 _metaText.Text = $"Rendered · Image · {bmp.PixelWidth}×{bmp.PixelHeight} px · {FormatBytes(result.FileSizeBytes)}" +
-                    (string.IsNullOrWhiteSpace(projectId) ? "" : $" · {projectId}");
+                    (string.IsNullOrWhiteSpace(projectId) ? "" : $" · {projectId}") + runSuffix;
                 _stateText.Visibility = Visibility.Collapsed;
                 _textPreview.Visibility = Visibility.Collapsed;
                 _imageScroller.Visibility = Visibility.Visible;
@@ -327,7 +350,7 @@ public sealed class VisualPreviewPaneControl : UserControl
                 State = PreviewLifecycleState.Rendered;
                 _metaText.Text = $"Rendered · {result.Kind} · {FormatBytes(result.FileSizeBytes)}" +
                     (result.Truncated ? " · Truncated to 64 KB" : "") +
-                    (string.IsNullOrWhiteSpace(projectId) ? "" : $" · {projectId}");
+                    (string.IsNullOrWhiteSpace(projectId) ? "" : $" · {projectId}") + runSuffix;
                 _stateText.Visibility = Visibility.Collapsed;
                 _imageScroller.Visibility = Visibility.Collapsed;
                 _textPreview.Visibility = Visibility.Visible;

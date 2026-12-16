@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Text;
 
@@ -30,6 +31,23 @@ public interface IProcessRunner
 /// </summary>
 public sealed class ProcessRunner : IProcessRunner
 {
+    private readonly ConcurrentDictionary<int, Process> _activeProcesses = new();
+
+    /// <summary>
+    /// Synchronously terminates any in-flight subprocess trees started by this runner
+    /// (e.g., background provider probes during graceful application shutdown).
+    /// </summary>
+    public void TerminateActiveSubprocesses()
+    {
+        foreach (KeyValuePair<int, Process> kv in _activeProcesses.ToArray())
+        {
+            if (_activeProcesses.TryRemove(kv.Key, out Process? proc))
+            {
+                TryKillProcessTree(proc);
+            }
+        }
+    }
+
     public async Task<SubprocessResult> RunAsync(
         string executable,
         IReadOnlyList<string> arguments,
@@ -76,43 +94,54 @@ public sealed class ProcessRunner : IProcessRunner
             return new SubprocessResult(-1, string.Empty, string.Empty, sw.ElapsedMilliseconds, false, false, true, ex.Message);
         }
 
-        try
-        {
-            process.StandardInput.Close();
-        }
-        catch
-        {
-            // Ignore if child closed stdin immediately.
-        }
-
-        Task<string> stdoutTask = process.StandardOutput.ReadToEndAsync(CancellationToken.None);
-        Task<string> stderrTask = process.StandardError.ReadToEndAsync(CancellationToken.None);
-
-        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        timeoutCts.CancelAfter(timeout);
-
-        bool timedOut = false;
-        bool cancelled = false;
+        int pid = 0;
+        try { pid = process.Id; } catch { }
+        if (pid > 0) _activeProcesses[pid] = process;
 
         try
         {
-            await process.WaitForExitAsync(timeoutCts.Token).ConfigureAwait(false);
+            try
+            {
+                process.StandardInput.Close();
+            }
+            catch
+            {
+                // Ignore if child closed stdin immediately.
+            }
+
+            Task<string> stdoutTask = process.StandardOutput.ReadToEndAsync(CancellationToken.None);
+            Task<string> stderrTask = process.StandardError.ReadToEndAsync(CancellationToken.None);
+
+            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            timeoutCts.CancelAfter(timeout);
+
+            bool timedOut = false;
+            bool cancelled = false;
+
+            try
+            {
+                await process.WaitForExitAsync(timeoutCts.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                timedOut = !cancellationToken.IsCancellationRequested;
+                cancelled = cancellationToken.IsCancellationRequested;
+                TryKillProcessTree(process);
+            }
+
+            (string stdout, string stderr, bool outputTruncated) = await DrainOutputsBoundedAsync(
+                stdoutTask,
+                stderrTask,
+                timedOut || cancelled).ConfigureAwait(false);
+            int exitCode = timedOut || cancelled ? -1 : SafeExitCode(process);
+            sw.Stop();
+
+            return new SubprocessResult(exitCode, stdout, stderr, sw.ElapsedMilliseconds, timedOut, cancelled, false, null, outputTruncated);
         }
-        catch (OperationCanceledException)
+        finally
         {
-            timedOut = !cancellationToken.IsCancellationRequested;
-            cancelled = cancellationToken.IsCancellationRequested;
-            TryKillProcessTree(process);
+            if (pid > 0) _activeProcesses.TryRemove(pid, out _);
         }
-
-        (string stdout, string stderr, bool outputTruncated) = await DrainOutputsBoundedAsync(
-            stdoutTask,
-            stderrTask,
-            timedOut || cancelled).ConfigureAwait(false);
-        int exitCode = timedOut || cancelled ? -1 : SafeExitCode(process);
-        sw.Stop();
-
-        return new SubprocessResult(exitCode, stdout, stderr, sw.ElapsedMilliseconds, timedOut, cancelled, false, null, outputTruncated);
     }
 
     public static string? FindExecutableOnPath(string commandName, IEnumerable<string>? fallbackFullPaths = null)
