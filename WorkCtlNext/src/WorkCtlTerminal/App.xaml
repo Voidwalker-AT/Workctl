@@ -4,26 +4,27 @@
              ShutdownMode="OnLastWindowClose">
     <Application.Resources>
         <!-- ================================================================ -->
-        <!-- WorkCtl Design System V3 — Quiet Graphite Native WPF Hierarchy   -->
+        <!-- WorkCtl Design System V3.1 — Quiet Graphite Native WPF Hierarchy -->
         <!-- ================================================================ -->
-        <Color x:Key="SurfaceWindowColor">#101112</Color>
-        <Color x:Key="SurfaceTerminalColor">#101112</Color>
-        <Color x:Key="SurfaceNavColor">#18191B</Color>
-        <Color x:Key="SurfacePanelColor">#1D1E20</Color>
-        <Color x:Key="SurfaceControlColor">#242628</Color>
-        <Color x:Key="SurfaceHoverColor">#2B2D30</Color>
-        <Color x:Key="SurfaceSelectedColor">#303338</Color>
-        <Color x:Key="BorderSubtleColor">#2B2D30</Color>
-        <Color x:Key="BorderFocusColor">#5C626B</Color>
-        <Color x:Key="TextPrimaryColor">#E8E8E8</Color>
-        <Color x:Key="TextSecondaryColor">#A6A8AD</Color>
-        <Color x:Key="TextMutedColor">#7E828A</Color>
+        <Color x:Key="SurfaceWindowColor">#101113</Color>
+        <Color x:Key="SurfaceTerminalColor">#0C0C0D</Color>
+        <Color x:Key="SurfaceEditorColor">#101113</Color>
+        <Color x:Key="SurfaceNavColor">#17181A</Color>
+        <Color x:Key="SurfacePanelColor">#1C1D20</Color>
+        <Color x:Key="SurfaceControlColor">#222428</Color>
+        <Color x:Key="SurfaceHoverColor">#26282C</Color>
+        <Color x:Key="SurfaceSelectedColor">#30343A</Color>
+        <Color x:Key="BorderSubtleColor">#34363A</Color>
+        <Color x:Key="BorderFocusColor">#5E6672</Color>
+        <Color x:Key="TextPrimaryColor">#EEEEEE</Color>
+        <Color x:Key="TextSecondaryColor">#A5A8AE</Color>
+        <Color x:Key="TextMutedColor">#7D818A</Color>
 
         <!-- Backward-compatible surface aliases mapped to Quiet Graphite tokens -->
-        <Color x:Key="SurfaceBgColor">#101112</Color>
-        <Color x:Key="SurfaceSecondaryColor">#18191B</Color>
-        <Color x:Key="SurfaceElevatedColor">#1D1E20</Color>
-        <Color x:Key="SurfaceSelectionColor">#303338</Color>
+        <Color x:Key="SurfaceBgColor">#0C0C0D</Color>
+        <Color x:Key="SurfaceSecondaryColor">#17181A</Color>
+        <Color x:Key="SurfaceElevatedColor">#1C1D20</Color>
+        <Color x:Key="SurfaceSelectionColor">#30343A</Color>
 
         <!-- Restrained Functional Semantic Accents (labels, indicators, badges only) -->
         <Color x:Key="AccentNeutralColor">#A6A8AD</Color>
@@ -38,6 +39,7 @@
         <!-- Brushes -->
         <SolidColorBrush x:Key="SurfaceWindowBrush" Color="{StaticResource SurfaceWindowColor}"/>
         <SolidColorBrush x:Key="SurfaceTerminalBrush" Color="{StaticResource SurfaceTerminalColor}"/>
+        <SolidColorBrush x:Key="SurfaceEditorBrush" Color="{StaticResource SurfaceEditorColor}"/>
         <SolidColorBrush x:Key="SurfaceNavBrush" Color="{StaticResource SurfaceNavColor}"/>
         <SolidColorBrush x:Key="SurfacePanelBrush" Color="{StaticResource SurfacePanelColor}"/>
         <SolidColorBrush x:Key="SurfaceControlBrush" Color="{StaticResource SurfaceControlColor}"/>

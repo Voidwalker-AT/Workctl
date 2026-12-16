@@ -121,6 +121,7 @@ public partial class MainWindow
         {
             SetBrush("SurfaceWindowBrush", "#000000");
             SetBrush("SurfaceTerminalBrush", "#000000");
+            SetBrush("SurfaceEditorBrush", "#000000");
             SetBrush("SurfaceBgBrush", "#000000");
             SetBrush("SurfaceNavBrush", "#080808");
             SetBrush("SurfaceSecondaryBrush", "#080808");
@@ -138,22 +139,23 @@ public partial class MainWindow
         }
         else
         {
-            SetBrush("SurfaceWindowBrush", "#101112");
-            SetBrush("SurfaceTerminalBrush", "#101112");
-            SetBrush("SurfaceBgBrush", "#101112");
-            SetBrush("SurfaceNavBrush", "#18191B");
-            SetBrush("SurfaceSecondaryBrush", "#18191B");
-            SetBrush("SurfacePanelBrush", "#1D1E20");
-            SetBrush("SurfaceElevatedBrush", "#1D1E20");
-            SetBrush("SurfaceControlBrush", "#242628");
-            SetBrush("SurfaceHoverBrush", "#2B2D30");
-            SetBrush("SurfaceSelectedBrush", "#303338");
-            SetBrush("SurfaceSelectionBrush", "#303338");
-            SetBrush("TextPrimaryBrush", "#E8E8E8");
-            SetBrush("TextSecondaryBrush", "#A6A8AD");
-            SetBrush("TextMutedBrush", "#7E828A");
-            SetBrush("BorderSubtleBrush", "#2B2D30");
-            SetBrush("BorderFocusBrush", "#5C626B");
+            SetBrush("SurfaceWindowBrush", "#101113");
+            SetBrush("SurfaceTerminalBrush", "#0C0C0D");
+            SetBrush("SurfaceEditorBrush", "#101113");
+            SetBrush("SurfaceBgBrush", "#0C0C0D");
+            SetBrush("SurfaceNavBrush", "#17181A");
+            SetBrush("SurfaceSecondaryBrush", "#17181A");
+            SetBrush("SurfacePanelBrush", "#1C1D20");
+            SetBrush("SurfaceElevatedBrush", "#1C1D20");
+            SetBrush("SurfaceControlBrush", "#222428");
+            SetBrush("SurfaceHoverBrush", "#26282C");
+            SetBrush("SurfaceSelectedBrush", "#30343A");
+            SetBrush("SurfaceSelectionBrush", "#30343A");
+            SetBrush("TextPrimaryBrush", "#EEEEEE");
+            SetBrush("TextSecondaryBrush", "#A5A8AE");
+            SetBrush("TextMutedBrush", "#7D818A");
+            SetBrush("BorderSubtleBrush", "#34363A");
+            SetBrush("BorderFocusBrush", "#5E6672");
         }
 
         if (a.CategoryAccentsEnabled)

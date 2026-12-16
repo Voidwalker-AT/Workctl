@@ -312,7 +312,7 @@ public sealed class ObservabilityAndWorkspacesTests : IDisposable
         var engine = new DynamicWorkspaceEngine();
         WorkspaceTabState coding = engine.CreateCodingWorkspacePreset("WorkCtlNext", _tempRoot);
 
-        Assert.Equal("Coding4Pane", coding.PresetName);
+        Assert.Equal("CodingWorkspace", coding.PresetName);
         int spawnedCount = CollectPanes(coding.Root).Count(p => p.IsSessionSpawned);
         Assert.Equal(0, spawnedCount);
 

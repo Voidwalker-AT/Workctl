@@ -562,12 +562,21 @@ public partial class MainWindow
     private string ResolveWorkspaceRootForPane(string workspaceId)
     {
         WorkspaceTabState? ws = _workspaceEngine.Workspaces.FirstOrDefault(w => string.Equals(w.WorkspaceId, workspaceId, StringComparison.OrdinalIgnoreCase));
-        if (ws is not null && !string.IsNullOrWhiteSpace(ws.ProjectId))
+        if (ws is not null)
         {
-            ProjectCardModel? proj = _sharedWorkspaceContext.CurrentContext.Projects
-                .FirstOrDefault(x => string.Equals(x.ProjectId, ws.ProjectId, StringComparison.OrdinalIgnoreCase));
-            if (proj is not null && Directory.Exists(proj.RootPath))
-                return proj.RootPath;
+            if (!string.IsNullOrWhiteSpace(ws.ProjectId))
+            {
+                ProjectCardModel? proj = _sharedWorkspaceContext.CurrentContext.Projects
+                    .FirstOrDefault(x => string.Equals(x.ProjectId, ws.ProjectId, StringComparison.OrdinalIgnoreCase));
+                if (proj is not null && Directory.Exists(proj.RootPath))
+                    return proj.RootPath;
+            }
+            string? paneDir = DynamicWorkspaceEngine.EnumerateGroups(ws.Root)
+                .SelectMany(g => g.Tabs)
+                .Select(t => t.WorkingDirectory)
+                .FirstOrDefault(d => !string.IsNullOrWhiteSpace(d) && Directory.Exists(d));
+            if (!string.IsNullOrWhiteSpace(paneDir))
+                return paneDir;
         }
         return Directory.Exists(_config.WorkspaceRoot) ? _config.WorkspaceRoot : _currentFileBrowserDir;
     }
@@ -849,10 +858,9 @@ public partial class MainWindow
         if (string.IsNullOrWhiteSpace(filePath))
             return (false, "Preview file path is required.", null, null);
 
-        // Pre-validate through VisualPreviewService BEFORE creating/updating pane or returning success over IPC.
-        var validator = new VisualPreviewService();
-        long seq = validator.BeginRequest();
-        VisualPreviewResult preCheck = validator.LoadPreview(filePath, seq);
+        // Fast zero-content-read path/policy preflight on UI thread; actual file read, header check,
+        // and image/text decoding execute asynchronously off the UI thread inside VisualPreviewPaneControl.
+        VisualPreviewResult preCheck = VisualPreviewService.PreflightValidate(filePath);
         if (!preCheck.Succeeded)
         {
             string errMsg = preCheck.ErrorMessage ?? $"Preview target rejected ({preCheck.Kind}).";
@@ -870,6 +878,7 @@ public partial class MainWindow
             WorkspacePaneDescriptor? existingPreview = group.Tabs.FirstOrDefault(t => t.PaneType == WorkspacePaneType.VisualPreview);
             if (existingPreview is not null)
             {
+                _pendingPreloadedPreviewByPaneId.Remove(existingPreview.PaneId);
                 _workspaceEngine.UpdatePaneMetadata(ws, existingPreview.PaneId, targetFilePath: fullPath);
                 _workspaceEngine.SwitchInternalTab(ws, group.GroupId, existingPreview.PaneId);
                 if (isActiveWs)
@@ -877,20 +886,19 @@ public partial class MainWindow
                     SyncActiveWorkspaceView(focusActivePane: false);
                     SurfacePaneRuntime? surf = _paneRegistry.GetSurface(existingPreview.PaneId);
                     if (surf?.PreviewControl is not null)
-                        _ = surf.PreviewControl.LoadPreloadedAsync(preCheck, existingPreview.ProjectId ?? ws.ProjectId);
+                        _ = surf.PreviewControl.LoadFileAsync(fullPath, existingPreview.ProjectId ?? ws.ProjectId);
                 }
                 else
                 {
-                    // Inactive workspace: never disturb active workspace view; update existing control or stage bounded pending preview for mount.
+                    // Inactive workspace: never disturb active workspace view; dispatch async load if already mounted,
+                    // otherwise TargetFilePath metadata will trigger async load when first mounted.
                     SurfacePaneRuntime? surf = _paneRegistry.GetSurface(existingPreview.PaneId);
                     if (surf?.PreviewControl is not null)
-                        _ = surf.PreviewControl.LoadPreloadedAsync(preCheck, existingPreview.ProjectId ?? ws.ProjectId);
-                    else
-                        _pendingPreloadedPreviewByPaneId[existingPreview.PaneId] = preCheck;
+                        _ = surf.PreviewControl.LoadFileAsync(fullPath, existingPreview.ProjectId ?? ws.ProjectId);
                     RebuildTabStrip();
                     _services.NotifyLiveStateChanged();
                 }
-                StatusText.Text = $"Previewing {Path.GetFileName(fullPath)} ({kindName}).";
+                StatusText.Text = $"Loading preview: {Path.GetFileName(fullPath)} ({kindName})...";
                 return (true, null, existingPreview.PaneId, kindName);
             }
         }
@@ -904,7 +912,7 @@ public partial class MainWindow
             return (false, msg, null, null);
         }
 
-        _pendingPreloadedPreviewByPaneId[res.AffectedPaneId] = preCheck;
+        _pendingPreloadedPreviewByPaneId.Remove(res.AffectedPaneId);
         _workspaceEngine.UpdatePaneMetadata(ws, res.AffectedPaneId, title: "Preview", targetFilePath: fullPath);
         if (isActiveWs)
         {
@@ -955,7 +963,27 @@ public partial class MainWindow
         string? startDir = _activeTerminalRuntime?.CurrentWorkingDirectory ?? _initialCwd ?? ResolveDefaultStartingDirectory();
         _workspaceEngine.CreateCodingWorkspacePreset(workingDirectory: startDir);
         SyncActiveWorkspaceView(focusActivePane: true);
-        StatusText.Text = "Opened Coding 4-Pane workspace preset.";
+        StatusText.Text = "Opened Coding Workspace (Focused).";
+    }
+
+    private void OpenQuadWorkspacePreset()
+    {
+        string? startDir = _activeTerminalRuntime?.CurrentWorkingDirectory ?? _initialCwd ?? ResolveDefaultStartingDirectory();
+        _workspaceEngine.CreateQuadWorkspacePreset(workingDirectory: startDir);
+        SyncActiveWorkspaceView(focusActivePane: true);
+        StatusText.Text = "Opened Quad Workspace (4-Pane).";
+    }
+
+    private void SwitchActiveWorkspacePreset(string targetPreset)
+    {
+        WorkspaceTabState? ws = _workspaceEngine.ActiveWorkspace;
+        if (ws is null) return;
+        WorkspaceOperationResult res = _workspaceEngine.SwitchWorkspacePresetPreservingPanes(ws, targetPreset);
+        if (res.Succeeded)
+        {
+            SyncActiveWorkspaceView(focusActivePane: true);
+            StatusText.Text = res.Message ?? $"Switched workspace layout to {targetPreset}.";
+        }
     }
 
     private void DuplicateActiveWorkspaceLayout()
@@ -1453,7 +1481,14 @@ public partial class MainWindow
         AddItem("Preset: Dual Terminal", () => OpenPresetWorkspace(WorkspacePresetKind.DualTerminal));
         AddItem("Preset: Development", () => OpenPresetWorkspace(WorkspacePresetKind.Development));
         AddItem("Preset: Project Workspace", () => OpenPresetWorkspace(WorkspacePresetKind.ProjectWorkspace));
-        AddItem("Preset: Coding Workspace (Neovim 4-Pane)", OpenCodingWorkspacePreset, "Coding Workspace Preset");
+        AddItem("Preset: Coding Workspace (Focused)", OpenCodingWorkspacePreset, "Coding Workspace Preset");
+        AddItem("Preset: Quad Workspace (4-Pane)", OpenQuadWorkspacePreset, "Quad Workspace Preset");
+        if (_workspaceEngine.ActiveWorkspace is { } activeWs && DynamicWorkspaceEngine.CountPanes(activeWs.Root) > 1)
+        {
+            menu.Items.Add(new Separator());
+            AddItem("Switch Layout: Focused Coding (Preserve Sessions)", () => SwitchActiveWorkspacePreset("CodingWorkspace"), "Switch to Focused Coding Layout");
+            AddItem("Switch Layout: Quad 4-Pane (Preserve Sessions)", () => SwitchActiveWorkspacePreset("QuadWorkspace"), "Switch to Quad 4-Pane Layout");
+        }
         menu.Items.Add(new Separator());
         AddItem("Split Pane Right (Alt+Shift+V)", () => SplitActivePane(SplitOrientation.Vertical), "Split Pane Right");
         AddItem("Split Pane Down (Alt+Shift+H)", () => SplitActivePane(SplitOrientation.Horizontal), "Split Pane Down");

@@ -37,6 +37,7 @@ public enum SplitOrientation
 public enum WorkspaceAdaptiveMode
 {
     Wide,
+    Laptop,
     Compact
 }
 
@@ -50,6 +51,7 @@ public static class WorkspaceLayoutLimits
     public const double MinPaneWidthPx = 220.0;
     public const double MinPaneHeightPx = 140.0;
     public const double CompactWidthThresholdPx = 920.0;
+    public const double LaptopWidthThresholdPx = 1220.0;
     public const double CompactHeightThresholdPx = 360.0;
     public const double CompactHysteresisPx = 32.0;
     public const int MaxNamedLayouts = 32;

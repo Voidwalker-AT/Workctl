@@ -27,7 +27,12 @@ public sealed class R6_2_CodingWorkspaceTests
                 workingDirectory: tempDir);
 
             List<PaneTabGroup> groups = DynamicWorkspaceEngine.EnumerateGroups(ws.Root).ToList();
-            Assert.Equal(4, groups.Count);
+            Assert.Equal(3, groups.Count);
+
+            WorkspaceTabState quad = engine.CreateQuadWorkspacePreset(
+                projectId: "demo-project",
+                workingDirectory: tempDir);
+            Assert.Equal(4, DynamicWorkspaceEngine.EnumerateGroups(quad.Root).Count());
 
             List<WorkspacePaneDescriptor> allPanes = groups.SelectMany(g => g.Tabs).ToList();
             WorkspacePaneDescriptor editorPane = Assert.Single(allPanes, p => p.PaneType == WorkspacePaneType.Editor);

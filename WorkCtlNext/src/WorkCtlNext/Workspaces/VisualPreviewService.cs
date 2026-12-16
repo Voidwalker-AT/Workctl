@@ -78,6 +78,78 @@ public sealed class VisualPreviewService
 
     public long BeginRequest() => Interlocked.Increment(ref _latestRequestSeq);
 
+    /// <summary>
+    /// Fast, zero-content-read synchronous preflight validation for UI thread responsiveness.
+    /// Rejects UNC/device paths, sensitive filenames, missing files, reparse points, blocked active
+    /// extensions, unsupported formats, and oversized/empty files without reading file bytes.
+    /// Actual file read, header dimension validation, and decoding always execute asynchronously off the UI thread.
+    /// </summary>
+    public static VisualPreviewResult PreflightValidate(string filePath)
+    {
+        if (string.IsNullOrWhiteSpace(filePath))
+            return new VisualPreviewResult(false, false, PreviewKind.Unsupported, string.Empty, 0, null, null, null, false, "File path is empty.");
+
+        string trimmed = filePath.Trim();
+        if (trimmed.StartsWith(@"\\", StringComparison.Ordinal) || trimmed.StartsWith("//", StringComparison.Ordinal))
+            return new VisualPreviewResult(false, false, PreviewKind.BlockedActiveContent, trimmed, 0, null, null, null, false, "UNC network paths and Windows device namespace paths are blocked in Visual Preview.");
+
+        string rawName = Path.GetFileNameWithoutExtension(trimmed);
+        if (WindowsDeviceNames.Contains(rawName))
+            return new VisualPreviewResult(false, false, PreviewKind.BlockedActiveContent, trimmed, 0, null, null, null, false, "Windows reserved device names are blocked in Visual Preview.");
+
+        string fullPath;
+        try { fullPath = Path.GetFullPath(trimmed); }
+        catch (Exception ex)
+        {
+            return new VisualPreviewResult(false, false, PreviewKind.Unsupported, trimmed, 0, null, null, null, false, $"Invalid preview path: {ex.GetType().Name}");
+        }
+
+        if (fullPath.StartsWith(@"\\", StringComparison.Ordinal) || fullPath.StartsWith("//", StringComparison.Ordinal))
+            return new VisualPreviewResult(false, false, PreviewKind.BlockedActiveContent, fullPath, 0, null, null, null, false, "Resolved UNC/device path is blocked in Visual Preview.");
+
+        string fileName = Path.GetFileName(fullPath);
+        if (SensitiveFileFragments.Any(f => fileName.Contains(f, StringComparison.OrdinalIgnoreCase)))
+            return new VisualPreviewResult(false, false, PreviewKind.BlockedActiveContent, fullPath, 0, null, null, null, false, "Sensitive or secret-bearing files are blocked in Visual Preview.");
+
+        if (!File.Exists(fullPath))
+            return new VisualPreviewResult(false, false, PreviewKind.Unsupported, fullPath, 0, null, null, null, false, "File not found.");
+
+        var fi = new FileInfo(fullPath);
+        if ((fi.Attributes & FileAttributes.ReparsePoint) != 0 || fi.LinkTarget is not null)
+            return new VisualPreviewResult(false, false, PreviewKind.BlockedActiveContent, fullPath, 0, null, null, null, false, "Symbolic links, junctions, and reparse points are blocked in Visual Preview.");
+
+        string ext = Path.GetExtension(fullPath);
+        if (BlockedActiveExtensions.Contains(ext))
+            return new VisualPreviewResult(false, false, PreviewKind.BlockedActiveContent, fullPath, 0, null, null, null, false,
+                $"Format '{ext}' is blocked in Visual Preview as potentially active content (no script execution or remote resource loading).");
+
+        if (RasterImageExtensions.Contains(ext))
+        {
+            if (fi.Length == 0)
+                return new VisualPreviewResult(false, false, PreviewKind.RasterImage, fullPath, 0, null, null, null, false, "Image file is empty or corrupted.");
+            if (fi.Length > MaxImageBytes)
+                return new VisualPreviewResult(false, false, PreviewKind.RasterImage, fullPath, fi.Length, null, null, null, false, $"Image exceeds maximum preview size ({MaxImageBytes / (1024 * 1024)} MB).");
+            return new VisualPreviewResult(true, false, PreviewKind.RasterImage, fullPath, fi.Length, null, null, null, false);
+        }
+
+        PreviewKind kind = ext.ToLowerInvariant() switch
+        {
+            ".txt" or ".log" => PreviewKind.PlainText,
+            ".md" or ".markdown" => PreviewKind.Markdown,
+            ".json" or ".jsonl" => PreviewKind.Json,
+            ".csv" => PreviewKind.Csv,
+            _ => PreviewKind.Unsupported
+        };
+
+        if (kind == PreviewKind.Unsupported)
+            return new VisualPreviewResult(false, false, PreviewKind.Unsupported, fullPath, fi.Length, null, null, null, false, $"Unsupported preview format '{ext}'.");
+
+        if (fi.Length > MaxTextBytes)
+            return new VisualPreviewResult(false, false, kind, fullPath, fi.Length, null, null, null, false, $"Text file exceeds maximum preview size ({MaxTextBytes / 1024} KB).");
+
+        return new VisualPreviewResult(true, false, kind, fullPath, fi.Length, null, null, null, false);
+    }
+
     public VisualPreviewResult LoadPreview(string filePath, long requestSeq, CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();

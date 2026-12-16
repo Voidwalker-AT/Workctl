@@ -467,9 +467,9 @@ public sealed class DynamicWorkspaceEngine
     }
 
     /// <summary>
-    /// Creates an optional 4-role Termux-inspired coding workspace preset:
-    /// TOP-LEFT: Files | TOP-RIGHT: Terminal + Output | BOTTOM-LEFT: Assistant + Guide | BOTTOM-RIGHT: Verification + VisualPreview.
-    /// Does NOT automatically spawn extra shells, AI models, or build commands (all non-primary panes are lazy).
+    /// Creates the default Focused Coding Workspace preset:
+    /// LEFT (~22%): Files + Projects | RIGHT (~78%): TOP (~68%) Editor (Neovim, largest area) + BOTTOM (~32%) Terminal / Verification / Preview.
+    /// Assistant remains optional (drawer or user-added pane). No unnecessary background processes are spawned.
     /// </summary>
     public WorkspaceTabState CreateCodingWorkspacePreset(string? projectId = null, string? workingDirectory = null, string? name = null)
     {
@@ -485,6 +485,71 @@ public sealed class DynamicWorkspaceEngine
                     ProjectId: projectId,
                     WorkingDirectory: workingDirectory,
                     SessionId: null, // Lazy: no shell spawned until user explicitly activates terminal
+                    IsSessionSpawned: false,
+                    CreatedUtc: DateTimeOffset.UtcNow));
+            }
+            g.ActivePaneId = g.Tabs[0].PaneId;
+            return g;
+        }
+
+        PaneTabGroup leftNav = MakeGroup((WorkspacePaneType.Files, "Files"), (WorkspacePaneType.Projects, "Projects"));
+        PaneTabGroup mainEditor = MakeGroup((WorkspacePaneType.Editor, "Editor"));
+        PaneTabGroup bottomTools = MakeGroup(
+            (WorkspacePaneType.Terminal, "Terminal"),
+            (WorkspacePaneType.Verification, "Verification"),
+            (WorkspacePaneType.VisualPreview, "Preview"));
+
+        WorkspaceLayoutNode rightStack = WorkspaceLayoutNode.CreateSplit(
+            SplitOrientation.Horizontal,
+            WorkspaceLayoutNode.CreateLeaf(mainEditor),
+            WorkspaceLayoutNode.CreateLeaf(bottomTools),
+            ratio: 0.68);
+
+        WorkspaceLayoutNode root = WorkspaceLayoutNode.CreateSplit(
+            SplitOrientation.Vertical,
+            WorkspaceLayoutNode.CreateLeaf(leftNav),
+            rightStack,
+            ratio: 0.22);
+
+        var ws = new WorkspaceTabState
+        {
+            Name = string.IsNullOrWhiteSpace(name) ? (projectId ?? "Coding Workspace") : name.Trim(),
+            ProjectId = projectId,
+            PresetName = "CodingWorkspace",
+            Root = root,
+            ActiveGroupId = mainEditor.GroupId
+        };
+
+        _workspaces.Add(ws);
+        ActiveWorkspaceId = ws.WorkspaceId;
+        Emit("workspace.preset_created", "ok", new Dictionary<string, string>
+        {
+            ["workspace_id"] = ws.WorkspaceId,
+            ["preset"] = "CodingWorkspace",
+            ["pane_count"] = CountPanes(ws.Root).ToString()
+        });
+        return ws;
+    }
+
+    /// <summary>
+    /// Creates the optional 4-pane Quad Workspace preset:
+    /// TOP-LEFT: Editor | TOP-RIGHT: Terminal + Assistant | BOTTOM-LEFT: Files + Projects | BOTTOM-RIGHT: Verification + Preview.
+    /// Does NOT automatically spawn extra shells, AI models, or build commands (all non-primary panes are lazy).
+    /// </summary>
+    public WorkspaceTabState CreateQuadWorkspacePreset(string? projectId = null, string? workingDirectory = null, string? name = null)
+    {
+        PaneTabGroup MakeGroup(params (WorkspacePaneType Type, string Title)[] items)
+        {
+            var g = new PaneTabGroup();
+            foreach ((WorkspacePaneType type, string title) in items)
+            {
+                g.Tabs.Add(new WorkspacePaneDescriptor(
+                    PaneId: NewPaneId(),
+                    PaneType: type,
+                    Title: title,
+                    ProjectId: projectId,
+                    WorkingDirectory: workingDirectory,
+                    SessionId: null,
                     IsSessionSpawned: false,
                     CreatedUtc: DateTimeOffset.UtcNow));
             }
@@ -517,9 +582,9 @@ public sealed class DynamicWorkspaceEngine
 
         var ws = new WorkspaceTabState
         {
-            Name = string.IsNullOrWhiteSpace(name) ? (projectId ?? "Coding Workspace") : name.Trim(),
+            Name = string.IsNullOrWhiteSpace(name) ? (projectId ?? "Quad Workspace") : name.Trim(),
             ProjectId = projectId,
-            PresetName = "Coding4Pane",
+            PresetName = "QuadWorkspace",
             Root = root,
             ActiveGroupId = topLeft.GroupId
         };
@@ -529,10 +594,121 @@ public sealed class DynamicWorkspaceEngine
         Emit("workspace.preset_created", "ok", new Dictionary<string, string>
         {
             ["workspace_id"] = ws.WorkspaceId,
-            ["preset"] = "Coding4Pane",
+            ["preset"] = "QuadWorkspace",
             ["pane_count"] = CountPanes(ws.Root).ToString()
         });
         return ws;
+    }
+
+    /// <summary>
+    /// Switches an existing workspace between Focused Coding ("CodingWorkspace") and Quad ("QuadWorkspace") layouts
+    /// while preserving all existing pane descriptors, PaneIds, live SessionIds, and working directories.
+    /// </summary>
+    public WorkspaceOperationResult SwitchWorkspacePresetPreservingPanes(WorkspaceTabState ws, string targetPreset)
+    {
+        bool toQuad = string.Equals(targetPreset, "QuadWorkspace", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(targetPreset, "quad", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(targetPreset, "Coding4Pane", StringComparison.OrdinalIgnoreCase);
+        string normalizedPreset = toQuad ? "QuadWorkspace" : "CodingWorkspace";
+
+        List<WorkspacePaneDescriptor> existing = EnumerateGroups(ws.Root).SelectMany(g => g.Tabs).ToList();
+        string? sharedDir = existing.FirstOrDefault(p => !string.IsNullOrWhiteSpace(p.WorkingDirectory))?.WorkingDirectory;
+        string? sharedProject = ws.ProjectId ?? existing.FirstOrDefault(p => !string.IsNullOrWhiteSpace(p.ProjectId))?.ProjectId;
+
+        WorkspacePaneDescriptor TakeOrCreate(WorkspacePaneType type, string defaultTitle)
+        {
+            int idx = existing.FindIndex(p => p.PaneType == type);
+            if (idx >= 0)
+            {
+                WorkspacePaneDescriptor found = existing[idx];
+                existing.RemoveAt(idx);
+                return found;
+            }
+            return new WorkspacePaneDescriptor(
+                PaneId: NewPaneId(),
+                PaneType: type,
+                Title: defaultTitle,
+                ProjectId: sharedProject,
+                WorkingDirectory: sharedDir,
+                SessionId: null,
+                IsSessionSpawned: false,
+                CreatedUtc: DateTimeOffset.UtcNow);
+        }
+
+        PaneTabGroup BuildGroup(params WorkspacePaneDescriptor[] panes)
+        {
+            var g = new PaneTabGroup();
+            foreach (WorkspacePaneDescriptor p in panes) g.Tabs.Add(p);
+            g.ActivePaneId = g.Tabs[0].PaneId;
+            return g;
+        }
+
+        WorkspacePaneDescriptor editor = TakeOrCreate(WorkspacePaneType.Editor, "Editor");
+        WorkspacePaneDescriptor terminal = TakeOrCreate(WorkspacePaneType.Terminal, "Terminal");
+        WorkspacePaneDescriptor files = TakeOrCreate(WorkspacePaneType.Files, "Files");
+        WorkspacePaneDescriptor verification = TakeOrCreate(WorkspacePaneType.Verification, "Verification");
+        WorkspacePaneDescriptor preview = TakeOrCreate(WorkspacePaneType.VisualPreview, "Preview");
+
+        if (toQuad)
+        {
+            PaneTabGroup topLeft = BuildGroup(editor);
+            PaneTabGroup topRight = BuildGroup(terminal);
+            PaneTabGroup bottomLeft = BuildGroup(files);
+            PaneTabGroup bottomRight = BuildGroup(verification, preview);
+
+            foreach (WorkspacePaneDescriptor extra in existing)
+            {
+                switch (extra.PaneType)
+                {
+                    case WorkspacePaneType.Editor: topLeft.Tabs.Add(extra); break;
+                    case WorkspacePaneType.Files:
+                    case WorkspacePaneType.Projects: bottomLeft.Tabs.Add(extra); break;
+                    case WorkspacePaneType.Verification:
+                    case WorkspacePaneType.VisualPreview: bottomRight.Tabs.Add(extra); break;
+                    default: topRight.Tabs.Add(extra); break;
+                }
+            }
+
+            WorkspaceLayoutNode topRow = WorkspaceLayoutNode.CreateSplit(
+                SplitOrientation.Vertical, WorkspaceLayoutNode.CreateLeaf(topLeft), WorkspaceLayoutNode.CreateLeaf(topRight), ratio: 0.56);
+            WorkspaceLayoutNode bottomRow = WorkspaceLayoutNode.CreateSplit(
+                SplitOrientation.Vertical, WorkspaceLayoutNode.CreateLeaf(bottomLeft), WorkspaceLayoutNode.CreateLeaf(bottomRight), ratio: 0.50);
+            ws.Root = WorkspaceLayoutNode.CreateSplit(SplitOrientation.Horizontal, topRow, bottomRow, ratio: 0.64);
+            ws.ActiveGroupId = topLeft.GroupId;
+        }
+        else
+        {
+            PaneTabGroup leftNav = BuildGroup(files);
+            PaneTabGroup mainEditor = BuildGroup(editor);
+            PaneTabGroup bottomTools = BuildGroup(terminal, verification, preview);
+
+            foreach (WorkspacePaneDescriptor extra in existing)
+            {
+                switch (extra.PaneType)
+                {
+                    case WorkspacePaneType.Editor: mainEditor.Tabs.Add(extra); break;
+                    case WorkspacePaneType.Files:
+                    case WorkspacePaneType.Projects: leftNav.Tabs.Add(extra); break;
+                    default: bottomTools.Tabs.Add(extra); break;
+                }
+            }
+
+            WorkspaceLayoutNode rightStack = WorkspaceLayoutNode.CreateSplit(
+                SplitOrientation.Horizontal, WorkspaceLayoutNode.CreateLeaf(mainEditor), WorkspaceLayoutNode.CreateLeaf(bottomTools), ratio: 0.68);
+            ws.Root = WorkspaceLayoutNode.CreateSplit(
+                SplitOrientation.Vertical, WorkspaceLayoutNode.CreateLeaf(leftNav), rightStack, ratio: 0.22);
+            ws.ActiveGroupId = mainEditor.GroupId;
+        }
+
+        ws.PresetName = normalizedPreset;
+        ws.MaximizedPaneId = null;
+        Emit("workspace.preset_switched", "ok", new Dictionary<string, string>
+        {
+            ["workspace_id"] = ws.WorkspaceId,
+            ["preset"] = normalizedPreset,
+            ["pane_count"] = CountPanes(ws.Root).ToString()
+        });
+        return new WorkspaceOperationResult(true, editor.PaneId, ws.ActiveGroupId, $"Switched layout to {normalizedPreset} (live sessions preserved).");
     }
 
     public WorkspaceOperationResult SplitActiveGroup(
@@ -707,13 +883,43 @@ public sealed class DynamicWorkspaceEngine
 
         bool tooNarrow = viewportWidthPx > 0 && viewportWidthPx < requiredWidth;
         bool tooShort = viewportHeightPx > 0 && viewportHeightPx < requiredHeight;
+        bool isCodingPreset = string.Equals(ws.PresetName, "CodingWorkspace", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(ws.PresetName, "QuadWorkspace", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(ws.PresetName, "Coding4Pane", StringComparison.OrdinalIgnoreCase);
 
-        if (ws.AdaptiveMode == WorkspaceAdaptiveMode.Wide)
+        if (tooNarrow || tooShort)
         {
-            if (tooNarrow || tooShort)
-                ws.AdaptiveMode = WorkspaceAdaptiveMode.Compact;
+            ws.AdaptiveMode = WorkspaceAdaptiveMode.Compact;
+            return ws.AdaptiveMode;
         }
-        else
+
+        if (isCodingPreset)
+        {
+            double laptopThreshold = WorkspaceLayoutLimits.LaptopWidthThresholdPx;
+            if (ws.AdaptiveMode == WorkspaceAdaptiveMode.Compact)
+            {
+                bool canExitCompact = (viewportWidthPx <= 0 || viewportWidthPx >= requiredWidth + WorkspaceLayoutLimits.CompactHysteresisPx)
+                    && (viewportHeightPx <= 0 || viewportHeightPx >= requiredHeight + WorkspaceLayoutLimits.CompactHysteresisPx);
+                if (!canExitCompact)
+                    return ws.AdaptiveMode;
+                ws.AdaptiveMode = (viewportWidthPx > 0 && viewportWidthPx < laptopThreshold)
+                    ? WorkspaceAdaptiveMode.Laptop
+                    : WorkspaceAdaptiveMode.Wide;
+            }
+            else if (ws.AdaptiveMode == WorkspaceAdaptiveMode.Wide)
+            {
+                if (viewportWidthPx > 0 && viewportWidthPx < laptopThreshold)
+                    ws.AdaptiveMode = WorkspaceAdaptiveMode.Laptop;
+            }
+            else if (ws.AdaptiveMode == WorkspaceAdaptiveMode.Laptop)
+            {
+                if (viewportWidthPx <= 0 || viewportWidthPx >= laptopThreshold + WorkspaceLayoutLimits.CompactHysteresisPx)
+                    ws.AdaptiveMode = WorkspaceAdaptiveMode.Wide;
+            }
+            return ws.AdaptiveMode;
+        }
+
+        if (ws.AdaptiveMode != WorkspaceAdaptiveMode.Wide)
         {
             bool wideEnough = viewportWidthPx <= 0 || viewportWidthPx >= requiredWidth + WorkspaceLayoutLimits.CompactHysteresisPx;
             bool tallEnough = viewportHeightPx <= 0 || viewportHeightPx >= requiredHeight + WorkspaceLayoutLimits.CompactHysteresisPx;

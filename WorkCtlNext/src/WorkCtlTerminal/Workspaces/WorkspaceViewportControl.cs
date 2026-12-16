@@ -25,8 +25,9 @@ public sealed class WorkspaceViewportControl : Grid
         public required int PaneIndex { get; set; }
         public required Border OuterBorder { get; init; }
         public required Border HeaderBorder { get; init; }
+        public required StackPanel ActionsPanel { get; init; }
         public required StackPanel TabsPanel { get; init; }
-        public required Button MaximizeButton { get; init; }
+        public required Button PaneMenuButton { get; init; }
         public required Button MaximizedPillButton { get; init; }
         public required ContentControl BodyHost { get; init; }
         public string? MountedPaneId { get; set; }
@@ -79,7 +80,16 @@ public sealed class WorkspaceViewportControl : Grid
             && ws.Root.IsSplit
             && ws.AdaptiveMode == WorkspaceAdaptiveMode.Compact;
 
-        string structureKey = ComputeStructureKey(ws, isBareSingleTerminal, isCompactSinglePane);
+        bool isLaptopCodingView = !isBareSingleTerminal
+            && !isCompactSinglePane
+            && string.IsNullOrWhiteSpace(ws.MaximizedPaneId)
+            && ws.Root.IsSplit
+            && ws.AdaptiveMode == WorkspaceAdaptiveMode.Laptop
+            && (string.Equals(ws.PresetName, "CodingWorkspace", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(ws.PresetName, "QuadWorkspace", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(ws.PresetName, "Coding4Pane", StringComparison.OrdinalIgnoreCase));
+
+        string structureKey = ComputeStructureKey(ws, isBareSingleTerminal, isCompactSinglePane, isLaptopCodingView);
         if (string.Equals(structureKey, _lastStructureKey, StringComparison.Ordinal))
         {
             if (isBareSingleTerminal)
@@ -89,7 +99,9 @@ public sealed class WorkspaceViewportControl : Grid
             else
             {
                 if (isCompactSinglePane)
-                    RebuildCompactGroupSwitcher(ws);
+                    RebuildCompactGroupSwitcher(ws, isLaptopMode: false);
+                else if (isLaptopCodingView)
+                    RebuildCompactGroupSwitcher(ws, isLaptopMode: true);
                 UpdateGroupHostsInPlace(ws, focusActivePane);
             }
             return;
@@ -161,9 +173,73 @@ public sealed class WorkspaceViewportControl : Grid
             compactDock.Children.Add(host.OuterBorder);
             Children.Add(compactDock);
 
-            RebuildCompactGroupSwitcher(ws);
+            RebuildCompactGroupSwitcher(ws, isLaptopMode: false);
             UpdateGroupHostsInPlace(ws, focusActivePane);
             return;
+        }
+
+        if (isLaptopCodingView)
+        {
+            List<PaneTabGroup> allGroups = DynamicWorkspaceEngine.EnumerateGroups(ws.Root).ToList();
+            if (allGroups.Count >= 2)
+            {
+                // Primary left slot: Editor group (or first group). Secondary right slot: active non-editor group (defaults to Terminal).
+                PaneTabGroup primaryGroup = allGroups.FirstOrDefault(g => g.Tabs.Any(t => t.PaneType == WorkspacePaneType.Editor)) ?? allGroups[0];
+                PaneTabGroup secondaryGroup = allGroups.FirstOrDefault(g => !string.Equals(g.GroupId, primaryGroup.GroupId, StringComparison.OrdinalIgnoreCase)
+                        && string.Equals(g.GroupId, ws.ActiveGroupId, StringComparison.OrdinalIgnoreCase))
+                    ?? allGroups.FirstOrDefault(g => !string.Equals(g.GroupId, primaryGroup.GroupId, StringComparison.OrdinalIgnoreCase)
+                        && g.Tabs.Any(t => t.PaneType == WorkspacePaneType.Terminal))
+                    ?? allGroups.First(g => !string.Equals(g.GroupId, primaryGroup.GroupId, StringComparison.OrdinalIgnoreCase));
+
+                var laptopDock = new DockPanel { LastChildFill = true };
+                var switcherBar = new Border
+                {
+                    Height = 26,
+                    BorderThickness = new Thickness(0, 0, 0, 1),
+                    Padding = new Thickness(6, 0, 6, 0)
+                };
+                switcherBar.SetResourceReference(Border.BackgroundProperty, "SurfacePanelBrush");
+                switcherBar.SetResourceReference(Border.BorderBrushProperty, "BorderSubtleBrush");
+                DockPanel.SetDock(switcherBar, Dock.Top);
+
+                var switcherPanel = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+                _compactGroupSwitcherPanel = switcherPanel;
+                switcherBar.Child = new ScrollViewer
+                {
+                    HorizontalScrollBarVisibility = ScrollBarVisibility.Hidden,
+                    VerticalScrollBarVisibility = ScrollBarVisibility.Disabled,
+                    Content = switcherPanel
+                };
+                AutomationProperties.SetName(switcherBar, "Laptop Coding Role Switcher");
+
+                var splitGrid = new Grid { SnapsToDevicePixels = true, UseLayoutRounding = true };
+                splitGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(0.54, GridUnitType.Star), MinWidth = WorkspaceLayoutLimits.MinPaneWidthPx });
+                splitGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(6) });
+                splitGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(0.46, GridUnitType.Star), MinWidth = WorkspaceLayoutLimits.MinPaneWidthPx });
+
+                GroupChromeHost primaryHost = CreateGroupChromeHost(ws, primaryGroup, paneIndex: allGroups.IndexOf(primaryGroup) + 1, isMaximizedView: false);
+                GroupChromeHost secondaryHost = CreateGroupChromeHost(ws, secondaryGroup, paneIndex: allGroups.IndexOf(secondaryGroup) + 1, isMaximizedView: false);
+                _groupHosts[primaryGroup.GroupId] = primaryHost;
+                _groupHosts[secondaryGroup.GroupId] = secondaryHost;
+
+                Grid.SetColumn(primaryHost.OuterBorder, 0);
+                var divider = new Border { Width = 1, HorizontalAlignment = HorizontalAlignment.Center };
+                divider.SetResourceReference(Border.BackgroundProperty, "BorderSubtleBrush");
+                Grid.SetColumn(divider, 1);
+                Grid.SetColumn(secondaryHost.OuterBorder, 2);
+
+                splitGrid.Children.Add(primaryHost.OuterBorder);
+                splitGrid.Children.Add(divider);
+                splitGrid.Children.Add(secondaryHost.OuterBorder);
+
+                laptopDock.Children.Add(switcherBar);
+                laptopDock.Children.Add(splitGrid);
+                Children.Add(laptopDock);
+
+                RebuildCompactGroupSwitcher(ws, isLaptopMode: true);
+                UpdateGroupHostsInPlace(ws, focusActivePane);
+                return;
+            }
         }
 
         int paneCounter = 0;
@@ -173,14 +249,14 @@ public sealed class WorkspaceViewportControl : Grid
         UpdateGroupHostsInPlace(ws, focusActivePane);
     }
 
-    private void RebuildCompactGroupSwitcher(WorkspaceTabState ws)
+    private void RebuildCompactGroupSwitcher(WorkspaceTabState ws, bool isLaptopMode)
     {
         if (_compactGroupSwitcherPanel is null) return;
         _compactGroupSwitcherPanel.Children.Clear();
 
         var badge = new TextBlock
         {
-            Text = "Compact view \u00B7 split preserved:",
+            Text = isLaptopMode ? "Laptop view \u00B7 4-pane preserved:" : "Compact view \u00B7 split preserved:",
             FontSize = 10,
             VerticalAlignment = VerticalAlignment.Center,
             Margin = new Thickness(0, 0, 8, 0)
@@ -515,26 +591,20 @@ public sealed class WorkspaceViewportControl : Grid
         };
         actionsPanel.Children.Add(btnAddTab);
 
-        Button btnSplitRight = MakeHeaderVectorButton(
-            "IconSplitRight",
-            $"Split Pane Right (Pane {paneIndex})",
-            "Split Pane Right (Alt+Shift+V)",
-            (_, _) => SplitPaneRequested?.Invoke(groupId, SplitOrientation.Vertical));
-        actionsPanel.Children.Add(btnSplitRight);
-
-        Button btnSplitDown = MakeHeaderVectorButton(
-            "IconSplitDown",
-            $"Split Pane Down (Pane {paneIndex})",
-            "Split Pane Down (Alt+Shift+H)",
-            (_, _) => SplitPaneRequested?.Invoke(groupId, SplitOrientation.Horizontal));
-        actionsPanel.Children.Add(btnSplitDown);
-
-        Button btnMaximize = MakeHeaderVectorButton(
-            isMaximizedView ? "IconRestore" : "IconMaximize",
-            isMaximizedView ? $"Restore Pane (Pane {paneIndex})" : $"Maximize Pane (Pane {paneIndex})",
-            "Toggle Maximize Pane (Alt+Shift+Z)",
-            (_, _) => ToggleMaximizeRequested?.Invoke(groupId));
-        actionsPanel.Children.Add(btnMaximize);
+        Button btnPaneMenu = MakeHeaderTextButton(
+            "\u22EF",
+            $"Pane Actions (Pane {paneIndex})",
+            "Pane Layout Actions (Split / Maximize)",
+            (sender, _) => OpenPaneActionsMenu(sender as Button, groupId, isMaximizedView));
+        btnPaneMenu.PreviewMouseDown += (sender, e) =>
+        {
+            if (e.ChangedButton == MouseButton.Left)
+            {
+                OpenPaneActionsMenu(sender as Button, groupId, isMaximizedView);
+                e.Handled = true;
+            }
+        };
+        actionsPanel.Children.Add(btnPaneMenu);
 
         Button btnClose = MakeHeaderVectorButton(
             "IconClose",
@@ -577,11 +647,77 @@ public sealed class WorkspaceViewportControl : Grid
             PaneIndex = paneIndex,
             OuterBorder = outerBorder,
             HeaderBorder = headerBorder,
+            ActionsPanel = actionsPanel,
             TabsPanel = tabsPanel,
-            MaximizeButton = btnMaximize,
+            PaneMenuButton = btnPaneMenu,
             MaximizedPillButton = maximizedPill,
             BodyHost = bodyHost
         };
+    }
+
+    private void OpenPaneActionsMenu(Button? anchor, string groupId, bool isMaximizedView)
+    {
+        if (_activeAddTabMenu?.IsOpen == true)
+        {
+            _activeAddTabMenu.IsOpen = false;
+            return;
+        }
+
+        var menu = new ContextMenu();
+        menu.SetResourceReference(Control.BackgroundProperty, "SurfacePanelBrush");
+        menu.SetResourceReference(Control.ForegroundProperty, "TextPrimaryBrush");
+        menu.SetResourceReference(Control.BorderBrushProperty, "BorderSubtleBrush");
+
+        void AddItem(string header, Action action, string? automationName = null)
+        {
+            var mi = new MenuItem { Header = header };
+            AutomationProperties.SetName(mi, automationName ?? header);
+            mi.Click += (_, _) => action();
+            menu.Items.Add(mi);
+        }
+
+        AddItem("Split Pane Right (Alt+Shift+V)", () => SplitPaneRequested?.Invoke(groupId, SplitOrientation.Vertical), "Split Pane Right");
+        AddItem("Split Pane Down (Alt+Shift+H)", () => SplitPaneRequested?.Invoke(groupId, SplitOrientation.Horizontal), "Split Pane Down");
+        menu.Items.Add(new Separator());
+        AddItem(
+            isMaximizedView ? "Restore Pane (Alt+Shift+Z)" : "Maximize Pane (Alt+Shift+Z)",
+            () => ToggleMaximizeRequested?.Invoke(groupId),
+            isMaximizedView ? "Restore Pane" : "Maximize Pane");
+
+        if (anchor is not null)
+        {
+            menu.PlacementTarget = anchor;
+            menu.Placement = PlacementMode.Bottom;
+        }
+        _activeAddTabMenu = menu;
+        menu.Closed += (_, _) =>
+        {
+            if (ReferenceEquals(_activeAddTabMenu, menu))
+                _activeAddTabMenu = null;
+        };
+        menu.IsOpen = true;
+    }
+
+    private static Button MakeHeaderTextButton(string text, string automationName, string tooltip, RoutedEventHandler onClick)
+    {
+        var btn = new Button
+        {
+            Content = new TextBlock { Text = text, FontSize = 12, FontWeight = FontWeights.SemiBold, VerticalAlignment = VerticalAlignment.Center },
+            Background = Brushes.Transparent,
+            BorderBrush = Brushes.Transparent,
+            BorderThickness = new Thickness(0),
+            Width = 22,
+            Height = 20,
+            Padding = new Thickness(2, 0, 2, 0),
+            Margin = new Thickness(1, 0, 1, 0),
+            Cursor = Cursors.Hand,
+            ToolTip = tooltip,
+            Focusable = false
+        };
+        btn.SetResourceReference(Control.ForegroundProperty, "TextSecondaryBrush");
+        AutomationProperties.SetName(btn, automationName);
+        btn.Click += onClick;
+        return btn;
     }
 
     private void OpenAddInternalTabMenu(Button? anchor, string groupId)
@@ -639,13 +775,16 @@ public sealed class WorkspaceViewportControl : Grid
             host.PaneIndex = paneIdx;
             bool isActiveGroup = string.Equals(ws.ActiveGroupId, group.GroupId, StringComparison.OrdinalIgnoreCase);
 
+            host.OuterBorder.BorderThickness = isActiveGroup ? new Thickness(1.5) : new Thickness(1);
             host.OuterBorder.SetResourceReference(Border.BorderBrushProperty, isActiveGroup ? "BorderFocusBrush" : "BorderSubtleBrush");
+            host.OuterBorder.SetResourceReference(Border.BackgroundProperty, group.ActivePane?.PaneType == WorkspacePaneType.Editor ? "SurfaceEditorBrush" : "SurfaceTerminalBrush");
+            host.HeaderBorder.BorderThickness = isActiveGroup ? new Thickness(0, 3, 0, 1) : new Thickness(0, 1, 0, 1);
             host.HeaderBorder.SetResourceReference(Border.BorderBrushProperty, isActiveGroup ? "ActivePaneIndicatorBrush" : "BorderSubtleBrush");
             host.HeaderBorder.SetResourceReference(Border.BackgroundProperty, isActiveGroup ? "SurfacePanelBrush" : "SurfaceNavBrush");
+            host.ActionsPanel.Opacity = isActiveGroup ? 1.0 : 0.45;
             AutomationProperties.SetName(host.HeaderBorder, isActiveGroup ? "Active Pane Header" : $"Pane {paneIdx} Header");
             host.MaximizedPillButton.Visibility = isMaximized ? Visibility.Visible : Visibility.Collapsed;
-            host.MaximizeButton.Content = CreateVectorIcon(isMaximized ? "IconRestore" : "IconMaximize", 11);
-            AutomationProperties.SetName(host.MaximizeButton, isMaximized ? $"Restore Pane (Pane {paneIdx})" : $"Maximize Pane (Pane {paneIdx})");
+            AutomationProperties.SetName(host.PaneMenuButton, $"Pane Actions (Pane {paneIdx})");
 
             // Rebuild compact internal tab strip pills (lightweight)
             host.TabsPanel.Children.Clear();
@@ -796,11 +935,16 @@ public sealed class WorkspaceViewportControl : Grid
         return btn;
     }
 
-    private static string ComputeStructureKey(WorkspaceTabState ws, bool isBareSingleTerminal, bool isCompactSinglePane)
+    private static string ComputeStructureKey(WorkspaceTabState ws, bool isBareSingleTerminal, bool isCompactSinglePane, bool isLaptopCodingView)
     {
         var sb = new StringBuilder();
+        string modeKey = isBareSingleTerminal
+            ? "BARE"
+            : (isCompactSinglePane
+                ? $"COMPACT:{ws.ActiveGroupId}"
+                : (isLaptopCodingView ? $"LAPTOP:{ws.ActiveGroupId}" : "CHROME"));
         sb.Append(ws.WorkspaceId).Append('|')
-          .Append(isBareSingleTerminal ? "BARE" : (isCompactSinglePane ? $"COMPACT:{ws.ActiveGroupId}" : "CHROME")).Append('|')
+          .Append(modeKey).Append('|')
           .Append(ws.MaximizedPaneId ?? string.Empty).Append('|');
         AppendNodeSkeleton(ws.Root, sb);
         return sb.ToString();

@@ -12,41 +12,40 @@
             <RowDefinition Height="Auto"/>
             <RowDefinition Height="Auto"/>
             <RowDefinition Height="Auto"/>
-            <RowDefinition Height="Auto"/>
             <RowDefinition Height="*"/>
             <RowDefinition Height="Auto"/>
         </Grid.RowDefinitions>
 
-        <!-- Row 0: Navigation Bar (Back, Forward, Up, Refresh + Breadcrumb / Direct Path Entry) -->
-        <Grid Grid.Row="0" Margin="0,0,0,6">
+        <!-- Row 0: Compact Navigation Bar (Back, Forward, Up, Refresh + Breadcrumb / Direct Path + Overflow Menu) -->
+        <Grid Grid.Row="0" Margin="0,0,0,4">
             <Grid.ColumnDefinitions>
                 <ColumnDefinition Width="Auto"/>
                 <ColumnDefinition Width="*"/>
                 <ColumnDefinition Width="Auto"/>
             </Grid.ColumnDefinitions>
 
-            <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,6,0">
-                <Button x:Name="BtnBack" AutomationProperties.Name="Back Directory" ToolTip="Back (Alt+Left)" Click="OnBackClick" Padding="7,4" Margin="0,0,3,0">
+            <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,4,0">
+                <Button x:Name="BtnBack" AutomationProperties.Name="Back Directory" ToolTip="Back (Alt+Left)" Click="OnBackClick" Padding="6,3" Margin="0,0,2,0">
                     <Path Data="{StaticResource IconBack}" Stroke="{DynamicResource TextPrimaryBrush}" StrokeThickness="1.5" Width="10" Height="10" Stretch="Uniform"/>
                 </Button>
-                <Button x:Name="BtnForward" AutomationProperties.Name="Forward Directory" ToolTip="Forward (Alt+Right)" Click="OnForwardClick" Padding="7,4" Margin="0,0,3,0">
+                <Button x:Name="BtnForward" AutomationProperties.Name="Forward Directory" ToolTip="Forward (Alt+Right)" Click="OnForwardClick" Padding="6,3" Margin="0,0,2,0">
                     <Path Data="{StaticResource IconBack}" Stroke="{DynamicResource TextPrimaryBrush}" StrokeThickness="1.5" Width="10" Height="10" Stretch="Uniform" RenderTransformOrigin="0.5,0.5">
                         <Path.RenderTransform>
                             <ScaleTransform ScaleX="-1"/>
                         </Path.RenderTransform>
                     </Path>
                 </Button>
-                <Button x:Name="BtnUp" AutomationProperties.Name="Parent Directory" ToolTip="Parent Directory (Alt+Up)" Click="OnUpClick" Padding="7,4" Margin="0,0,3,0">
+                <Button x:Name="BtnUp" AutomationProperties.Name="Parent Directory" ToolTip="Parent Directory (Alt+Up)" Click="OnUpClick" Padding="6,3" Margin="0,0,2,0">
                     <TextBlock Text="↑" FontSize="11" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimaryBrush}"/>
                 </Button>
-                <Button x:Name="BtnRefresh" AutomationProperties.Name="Refresh Directory" ToolTip="Refresh (F5)" Click="OnRefreshClick" Padding="7,4">
+                <Button x:Name="BtnRefresh" AutomationProperties.Name="Refresh Directory" ToolTip="Refresh (F5)" Click="OnRefreshClick" Padding="6,3">
                     <TextBlock Text="↻" FontSize="12" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimaryBrush}"/>
                 </Button>
             </StackPanel>
 
             <!-- Breadcrumb Mode -->
-            <Border x:Name="BreadcrumbBarBorder" Grid.Column="1" Background="{DynamicResource SurfaceNavBrush}" BorderBrush="{DynamicResource BorderSubtleBrush}" BorderThickness="1" CornerRadius="4" Padding="4,2" MinHeight="28" MouseLeftButtonDown="OnBreadcrumbBarDoubleClick">
-                <ScrollViewer HorizontalScrollBarVisibility="Auto" VerticalScrollBarVisibility="Disabled">
+            <Border x:Name="BreadcrumbBarBorder" Grid.Column="1" Background="{DynamicResource SurfaceNavBrush}" BorderBrush="{DynamicResource BorderSubtleBrush}" BorderThickness="1" CornerRadius="4" Padding="4,1" MinHeight="26" MouseLeftButtonDown="OnBreadcrumbBarDoubleClick">
+                <ScrollViewer HorizontalScrollBarVisibility="Hidden" VerticalScrollBarVisibility="Disabled">
                     <StackPanel x:Name="BreadcrumbPanel" Orientation="Horizontal" VerticalAlignment="Center"/>
                 </ScrollViewer>
             </Border>
@@ -54,68 +53,56 @@
             <!-- Direct Path Entry Mode (Ctrl+L / Alt+D) -->
             <TextBox x:Name="AddressBox" Grid.Column="1" Visibility="Collapsed"
                      AutomationProperties.Name="Directory Path Input"
-                     FontFamily="Cascadia Mono, Consolas" FontSize="12" Padding="8,4"
+                     FontFamily="Cascadia Mono, Consolas" FontSize="11.5" Padding="6,3"
                      KeyDown="OnAddressBoxKeyDown" LostFocus="OnAddressBoxLostFocus"/>
 
-            <Button x:Name="BtnEditAddress" Grid.Column="2" AutomationProperties.Name="Edit Path" ToolTip="Enter Path (Ctrl+L / Alt+D)" Click="OnEditAddressClick" Padding="7,4" Margin="6,0,0,0">
-                <TextBlock Text="Path" FontSize="11" Foreground="{DynamicResource TextSecondaryBrush}"/>
-            </Button>
+            <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center" Margin="4,0,0,0">
+                <Button x:Name="BtnEditAddress" AutomationProperties.Name="Edit Path" ToolTip="Enter Path (Ctrl+L / Alt+D)" Click="OnEditAddressClick" Padding="6,3" Margin="0,0,2,0">
+                    <TextBlock Text="Path" FontSize="11" Foreground="{DynamicResource TextSecondaryBrush}"/>
+                </Button>
+                <Button x:Name="BtnFilesOverflow" AutomationProperties.Name="Files Actions Menu" ToolTip="Folder Navigation &amp; File Actions" Click="OnFilesOverflowClick" Padding="7,3">
+                    <TextBlock Text="⋯" FontSize="12" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimaryBrush}"/>
+                </Button>
+            </StackPanel>
         </Grid>
 
-        <!-- Row 1: Quick Context Jumps + Project Ownership Pill -->
-        <DockPanel Grid.Row="1" Margin="0,0,0,6">
-            <Border x:Name="ProjectOwnerBadge" DockPanel.Dock="Right" Visibility="Collapsed"
-                    Background="{DynamicResource SurfacePanelBrush}" BorderBrush="{DynamicResource AccentDevelopmentBrush}"
-                    BorderThickness="1" CornerRadius="3" Padding="6,2" VerticalAlignment="Center">
-                <TextBlock x:Name="TxtProjectOwner" FontSize="10" FontFamily="Cascadia Mono, Consolas" Foreground="{DynamicResource AccentDevelopmentBrush}" TextTrimming="CharacterEllipsis" MaxWidth="180"/>
-            </Border>
+        <!-- Row 1: Compact Search Filter + Hidden Toggle + New Folder + Context Badges -->
+        <Grid Grid.Row="1" Margin="0,0,0,4">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*"/>
+                <ColumnDefinition Width="Auto"/>
+            </Grid.ColumnDefinitions>
 
-            <WrapPanel Orientation="Horizontal" VerticalAlignment="Center">
-                <Button x:Name="BtnJumpWorkspace" Content="Workspace" AutomationProperties.Name="Jump to Workspace Root" Click="OnJumpWorkspaceClick" Padding="7,2" FontSize="11" Margin="0,0,4,2"/>
-                <Button x:Name="BtnJumpProject" Content="Project" AutomationProperties.Name="Jump to Active Project Root" Click="OnJumpProjectClick" Padding="7,2" FontSize="11" Margin="0,0,4,2" Visibility="Collapsed"/>
-                <Button x:Name="BtnJumpTerminalCwd" Content="Shell CWD" AutomationProperties.Name="Jump to Active Terminal Directory" Click="OnJumpTerminalCwdClick" Padding="7,2" FontSize="11" Margin="0,0,4,2"/>
-                <CheckBox x:Name="ChkShowHidden" Content="Hidden" AutomationProperties.Name="Show Hidden Files" Checked="OnShowHiddenChanged" Unchecked="OnShowHiddenChanged" FontSize="11" Margin="6,0,0,2" VerticalAlignment="Center"/>
-            </WrapPanel>
-        </DockPanel>
-
-        <!-- Row 2: Search Filter + File Operations Toolbar -->
-        <Grid Grid.Row="2" Margin="0,0,0,6">
-            <Grid.RowDefinitions>
-                <RowDefinition Height="Auto"/>
-                <RowDefinition Height="Auto"/>
-            </Grid.RowDefinitions>
-
-            <Grid Grid.Row="0" Margin="0,0,0,6">
+            <Grid Grid.Column="0" Margin="0,0,6,0">
                 <TextBox x:Name="FilterBox" AutomationProperties.Name="Filter Files"
-                         FontFamily="Cascadia Mono, Consolas" FontSize="12" Padding="8,5"
+                         FontFamily="Cascadia Mono, Consolas" FontSize="11.5" Padding="7,4"
                          TextChanged="OnFilterChanged" KeyDown="OnFilterKeyDown"/>
-                <TextBlock x:Name="TxtFilterPlaceholder" Text="Filter files and folders..."
+                <TextBlock x:Name="TxtFilterPlaceholder" Text="Filter files..."
                            FontFamily="Cascadia Mono, Consolas" FontSize="11"
                            Foreground="{DynamicResource TextMutedBrush}"
-                           Margin="10,0,8,0" VerticalAlignment="Center" IsHitTestVisible="False"/>
+                           Margin="9,0,8,0" VerticalAlignment="Center" IsHitTestVisible="False"/>
             </Grid>
 
-            <DockPanel Grid.Row="1">
-                <Border x:Name="ClipboardBadge" DockPanel.Dock="Right" Visibility="Collapsed"
+            <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
+                <CheckBox x:Name="ChkShowHidden" Content="Hidden" AutomationProperties.Name="Show Hidden Files" Checked="OnShowHiddenChanged" Unchecked="OnShowHiddenChanged" FontSize="11" Margin="0,0,6,0" VerticalAlignment="Center"/>
+                <Button x:Name="BtnNewFolder" Content="+ Folder" AutomationProperties.Name="New Folder" ToolTip="New Folder (Ctrl+N)" Click="OnNewFolderClick" Padding="7,3" FontSize="11"/>
+                <Border x:Name="ClipboardBadge" Visibility="Collapsed"
                         Background="{DynamicResource SurfacePanelBrush}" BorderBrush="{DynamicResource AccentFilesBrush}"
-                        BorderThickness="1" CornerRadius="3" Padding="6,2" VerticalAlignment="Center">
+                        BorderThickness="1" CornerRadius="3" Padding="5,1" Margin="5,0,0,0" VerticalAlignment="Center">
                     <TextBlock x:Name="TxtClipboardStatus" FontSize="10" Foreground="{DynamicResource AccentFilesBrush}"/>
                 </Border>
-                <WrapPanel Orientation="Horizontal">
-                    <Button x:Name="BtnNewFolder" Content="New Folder" AutomationProperties.Name="New Folder" ToolTip="New Folder (Ctrl+N)" Click="OnNewFolderClick" Padding="8,3" FontSize="11" Margin="0,0,4,2"/>
-                    <Button x:Name="BtnCopy" Content="Copy" AutomationProperties.Name="Copy Selected" ToolTip="Copy (Ctrl+C)" Click="OnCopyClick" Padding="8,3" FontSize="11" Margin="0,0,4,2" IsEnabled="False"/>
-                    <Button x:Name="BtnCut" Content="Cut" AutomationProperties.Name="Cut Selected" ToolTip="Cut (Ctrl+X)" Click="OnCutClick" Padding="8,3" FontSize="11" Margin="0,0,4,2" IsEnabled="False"/>
-                    <Button x:Name="BtnPaste" Content="Paste" AutomationProperties.Name="Paste" ToolTip="Paste (Ctrl+V)" Click="OnPasteClick" Padding="8,3" FontSize="11" Margin="0,0,4,2" IsEnabled="False"/>
-                    <Button x:Name="BtnRename" Content="Rename" AutomationProperties.Name="Rename Selected" ToolTip="Rename (F2)" Click="OnRenameClick" Padding="8,3" FontSize="11" Margin="0,0,4,2" IsEnabled="False"/>
-                    <Button x:Name="BtnDelete" Content="Delete" AutomationProperties.Name="Delete Selected" ToolTip="Move to Recycle Bin (Delete)" Click="OnDeleteClick" Padding="8,3" FontSize="11" Foreground="{DynamicResource AccentErrorBrush}" Margin="0,0,4,2" IsEnabled="False"/>
-                </WrapPanel>
-            </DockPanel>
+                <Border x:Name="ProjectOwnerBadge" Visibility="Collapsed"
+                        Background="{DynamicResource SurfacePanelBrush}" BorderBrush="{DynamicResource AccentDevelopmentBrush}"
+                        BorderThickness="1" CornerRadius="3" Padding="5,1" Margin="5,0,0,0" VerticalAlignment="Center">
+                    <TextBlock x:Name="TxtProjectOwner" FontSize="10" FontFamily="Cascadia Mono, Consolas" Foreground="{DynamicResource AccentDevelopmentBrush}" TextTrimming="CharacterEllipsis" MaxWidth="130"/>
+                </Border>
+            </StackPanel>
         </Grid>
 
-        <!-- Row 3: Stacked Non-Clipped Inline Input / Guarded Confirmation Bar -->
-        <Border x:Name="InlineActionBar" Grid.Row="3" Visibility="Collapsed"
+        <!-- Row 2: Stacked Non-Clipped Inline Input / Guarded Confirmation Bar -->
+        <Border x:Name="InlineActionBar" Grid.Row="2" Visibility="Collapsed"
                 Background="{DynamicResource SurfacePanelBrush}" BorderBrush="{DynamicResource BorderFocusBrush}"
-                BorderThickness="1" CornerRadius="4" Padding="10,8" Margin="0,0,0,6">
+                BorderThickness="1" CornerRadius="4" Padding="10,8" Margin="0,0,0,4">
             <StackPanel>
                 <TextBlock x:Name="TxtInlinePrompt" FontSize="11" Foreground="{DynamicResource TextPrimaryBrush}" TextWrapping="Wrap" Margin="0,0,0,6"/>
                 <TextBox x:Name="InlineInputBox" Visibility="Collapsed" AutomationProperties.Name="File Operation Input" FontFamily="Cascadia Mono, Consolas" FontSize="12" Padding="6,4" Margin="0,0,0,6" KeyDown="OnInlineInputKeyDown"/>
@@ -127,8 +114,8 @@
             </StackPanel>
         </Border>
 
-        <!-- Row 4: Column Header Row -->
-        <Border Grid.Row="4" Background="{DynamicResource SurfaceNavBrush}" BorderBrush="{DynamicResource BorderSubtleBrush}" BorderThickness="1,1,1,0" Padding="10,4">
+        <!-- Row 3: Column Header Row -->
+        <Border Grid.Row="3" Background="{DynamicResource SurfaceNavBrush}" BorderBrush="{DynamicResource BorderSubtleBrush}" BorderThickness="1,1,1,0" Padding="10,3">
             <Grid>
                 <Grid.ColumnDefinitions>
                     <ColumnDefinition Width="*"/>
@@ -143,8 +130,8 @@
             </Grid>
         </Border>
 
-        <!-- Row 5: Entries List + Loading / Empty / Error States -->
-        <Grid Grid.Row="5">
+        <!-- Row 4: Entries List + Loading / Empty / Error States (Primary Vertical Space) -->
+        <Grid Grid.Row="4">
             <ListBox x:Name="EntriesList"
                      AutomationProperties.Name="Files Explorer Entries"
                      SelectionMode="Extended"
@@ -211,18 +198,15 @@
             </Border>
         </Grid>
 
-        <!-- Row 6: Detail & Terminal Integration Bar -->
-        <Border x:Name="DetailBar" Grid.Row="6" Background="{DynamicResource SurfacePanelBrush}" BorderBrush="{DynamicResource BorderSubtleBrush}" BorderThickness="1" Padding="8" Margin="0,8,0,0">
+        <!-- Row 5: Contextual Selection Details (Compact 1-line status when nothing is selected) -->
+        <Border x:Name="DetailBar" Grid.Row="5" Background="{DynamicResource SurfacePanelBrush}" BorderBrush="{DynamicResource BorderSubtleBrush}" BorderThickness="1" Padding="8,5" Margin="0,4,0,0">
             <StackPanel>
-                <TextBlock x:Name="TxtDetailSummary" FontFamily="Cascadia Mono, Consolas" FontSize="11" Foreground="{DynamicResource TextPrimaryBrush}" TextTrimming="CharacterEllipsis" Margin="0,0,0,6"/>
-                <WrapPanel x:Name="DetailActionsPanel" Orientation="Horizontal">
-                    <Button x:Name="BtnDetailOpen" Content="Open" Click="OnCtxOpenClick" Padding="8,3" FontSize="11" Margin="0,0,4,2"/>
-                    <Button x:Name="BtnDetailEditor" Content="Edit (Neovim)" Click="OnCtxOpenEditorClick" Padding="8,3" FontSize="11" Margin="0,0,4,2"/>
-                    <Button x:Name="BtnDetailPreview" Content="Preview" Click="OnCtxPreviewClick" Padding="8,3" FontSize="11" Margin="0,0,4,2"/>
-                    <Button x:Name="BtnDetailCd" Content="CD in Shell" Click="OnCtxCdShellClick" Padding="8,3" FontSize="11" Margin="0,0,4,2" Background="{DynamicResource TextPrimaryBrush}" Foreground="{DynamicResource SurfaceWindowBrush}" FontWeight="SemiBold"/>
-                    <Button x:Name="BtnDetailNewTab" Content="Open Terminal Here" Click="OnCtxOpenTerminalClick" Padding="8,3" FontSize="11" Margin="0,0,4,2"/>
-                    <Button x:Name="BtnDetailAskAi" Content="Ask Assistant" Click="OnCtxAskAssistantClick" Padding="8,3" FontSize="11" Margin="0,0,4,2"/>
-                    <Button x:Name="BtnDetailCopyPath" Content="Copy Path" Click="OnCtxCopyPathClick" Padding="8,3" FontSize="11" Margin="0,0,4,2"/>
+                <TextBlock x:Name="TxtDetailSummary" FontFamily="Cascadia Mono, Consolas" FontSize="11" Foreground="{DynamicResource TextSecondaryBrush}" TextTrimming="CharacterEllipsis"/>
+                <WrapPanel x:Name="DetailActionsPanel" Orientation="Horizontal" Visibility="Collapsed" Margin="0,5,0,0">
+                    <Button x:Name="BtnDetailEditor" Content="Edit" AutomationProperties.Name="Edit Selected in Neovim" Click="OnCtxOpenEditorClick" Padding="8,2" FontSize="11" Margin="0,0,4,0"/>
+                    <Button x:Name="BtnDetailPreview" Content="Preview" AutomationProperties.Name="Preview Selected" Click="OnCtxPreviewClick" Padding="8,2" FontSize="11" Margin="0,0,4,0"/>
+                    <Button x:Name="BtnDetailCd" Content="CD in Shell" AutomationProperties.Name="CD in Shell" Click="OnCtxCdShellClick" Padding="8,2" FontSize="11" Margin="0,0,4,0" Background="{DynamicResource TextPrimaryBrush}" Foreground="{DynamicResource SurfaceWindowBrush}" FontWeight="SemiBold"/>
+                    <Button x:Name="BtnDetailMore" Content="More ▾" AutomationProperties.Name="More File Actions" Click="OnDetailMoreClick" Padding="7,2" FontSize="11"/>
                 </WrapPanel>
             </StackPanel>
         </Border>

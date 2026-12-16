@@ -294,20 +294,28 @@ public partial class MainWindow
 
     internal object IpcCreateWorkspace(string? name, string? cwd, string? preset = null)
     {
-        if (string.Equals(preset?.Trim(), "coding", StringComparison.OrdinalIgnoreCase))
+        string normalizedPreset = preset?.Trim() ?? string.Empty;
+        if (string.Equals(normalizedPreset, "coding", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(normalizedPreset, "quad", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(normalizedPreset, "coding4pane", StringComparison.OrdinalIgnoreCase))
         {
-            string? startDir = cwd ?? _activeTerminalRuntime?.CurrentWorkingDirectory ?? _initialCwd ?? ResolveDefaultStartingDirectory();
-            _workspaceEngine.CreateCodingWorkspacePreset(workingDirectory: startDir);
-            WorkspaceTabState? codingWs = _workspaceEngine.ActiveWorkspace;
-            if (codingWs is not null && !string.IsNullOrWhiteSpace(name))
-                codingWs.Name = name.Trim();
+            string? startDir = !string.IsNullOrWhiteSpace(cwd) && System.IO.Directory.Exists(cwd)
+                ? System.IO.Path.GetFullPath(cwd!.Trim())
+                : (_activeTerminalRuntime?.CurrentWorkingDirectory ?? _initialCwd ?? ResolveDefaultStartingDirectory());
+            bool isQuad = string.Equals(normalizedPreset, "quad", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(normalizedPreset, "coding4pane", StringComparison.OrdinalIgnoreCase);
+            WorkspaceTabState codingWs = isQuad
+                ? _workspaceEngine.CreateQuadWorkspacePreset(workingDirectory: startDir, name: name)
+                : _workspaceEngine.CreateCodingWorkspacePreset(workingDirectory: startDir, name: name);
             SyncActiveWorkspaceView(focusActivePane: true);
             return new
             {
                 windowId = _windowId,
-                workspaceId = codingWs?.WorkspaceId,
-                name = codingWs?.Name,
-                preset = "coding",
+                workspaceId = codingWs.WorkspaceId,
+                name = codingWs.Name,
+                preset = isQuad ? "quad" : "coding",
+                presetName = codingWs.PresetName,
+                workingDirectory = startDir,
                 activePaneId = _activeTerminalRuntime?.PaneId
             };
         }

@@ -228,7 +228,10 @@ public sealed class R6_1_CodingIntegrationTests
             Assert.True(UtavoVerificationContract.TryMatchRegisteredProject(json, dir, out UtavoRegisteredProject? matched));
             Assert.NotNull(matched);
             Assert.Equal("11111111-2222-3333-4444-555555555555", matched!.ProjectId);
-            Assert.False(UtavoVerificationContract.TryMatchRegisteredProject(json, Path.Combine(dir, "other"), out _));
+            // Subdirectory under registered project resolves to parent project (F-02); unrelated sibling does not
+            Assert.True(UtavoVerificationContract.TryMatchRegisteredProject(json, Path.Combine(dir, "other"), out UtavoRegisteredProject? subMatched));
+            Assert.Equal("11111111-2222-3333-4444-555555555555", subMatched!.ProjectId);
+            Assert.False(UtavoVerificationContract.TryMatchRegisteredProject(json, dir + "_other", out _));
         }
         finally
         {
@@ -387,5 +390,285 @@ public sealed class R6_1_CodingIntegrationTests
         Assert.Contains("INVALID_ARGUMENTS", output, StringComparison.Ordinal);
         Assert.Contains("--confirm", output, StringComparison.Ordinal);
         Assert.Contains("--expected-revision", output, StringComparison.Ordinal);
+    }
+
+    // =========================================================================
+    // R6.1 FINAL CLOSURE REGRESSION TESTS (F-01, F-02, F-03, F-05, F-07)
+    // =========================================================================
+
+    [Fact]
+    public void F01_UtavoReceipt_EmptyJsonAndMissingVerdict_FailClosed()
+    {
+        UtavoVerifyReceiptSummary empty = UtavoVerificationContract.ParseVerifyRunOutput(0, "{}", "");
+        Assert.False(empty.Passed);
+        Assert.Equal("MISSING_VERDICT", empty.Verdict);
+
+        UtavoVerifyReceiptSummary noVerdict = UtavoVerificationContract.ParseVerifyRunOutput(0, """{"id":"run-123"}""", "");
+        Assert.False(noVerdict.Passed);
+        Assert.Equal("MISSING_VERDICT", noVerdict.Verdict);
+
+        UtavoVerifyReceiptSummary emptyStdout = UtavoVerificationContract.ParseVerifyRunOutput(0, "", "");
+        Assert.False(emptyStdout.Passed);
+        Assert.Equal("EMPTY_RECEIPT", emptyStdout.Verdict);
+    }
+
+    [Theory]
+    [InlineData("UNKNOWN")]
+    [InlineData("SKIPPED")]
+    [InlineData("PARTIAL")]
+    [InlineData("MAYBE")]
+    [InlineData("PENDING")]
+    public void F01_UtavoReceipt_UnknownVerdictOnExitZero_FailsClosed(string unknownVerdict)
+    {
+        string json = "{\"id\":\"run-1\",\"overall_verdict\":\"" + unknownVerdict + "\"}";
+        UtavoVerifyReceiptSummary res = UtavoVerificationContract.ParseVerifyRunOutput(0, json, "");
+        Assert.False(res.Passed);
+        Assert.Equal(unknownVerdict, res.Verdict);
+    }
+
+    [Fact]
+    public void F01_UtavoReceipt_MissingRunIdOrNegativeQualificationVerdict_FailsClosed()
+    {
+        UtavoVerifyReceiptSummary noRunId = UtavoVerificationContract.ParseVerifyRunOutput(
+            0, """{"overall_verdict":"accepted","qualification_verdict":"qualified"}""", "");
+        Assert.False(noRunId.Passed);
+
+        UtavoVerifyReceiptSummary qualFailed = UtavoVerificationContract.ParseVerifyRunOutput(
+            0, """{"id":"r-1","overall_verdict":"accepted","qualification_verdict":"not_qualified"}""", "");
+        Assert.False(qualFailed.Passed);
+    }
+
+    [Fact]
+    public void F01_UtavoReceipt_ProjectIdAndPlanIdCrossCheck_FailsClosedOnMismatch()
+    {
+        string json = """
+        {
+          "id": "ced7784a-1f85-45e7-9d94-fed9de1e2ff0",
+          "project_id": "proj-actual",
+          "consolidated_plan_id": "plan-actual",
+          "overall_verdict": "accepted",
+          "qualification_verdict": "qualified",
+          "evidence_refs": { "qualification_evidence_dir": "E:\\tmp\\ev\\1" }
+        }
+        """;
+
+        UtavoVerifyReceiptSummary wrongProj = UtavoVerificationContract.ParseVerifyRunOutput(
+            0, json, "", expectedProjectId: "proj-expected", expectedPlanId: "plan-actual");
+        Assert.False(wrongProj.Passed);
+
+        UtavoVerifyReceiptSummary wrongPlan = UtavoVerificationContract.ParseVerifyRunOutput(
+            0, json, "", expectedProjectId: "proj-actual", expectedPlanId: "plan-expected");
+        Assert.False(wrongPlan.Passed);
+
+        UtavoVerifyReceiptSummary exactMatch = UtavoVerificationContract.ParseVerifyRunOutput(
+            0, json, "", expectedProjectId: "proj-actual", expectedPlanId: "plan-actual");
+        Assert.True(exactMatch.Passed);
+        Assert.Equal("proj-actual", exactMatch.ProjectId);
+        Assert.Equal("plan-actual", exactMatch.ConsolidatedPlanId);
+        Assert.Equal(@"E:\tmp\ev\1", exactMatch.EvidencePath);
+    }
+
+    [Fact]
+    public void F01_UtavoOutcomeLabels_NeverTreatNullReceiptOrInvalidPlanAsSuccess()
+    {
+        Assert.Equal("VERIFICATION FAILED (exit 0)",
+            UtavoVerificationContract.FormatOutcomeLabel(VerificationOperationKind.ProjectVerification, 0, false, receiptPassed: null));
+        Assert.Equal("VERIFICATION FAILED (exit 0)",
+            UtavoVerificationContract.FormatOutcomeLabel(VerificationOperationKind.ProjectVerification, 0, false, receiptPassed: false));
+        Assert.Equal("VERIFICATION PASSED (exit 0)",
+            UtavoVerificationContract.FormatOutcomeLabel(VerificationOperationKind.ProjectVerification, 0, false, receiptPassed: true));
+
+        Assert.Equal("PLAN INVALID (exit 0)",
+            UtavoVerificationContract.FormatOutcomeLabel(VerificationOperationKind.VerificationPlanning, 0, false, receiptPassed: false));
+        Assert.Equal("PLAN READY (approval required)",
+            UtavoVerificationContract.FormatOutcomeLabel(VerificationOperationKind.VerificationPlanning, 0, false, receiptPassed: true));
+    }
+
+    [Fact]
+    public void F01_UtavoPlanParser_MalformedJsonMismatchAndBlockingIssues_FailClosed()
+    {
+        UtavoVerifyPlanSummary badJson = UtavoVerificationContract.ParseVerifyPlanOutput("p-1", 0, "{not-json", "");
+        Assert.False(badJson.Succeeded);
+
+        UtavoVerifyPlanSummary mismatch = UtavoVerificationContract.ParseVerifyPlanOutput(
+            "p-1", 0, """{"project_id":"p-other","consolidated_plan_id":"abc123"}""", "");
+        Assert.False(mismatch.Succeeded);
+
+        UtavoVerifyPlanSummary blocked = UtavoVerificationContract.ParseVerifyPlanOutput(
+            "p-1", 0, """{"project_id":"p-1","consolidated_plan_id":"abc123","blocking_issues":["missing contract"]}""", "");
+        Assert.False(blocked.Succeeded);
+        Assert.True(blocked.ConfigurationRequired);
+
+        UtavoVerifyPlanSummary ok = UtavoVerificationContract.ParseVerifyPlanOutput(
+            "p-1", 0, """{"project_id":"p-1","consolidated_plan_id":"abc123","blocking_issues":[]}""", "");
+        Assert.True(ok.Succeeded);
+        Assert.Equal("abc123", ok.ConsolidatedPlanId);
+    }
+
+    [Fact]
+    public void F02_UtavoProjectResolution_HandlesRootSubdirNestedSiblingAmbiguousAndInvalid()
+    {
+        string listJson = """
+        [
+          { "id": "p-root", "name": "OuterProj", "path": "C:\\Work\\Outer" },
+          { "id": "p-nested", "name": "InnerProj", "path": "C:\\Work\\Outer\\packages\\inner" },
+          { "id": "p-dup-a", "name": "DupA", "path": "C:\\Work\\Dup" },
+          { "id": "p-dup-b", "name": "DupB", "path": "C:\\Work\\Dup" }
+        ]
+        """;
+
+        // Exact root
+        UtavoProjectResolutionResult exact = UtavoVerificationContract.ResolveRegisteredProject(listJson, @"C:\Work\Outer");
+        Assert.Equal(UtavoProjectMatchKind.ExactRoot, exact.MatchKind);
+        Assert.Equal("p-root", exact.MatchedProject?.ProjectId);
+
+        // Subdirectory under Outer
+        UtavoProjectResolutionResult sub = UtavoVerificationContract.ResolveRegisteredProject(listJson, @"C:\Work\Outer\src\app");
+        Assert.Equal(UtavoProjectMatchKind.Subdirectory, sub.MatchKind);
+        Assert.Equal("p-root", sub.MatchedProject?.ProjectId);
+
+        // Nested most-specific project
+        UtavoProjectResolutionResult nested = UtavoVerificationContract.ResolveRegisteredProject(listJson, @"C:\Work\Outer\packages\inner\tests");
+        Assert.Equal(UtavoProjectMatchKind.NestedMostSpecific, nested.MatchKind);
+        Assert.Equal("p-nested", nested.MatchedProject?.ProjectId);
+
+        // Sibling prefix must NOT falsely match C:\Work\Outer
+        UtavoProjectResolutionResult sibling = UtavoVerificationContract.ResolveRegisteredProject(listJson, @"C:\Work\Outer2\src");
+        Assert.Equal(UtavoProjectMatchKind.Unregistered, sibling.MatchKind);
+        Assert.Null(sibling.MatchedProject);
+
+        // Ambiguous duplicate root
+        UtavoProjectResolutionResult dup = UtavoVerificationContract.ResolveRegisteredProject(listJson, @"C:\Work\Dup");
+        Assert.Equal(UtavoProjectMatchKind.Ambiguous, dup.MatchKind);
+        Assert.False(dup.IsResolved);
+        Assert.Equal(2, dup.Candidates.Count);
+
+        // Invalid empty directory
+        UtavoProjectResolutionResult invalid = UtavoVerificationContract.ResolveRegisteredProject(listJson, "");
+        Assert.Equal(UtavoProjectMatchKind.InvalidDirectory, invalid.MatchKind);
+        Assert.False(invalid.IsResolved);
+    }
+
+    [Fact]
+    public void F05_VisualPreview_PreflightValidate_EnforcesPolicyWithoutReadingContent()
+    {
+        string dir = MakeTempDir("f05_preflight");
+        try
+        {
+            string mdFile = Path.Combine(dir, "notes.md");
+            File.WriteAllText(mdFile, "# Hello");
+            VisualPreviewResult okMd = VisualPreviewService.PreflightValidate(mdFile);
+            Assert.True(okMd.Succeeded);
+            Assert.Equal(PreviewKind.Markdown, okMd.Kind);
+            Assert.Null(okMd.TextContent); // Zero content read on UI thread
+
+            string htmlFile = Path.Combine(dir, "page.html");
+            File.WriteAllText(htmlFile, "<script>alert(1)</script>");
+            VisualPreviewResult blockedHtml = VisualPreviewService.PreflightValidate(htmlFile);
+            Assert.False(blockedHtml.Succeeded);
+            Assert.Equal(PreviewKind.BlockedActiveContent, blockedHtml.Kind);
+
+            string envFile = Path.Combine(dir, ".env");
+            File.WriteAllText(envFile, "SECRET=123");
+            VisualPreviewResult blockedEnv = VisualPreviewService.PreflightValidate(envFile);
+            Assert.False(blockedEnv.Succeeded);
+            Assert.Equal(PreviewKind.BlockedActiveContent, blockedEnv.Kind);
+
+            VisualPreviewResult blockedUnc = VisualPreviewService.PreflightValidate(@"\\server\share\readme.md");
+            Assert.False(blockedUnc.Succeeded);
+            Assert.Equal(PreviewKind.BlockedActiveContent, blockedUnc.Kind);
+        }
+        finally
+        {
+            try { Directory.Delete(dir, true); } catch { }
+        }
+    }
+
+    [Fact]
+    public void F07_CodingWorkspace_AdaptiveMode_WideLaptopCompact_PreservesAllPanes()
+    {
+        var engine = new DynamicWorkspaceEngine();
+        WorkspaceTabState ws = engine.CreateCodingWorkspacePreset(workingDirectory: Path.GetTempPath(), name: "CodingTest");
+        List<string> initialPaneIds = DynamicWorkspaceEngine.EnumerateGroups(ws.Root)
+            .SelectMany(g => g.Tabs.Select(t => t.PaneId))
+            .OrderBy(id => id, StringComparer.Ordinal)
+            .ToList();
+
+        Assert.Equal(WorkspaceAdaptiveMode.Wide, engine.UpdateAdaptiveMode(ws, 1440, 900));
+        Assert.Equal(WorkspaceAdaptiveMode.Laptop, engine.UpdateAdaptiveMode(ws, 1100, 760));
+        Assert.Equal(WorkspaceAdaptiveMode.Compact, engine.UpdateAdaptiveMode(ws, 800, 700));
+        Assert.Equal(WorkspaceAdaptiveMode.Laptop, engine.UpdateAdaptiveMode(ws, 1080, 760));
+        Assert.Equal(WorkspaceAdaptiveMode.Wide, engine.UpdateAdaptiveMode(ws, 1400, 900));
+
+        List<string> afterPaneIds = DynamicWorkspaceEngine.EnumerateGroups(ws.Root)
+            .SelectMany(g => g.Tabs.Select(t => t.PaneId))
+            .OrderBy(id => id, StringComparer.Ordinal)
+            .ToList();
+        Assert.Equal(initialPaneIds, afterPaneIds);
+    }
+
+    [Fact]
+    public void Phase3_FocusedCodingPreset_HasEditorFirstHierarchy_AndSharedProjectRoot()
+    {
+        var engine = new DynamicWorkspaceEngine();
+        string projDir = Path.GetTempPath();
+        WorkspaceTabState ws = engine.CreateCodingWorkspacePreset(projectId: "demo-proj", workingDirectory: projDir, name: "Focused");
+
+        Assert.Equal("CodingWorkspace", ws.PresetName);
+        Assert.True(ws.Root.IsSplit);
+        Assert.Equal(SplitOrientation.Vertical, ws.Root.Orientation);
+        Assert.InRange(ws.Root.Ratio, 0.18, 0.28); // ~22% left Files sidebar
+        Assert.NotNull(ws.Root.Second);
+        Assert.True(ws.Root.Second!.IsSplit);
+        Assert.Equal(SplitOrientation.Horizontal, ws.Root.Second.Orientation);
+        Assert.InRange(ws.Root.Second.Ratio, 0.62, 0.74); // ~68% Editor height
+
+        List<PaneTabGroup> groups = DynamicWorkspaceEngine.EnumerateGroups(ws.Root).ToList();
+        Assert.Equal(3, groups.Count);
+        Assert.Equal(WorkspacePaneType.Files, groups[0].Tabs[0].PaneType);
+        Assert.Equal(WorkspacePaneType.Editor, groups[1].Tabs[0].PaneType);
+        Assert.Equal(groups[1].GroupId, ws.ActiveGroupId); // Editor focused by default
+        Assert.Contains(groups[2].Tabs, t => t.PaneType == WorkspacePaneType.Terminal);
+        Assert.Contains(groups[2].Tabs, t => t.PaneType == WorkspacePaneType.Verification);
+        Assert.Contains(groups[2].Tabs, t => t.PaneType == WorkspacePaneType.VisualPreview);
+        Assert.DoesNotContain(groups.SelectMany(g => g.Tabs), t => t.PaneType == WorkspacePaneType.Assistant);
+
+        foreach (WorkspacePaneDescriptor pane in groups.SelectMany(g => g.Tabs))
+        {
+            Assert.Equal("demo-proj", pane.ProjectId);
+            Assert.Equal(projDir, pane.WorkingDirectory);
+            Assert.False(pane.IsSessionSpawned);
+        }
+    }
+
+    [Fact]
+    public void Phase3_QuadPreset_AndLayoutSwitch_PreserveLivePaneIdentities()
+    {
+        var engine = new DynamicWorkspaceEngine();
+        string projDir = Path.GetTempPath();
+        WorkspaceTabState ws = engine.CreateCodingWorkspacePreset(projectId: "demo-proj", workingDirectory: projDir);
+
+        List<WorkspacePaneDescriptor> before = DynamicWorkspaceEngine.EnumerateGroups(ws.Root).SelectMany(g => g.Tabs).ToList();
+        string editorPaneId = before.Single(p => p.PaneType == WorkspacePaneType.Editor).PaneId;
+        string termPaneId = before.Single(p => p.PaneType == WorkspacePaneType.Terminal).PaneId;
+        string filesPaneId = before.Single(p => p.PaneType == WorkspacePaneType.Files).PaneId;
+        string verifyPaneId = before.Single(p => p.PaneType == WorkspacePaneType.Verification).PaneId;
+
+        // Switch Focused -> Quad -> Focused
+        WorkspaceOperationResult toQuad = engine.SwitchWorkspacePresetPreservingPanes(ws, "QuadWorkspace");
+        Assert.True(toQuad.Succeeded);
+        Assert.Equal("QuadWorkspace", ws.PresetName);
+        Assert.Equal(4, DynamicWorkspaceEngine.EnumerateGroups(ws.Root).Count());
+
+        WorkspaceOperationResult toCoding = engine.SwitchWorkspacePresetPreservingPanes(ws, "CodingWorkspace");
+        Assert.True(toCoding.Succeeded);
+        Assert.Equal("CodingWorkspace", ws.PresetName);
+        Assert.Equal(3, DynamicWorkspaceEngine.EnumerateGroups(ws.Root).Count());
+
+        List<WorkspacePaneDescriptor> after = DynamicWorkspaceEngine.EnumerateGroups(ws.Root).SelectMany(g => g.Tabs).ToList();
+        Assert.Equal(editorPaneId, after.Single(p => p.PaneType == WorkspacePaneType.Editor).PaneId);
+        Assert.Equal(termPaneId, after.Single(p => p.PaneType == WorkspacePaneType.Terminal).PaneId);
+        Assert.Equal(filesPaneId, after.Single(p => p.PaneType == WorkspacePaneType.Files).PaneId);
+        Assert.Equal(verifyPaneId, after.Single(p => p.PaneType == WorkspacePaneType.Verification).PaneId);
     }
 }

@@ -38,6 +38,23 @@ public sealed class UtavoProvider
         return null;
     }
 
+    public static (string EffectiveDbPath, bool IsIsolatedOverride, string SourceEnvVar) ResolveEffectiveDatabasePath()
+    {
+        string? utavoDbEnv = Environment.GetEnvironmentVariable("UTAVO_DB_PATH");
+        if (!string.IsNullOrWhiteSpace(utavoDbEnv))
+            return (utavoDbEnv.Trim(), true, "UTAVO_DB_PATH");
+
+        string? legacyDbEnv = Environment.GetEnvironmentVariable("PROOFSTACK_DB_PATH");
+        if (!string.IsNullOrWhiteSpace(legacyDbEnv))
+            return (legacyDbEnv.Trim(), true, "PROOFSTACK_DB_PATH");
+
+        string localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+        string defaultPath = !string.IsNullOrWhiteSpace(localAppData)
+            ? Path.Combine(localAppData, "utavo", "utavo.db")
+            : "utavo.db";
+        return (defaultPath, false, "default");
+    }
+
     public async Task<UtavoStatusResult> GetStatusAsync(CancellationToken cancellationToken = default)
     {
         string? exe = ResolveUtavoExecutable();
@@ -99,6 +116,28 @@ public enum VerificationOperationKind
 
 public sealed record UtavoRegisteredProject(string ProjectId, string Path, string Name);
 
+public enum UtavoProjectMatchKind
+{
+    ExactRoot,
+    Subdirectory,
+    NestedMostSpecific,
+    Ambiguous,
+    Unregistered,
+    InvalidDirectory,
+    ParseError
+}
+
+public sealed record UtavoProjectResolutionResult(
+    UtavoProjectMatchKind MatchKind,
+    UtavoRegisteredProject? MatchedProject,
+    IReadOnlyList<UtavoRegisteredProject> Candidates,
+    string Message)
+{
+    public bool IsResolved =>
+        MatchedProject is not null &&
+        MatchKind is UtavoProjectMatchKind.ExactRoot or UtavoProjectMatchKind.Subdirectory or UtavoProjectMatchKind.NestedMostSpecific;
+}
+
 public sealed record UtavoVerifyPlanSummary(
     bool Succeeded,
     bool ConfigurationRequired,
@@ -112,7 +151,9 @@ public sealed record UtavoVerifyReceiptSummary(
     string? RunId,
     string? Verdict,
     string? EvidencePath,
-    string Summary);
+    string Summary,
+    string? ProjectId = null,
+    string? ConsolidatedPlanId = null);
 
 /// <summary>
 /// Verified UTAVO v1.3.0 CLI argument builder and JSON response parser.
@@ -182,26 +223,36 @@ public static class UtavoVerificationContract
             VerificationOperationKind.ProjectInspection =>
                 exitCode == 0 ? "INSPECTION COMPLETE (exit 0)" : $"INSPECTION FAILED (exit {exitCode})",
             VerificationOperationKind.VerificationPlanning =>
-                exitCode == 0 ? "PLAN READY (approval required)" : $"PLAN UNAVAILABLE (exit {exitCode})",
+                (exitCode == 0 && receiptPassed != false)
+                    ? "PLAN READY (approval required)"
+                    : (exitCode == 0 ? "PLAN INVALID (exit 0)" : $"PLAN UNAVAILABLE (exit {exitCode})"),
             VerificationOperationKind.VerificationResults =>
                 exitCode == 0 ? "RESULTS LOADED (exit 0)" : $"RESULTS FAILED (exit {exitCode})",
             VerificationOperationKind.ProjectVerification =>
-                (exitCode == 0 && receiptPassed != false)
+                (exitCode == 0 && receiptPassed == true)
                     ? "VERIFICATION PASSED (exit 0)"
                     : $"VERIFICATION FAILED (exit {exitCode})",
             _ => exitCode == 0 ? "COMPLETED (exit 0)" : $"FAILED (exit {exitCode})"
         };
     }
 
-    public static bool TryMatchRegisteredProject(string projectListJson, string workingDirectory, out UtavoRegisteredProject? matched)
+    public static UtavoProjectResolutionResult ResolveRegisteredProject(string projectListJson, string workingDirectory)
     {
-        matched = null;
-        if (string.IsNullOrWhiteSpace(projectListJson) || string.IsNullOrWhiteSpace(workingDirectory))
-            return false;
+        if (string.IsNullOrWhiteSpace(workingDirectory))
+            return new UtavoProjectResolutionResult(UtavoProjectMatchKind.InvalidDirectory, null, [], "Working directory is empty.");
 
         string targetNorm;
-        try { targetNorm = Path.GetFullPath(workingDirectory).TrimEnd('\\', '/'); }
-        catch { return false; }
+        try
+        {
+            targetNorm = Path.GetFullPath(workingDirectory.Trim()).TrimEnd('\\', '/');
+        }
+        catch (Exception ex)
+        {
+            return new UtavoProjectResolutionResult(UtavoProjectMatchKind.InvalidDirectory, null, [], $"Invalid working directory: {ex.Message}");
+        }
+
+        if (string.IsNullOrWhiteSpace(projectListJson))
+            return new UtavoProjectResolutionResult(UtavoProjectMatchKind.ParseError, null, [], "UTAVO project list output was empty.");
 
         try
         {
@@ -210,30 +261,77 @@ public static class UtavoVerificationContract
                 ? doc.RootElement
                 : (doc.RootElement.TryGetProperty("projects", out var p) && p.ValueKind == System.Text.Json.JsonValueKind.Array ? p : default);
             if (arr.ValueKind != System.Text.Json.JsonValueKind.Array)
-                return false;
+                return new UtavoProjectResolutionResult(UtavoProjectMatchKind.ParseError, null, [], "UTAVO project list JSON did not contain an array of projects.");
+
+            var exactMatches = new List<UtavoRegisteredProject>();
+            var ancestorMatches = new List<UtavoRegisteredProject>();
 
             foreach (System.Text.Json.JsonElement item in arr.EnumerateArray())
             {
-                string? id = item.TryGetProperty("id", out var idEl) ? idEl.GetString() : null;
-                string? path = item.TryGetProperty("path", out var pathEl) ? pathEl.GetString() : null;
-                string? name = item.TryGetProperty("name", out var nameEl) ? nameEl.GetString() : null;
+                if (item.ValueKind != System.Text.Json.JsonValueKind.Object)
+                    continue;
+                string? id = item.TryGetProperty("id", out var idEl) && idEl.ValueKind == System.Text.Json.JsonValueKind.String ? idEl.GetString() : null;
+                string? path = item.TryGetProperty("path", out var pathEl) && pathEl.ValueKind == System.Text.Json.JsonValueKind.String ? pathEl.GetString() : null;
+                string? name = item.TryGetProperty("name", out var nameEl) && nameEl.ValueKind == System.Text.Json.JsonValueKind.String ? nameEl.GetString() : null;
                 if (string.IsNullOrWhiteSpace(id) || string.IsNullOrWhiteSpace(path))
                     continue;
                 string candNorm;
-                try { candNorm = Path.GetFullPath(path).TrimEnd('\\', '/'); }
+                try { candNorm = Path.GetFullPath(path.Trim()).TrimEnd('\\', '/'); }
                 catch { continue; }
+
+                var proj = new UtavoRegisteredProject(id.Trim(), candNorm, string.IsNullOrWhiteSpace(name) ? Path.GetFileName(candNorm) : name.Trim());
                 if (string.Equals(candNorm, targetNorm, StringComparison.OrdinalIgnoreCase))
                 {
-                    matched = new UtavoRegisteredProject(id.Trim(), candNorm, name ?? Path.GetFileName(candNorm));
-                    return true;
+                    exactMatches.Add(proj);
+                }
+                else if (IsPathWithinDirectory(targetNorm, candNorm))
+                {
+                    ancestorMatches.Add(proj);
                 }
             }
+
+            if (exactMatches.Count == 1)
+                return new UtavoProjectResolutionResult(UtavoProjectMatchKind.ExactRoot, exactMatches[0], exactMatches, $"Matched registered project root '{exactMatches[0].Name}'.");
+
+            if (exactMatches.Count > 1)
+                return new UtavoProjectResolutionResult(UtavoProjectMatchKind.Ambiguous, null, exactMatches, $"Ambiguous UTAVO registration: {exactMatches.Count} projects share root '{targetNorm}'.");
+
+            if (ancestorMatches.Count == 1)
+                return new UtavoProjectResolutionResult(UtavoProjectMatchKind.Subdirectory, ancestorMatches[0], ancestorMatches, $"Resolved subdirectory under registered project '{ancestorMatches[0].Name}' ({ancestorMatches[0].Path}).");
+
+            if (ancestorMatches.Count > 1)
+            {
+                int maxLen = ancestorMatches.Max(m => m.Path.Length);
+                List<UtavoRegisteredProject> deepest = ancestorMatches.Where(m => m.Path.Length == maxLen).ToList();
+                if (deepest.Count == 1)
+                    return new UtavoProjectResolutionResult(UtavoProjectMatchKind.NestedMostSpecific, deepest[0], ancestorMatches, $"Resolved nested subdirectory to most specific project '{deepest[0].Name}' ({deepest[0].Path}).");
+
+                return new UtavoProjectResolutionResult(UtavoProjectMatchKind.Ambiguous, null, deepest, $"Ambiguous nested UTAVO registration: {deepest.Count} projects share deepest root '{deepest[0].Path}'.");
+            }
+
+            return new UtavoProjectResolutionResult(UtavoProjectMatchKind.Unregistered, null, [], $"Directory '{targetNorm}' is not registered in UTAVO.");
         }
-        catch
+        catch (Exception ex)
         {
-            return false;
+            return new UtavoProjectResolutionResult(UtavoProjectMatchKind.ParseError, null, [], $"Could not parse UTAVO project list JSON: {ex.Message}");
         }
-        return false;
+    }
+
+    private static bool IsPathWithinDirectory(string candidatePath, string parentDir)
+    {
+        if (candidatePath.Length <= parentDir.Length)
+            return false;
+        if (!candidatePath.StartsWith(parentDir, StringComparison.OrdinalIgnoreCase))
+            return false;
+        char boundary = candidatePath[parentDir.Length];
+        return boundary == Path.DirectorySeparatorChar || boundary == Path.AltDirectorySeparatorChar;
+    }
+
+    public static bool TryMatchRegisteredProject(string projectListJson, string workingDirectory, out UtavoRegisteredProject? matched)
+    {
+        UtavoProjectResolutionResult res = ResolveRegisteredProject(projectListJson, workingDirectory);
+        matched = res.IsResolved ? res.MatchedProject : null;
+        return res.IsResolved;
     }
 
     public static UtavoVerifyPlanSummary ParseVerifyPlanOutput(string projectId, int exitCode, string stdout, string stderr)
@@ -247,12 +345,40 @@ public static class UtavoVerificationContract
             return new UtavoVerifyPlanSummary(false, cfgReq, projectId, null, errText.Trim());
         }
 
+        if (string.IsNullOrWhiteSpace(stdout))
+            return new UtavoVerifyPlanSummary(false, false, projectId, null, "UTAVO plan response was empty.");
+
         try
         {
             using System.Text.Json.JsonDocument doc = System.Text.Json.JsonDocument.Parse(stdout);
-            string? planId = doc.RootElement.TryGetProperty("consolidated_plan_id", out var el) ? el.GetString() : null;
+            if (doc.RootElement.ValueKind != System.Text.Json.JsonValueKind.Object)
+                return new UtavoVerifyPlanSummary(false, false, projectId, null, "UTAVO plan response was not a JSON object.");
+
+            string? planId = doc.RootElement.TryGetProperty("consolidated_plan_id", out var el) && el.ValueKind == System.Text.Json.JsonValueKind.String
+                ? el.GetString()
+                : null;
             if (string.IsNullOrWhiteSpace(planId))
                 return new UtavoVerifyPlanSummary(false, true, projectId, null, "UTAVO plan response did not include consolidated_plan_id.");
+
+            string? responseProjectId = doc.RootElement.TryGetProperty("project_id", out var pEl) && pEl.ValueKind == System.Text.Json.JsonValueKind.String
+                ? pEl.GetString()
+                : null;
+            if (!string.IsNullOrWhiteSpace(responseProjectId)
+                && !string.IsNullOrWhiteSpace(projectId)
+                && !string.Equals(responseProjectId.Trim(), projectId.Trim(), StringComparison.OrdinalIgnoreCase))
+            {
+                return new UtavoVerifyPlanSummary(false, false, projectId, null,
+                    $"UTAVO plan project_id mismatch: expected '{projectId.Trim()}' but received '{responseProjectId.Trim()}'.");
+            }
+
+            if (doc.RootElement.TryGetProperty("blocking_issues", out var blockEl)
+                && blockEl.ValueKind == System.Text.Json.JsonValueKind.Array
+                && blockEl.GetArrayLength() > 0)
+            {
+                return new UtavoVerifyPlanSummary(false, true, projectId, null,
+                    $"UTAVO plan reported {blockEl.GetArrayLength()} blocking issue(s); resolve before executing.");
+            }
+
             return new UtavoVerifyPlanSummary(true, false, projectId, planId.Trim(), $"Plan {planId.Trim()} ready for explicit execution.");
         }
         catch (Exception ex)
@@ -261,50 +387,134 @@ public static class UtavoVerificationContract
         }
     }
 
-    public static UtavoVerifyReceiptSummary ParseVerifyRunOutput(int exitCode, string stdout, string stderr)
+    public static UtavoVerifyReceiptSummary ParseVerifyRunOutput(
+        int exitCode,
+        string stdout,
+        string stderr,
+        string? expectedProjectId = null,
+        string? expectedPlanId = null)
     {
-        if (exitCode != 0 && string.IsNullOrWhiteSpace(stdout))
-            return new UtavoVerifyReceiptSummary(false, false, null, "FAILED", null, stderr.Trim());
+        if (string.IsNullOrWhiteSpace(stdout))
+            return new UtavoVerifyReceiptSummary(false, false, null, exitCode == 0 ? "EMPTY_RECEIPT" : "FAILED", null,
+                string.IsNullOrWhiteSpace(stderr) ? "UTAVO verification produced no JSON receipt." : stderr.Trim());
 
         try
         {
             using System.Text.Json.JsonDocument doc = System.Text.Json.JsonDocument.Parse(stdout);
+            if (doc.RootElement.ValueKind != System.Text.Json.JsonValueKind.Object)
+                return new UtavoVerifyReceiptSummary(false, false, null, "INVALID_RECEIPT", null, "UTAVO verification output was not a JSON object.");
+
             System.Text.Json.JsonElement root = doc.RootElement;
-            string? runId = root.TryGetProperty("run_id", out var rEl) ? rEl.GetString()
-                : (root.TryGetProperty("id", out var idEl) ? idEl.GetString() : null);
-            string? verdict = root.TryGetProperty("overall_verdict", out var ovEl) ? ovEl.GetString()
-                : (root.TryGetProperty("verdict", out var vEl) ? vEl.GetString()
-                : (root.TryGetProperty("status", out var sEl) ? sEl.GetString() : null));
-            string? evidence = root.TryGetProperty("evidence_dir", out var eEl) ? eEl.GetString()
-                : (root.TryGetProperty("receipt_path", out var rpEl) ? rpEl.GetString() : null);
+            string? runId = TryGetString(root, "run_id") ?? TryGetString(root, "id");
+            string? receiptProjectId = TryGetString(root, "project_id");
+            string? receiptPlanId = TryGetString(root, "consolidated_plan_id");
+            string? verdict = TryGetString(root, "overall_verdict")
+                ?? TryGetString(root, "verdict")
+                ?? TryGetString(root, "status");
+            string? qualVerdict = TryGetString(root, "qualification_verdict");
+
+            string? evidence = TryGetString(root, "evidence_dir") ?? TryGetString(root, "receipt_path");
             if (string.IsNullOrWhiteSpace(evidence)
                 && root.TryGetProperty("evidence_refs", out var refsEl)
-                && refsEl.ValueKind == System.Text.Json.JsonValueKind.Object
-                && refsEl.TryGetProperty("qualification_evidence_dir", out var qDirEl))
+                && refsEl.ValueKind == System.Text.Json.JsonValueKind.Object)
             {
-                evidence = qDirEl.GetString();
+                evidence = TryGetString(refsEl, "qualification_evidence_dir");
+                if (string.IsNullOrWhiteSpace(evidence)
+                    && refsEl.TryGetProperty("l4_evidence_dirs", out var l4El)
+                    && l4El.ValueKind == System.Text.Json.JsonValueKind.Array)
+                {
+                    foreach (var item in l4El.EnumerateArray())
+                    {
+                        if (item.ValueKind == System.Text.Json.JsonValueKind.String && !string.IsNullOrWhiteSpace(item.GetString()))
+                        {
+                            evidence = item.GetString();
+                            break;
+                        }
+                    }
+                }
             }
 
-            bool explicitPass = verdict is not null &&
-                (verdict.Equals("PASS", StringComparison.OrdinalIgnoreCase)
+            if (string.IsNullOrWhiteSpace(verdict))
+            {
+                return new UtavoVerifyReceiptSummary(
+                    Passed: false,
+                    ConfigurationRequired: false,
+                    RunId: runId,
+                    Verdict: "MISSING_VERDICT",
+                    EvidencePath: evidence,
+                    Summary: $"Invalid UTAVO receipt: missing overall_verdict (run_id={runId ?? "none"}).",
+                    ProjectId: receiptProjectId,
+                    ConsolidatedPlanId: receiptPlanId);
+            }
+
+            bool explicitPass =
+                verdict.Equals("PASS", StringComparison.OrdinalIgnoreCase)
                 || verdict.Equals("PASSED", StringComparison.OrdinalIgnoreCase)
                 || verdict.Equals("QUALIFIED", StringComparison.OrdinalIgnoreCase)
-                || verdict.Equals("ACCEPTED", StringComparison.OrdinalIgnoreCase));
-            bool explicitFail = verdict is not null &&
-                (verdict.Equals("FAIL", StringComparison.OrdinalIgnoreCase)
-                || verdict.Equals("FAILED", StringComparison.OrdinalIgnoreCase)
-                || verdict.Equals("REJECTED", StringComparison.OrdinalIgnoreCase)
-                || verdict.Equals("NOT_ACCEPTED", StringComparison.OrdinalIgnoreCase)
-                || verdict.Equals("NOT_QUALIFIED", StringComparison.OrdinalIgnoreCase)
-                || verdict.Equals("ERROR", StringComparison.OrdinalIgnoreCase));
+                || verdict.Equals("ACCEPTED", StringComparison.OrdinalIgnoreCase);
 
-            bool passed = exitCode == 0 && !explicitFail && (explicitPass || verdict is null);
-            return new UtavoVerifyReceiptSummary(passed, false, runId, verdict ?? (passed ? "PASS" : "FAIL"), evidence,
-                $"run_id={runId ?? "none"} verdict={verdict ?? "unknown"} evidence={evidence ?? "none"}");
+            bool qualExplicitFail = !string.IsNullOrWhiteSpace(qualVerdict) &&
+                (qualVerdict.Equals("FAIL", StringComparison.OrdinalIgnoreCase)
+                || qualVerdict.Equals("FAILED", StringComparison.OrdinalIgnoreCase)
+                || qualVerdict.Equals("REJECTED", StringComparison.OrdinalIgnoreCase)
+                || qualVerdict.Equals("NOT_ACCEPTED", StringComparison.OrdinalIgnoreCase)
+                || qualVerdict.Equals("NOT_QUALIFIED", StringComparison.OrdinalIgnoreCase)
+                || qualVerdict.Equals("ERROR", StringComparison.OrdinalIgnoreCase));
+
+            var validationErrors = new List<string>();
+            if (exitCode != 0)
+                validationErrors.Add($"exit_code={exitCode}");
+            if (!explicitPass)
+                validationErrors.Add($"verdict='{verdict}'");
+            if (qualExplicitFail)
+                validationErrors.Add($"qualification_verdict='{qualVerdict}'");
+            if (string.IsNullOrWhiteSpace(runId))
+                validationErrors.Add("missing run_id/id");
+
+            if (!string.IsNullOrWhiteSpace(expectedProjectId))
+            {
+                if (string.IsNullOrWhiteSpace(receiptProjectId))
+                    validationErrors.Add("missing project_id");
+                else if (!string.Equals(receiptProjectId.Trim(), expectedProjectId.Trim(), StringComparison.OrdinalIgnoreCase))
+                    validationErrors.Add($"project_id mismatch (expected '{expectedProjectId.Trim()}', got '{receiptProjectId.Trim()}')");
+            }
+
+            if (!string.IsNullOrWhiteSpace(expectedPlanId))
+            {
+                if (string.IsNullOrWhiteSpace(receiptPlanId))
+                    validationErrors.Add("missing consolidated_plan_id");
+                else if (!string.Equals(receiptPlanId.Trim(), expectedPlanId.Trim(), StringComparison.OrdinalIgnoreCase))
+                    validationErrors.Add($"consolidated_plan_id mismatch (expected '{expectedPlanId.Trim()}', got '{receiptPlanId.Trim()}')");
+            }
+
+            bool passed = validationErrors.Count == 0;
+            string detail = passed
+                ? $"run_id={runId} verdict={verdict} evidence={evidence ?? "none"}"
+                : $"run_id={runId ?? "none"} verdict={verdict} evidence={evidence ?? "none"} ({string.Join("; ", validationErrors)})";
+
+            return new UtavoVerifyReceiptSummary(
+                Passed: passed,
+                ConfigurationRequired: false,
+                RunId: runId,
+                Verdict: verdict,
+                EvidencePath: evidence,
+                Summary: detail,
+                ProjectId: receiptProjectId,
+                ConsolidatedPlanId: receiptPlanId);
         }
         catch
         {
             return new UtavoVerifyReceiptSummary(false, false, null, "PARSE_ERROR", null, (string.IsNullOrWhiteSpace(stderr) ? stdout : stderr).Trim());
         }
+    }
+
+    private static string? TryGetString(System.Text.Json.JsonElement obj, string propertyName)
+    {
+        if (obj.TryGetProperty(propertyName, out var el) && el.ValueKind == System.Text.Json.JsonValueKind.String)
+        {
+            string? val = el.GetString();
+            return string.IsNullOrWhiteSpace(val) ? null : val.Trim();
+        }
+        return null;
     }
 }

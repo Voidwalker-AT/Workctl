@@ -611,6 +611,8 @@ public partial class FilesExplorerControl : UserControl, IManagementSurfaceConte
         UpdateToolbarEnablement();
     }
 
+    private string? _activeProjectRoot;
+
     private void UpdateProjectContextUI(string dir)
     {
         SharedProjectContext ctx = _workspaceContext.CurrentContext;
@@ -618,26 +620,25 @@ public partial class FilesExplorerControl : UserControl, IManagementSurfaceConte
         if (owner is not null)
         {
             ProjectOwnerBadge.Visibility = Visibility.Visible;
-            TxtProjectOwner.Text = $"Project: {owner.DisplayName}";
-            BtnJumpProject.Visibility = Visibility.Visible;
-            BtnJumpProject.Tag = owner.RootPath;
+            TxtProjectOwner.Text = owner.DisplayName;
+            _activeProjectRoot = owner.RootPath;
         }
         else if (ctx.ActiveProject is not null)
         {
             ProjectOwnerBadge.Visibility = Visibility.Collapsed;
-            BtnJumpProject.Visibility = Visibility.Visible;
-            BtnJumpProject.Tag = ctx.ActiveProject.RootPath;
+            _activeProjectRoot = ctx.ActiveProject.RootPath;
         }
         else
         {
             ProjectOwnerBadge.Visibility = Visibility.Collapsed;
-            BtnJumpProject.Visibility = Visibility.Collapsed;
+            _activeProjectRoot = null;
         }
     }
 
     private void RebuildBreadcrumbs(string path)
     {
         BreadcrumbPanel.Children.Clear();
+        BreadcrumbBarBorder.ToolTip = path;
         if (string.IsNullOrWhiteSpace(path)) return;
 
         string? root = Path.GetPathRoot(path);
@@ -658,7 +659,22 @@ public partial class FilesExplorerControl : UserControl, IManagementSurfaceConte
             segments.Add((path, path));
         }
 
-        for (int i = 0; i < segments.Count; i++)
+        // Collapse middle segments cleanly when path depth exceeds 4 segments
+        List<(string Label, string FullPath, bool IsEllipsis)> visible = [];
+        if (segments.Count > 4)
+        {
+            visible.Add((segments[0].Label, segments[0].FullPath, false));
+            visible.Add(("\u2026", segments[^3].FullPath, true));
+            visible.Add((segments[^2].Label, segments[^2].FullPath, false));
+            visible.Add((segments[^1].Label, segments[^1].FullPath, false));
+        }
+        else
+        {
+            foreach (var seg in segments)
+                visible.Add((seg.Label, seg.FullPath, false));
+        }
+
+        for (int i = 0; i < visible.Count; i++)
         {
             if (i > 0)
             {
@@ -668,20 +684,21 @@ public partial class FilesExplorerControl : UserControl, IManagementSurfaceConte
                     Foreground = TryFindResource("TextMutedBrush") as Brush ?? Brushes.Gray,
                     FontSize = 11,
                     VerticalAlignment = VerticalAlignment.Center,
-                    Margin = new Thickness(2, 0, 2, 0)
+                    Margin = new Thickness(1, 0, 1, 0)
                 });
             }
 
-            (string label, string target) = segments[i];
+            (string label, string target, bool isEllipsis) = visible[i];
             var btn = new Button
             {
                 Content = label,
-                Padding = new Thickness(5, 2, 5, 2),
+                Padding = new Thickness(4, 1, 4, 1),
                 FontSize = 11,
                 FontFamily = new FontFamily("Cascadia Mono, Consolas"),
                 Background = Brushes.Transparent,
                 BorderBrush = Brushes.Transparent,
-                Foreground = i == segments.Count - 1
+                ToolTip = isEllipsis ? path : target,
+                Foreground = i == visible.Count - 1
                     ? (TryFindResource("AccentFilesBrush") as Brush ?? Brushes.LightSteelBlue)
                     : (TryFindResource("TextSecondaryBrush") as Brush ?? Brushes.Gray)
             };
@@ -701,7 +718,6 @@ public partial class FilesExplorerControl : UserControl, IManagementSurfaceConte
     private void UpdateClipboardUi()
     {
         bool hasItems = _selection.ClipboardPaths.Count > 0 && _selection.ClipboardMode != SurfaceClipboardMode.None;
-        BtnPaste.IsEnabled = hasItems && !_mutationInFlight;
         ClipboardBadge.Visibility = hasItems ? Visibility.Visible : Visibility.Collapsed;
         if (hasItems)
         {
@@ -712,18 +728,8 @@ public partial class FilesExplorerControl : UserControl, IManagementSurfaceConte
 
     private void UpdateToolbarEnablement()
     {
-        List<FsEntry> selected = GetSelectedActionableEntries();
-        bool hasAny = selected.Count > 0;
-        bool hasSingle = selected.Count == 1;
-        bool hasClipboard = _selection.ClipboardPaths.Count > 0 && _selection.ClipboardMode != SurfaceClipboardMode.None;
         bool canMutate = !_mutationInFlight;
-
         BtnNewFolder.IsEnabled = canMutate && !string.IsNullOrWhiteSpace(_selection.CurrentDirectory);
-        BtnCopy.IsEnabled = hasAny;
-        BtnCut.IsEnabled = canMutate && hasAny;
-        BtnPaste.IsEnabled = canMutate && hasClipboard;
-        BtnRename.IsEnabled = canMutate && hasSingle;
-        BtnDelete.IsEnabled = canMutate && hasAny;
     }
 
     private void UpdateDetailBar()
@@ -731,22 +737,77 @@ public partial class FilesExplorerControl : UserControl, IManagementSurfaceConte
         List<FileRowViewModel> selected = EntriesList.SelectedItems.OfType<FileRowViewModel>().ToList();
         if (selected.Count == 0)
         {
-            TxtDetailSummary.Text = $"{_currentEntries.Count} items · {_selection.CurrentDirectory}";
-            BtnDetailOpen.IsEnabled = false;
+            TxtDetailSummary.Text = $"{_currentEntries.Count} items · {Path.GetFileName(_selection.CurrentDirectory.TrimEnd('\\', '/'))}";
+            TxtDetailSummary.ToolTip = _selection.CurrentDirectory;
+            DetailActionsPanel.Visibility = Visibility.Collapsed;
             return;
         }
 
+        DetailActionsPanel.Visibility = Visibility.Visible;
         if (selected.Count > 1)
         {
             TxtDetailSummary.Text = $"{selected.Count} items selected";
-            BtnDetailOpen.IsEnabled = false;
+            BtnDetailEditor.IsEnabled = false;
+            BtnDetailPreview.IsEnabled = false;
             return;
         }
 
         FileRowViewModel row = selected[0];
         string tierSuffix = row.Entry.ProtectionTier != FsProtectionTier.None ? $" · {row.Entry.ProtectionTier}" : string.Empty;
         TxtDetailSummary.Text = $"{row.DisplayName} · {row.TypeDisplay} · {row.SizeDisplay}{tierSuffix}";
-        BtnDetailOpen.IsEnabled = true;
+        TxtDetailSummary.ToolTip = row.FullPath;
+        BtnDetailEditor.IsEnabled = !row.IsParentLink && !row.Entry.IsDirectory;
+        BtnDetailPreview.IsEnabled = !row.IsParentLink && !row.Entry.IsDirectory;
+    }
+
+    private void OnFilesOverflowClick(object sender, RoutedEventArgs e)
+    {
+        List<FsEntry> selected = GetSelectedActionableEntries();
+        bool hasAny = selected.Count > 0;
+        bool hasSingle = selected.Count == 1;
+        bool hasClipboard = _selection.ClipboardPaths.Count > 0 && _selection.ClipboardMode != SurfaceClipboardMode.None;
+        bool canMutate = !_mutationInFlight;
+
+        var menu = new ContextMenu();
+        menu.SetResourceReference(Control.BackgroundProperty, "SurfacePanelBrush");
+        menu.SetResourceReference(Control.ForegroundProperty, "TextPrimaryBrush");
+        menu.SetResourceReference(Control.BorderBrushProperty, "BorderSubtleBrush");
+
+        void AddItem(string header, RoutedEventHandler handler, bool enabled = true, string? gesture = null)
+        {
+            var mi = new MenuItem { Header = header, IsEnabled = enabled, InputGestureText = gesture ?? string.Empty };
+            System.Windows.Automation.AutomationProperties.SetName(mi, header);
+            mi.Click += handler;
+            menu.Items.Add(mi);
+        }
+
+        AddItem("Jump to Workspace Root", OnJumpWorkspaceClick);
+        if (!string.IsNullOrWhiteSpace(_activeProjectRoot))
+            AddItem("Jump to Active Project Root", OnJumpProjectClick);
+        AddItem("Jump to Active Shell CWD", OnJumpTerminalCwdClick);
+        menu.Items.Add(new Separator());
+        AddItem("New Folder", OnNewFolderClick, canMutate && !string.IsNullOrWhiteSpace(_selection.CurrentDirectory), "Ctrl+N");
+        AddItem("Copy", OnCopyClick, hasAny, "Ctrl+C");
+        AddItem("Cut", OnCutClick, canMutate && hasAny, "Ctrl+X");
+        AddItem("Paste", OnPasteClick, canMutate && hasClipboard, "Ctrl+V");
+        AddItem("Rename", OnRenameClick, canMutate && hasSingle, "F2");
+        AddItem("Delete (Recycle Bin)", OnDeleteClick, canMutate && hasAny, "Del");
+        menu.Items.Add(new Separator());
+        AddItem("Open Terminal Here", OnCtxOpenTerminalClick);
+        AddItem("Ask Assistant", OnCtxAskAssistantClick);
+        AddItem("Copy Path", OnCtxCopyPathClick);
+
+        menu.PlacementTarget = BtnFilesOverflow;
+        menu.Placement = System.Windows.Controls.Primitives.PlacementMode.Bottom;
+        menu.IsOpen = true;
+    }
+
+    private void OnDetailMoreClick(object sender, RoutedEventArgs e)
+    {
+        OnContextMenuOpened(EntryContextMenu, e);
+        EntryContextMenu.PlacementTarget = BtnDetailMore;
+        EntryContextMenu.Placement = System.Windows.Controls.Primitives.PlacementMode.Top;
+        EntryContextMenu.IsOpen = true;
     }
 
     private List<FsEntry> GetSelectedActionableEntries()
@@ -927,8 +988,8 @@ public partial class FilesExplorerControl : UserControl, IManagementSurfaceConte
 
     private void OnJumpProjectClick(object sender, RoutedEventArgs e)
     {
-        if (BtnJumpProject.Tag is string path && !string.IsNullOrWhiteSpace(path))
-            NavigateTo(path, pushHistory: true);
+        if (!string.IsNullOrWhiteSpace(_activeProjectRoot))
+            NavigateTo(_activeProjectRoot, pushHistory: true);
     }
 
     private void OnJumpTerminalCwdClick(object sender, RoutedEventArgs e)
