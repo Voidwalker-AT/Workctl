@@ -29,7 +29,9 @@ public sealed record CapabilityInvocationRequest(
     int? Pid = null,
     ProcessIdentityToken? ExpectedProcessIdentity = null,
     bool ForceTerminate = false,
-    bool Compact = false);
+    bool Compact = false,
+    int? CursorPosition = null,
+    string? ShellName = null);
 
 public sealed record RegisteredCapability(
     string Id,

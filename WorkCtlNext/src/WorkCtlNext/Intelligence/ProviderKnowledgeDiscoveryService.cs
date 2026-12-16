@@ -1,0 +1,339 @@
+using System.Collections.Concurrent;
+using WorkCtlNext.Core;
+
+namespace WorkCtlNext.Intelligence;
+
+public sealed record DiscoveredProviderSnapshot(
+    string ToolId,
+    CommandAvailabilityState Availability,
+    string? DetectedVersion,
+    string? ExecutablePath,
+    string? ResolvedRealPath,
+    string ResolutionKind,
+    CommandKnowledgeProvenance Provenance,
+    DateTimeOffset CapturedAtUtc,
+    bool FromCache);
+
+/// <summary>
+/// Bounded, read-only provider discovery and caching service.
+/// Resolves Scoop shims vs real executables vs PATH without running destructive commands
+/// or hashing large binaries on the UI thread. Cache keys bind to (realExePath, mtime, fileLength)
+/// so provider updates invalidate automatically.
+/// </summary>
+public sealed class ProviderKnowledgeDiscoveryService
+{
+    private sealed record CacheEntry(
+        string IdentityStamp,
+        DiscoveredProviderSnapshot Snapshot,
+        DateTimeOffset ExpiresAtUtc);
+
+    private readonly IProcessRunner _runner;
+    private readonly ConcurrentDictionary<string, CacheEntry> _cache = new(StringComparer.OrdinalIgnoreCase);
+    private readonly TimeSpan _probeTimeout;
+    private readonly TimeSpan _cacheTtl;
+
+    public ProviderKnowledgeDiscoveryService(
+        IProcessRunner runner,
+        TimeSpan? probeTimeout = null,
+        TimeSpan? cacheTtl = null)
+    {
+        _runner = runner ?? throw new ArgumentNullException(nameof(runner));
+        _probeTimeout = probeTimeout ?? TimeSpan.FromMilliseconds(2500);
+        _cacheTtl = cacheTtl ?? TimeSpan.FromMinutes(10);
+    }
+
+    public void InvalidateAll() => _cache.Clear();
+
+    public void Invalidate(string toolId)
+    {
+        if (!string.IsNullOrWhiteSpace(toolId))
+            _cache.TryRemove(toolId.Trim(), out _);
+    }
+
+    public async Task<DiscoveredProviderSnapshot> DiscoverToolAsync(
+        string toolId,
+        bool forceRefresh = false,
+        CancellationToken cancellationToken = default)
+    {
+        string normalized = CommandKnowledgeCatalog.NormalizeToolToken(toolId);
+        if (string.IsNullOrWhiteSpace(normalized))
+        {
+            return new DiscoveredProviderSnapshot(
+                toolId,
+                CommandAvailabilityState.Unknown,
+                null,
+                null,
+                null,
+                "InvalidToolId",
+                CommandKnowledgeProvenance.Inferred,
+                DateTimeOffset.UtcNow,
+                false);
+        }
+
+        if (normalized is "workctl" or "workctl-next")
+        {
+            string? procPath = Environment.ProcessPath;
+            return new DiscoveredProviderSnapshot(
+                "workctl",
+                CommandAvailabilityState.Installed,
+                WorkCtlVersionInfo.GetCurrent().Version,
+                procPath,
+                procPath,
+                "CurrentProcess",
+                CommandKnowledgeProvenance.BuiltInContract,
+                DateTimeOffset.UtcNow,
+                false);
+        }
+
+        (string? exePath, string? realPath, string resolutionKind) = ResolveExecutableAndShim(normalized);
+        if (string.IsNullOrWhiteSpace(exePath) || !File.Exists(exePath))
+        {
+            var unavailable = new DiscoveredProviderSnapshot(
+                normalized,
+                CommandAvailabilityState.Unavailable,
+                null,
+                null,
+                null,
+                "Unavailable",
+                CommandKnowledgeProvenance.VerifiedCliProbe,
+                DateTimeOffset.UtcNow,
+                false);
+            _cache[normalized] = new CacheEntry("unavailable", unavailable, DateTimeOffset.UtcNow.Add(_cacheTtl));
+            return unavailable;
+        }
+
+        string identityStamp = BuildFastFileIdentityStamp(realPath ?? exePath);
+        if (!forceRefresh &&
+            _cache.TryGetValue(normalized, out CacheEntry? existing) &&
+            DateTimeOffset.UtcNow < existing.ExpiresAtUtc &&
+            string.Equals(existing.IdentityStamp, identityStamp, StringComparison.Ordinal))
+        {
+            return existing.Snapshot with { FromCache = true };
+        }
+
+        string? version = await ProbeReadOnlyVersionAsync(normalized, realPath ?? exePath, cancellationToken).ConfigureAwait(false);
+        var snapshot = new DiscoveredProviderSnapshot(
+            ToolId: normalized,
+            Availability: CommandAvailabilityState.Installed,
+            DetectedVersion: version,
+            ExecutablePath: exePath,
+            ResolvedRealPath: realPath ?? exePath,
+            ResolutionKind: resolutionKind,
+            Provenance: version is not null ? CommandKnowledgeProvenance.VerifiedCliProbe : CommandKnowledgeProvenance.StaticCatalog,
+            CapturedAtUtc: DateTimeOffset.UtcNow,
+            FromCache: false);
+
+        _cache[normalized] = new CacheEntry(identityStamp, snapshot, DateTimeOffset.UtcNow.Add(_cacheTtl));
+        return snapshot;
+    }
+
+    public async Task<IReadOnlyDictionary<string, CommandToolSpec>> BuildRuntimeCatalogOverlayAsync(
+        IEnumerable<string>? toolIds = null,
+        bool forceRefresh = false,
+        CancellationToken cancellationToken = default)
+    {
+        string[] targets = toolIds?.Distinct(StringComparer.OrdinalIgnoreCase).ToArray()
+            ?? CommandKnowledgeCatalog.All.Select(t => t.ToolId).ToArray();
+
+        var tasks = targets.Select(t => DiscoverToolAsync(t, forceRefresh, cancellationToken)).ToArray();
+        DiscoveredProviderSnapshot[] snapshots = await Task.WhenAll(tasks).ConfigureAwait(false);
+
+        var overlay = new Dictionary<string, CommandToolSpec>(StringComparer.OrdinalIgnoreCase);
+        foreach (DiscoveredProviderSnapshot snap in snapshots)
+        {
+            CommandToolSpec? baseSpec = CommandKnowledgeCatalog.FindTool(snap.ToolId);
+            if (baseSpec is null) continue;
+
+            CommandToolSpec updated = baseSpec with
+            {
+                Availability = snap.Availability,
+                VerifiedVersion = snap.Availability == CommandAvailabilityState.Installed ? snap.DetectedVersion : null,
+                ExecutablePath = snap.ExecutablePath,
+                ResolvedRealPath = snap.ResolvedRealPath,
+                ResolutionKind = snap.ResolutionKind,
+                Provenance = snap.Provenance
+            };
+            overlay[updated.ToolId] = updated;
+            foreach (string alias in updated.Aliases)
+                overlay[alias] = updated;
+        }
+
+        return overlay;
+    }
+
+    /// <summary>
+    /// Returns a zero-spawn runtime overlay built strictly from currently valid cached discovery snapshots.
+    /// Safe for latency-sensitive completion paths.
+    /// </summary>
+    public IReadOnlyDictionary<string, CommandToolSpec> GetCachedRuntimeCatalogOverlay()
+    {
+        var overlay = new Dictionary<string, CommandToolSpec>(StringComparer.OrdinalIgnoreCase);
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+        foreach (KeyValuePair<string, CacheEntry> kv in _cache)
+        {
+            if (now >= kv.Value.ExpiresAtUtc)
+                continue;
+
+            DiscoveredProviderSnapshot snap = kv.Value.Snapshot;
+            CommandToolSpec? baseSpec = CommandKnowledgeCatalog.FindTool(snap.ToolId);
+            if (baseSpec is null) continue;
+
+            CommandToolSpec updated = baseSpec with
+            {
+                Availability = snap.Availability,
+                VerifiedVersion = snap.Availability == CommandAvailabilityState.Installed ? snap.DetectedVersion : null,
+                ExecutablePath = snap.ExecutablePath,
+                ResolvedRealPath = snap.ResolvedRealPath,
+                ResolutionKind = snap.ResolutionKind,
+                Provenance = snap.Provenance
+            };
+            overlay[updated.ToolId] = updated;
+            foreach (string alias in updated.Aliases)
+                overlay[alias] = updated;
+        }
+        return overlay;
+    }
+
+    public static (string? ExePath, string? RealPath, string ResolutionKind) ResolveExecutableAndShim(string toolId)
+    {
+        // Check Scoop shims first for priority tools if not on restricted PATH.
+        string? exe = ProcessRunner.FindExecutableOnPath(toolId);
+        if (string.IsNullOrWhiteSpace(exe))
+        {
+            string userProfile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+            if (!string.IsNullOrWhiteSpace(userProfile))
+            {
+                string[] shimCandidates =
+                [
+                    Path.Combine(userProfile, "scoop", "shims", $"{toolId}.exe"),
+                    Path.Combine(userProfile, "scoop", "shims", $"{toolId}.cmd"),
+                    Path.Combine(userProfile, "scoop", "shims", $"{toolId}.ps1")
+                ];
+                exe = shimCandidates.FirstOrDefault(File.Exists);
+            }
+        }
+
+        if (string.IsNullOrWhiteSpace(exe) || !File.Exists(exe))
+            return (null, null, "Unavailable");
+
+        // Resolve Scoop .shim sidecar if present (read-only text file, never executes the binary).
+        string? shimTarget = TryResolveScoopShimTarget(exe);
+        if (!string.IsNullOrWhiteSpace(shimTarget) && File.Exists(shimTarget))
+            return (exe, Path.GetFullPath(shimTarget), "ScoopShim");
+
+        // Resolve filesystem symlink/reparse target if present.
+        try
+        {
+            FileSystemInfo? target = File.ResolveLinkTarget(exe, returnFinalTarget: true);
+            if (target is not null && File.Exists(target.FullName))
+                return (exe, Path.GetFullPath(target.FullName), "Symlink");
+        }
+        catch
+        {
+            // Fall back to direct path
+        }
+
+        return (Path.GetFullPath(exe), Path.GetFullPath(exe), "PathResolved");
+    }
+
+    public static string? TryResolveScoopShimTarget(string exePath)
+    {
+        try
+        {
+            string? dir = Path.GetDirectoryName(exePath);
+            string name = Path.GetFileNameWithoutExtension(exePath);
+            if (string.IsNullOrWhiteSpace(dir) || string.IsNullOrWhiteSpace(name))
+                return null;
+
+            string shimFile = Path.Combine(dir, name + ".shim");
+            if (!File.Exists(shimFile))
+                return null;
+
+            foreach (string line in File.ReadLines(shimFile).Take(10))
+            {
+                string trimmed = line.Trim();
+                if (trimmed.StartsWith("path", StringComparison.OrdinalIgnoreCase))
+                {
+                    int eq = trimmed.IndexOf('=');
+                    if (eq > 0 && eq + 1 < trimmed.Length)
+                    {
+                        string target = trimmed[(eq + 1)..].Trim().Trim('"');
+                        if (!string.IsNullOrWhiteSpace(target))
+                            return target;
+                    }
+                }
+            }
+        }
+        catch
+        {
+            // Read-only best effort
+        }
+        return null;
+    }
+
+    private static string BuildFastFileIdentityStamp(string path)
+    {
+        try
+        {
+            var info = new FileInfo(path);
+            if (!info.Exists) return "missing";
+            return $"{info.FullName.ToLowerInvariant()}|{info.Length}|{info.LastWriteTimeUtc.Ticks}";
+        }
+        catch
+        {
+            return path.ToLowerInvariant();
+        }
+    }
+
+    private async Task<string?> ProbeReadOnlyVersionAsync(string toolId, string exePath, CancellationToken cancellationToken)
+    {
+        // Strict allowlist of safe read-only version probe arguments. Never runs arbitrary or mutating commands.
+        string[]? args = toolId switch
+        {
+            "ulvo" => ["--version"],
+            "utavo" => ["--version"],
+            "git" => ["--version"],
+            "python" or "py" or "python3" => ["--version"],
+            "node" => ["--version"],
+            "dotnet" => ["--version"],
+            "nvim" or "neovim" => ["--version"],
+            "pwsh" => ["--version"],
+            "winget" => ["--version"],
+            "rg" => ["--version"],
+            "fd" => ["--version"],
+            _ => null
+        };
+
+        if (args is null)
+            return null;
+
+        // Only execute direct .exe binaries (never invoke .ps1/.cmd via shell interpolation).
+        if (!exePath.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+            return null;
+
+        try
+        {
+            SubprocessResult res = await _runner.RunAsync(
+                exePath,
+                args,
+                workingDirectory: null,
+                timeout: _probeTimeout,
+                cancellationToken: cancellationToken).ConfigureAwait(false);
+
+            if (res.StartFailed || res.TimedOut || res.ExitCode != 0)
+                return null;
+
+            string? firstLine = (res.Stdout ?? string.Empty)
+                .Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries)
+                .FirstOrDefault()?.Trim();
+            if (string.IsNullOrWhiteSpace(firstLine))
+                return null;
+
+            return firstLine.Length > 80 ? firstLine[..80] : firstLine;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+}

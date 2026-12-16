@@ -833,13 +833,18 @@ public static class UtavoVerificationContract
                 }
             }
 
-            if (verdictKind == UtavoVerificationVerdictKind.Unknown && expectedSuiteIds is { Count: > 0 })
+            if (verdictKind == UtavoVerificationVerdictKind.Unknown && expectedSuiteIds is not null)
             {
                 var expSet = new HashSet<string>(expectedSuiteIds.Where(s => !string.IsNullOrWhiteSpace(s)), StringComparer.OrdinalIgnoreCase);
                 var gotSet = new HashSet<string>(selectedSuiteIds.Where(s => !string.IsNullOrWhiteSpace(s)), StringComparer.OrdinalIgnoreCase);
                 if (!expSet.SetEquals(gotSet))
                 {
                     validationErrors.Add($"selected_suite_ids mismatch (expected [{string.Join(",", expSet)}], got [{string.Join(",", gotSet)}])");
+                    verdictKind = UtavoVerificationVerdictKind.WrongPlan;
+                }
+                else if (expSet.Count == 0 && l4RunIds.Count > 0)
+                {
+                    validationErrors.Add($"approved plan authorized zero project suites, but receipt reported {l4RunIds.Count} executed L4 run(s)");
                     verdictKind = UtavoVerificationVerdictKind.WrongPlan;
                 }
             }
@@ -1159,5 +1164,164 @@ public static class UtavoVerificationContract
             }
         }
         return list;
+    }
+}
+
+/// <summary>
+/// R7.1 F-02: Shared cross-pane guard for unconfirmed UTAVO process terminations.
+/// Tracks all authoritative scope aliases (effectiveDbPath + registeredProjectId, canonicalProjectRoot,
+/// and workingDirectory) so a sibling Verification pane that has not yet run PlanVerify (and thus has
+/// _resolvedUtavoProjectId == null) STILL fails closed before launching potentially conflicting
+/// Plan / Run / Results operations, while independent projects or independent DBs remain unblocked.
+/// </summary>
+public sealed class VerificationScopeGuard
+{
+    public sealed record UnconfirmedScopeRecord(
+        int? ProcessId,
+        DateTimeOffset RecordedAtUtc,
+        string NormalizedDbPath,
+        IReadOnlyList<string> AliasKeys);
+
+    public static VerificationScopeGuard Shared { get; } = new();
+
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, UnconfirmedScopeRecord> _records =
+        new(StringComparer.OrdinalIgnoreCase);
+    private readonly Func<int?, bool> _isProcessExited;
+
+    public VerificationScopeGuard(Func<int?, bool>? isProcessExited = null)
+    {
+        _isProcessExited = isProcessExited ?? DefaultIsProcessConfirmedExited;
+    }
+
+    public static string NormalizeDbPath(string? dbPath)
+        => string.IsNullOrWhiteSpace(dbPath) ? "default" : dbPath.Trim().ToLowerInvariant();
+
+    public static string NormalizeScopeToken(string? token)
+    {
+        if (string.IsNullOrWhiteSpace(token))
+            return string.Empty;
+
+        string trimmed = token.Trim();
+        try
+        {
+            if (Path.IsPathRooted(trimmed))
+                trimmed = Path.GetFullPath(trimmed);
+        }
+        catch
+        {
+            // Keep trimmed token if path normalization fails
+        }
+        return trimmed.TrimEnd('\\', '/').ToLowerInvariant();
+    }
+
+    public static string BuildScopeKey(string? dbPath, string? projectOrPath)
+    {
+        string normDb = NormalizeDbPath(dbPath);
+        string normToken = NormalizeScopeToken(projectOrPath);
+        if (string.IsNullOrEmpty(normToken))
+            normToken = "unknown";
+        return $"{normDb}||{normToken}";
+    }
+
+    public static IReadOnlyList<string> BuildAliasKeys(string? dbPath, params string?[] scopeTokens)
+    {
+        string normDb = NormalizeDbPath(dbPath);
+        var keys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (string? raw in scopeTokens)
+        {
+            string normToken = NormalizeScopeToken(raw);
+            if (!string.IsNullOrEmpty(normToken))
+                keys.Add($"{normDb}||{normToken}");
+        }
+        return keys.ToList();
+    }
+
+    public UnconfirmedScopeRecord RecordUnconfirmed(string? dbPath, int? processId, params string?[] scopeTokens)
+    {
+        string normDb = NormalizeDbPath(dbPath);
+        IReadOnlyList<string> keys = BuildAliasKeys(dbPath, scopeTokens);
+        if (keys.Count == 0)
+            keys = [$"{normDb}||unknown"];
+
+        var record = new UnconfirmedScopeRecord(processId, DateTimeOffset.UtcNow, normDb, keys);
+        foreach (string key in keys)
+            _records[key] = record;
+        return record;
+    }
+
+    public bool HasActiveUnconfirmed(string? dbPath, params string?[] scopeTokens)
+    {
+        string normDb = NormalizeDbPath(dbPath);
+        IReadOnlyList<string> keys = BuildAliasKeys(dbPath, scopeTokens);
+
+        // Fail closed when a pane has no resolved project ID or valid directory yet,
+        // if ANY unconfirmed termination is currently active on the same effective DB.
+        if (keys.Count == 0)
+        {
+            foreach (UnconfirmedScopeRecord rec in _records.Values.Distinct())
+            {
+                if (!string.Equals(rec.NormalizedDbPath, normDb, StringComparison.OrdinalIgnoreCase))
+                    continue;
+                if (rec.ProcessId.HasValue && _isProcessExited(rec.ProcessId))
+                {
+                    RemoveRecord(rec);
+                    continue;
+                }
+                return true;
+            }
+            return false;
+        }
+
+        foreach (string key in keys)
+        {
+            if (_records.TryGetValue(key, out UnconfirmedScopeRecord? rec))
+            {
+                if (rec.ProcessId.HasValue && _isProcessExited(rec.ProcessId))
+                {
+                    RemoveRecord(rec);
+                    continue;
+                }
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    public void AcknowledgeSafeDetachment(string? dbPath, params string?[] scopeTokens)
+    {
+        IReadOnlyList<string> keys = BuildAliasKeys(dbPath, scopeTokens);
+        foreach (string key in keys)
+        {
+            if (_records.TryRemove(key, out UnconfirmedScopeRecord? rec))
+                RemoveRecord(rec);
+        }
+    }
+
+    public void ClearAll() => _records.Clear();
+
+    private void RemoveRecord(UnconfirmedScopeRecord rec)
+    {
+        foreach (string alias in rec.AliasKeys)
+            _records.TryRemove(alias, out _);
+    }
+
+    public static bool DefaultIsProcessConfirmedExited(int? pid)
+    {
+        if (!pid.HasValue || pid.Value <= 0)
+            return false;
+        try
+        {
+            using System.Diagnostics.Process proc = System.Diagnostics.Process.GetProcessById(pid.Value);
+            return proc.HasExited;
+        }
+        catch (ArgumentException)
+        {
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
     }
 }

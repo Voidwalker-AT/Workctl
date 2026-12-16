@@ -447,7 +447,13 @@ public partial class MainWindow
         long effectiveGen = pane.PreviewContextGeneration > 0 ? pane.PreviewContextGeneration : ws.ContextGeneration;
         if (_pendingPreloadedPreviewByPaneId.Remove(pane.PaneId, out VisualPreviewResult? preloaded))
         {
-            _ = previewControl.LoadPreloadedAsync(preloaded, effectiveProjectId, pane.PreviewRunId);
+            _ = previewControl.LoadPreloadedAsync(
+                preloaded,
+                effectiveProjectId,
+                pane.PreviewRunId,
+                effectiveProjectRoot,
+                pane.PreviewL4RunId,
+                effectiveGen);
         }
         else if (!string.IsNullOrWhiteSpace(pane.TargetFilePath))
         {
@@ -609,7 +615,17 @@ public partial class MainWindow
                 }
                 else if (p.PaneType == WorkspacePaneType.VisualPreview)
                 {
-                    _workspaceEngine.UpdatePaneMetadata(targetWs, p.PaneId, projectId: projectId, workingDirectory: projectRootPath, clearPreviewRunId: true);
+                    _workspaceEngine.UpdatePaneMetadata(
+                        targetWs,
+                        p.PaneId,
+                        projectId: projectId,
+                        workingDirectory: projectRootPath,
+                        clearProjectId: string.IsNullOrWhiteSpace(projectId),
+                        clearTargetFilePath: true,
+                        clearPreviewRunId: true,
+                        clearPreviewProjectRoot: true,
+                        clearPreviewL4RunId: true,
+                        previewContextGeneration: generation);
                     _paneRegistry.GetSurface(p.PaneId)?.PreviewControl?.ClearForProjectContextChange(projectId, projectRootPath, generation);
                 }
             }

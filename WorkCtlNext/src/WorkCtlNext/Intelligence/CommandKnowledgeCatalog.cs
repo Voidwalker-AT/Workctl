@@ -1,0 +1,579 @@
+namespace WorkCtlNext.Intelligence;
+
+public enum CommandAvailabilityState
+{
+    Installed,
+    Available,
+    Unavailable,
+    VersionSpecific,
+    Deprecated,
+    Unknown,
+    Unsupported
+}
+
+public enum CommandKnowledgeProvenance
+{
+    VerifiedCliProbe,
+    BuiltInContract,
+    WorkspaceManifest,
+    StaticCatalog,
+    Inferred
+}
+
+public enum CommandRiskLevel
+{
+    ReadOnly,
+    Mutating,
+    Destructive,
+    Interactive
+}
+
+public enum CommandOptionValueKind
+{
+    Flag,
+    String,
+    Path,
+    Directory,
+    File,
+    ProjectId,
+    Enum,
+    Number
+}
+
+public sealed record CommandOptionSpec(
+    string Name,
+    IReadOnlyList<string> Aliases,
+    CommandOptionValueKind ValueKind,
+    string Description,
+    IReadOnlyList<string>? AllowedValues = null,
+    bool Repeatable = false,
+    string? MutuallyExclusiveGroup = null,
+    string? MinVersion = null,
+    CommandAvailabilityState Availability = CommandAvailabilityState.Available,
+    CommandRiskLevel Risk = CommandRiskLevel.ReadOnly);
+
+public sealed record CommandSubcommandSpec(
+    IReadOnlyList<string> Path,
+    string Summary,
+    string Usage,
+    IReadOnlyList<CommandOptionSpec> Options,
+    IReadOnlyList<string> PositionalArgKinds,
+    CommandRiskLevel Risk = CommandRiskLevel.ReadOnly,
+    CommandKnowledgeProvenance Provenance = CommandKnowledgeProvenance.BuiltInContract,
+    string? MinVersion = null,
+    CommandAvailabilityState Availability = CommandAvailabilityState.Available,
+    IReadOnlyList<string>? Examples = null)
+{
+    public string FullPath => string.Join(" ", Path);
+}
+
+public sealed record CommandToolSpec(
+    string ToolId,
+    string DisplayName,
+    IReadOnlyList<string> Aliases,
+    int Priority,
+    string Summary,
+    string? VerifiedVersion,
+    CommandAvailabilityState Availability,
+    CommandKnowledgeProvenance Provenance,
+    IReadOnlyList<CommandOptionSpec> GlobalOptions,
+    IReadOnlyList<CommandSubcommandSpec> Subcommands,
+    string? ExecutablePath = null,
+    string? ResolvedRealPath = null,
+    string ResolutionKind = "CatalogDefault");
+
+/// <summary>
+/// Single authoritative, version-aware, provenance-tagged command knowledge catalog for WorkCtl R7.1.
+/// Shared by Terminal autocomplete, native PowerShell integration, Assistant, Command Palette,
+/// Verification, Projects, Files, and CLI intelligence endpoints.
+/// </summary>
+public static class CommandKnowledgeCatalog
+{
+    private static readonly IReadOnlyList<CommandToolSpec> DefaultTools = BuildDefaultTools();
+    private static readonly Dictionary<string, CommandToolSpec> ByNameOrAlias = BuildLookup(DefaultTools);
+
+    public static IReadOnlyList<CommandToolSpec> All => DefaultTools;
+
+    public static CommandToolSpec? FindTool(string? token, IReadOnlyDictionary<string, CommandToolSpec>? runtimeOverrides = null)
+    {
+        if (string.IsNullOrWhiteSpace(token))
+            return null;
+
+        string key = NormalizeToolToken(token);
+        if (runtimeOverrides is not null && runtimeOverrides.TryGetValue(key, out CommandToolSpec? overridden))
+            return overridden;
+
+        return ByNameOrAlias.TryGetValue(key, out CommandToolSpec? found) ? found : null;
+    }
+
+    public static string NormalizeToolToken(string rawToken)
+    {
+        string trimmed = rawToken.Trim().Trim('"', '\'');
+        if (trimmed.Contains('\\') || trimmed.Contains('/'))
+            trimmed = Path.GetFileName(trimmed);
+        if (trimmed.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) ||
+            trimmed.EndsWith(".cmd", StringComparison.OrdinalIgnoreCase) ||
+            trimmed.EndsWith(".bat", StringComparison.OrdinalIgnoreCase) ||
+            trimmed.EndsWith(".ps1", StringComparison.OrdinalIgnoreCase))
+        {
+            trimmed = Path.GetFileNameWithoutExtension(trimmed);
+        }
+        return trimmed.ToLowerInvariant();
+    }
+
+    public static IReadOnlyList<CommandToolSpec> Search(string? query, int? maxPriority = null)
+    {
+        IEnumerable<CommandToolSpec> seq = DefaultTools;
+        if (maxPriority.HasValue)
+            seq = seq.Where(t => t.Priority <= maxPriority.Value);
+
+        if (!string.IsNullOrWhiteSpace(query))
+        {
+            string q = query.Trim();
+            seq = seq.Where(t =>
+                t.ToolId.Contains(q, StringComparison.OrdinalIgnoreCase) ||
+                t.DisplayName.Contains(q, StringComparison.OrdinalIgnoreCase) ||
+                t.Summary.Contains(q, StringComparison.OrdinalIgnoreCase) ||
+                t.Aliases.Any(a => a.Contains(q, StringComparison.OrdinalIgnoreCase)) ||
+                t.Subcommands.Any(s =>
+                    s.FullPath.Contains(q, StringComparison.OrdinalIgnoreCase) ||
+                    s.Summary.Contains(q, StringComparison.OrdinalIgnoreCase)));
+        }
+
+        return seq.OrderBy(t => t.Priority).ThenBy(t => t.ToolId, StringComparer.OrdinalIgnoreCase).ToList();
+    }
+
+    private static Dictionary<string, CommandToolSpec> BuildLookup(IReadOnlyList<CommandToolSpec> tools)
+    {
+        var map = new Dictionary<string, CommandToolSpec>(StringComparer.OrdinalIgnoreCase);
+        foreach (CommandToolSpec tool in tools)
+        {
+            map[tool.ToolId] = tool;
+            foreach (string alias in tool.Aliases)
+                map[alias] = tool;
+        }
+        return map;
+    }
+
+    private static IReadOnlyList<CommandToolSpec> BuildDefaultTools() =>
+    [
+        BuildWorkCtlSpec(),
+        BuildWsctlSpec(),
+        BuildUlvo163Spec(),
+        BuildUtavo130Spec(),
+        BuildPowerShellSpec(),
+        BuildCmdSpec(),
+        BuildGitSpec(),
+        BuildPythonSpec(),
+        BuildNodeSpec(),
+        BuildDotnetSpec(),
+        BuildNeovimSpec(),
+        BuildScoopSpec(),
+        BuildWingetSpec(),
+        BuildRipgrepSpec(),
+        BuildFdSpec()
+    ];
+
+    private static CommandToolSpec BuildWorkCtlSpec()
+    {
+        CommandOptionSpec jsonFlag = new("--json", [], CommandOptionValueKind.Flag, "Emit deterministic machine-readable JSON output.");
+        CommandOptionSpec compactFlag = new("--compact", [], CommandOptionValueKind.Flag, "Emit compact low-token JSON output.", MutuallyExclusiveGroup: "verbosity");
+        CommandOptionSpec detailedFlag = new("--detailed", [], CommandOptionValueKind.Flag, "Emit detailed JSON output.", MutuallyExclusiveGroup: "verbosity");
+        CommandOptionSpec prettyFlag = new("--pretty", [], CommandOptionValueKind.Flag, "Pretty-print JSON output.");
+        CommandOptionSpec limitOpt = new("--limit", [], CommandOptionValueKind.Number, "Maximum number of returned entries.");
+        CommandOptionSpec queryOpt = new("--query", [], CommandOptionValueKind.String, "Filter or search query text.");
+        CommandOptionSpec projectOpt = new("--project", [], CommandOptionValueKind.ProjectId, "Target registered project identifier.");
+        CommandOptionSpec cwdOpt = new("--cwd", [], CommandOptionValueKind.Directory, "Explicit working directory context.");
+
+        return new CommandToolSpec(
+            ToolId: "workctl",
+            DisplayName: "WorkCtl Next",
+            Aliases: ["workctl-next"],
+            Priority: 1,
+            Summary: "Native Windows workstation environment and read-only agent/intelligence CLI.",
+            VerifiedVersion: WorkCtlNext.Core.WorkCtlVersionInfo.GetCurrent().Version,
+            Availability: CommandAvailabilityState.Installed,
+            Provenance: CommandKnowledgeProvenance.BuiltInContract,
+            GlobalOptions:
+            [
+                new("--help", ["-h"], CommandOptionValueKind.Flag, "Show WorkCtl CLI help."),
+                new("--version", ["-V"], CommandOptionValueKind.Flag, "Show WorkCtl version and build identity."),
+                jsonFlag,
+                prettyFlag
+            ],
+            Subcommands:
+            [
+                new(["context"], "Inspect workstation, active project, git, and runtime context.", "workctl context [--project <id>] [--json]", [projectOpt, cwdOpt, jsonFlag, compactFlag, detailedFlag], [], CommandRiskLevel.ReadOnly, CommandKnowledgeProvenance.BuiltInContract, Examples: ["workctl context --json"]),
+                new(["capabilities"], "List registered WorkCtl capabilities and availability.", "workctl capabilities [--compact] [--json]", [compactFlag, detailedFlag, jsonFlag], [], CommandRiskLevel.ReadOnly, CommandKnowledgeProvenance.BuiltInContract, Examples: ["workctl capabilities --compact --json"]),
+                new(["project", "list"], "List registered WSCTL projects.", "workctl project list [--json]", [jsonFlag, compactFlag, limitOpt], [], CommandRiskLevel.ReadOnly, CommandKnowledgeProvenance.BuiltInContract),
+                new(["project", "inspect"], "Inspect a single registered project.", "workctl project inspect <project> [--json]", [projectOpt, jsonFlag, detailedFlag], ["project"], CommandRiskLevel.ReadOnly, CommandKnowledgeProvenance.BuiltInContract),
+                new(["projects"], "List registered WSCTL projects (alias).", "workctl projects [--json]", [jsonFlag, compactFlag, limitOpt], [], CommandRiskLevel.ReadOnly, CommandKnowledgeProvenance.BuiltInContract),
+                new(["runtimes"], "Inspect ULVO runtimes and environments.", "workctl runtimes [--json]", [jsonFlag, detailedFlag], [], CommandRiskLevel.ReadOnly, CommandKnowledgeProvenance.BuiltInContract),
+                new(["health"], "Inspect host and provider health.", "workctl health [--json]", [jsonFlag], [], CommandRiskLevel.ReadOnly, CommandKnowledgeProvenance.BuiltInContract),
+                new(["tasks"], "List top running Windows processes.", "workctl tasks [--limit <n>] [--json]", [limitOpt, jsonFlag], [], CommandRiskLevel.ReadOnly, CommandKnowledgeProvenance.BuiltInContract),
+                new(["tasks", "inspect"], "Inspect process identity and tree impact.", "workctl tasks inspect --pid <pid> [--json]", [new("--pid", [], CommandOptionValueKind.Number, "Target process ID."), jsonFlag], [], CommandRiskLevel.ReadOnly, CommandKnowledgeProvenance.BuiltInContract),
+                new(["packages"], "List installed Scoop and WinGet packages.", "workctl packages [--query <term>] [--json]", [queryOpt, limitOpt, jsonFlag], [], CommandRiskLevel.ReadOnly, CommandKnowledgeProvenance.BuiltInContract),
+                new(["guide"], "Search verified workstation command guides.", "workctl guide --query <term> [--json]", [queryOpt, limitOpt, jsonFlag], [], CommandRiskLevel.ReadOnly, CommandKnowledgeProvenance.BuiltInContract),
+                new(["suggest"], "Rank deterministic contextual commands and capabilities.", "workctl suggest [--query <term>] [--project <id>] [--json]", [queryOpt, projectOpt, limitOpt, jsonFlag], [], CommandRiskLevel.ReadOnly, CommandKnowledgeProvenance.BuiltInContract),
+                new(["complete"], "Compute deterministic structured completions for a command buffer.", "workctl complete --query <buffer> [--cursor <n>] [--shell <pwsh7|winps|cmd>] [--cwd <dir>] [--json]", [queryOpt, new("--cursor", [], CommandOptionValueKind.Number, "0-based cursor index in command buffer."), new("--shell", [], CommandOptionValueKind.Enum, "Target shell syntax profile.", ["pwsh7", "winps", "cmd", "tui"]), cwdOpt, projectOpt, limitOpt, jsonFlag], [], CommandRiskLevel.ReadOnly, CommandKnowledgeProvenance.BuiltInContract, Examples: ["workctl complete --query \"utavo verify \" --shell pwsh7 --json"]),
+                new(["knowledge"], "Inspect unified command knowledge catalog and discovered provider versions.", "workctl knowledge [--query <term>] [--detailed] [--json]", [queryOpt, detailedFlag, jsonFlag], [], CommandRiskLevel.ReadOnly, CommandKnowledgeProvenance.BuiltInContract, Examples: ["workctl knowledge --query ulvo --json"]),
+                new(["assist-context"], "Return grounded workstation context and file-run advice.", "workctl assist-context [--path <file>] [--json]", [new("--path", [], CommandOptionValueKind.Path, "Target file path for advice."), cwdOpt, jsonFlag], [], CommandRiskLevel.ReadOnly, CommandKnowledgeProvenance.BuiltInContract),
+                new(["workspace-context"], "Resolve authoritative workspace context and index metadata.", "workctl workspace-context [--cwd <dir>] [--json]", [cwdOpt, jsonFlag], [], CommandRiskLevel.ReadOnly, CommandKnowledgeProvenance.BuiltInContract),
+                new(["status"], "Query live WorkCtl terminal instance status over local IPC.", "workctl status [--json]", [jsonFlag], [], CommandRiskLevel.ReadOnly, CommandKnowledgeProvenance.BuiltInContract),
+                new(["session", "list"], "List live WorkCtl terminal sessions over local IPC.", "workctl session list [--json]", [jsonFlag], [], CommandRiskLevel.ReadOnly, CommandKnowledgeProvenance.BuiltInContract),
+                new(["session", "inspect"], "Inspect live WorkCtl windows, workspaces, and panes.", "workctl session inspect [--json]", [jsonFlag], [], CommandRiskLevel.ReadOnly, CommandKnowledgeProvenance.BuiltInContract)
+            ]);
+    }
+
+    private static CommandToolSpec BuildWsctlSpec() =>
+        new(
+            ToolId: "wsctl",
+            DisplayName: "WSCTL",
+            Aliases: [],
+            Priority: 1,
+            Summary: "Workstation project registry and workspace health CLI.",
+            VerifiedVersion: null,
+            Availability: CommandAvailabilityState.Unknown,
+            Provenance: CommandKnowledgeProvenance.StaticCatalog,
+            GlobalOptions: [new("--help", ["-h"], CommandOptionValueKind.Flag, "Show WSCTL help.")],
+            Subcommands:
+            [
+                new(["list"], "List all registered workspace projects.", "wsctl list", [], [], CommandRiskLevel.ReadOnly),
+                new(["doctor"], "Verify workspace structure and repository health.", "wsctl doctor", [], [], CommandRiskLevel.ReadOnly),
+                new(["inspect"], "Inspect a registered project entry.", "wsctl inspect <project>", [], ["project"], CommandRiskLevel.ReadOnly)
+            ]);
+
+    private static CommandToolSpec BuildUlvo163Spec()
+    {
+        CommandOptionSpec jsonFlag = new("--json", [], CommandOptionValueKind.Flag, "Emit structured JSON output.");
+        CommandOptionSpec colorOpt = new("--color", [], CommandOptionValueKind.Enum, "Color output mode.", ["auto", "always", "never"], MutuallyExclusiveGroup: "color");
+        CommandOptionSpec noColorFlag = new("--no-color", [], CommandOptionValueKind.Flag, "Disable ANSI colors.", MutuallyExclusiveGroup: "color");
+        CommandOptionSpec asciiFlag = new("--ascii", [], CommandOptionValueKind.Flag, "Use ASCII-only symbols.");
+        CommandOptionSpec vaultRootOpt = new("--vault-root", [], CommandOptionValueKind.Directory, "Override ULVO vault root path.");
+        CommandOptionSpec configRootOpt = new("--config-root", [], CommandOptionValueKind.Directory, "Override ULVO config root path.");
+
+        // Static contract baseline grounded in ULVO 1.6.x CLI help; live availability and version come from ProviderKnowledgeDiscoveryService.
+        return new CommandToolSpec(
+            ToolId: "ulvo",
+            DisplayName: "ULVO",
+            Aliases: [],
+            Priority: 1,
+            Summary: "Unified Local Vault & Orchestrator — local Windows runtime, toolchain, and environment authority.",
+            VerifiedVersion: null,
+            Availability: CommandAvailabilityState.Unknown,
+            Provenance: CommandKnowledgeProvenance.StaticCatalog,
+            GlobalOptions:
+            [
+                colorOpt,
+                noColorFlag,
+                asciiFlag,
+                jsonFlag,
+                vaultRootOpt,
+                configRootOpt,
+                new("--help", ["-h"], CommandOptionValueKind.Flag, "Print ULVO help."),
+                new("--version", ["-V"], CommandOptionValueKind.Flag, "Print ULVO version.")
+            ],
+            Subcommands:
+            [
+                new(["ls"], "List recorded projects without scanning or updating the registry.", "ulvo ls [--json]", [jsonFlag], [], CommandRiskLevel.ReadOnly, CommandKnowledgeProvenance.StaticCatalog, Examples: ["ulvo ls --json"]),
+                new(["list"], "Alias for ulvo ls.", "ulvo list [--json]", [jsonFlag], [], CommandRiskLevel.ReadOnly, CommandKnowledgeProvenance.StaticCatalog),
+                new(["info"], "Display ULVO installation, vault, and runtime summary.", "ulvo info [--json]", [jsonFlag], [], CommandRiskLevel.ReadOnly, CommandKnowledgeProvenance.StaticCatalog),
+                new(["inspect"], "Inspect a project's ULVO connector manifest and bound runtimes.", "ulvo inspect <path> [--json]", [jsonFlag], ["directory"], CommandRiskLevel.ReadOnly, CommandKnowledgeProvenance.StaticCatalog, Examples: ["ulvo inspect . --json"]),
+                new(["project", "status"], "Show ULVO project runtime binding status.", "ulvo project status [--json]", [jsonFlag], [], CommandRiskLevel.ReadOnly, CommandKnowledgeProvenance.StaticCatalog),
+                new(["project", "list"], "List ULVO-tracked projects.", "ulvo project list [--json]", [jsonFlag], [], CommandRiskLevel.ReadOnly, CommandKnowledgeProvenance.StaticCatalog),
+                new(["project", "init"], "Initialize ULVO manifest in a project.", "ulvo project init [path]", [jsonFlag], ["directory"], CommandRiskLevel.Mutating, CommandKnowledgeProvenance.StaticCatalog),
+                new(["workspace"], "Inspect or manage multi-project ULVO workspaces.", "ulvo workspace <subcommand>", [jsonFlag], [], CommandRiskLevel.ReadOnly, CommandKnowledgeProvenance.StaticCatalog),
+                new(["run"], "Run a command inside a project's bound ULVO runtime.", "ulvo run [--] <command>", [jsonFlag], ["string"], CommandRiskLevel.Interactive, CommandKnowledgeProvenance.StaticCatalog),
+                new(["exec"], "Execute a command in a specific ULVO environment.", "ulvo exec <env> [--] <command>", [jsonFlag], ["string"], CommandRiskLevel.Interactive, CommandKnowledgeProvenance.StaticCatalog),
+                new(["env"], "Inspect or manage ULVO language environments.", "ulvo env <list|status|create|remove>", [jsonFlag], [], CommandRiskLevel.ReadOnly, CommandKnowledgeProvenance.StaticCatalog),
+                new(["env", "list"], "List ULVO environments.", "ulvo env list [--json]", [jsonFlag], [], CommandRiskLevel.ReadOnly, CommandKnowledgeProvenance.StaticCatalog),
+                new(["env", "status"], "Show ULVO environment status.", "ulvo env status [--json]", [jsonFlag], [], CommandRiskLevel.ReadOnly, CommandKnowledgeProvenance.StaticCatalog),
+                new(["inventory"], "Inspect local ULVO runtime inventory.", "ulvo inventory [--json]", [jsonFlag], [], CommandRiskLevel.ReadOnly, CommandKnowledgeProvenance.StaticCatalog),
+                new(["vault"], "Inspect or verify ULVO vault integrity.", "ulvo vault <status|verify>", [jsonFlag], [], CommandRiskLevel.ReadOnly, CommandKnowledgeProvenance.StaticCatalog),
+                new(["toolchain", "list"], "List managed ULVO toolchains.", "ulvo toolchain list [--json]", [jsonFlag], [], CommandRiskLevel.ReadOnly, CommandKnowledgeProvenance.StaticCatalog),
+                new(["catalog"], "Browse available ULVO runtime catalog entries.", "ulvo catalog [--json]", [jsonFlag], [], CommandRiskLevel.ReadOnly, CommandKnowledgeProvenance.StaticCatalog),
+                new(["resource"], "Inspect ULVO resource allocations.", "ulvo resource [--json]", [jsonFlag], [], CommandRiskLevel.ReadOnly, CommandKnowledgeProvenance.StaticCatalog),
+                new(["cache"], "Inspect or prune ULVO caches.", "ulvo cache <status|prune>", [jsonFlag], [], CommandRiskLevel.ReadOnly, CommandKnowledgeProvenance.StaticCatalog),
+                new(["storage"], "Inspect ULVO vault storage usage.", "ulvo storage [--json]", [jsonFlag], [], CommandRiskLevel.ReadOnly, CommandKnowledgeProvenance.StaticCatalog),
+                new(["status"], "Show compact ULVO status.", "ulvo status [--json]", [jsonFlag], [], CommandRiskLevel.ReadOnly, CommandKnowledgeProvenance.StaticCatalog),
+                new(["logs"], "View ULVO operational logs.", "ulvo logs [--json]", [jsonFlag], [], CommandRiskLevel.ReadOnly, CommandKnowledgeProvenance.StaticCatalog),
+                new(["gpu"], "Inspect detected GPU/CUDA runtime capabilities.", "ulvo gpu [--json]", [jsonFlag], [], CommandRiskLevel.ReadOnly, CommandKnowledgeProvenance.StaticCatalog),
+                new(["doctor"], "Run ULVO diagnostic health checks.", "ulvo doctor [--json]", [jsonFlag], [], CommandRiskLevel.ReadOnly, CommandKnowledgeProvenance.StaticCatalog),
+                new(["setup"], "Run initial ULVO workstation setup.", "ulvo setup", [], [], CommandRiskLevel.Mutating, CommandKnowledgeProvenance.StaticCatalog),
+                new(["repair"], "Repair ULVO vault or shims.", "ulvo repair", [], [], CommandRiskLevel.Mutating, CommandKnowledgeProvenance.StaticCatalog),
+                new(["migrate"], "Migrate ULVO metadata schema.", "ulvo migrate", [], [], CommandRiskLevel.Mutating, CommandKnowledgeProvenance.StaticCatalog),
+                new(["agent"], "ULVO machine-readable agent interface.", "ulvo agent <subcommand>", [jsonFlag], [], CommandRiskLevel.ReadOnly, CommandKnowledgeProvenance.StaticCatalog),
+                new(["ps"], "List ULVO-managed processes.", "ulvo ps [--json]", [jsonFlag], [], CommandRiskLevel.ReadOnly, CommandKnowledgeProvenance.StaticCatalog),
+                new(["session"], "Inspect ULVO sessions.", "ulvo session [--json]", [jsonFlag], [], CommandRiskLevel.ReadOnly, CommandKnowledgeProvenance.StaticCatalog)
+            ]);
+    }
+
+    private static CommandToolSpec BuildUtavo130Spec()
+    {
+        CommandOptionSpec jsonFlag = new("--json", [], CommandOptionValueKind.Flag, "Emit structured JSON output.");
+        CommandOptionSpec dbPathOpt = new("--db-path", ["-d"], CommandOptionValueKind.File, "Override UTAVO SQLite database path.");
+        CommandOptionSpec projectIdOpt = new("--project-id", [], CommandOptionValueKind.ProjectId, "Registered UTAVO project ID.");
+
+        // Static contract baseline grounded in UTAVO 1.3.x CLI help; live availability and version come from ProviderKnowledgeDiscoveryService.
+        return new CommandToolSpec(
+            ToolId: "utavo",
+            DisplayName: "UTAVO",
+            Aliases: [],
+            Priority: 1,
+            Summary: "Universal Test and Verification Orchestrator — verification planning, approval-gated execution, and evidence authority.",
+            VerifiedVersion: null,
+            Availability: CommandAvailabilityState.Unknown,
+            Provenance: CommandKnowledgeProvenance.StaticCatalog,
+            GlobalOptions:
+            [
+                dbPathOpt,
+                new("--version", ["-v"], CommandOptionValueKind.Flag, "Show UTAVO version."),
+                new("--help", [], CommandOptionValueKind.Flag, "Show UTAVO help.")
+            ],
+            Subcommands:
+            [
+                new(["info"], "Display UTAVO version, database path, and provider metadata.", "utavo info [--json]", [jsonFlag], [], CommandRiskLevel.ReadOnly, CommandKnowledgeProvenance.StaticCatalog),
+                new(["doctor"], "Run UTAVO diagnostic health checks and ULVO integration check.", "utavo doctor [--json]", [jsonFlag], [], CommandRiskLevel.ReadOnly, CommandKnowledgeProvenance.StaticCatalog),
+                new(["inspect"], "Inspect a repository's test architecture and verification capabilities.", "utavo inspect <path> [--json]", [jsonFlag], ["directory"], CommandRiskLevel.ReadOnly, CommandKnowledgeProvenance.StaticCatalog, Examples: ["utavo inspect . --json"]),
+                new(["suggest"], "Suggest verification suites for a repository.", "utavo suggest [path] [--json]", [jsonFlag], ["directory"], CommandRiskLevel.ReadOnly, CommandKnowledgeProvenance.StaticCatalog),
+                new(["project", "list"], "List registered UTAVO projects.", "utavo project list [--json]", [jsonFlag], [], CommandRiskLevel.ReadOnly, CommandKnowledgeProvenance.StaticCatalog),
+                new(["project", "add"], "Register a project directory in UTAVO.", "utavo project add <path> --name <name>", [new("--name", [], CommandOptionValueKind.String, "Display name for registered project."), jsonFlag], ["directory"], CommandRiskLevel.Mutating, CommandKnowledgeProvenance.StaticCatalog),
+                new(["project", "analyze"], "Analyze a registered project (read-only static discovery).", "utavo project analyze <project_id> [--json]", [jsonFlag], ["project"], CommandRiskLevel.ReadOnly, CommandKnowledgeProvenance.StaticCatalog),
+                new(["project", "show"], "Show details of a registered project.", "utavo project show <project_id> [--json]", [jsonFlag], ["project"], CommandRiskLevel.ReadOnly, CommandKnowledgeProvenance.StaticCatalog),
+                new(["verify", "plan"], "Compute a consolidated verification plan without executing suites.", "utavo verify plan <project_id> [--json]", [jsonFlag], ["project"], CommandRiskLevel.ReadOnly, CommandKnowledgeProvenance.StaticCatalog, Examples: ["utavo verify plan <project_id> --json"]),
+                new(["verify", "run"], "Execute an explicitly approved verification plan.", "utavo verify run <project_id> --approve --plan-id <plan_id> [--json]", [new("--approve", [], CommandOptionValueKind.Flag, "Explicit approval gate required to execute verification."), new("--plan-id", [], CommandOptionValueKind.String, "Consolidated plan ID returned by utavo verify plan."), jsonFlag], ["project"], CommandRiskLevel.Mutating, CommandKnowledgeProvenance.StaticCatalog),
+                new(["verify", "list"], "List past verification runs for a project.", "utavo verify list --project-id <project_id> [--json]", [projectIdOpt, jsonFlag], [], CommandRiskLevel.ReadOnly, CommandKnowledgeProvenance.StaticCatalog),
+                new(["verify", "show"], "Inspect a saved consolidated verification receipt.", "utavo verify show <receipt_id> [--json]", [jsonFlag], ["string"], CommandRiskLevel.ReadOnly, CommandKnowledgeProvenance.StaticCatalog),
+                new(["qualify", "classify"], "Classify a project's qualification profile.", "utavo qualify classify <project_id>", [jsonFlag], ["project"], CommandRiskLevel.Mutating, CommandKnowledgeProvenance.StaticCatalog),
+                new(["suite", "list"], "List verification suites.", "utavo suite list [--json]", [jsonFlag], [], CommandRiskLevel.ReadOnly, CommandKnowledgeProvenance.StaticCatalog),
+                new(["run", "list"], "List L4 execution runs.", "utavo run list [--json]", [jsonFlag], [], CommandRiskLevel.ReadOnly, CommandKnowledgeProvenance.StaticCatalog),
+                new(["def", "list"], "List verification definitions.", "utavo def list [--json]", [jsonFlag], [], CommandRiskLevel.ReadOnly, CommandKnowledgeProvenance.StaticCatalog),
+                new(["provider"], "Inspect UTAVO execution providers.", "utavo provider <list|status>", [jsonFlag], [], CommandRiskLevel.ReadOnly, CommandKnowledgeProvenance.StaticCatalog),
+                new(["conclude"], "Conclude or summarize a verification run.", "utavo conclude <run_id>", [jsonFlag], ["string"], CommandRiskLevel.ReadOnly, CommandKnowledgeProvenance.StaticCatalog),
+                new(["security"], "Inspect UTAVO security/policy checks.", "utavo security", [jsonFlag], [], CommandRiskLevel.ReadOnly, CommandKnowledgeProvenance.StaticCatalog),
+                new(["agent"], "UTAVO agent integration subcommands.", "utavo agent <subcommand>", [jsonFlag], [], CommandRiskLevel.ReadOnly, CommandKnowledgeProvenance.StaticCatalog),
+                new(["mcp"], "UTAVO MCP server interface.", "utavo mcp", [], [], CommandRiskLevel.Interactive, CommandKnowledgeProvenance.StaticCatalog)
+            ]);
+    }
+
+    private static CommandToolSpec BuildPowerShellSpec() =>
+        new(
+            ToolId: "pwsh",
+            DisplayName: "PowerShell 7",
+            Aliases: ["powershell"],
+            Priority: 2,
+            Summary: "PowerShell 7 cross-platform native shell with PSReadLine and ICommandPredictor support.",
+            VerifiedVersion: null,
+            Availability: CommandAvailabilityState.Unknown,
+            Provenance: CommandKnowledgeProvenance.StaticCatalog,
+            GlobalOptions:
+            [
+                new("-NoProfile", [], CommandOptionValueKind.Flag, "Skip loading user PowerShell profiles."),
+                new("-NonInteractive", [], CommandOptionValueKind.Flag, "Disable interactive prompts."),
+                new("-Command", ["-c"], CommandOptionValueKind.String, "Execute a PowerShell command string.", MutuallyExclusiveGroup: "execmode"),
+                new("-File", ["-f"], CommandOptionValueKind.File, "Execute a PowerShell script file.", MutuallyExclusiveGroup: "execmode"),
+                new("-Version", ["-v"], CommandOptionValueKind.Flag, "Display PowerShell version.")
+            ],
+            Subcommands: []);
+
+    private static CommandToolSpec BuildCmdSpec() =>
+        new(
+            ToolId: "cmd",
+            DisplayName: "Windows Command Prompt",
+            Aliases: [],
+            Priority: 2,
+            Summary: "Classic Windows Command Prompt (cmd.exe).",
+            VerifiedVersion: null,
+            Availability: CommandAvailabilityState.Unknown,
+            Provenance: CommandKnowledgeProvenance.StaticCatalog,
+            GlobalOptions:
+            [
+                new("/c", [], CommandOptionValueKind.String, "Run command and terminate.", MutuallyExclusiveGroup: "cmdmode"),
+                new("/k", [], CommandOptionValueKind.String, "Run command and remain open.", MutuallyExclusiveGroup: "cmdmode"),
+                new("/u", [], CommandOptionValueKind.Flag, "Output Unicode for internal commands.")
+            ],
+            Subcommands: []);
+
+    private static CommandToolSpec BuildGitSpec() =>
+        new(
+            ToolId: "git",
+            DisplayName: "Git",
+            Aliases: [],
+            Priority: 2,
+            Summary: "Distributed version control system.",
+            VerifiedVersion: null,
+            Availability: CommandAvailabilityState.Unknown,
+            Provenance: CommandKnowledgeProvenance.StaticCatalog,
+            GlobalOptions:
+            [
+                new("-C", [], CommandOptionValueKind.Directory, "Run as if git was started in <path>."),
+                new("--version", [], CommandOptionValueKind.Flag, "Print git version.")
+            ],
+            Subcommands:
+            [
+                new(["status"], "Show working tree status.", "git status [-sb]", [new("-s", ["--short"], CommandOptionValueKind.Flag, "Short status format."), new("-b", ["--branch"], CommandOptionValueKind.Flag, "Show branch tracking info."), new("--porcelain", [], CommandOptionValueKind.Flag, "Machine-parseable output.")], [], CommandRiskLevel.ReadOnly, CommandKnowledgeProvenance.StaticCatalog, Examples: ["git status -sb"]),
+                new(["diff"], "Show changes between commits or working tree.", "git diff [--stat] [--staged]", [new("--stat", [], CommandOptionValueKind.Flag, "Generate a diffstat."), new("--staged", ["--cached"], CommandOptionValueKind.Flag, "Show staged changes."), new("--name-only", [], CommandOptionValueKind.Flag, "Show only changed file names.")], ["path"], CommandRiskLevel.ReadOnly),
+                new(["log"], "Show commit logs.", "git log --oneline -n 15", [new("--oneline", [], CommandOptionValueKind.Flag, "Compact single-line commits."), new("--graph", [], CommandOptionValueKind.Flag, "Draw ASCII branch graph."), new("-n", ["--max-count"], CommandOptionValueKind.Number, "Limit number of commits.")], [], CommandRiskLevel.ReadOnly),
+                new(["branch"], "List, create, or manage branches.", "git branch [-a]", [new("-a", ["--all"], CommandOptionValueKind.Flag, "List local and remote branches."), new("-D", [], CommandOptionValueKind.Flag, "Force delete a branch.", Risk: CommandRiskLevel.Destructive)], [], CommandRiskLevel.ReadOnly),
+                new(["checkout"], "Switch branches or restore working tree files.", "git checkout <branch>", [new("-b", [], CommandOptionValueKind.String, "Create and switch to new branch.")], ["string"], CommandRiskLevel.Mutating),
+                new(["switch"], "Switch branches cleanly.", "git switch <branch>", [new("-c", [], CommandOptionValueKind.String, "Create and switch to new branch.")], ["string"], CommandRiskLevel.Mutating),
+                new(["add"], "Stage file contents for commit.", "git add <path>", [new("-p", ["--patch"], CommandOptionValueKind.Flag, "Interactively stage hunks.")], ["path"], CommandRiskLevel.Mutating),
+                new(["commit"], "Record changes to the repository.", "git commit -m <msg>", [new("-m", ["--message"], CommandOptionValueKind.String, "Commit message.")], [], CommandRiskLevel.Mutating),
+                new(["reset"], "Reset current HEAD to specified state.", "git reset [--hard] <ref>", [new("--soft", [], CommandOptionValueKind.Flag, "Keep index and working tree.", MutuallyExclusiveGroup: "resetmode"), new("--hard", [], CommandOptionValueKind.Flag, "Discard all uncommitted changes.", MutuallyExclusiveGroup: "resetmode", Risk: CommandRiskLevel.Destructive)], [], CommandRiskLevel.Destructive),
+                new(["clean"], "Remove untracked files from working tree.", "git clean -fd", [new("-n", ["--dry-run"], CommandOptionValueKind.Flag, "Show what would be removed without deleting."), new("-f", ["--force"], CommandOptionValueKind.Flag, "Force removal of untracked files.", Risk: CommandRiskLevel.Destructive)], [], CommandRiskLevel.Destructive)
+            ]);
+
+    private static CommandToolSpec BuildPythonSpec() =>
+        new(
+            ToolId: "python",
+            DisplayName: "Python",
+            Aliases: ["py", "python3"],
+            Priority: 2,
+            Summary: "Python interpreter and module runner.",
+            VerifiedVersion: null,
+            Availability: CommandAvailabilityState.Unknown,
+            Provenance: CommandKnowledgeProvenance.StaticCatalog,
+            GlobalOptions:
+            [
+                new("-m", [], CommandOptionValueKind.String, "Run library module as a script (e.g. pytest, venv, pip).", MutuallyExclusiveGroup: "pymode"),
+                new("-c", [], CommandOptionValueKind.String, "Execute inline Python code.", MutuallyExclusiveGroup: "pymode"),
+                new("--version", ["-V"], CommandOptionValueKind.Flag, "Print Python version.")
+            ],
+            Subcommands: []);
+
+    private static CommandToolSpec BuildNodeSpec() =>
+        new(
+            ToolId: "node",
+            DisplayName: "Node.js",
+            Aliases: ["npm"],
+            Priority: 2,
+            Summary: "Node.js JavaScript runtime and npm package runner.",
+            VerifiedVersion: null,
+            Availability: CommandAvailabilityState.Unknown,
+            Provenance: CommandKnowledgeProvenance.StaticCatalog,
+            GlobalOptions:
+            [
+                new("--version", ["-v"], CommandOptionValueKind.Flag, "Print Node.js version."),
+                new("--check", ["-c"], CommandOptionValueKind.Flag, "Syntax check script without executing.")
+            ],
+            Subcommands:
+            [
+                new(["run"], "Run a script declared in package.json (npm run).", "npm run <script>", [], ["string"], CommandRiskLevel.Interactive),
+                new(["test"], "Run package.json test script (npm test).", "npm test", [], [], CommandRiskLevel.ReadOnly)
+            ]);
+
+    private static CommandToolSpec BuildDotnetSpec() =>
+        new(
+            ToolId: "dotnet",
+            DisplayName: ".NET SDK",
+            Aliases: [],
+            Priority: 2,
+            Summary: ".NET SDK CLI for building, testing, and running .NET projects.",
+            VerifiedVersion: null,
+            Availability: CommandAvailabilityState.Unknown,
+            Provenance: CommandKnowledgeProvenance.StaticCatalog,
+            GlobalOptions:
+            [
+                new("--info", [], CommandOptionValueKind.Flag, "Display .NET SDK and runtime info."),
+                new("--version", [], CommandOptionValueKind.Flag, "Display active .NET SDK version.")
+            ],
+            Subcommands:
+            [
+                new(["build"], "Build a .NET project or solution.", "dotnet build [-c Release|Debug]", [new("-c", ["--configuration"], CommandOptionValueKind.Enum, "Build configuration.", ["Debug", "Release"]), new("--no-restore", [], CommandOptionValueKind.Flag, "Skip NuGet restore.")], ["path"], CommandRiskLevel.Mutating, Examples: ["dotnet build -c Release"]),
+                new(["test"], "Run unit tests in a .NET project or solution.", "dotnet test [-c Release|Debug] [--filter <expr>]", [new("-c", ["--configuration"], CommandOptionValueKind.Enum, "Build configuration.", ["Debug", "Release"]), new("--no-build", [], CommandOptionValueKind.Flag, "Skip building before testing."), new("--filter", [], CommandOptionValueKind.String, "Filter test cases by expression."), new("--verbosity", ["-v"], CommandOptionValueKind.Enum, "Logger verbosity.", ["quiet", "minimal", "normal", "detailed"])], ["path"], CommandRiskLevel.ReadOnly, Examples: ["dotnet test -c Release --no-build"]),
+                new(["run"], "Build and run a .NET project output.", "dotnet run [--project <path>]", [new("--project", [], CommandOptionValueKind.Path, "Path to project file."), new("-c", ["--configuration"], CommandOptionValueKind.Enum, "Build configuration.", ["Debug", "Release"])], [], CommandRiskLevel.Interactive),
+                new(["clean"], "Clean build outputs.", "dotnet clean [-c Release|Debug]", [new("-c", ["--configuration"], CommandOptionValueKind.Enum, "Build configuration.", ["Debug", "Release"])], ["path"], CommandRiskLevel.Mutating),
+                new(["restore"], "Restore NuGet dependencies.", "dotnet restore", [], ["path"], CommandRiskLevel.Mutating)
+            ]);
+
+    private static CommandToolSpec BuildNeovimSpec() =>
+        new(
+            ToolId: "nvim",
+            DisplayName: "Neovim",
+            Aliases: ["neovim"],
+            Priority: 2,
+            Summary: "Hyperextensible Vim-based native terminal editor.",
+            VerifiedVersion: null,
+            Availability: CommandAvailabilityState.Unknown,
+            Provenance: CommandKnowledgeProvenance.StaticCatalog,
+            GlobalOptions:
+            [
+                new("-R", [], CommandOptionValueKind.Flag, "Open file in read-only mode."),
+                new("--headless", [], CommandOptionValueKind.Flag, "Start without a UI."),
+                new("--version", ["-v"], CommandOptionValueKind.Flag, "Print Neovim version.")
+            ],
+            Subcommands: []);
+
+    private static CommandToolSpec BuildScoopSpec() =>
+        new(
+            ToolId: "scoop",
+            DisplayName: "Scoop",
+            Aliases: [],
+            Priority: 3,
+            Summary: "User-scoped Windows command-line installer.",
+            VerifiedVersion: null,
+            Availability: CommandAvailabilityState.Unknown,
+            Provenance: CommandKnowledgeProvenance.StaticCatalog,
+            GlobalOptions: [new("--version", ["-v"], CommandOptionValueKind.Flag, "Show Scoop version.")],
+            Subcommands:
+            [
+                new(["list"], "List installed Scoop apps.", "scoop list", [], [], CommandRiskLevel.ReadOnly),
+                new(["status"], "Show outdated Scoop apps.", "scoop status", [], [], CommandRiskLevel.ReadOnly),
+                new(["search"], "Search configured Scoop buckets.", "scoop search <query>", [], ["string"], CommandRiskLevel.ReadOnly),
+                new(["which"], "Locate a Scoop shim target.", "scoop which <command>", [], ["string"], CommandRiskLevel.ReadOnly),
+                new(["uninstall"], "Uninstall a Scoop app.", "scoop uninstall <app>", [], ["string"], CommandRiskLevel.Destructive)
+            ]);
+
+    private static CommandToolSpec BuildWingetSpec() =>
+        new(
+            ToolId: "winget",
+            DisplayName: "WinGet",
+            Aliases: [],
+            Priority: 3,
+            Summary: "Windows Package Manager CLI (availability depends on host installation).",
+            VerifiedVersion: null,
+            Availability: CommandAvailabilityState.Unknown,
+            Provenance: CommandKnowledgeProvenance.StaticCatalog,
+            GlobalOptions: [new("--version", ["-v"], CommandOptionValueKind.Flag, "Show WinGet version.")],
+            Subcommands:
+            [
+                new(["list"], "List installed Windows packages.", "winget list --disable-interactivity", [new("--disable-interactivity", [], CommandOptionValueKind.Flag, "Disable interactive prompts.")], [], CommandRiskLevel.ReadOnly),
+                new(["search"], "Search WinGet package repositories.", "winget search <query>", [], ["string"], CommandRiskLevel.ReadOnly),
+                new(["upgrade"], "Check available package upgrades.", "winget upgrade", [], [], CommandRiskLevel.ReadOnly)
+            ]);
+
+    private static CommandToolSpec BuildRipgrepSpec() =>
+        new(
+            ToolId: "rg",
+            DisplayName: "ripgrep",
+            Aliases: [],
+            Priority: 3,
+            Summary: "Fast recursive text search respecting .gitignore.",
+            VerifiedVersion: null,
+            Availability: CommandAvailabilityState.Unknown,
+            Provenance: CommandKnowledgeProvenance.StaticCatalog,
+            GlobalOptions:
+            [
+                new("--line-number", ["-n"], CommandOptionValueKind.Flag, "Show line numbers."),
+                new("--ignore-case", ["-i"], CommandOptionValueKind.Flag, "Case-insensitive search."),
+                new("--files", [], CommandOptionValueKind.Flag, "List searchable files without reading contents.")
+            ],
+            Subcommands: []);
+
+    private static CommandToolSpec BuildFdSpec() =>
+        new(
+            ToolId: "fd",
+            DisplayName: "fd",
+            Aliases: [],
+            Priority: 3,
+            Summary: "Fast file finder respecting .gitignore.",
+            VerifiedVersion: null,
+            Availability: CommandAvailabilityState.Unknown,
+            Provenance: CommandKnowledgeProvenance.StaticCatalog,
+            GlobalOptions:
+            [
+                new("-e", ["--extension"], CommandOptionValueKind.String, "Filter by file extension."),
+                new("-t", ["--type"], CommandOptionValueKind.Enum, "Filter by entry type.", ["f", "d", "l"])
+            ],
+            Subcommands: []);
+}

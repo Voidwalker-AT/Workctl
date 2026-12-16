@@ -38,6 +38,7 @@ public sealed class WorkCtlSettings
     public ObservabilitySettings Observability { get; set; } = new();
     public WorkspaceLayoutSettings Layout { get; set; } = new();
     public LiveControlSettings LiveControl { get; set; } = new();
+    public IntelligenceSettings Intelligence { get; set; } = new();
 
     [JsonExtensionData]
     public Dictionary<string, JsonElement>? UnknownFields { get; set; }
@@ -162,6 +163,27 @@ public sealed class AssistantSettings
 public sealed class LearningSettings
 {
     public bool Enabled { get; set; }
+
+    [JsonExtensionData]
+    public Dictionary<string, JsonElement>? UnknownFields { get; set; }
+}
+
+/// <summary>
+/// R7.1 Unified Intelligence and Native Shell Integration settings.
+/// Deterministic command knowledge and workspace context intelligence are enabled by default;
+/// native PowerShell completion/predictor prototypes, suggestion feedback capture,
+/// reviewed training export, and diagnostic intelligence telemetry are strictly OPT-IN (false by default).
+/// </summary>
+public sealed class IntelligenceSettings
+{
+    public bool EnableCommandKnowledge { get; set; } = true;
+    public bool EnableWorkspaceContextIntelligence { get; set; } = true;
+    public bool EnableContextualRanking { get; set; } = true;
+    public bool EnableNativePowerShellCompletion { get; set; }
+    public bool EnableNativePowerShellPredictor { get; set; }
+    public bool EnableSuggestionFeedbackCapture { get; set; }
+    public bool EnableReviewedTrainingExport { get; set; }
+    public bool EnableDiagnosticIntelligenceTelemetry { get; set; }
 
     [JsonExtensionData]
     public Dictionary<string, JsonElement>? UnknownFields { get; set; }
@@ -419,6 +441,9 @@ public static class SettingsSearchCatalog
         new("assistant", "AI Assistant", "Assistant Mode", "Choose Disabled, Deterministic only (default), Hybrid explanations, or Grounded fallback.", "ai assistant disable ai llm qwen deterministic hybrid mode", SettingApplyTiming.FutureRequests),
         new("assistant", "AI Assistant", "Local Loopback Endpoint & Model", "Configure loopback llama.cpp endpoint, model name, timeout, and context budget.", "endpoint llama localhost 127.0.0.1 model timeout tokens context budget", SettingApplyTiming.FutureRequests),
         new("learning", "Learning & Completion", "Opt-In Frequency Heuristic", "Enable, disable, inspect, or clear local Guide ranking heuristic (disabled by default).", "learning heuristic history privacy clear inspect completion", SettingApplyTiming.Immediate),
+        new("intelligence", "Unified Intelligence", "Command Knowledge & Contextual Ranking", "Toggle deterministic command catalog, workspace-aware completion, and contextual ranking.", "intelligence completion command knowledge contextual ranking ulvo utavo", SettingApplyTiming.Immediate),
+        new("intelligence", "Unified Intelligence", "Native PowerShell 7 Integration (Opt-In)", "Opt in to session-scoped pwsh 7 argument completion and inline prediction without modifying $PROFILE.", "powershell pwsh psreadline autocomplete predictor native shell opt-in", SettingApplyTiming.NewTerminalTabs),
+        new("intelligence", "Unified Intelligence", "Feedback Capture, Export & Intelligence Telemetry (Opt-In)", "Opt in to local suggestion feedback, reviewed training export, and diagnostic intelligence telemetry.", "feedback export training telemetry intelligence privacy opt-in", SettingApplyTiming.Immediate),
         new("performance", "Performance", "Resource Budgets & Live Metrics", "Inspect app memory, active tabs, cache status, and reduced background activity.", "performance memory cpu lag slow cache scrollback background", SettingApplyTiming.Immediate),
         new("security", "Security & Privacy", "Non-Configurable Safety Invariants", "Review protected processes, protected paths, prompt readiness, and privacy boundaries.", "security privacy policy invariants safety protected path process", SettingApplyTiming.Immediate),
         new("agent", "Agent Interface", "Structured Agent CLI", "Inspect read-only JSON capabilities, compact/detailed defaults, and copy agent instructions.", "agent cli json compact detailed schema mcp", SettingApplyTiming.FutureRequests),

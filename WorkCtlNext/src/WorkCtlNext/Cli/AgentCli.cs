@@ -90,6 +90,8 @@ public sealed class AgentCli
             "guide" => "workctl.guide",
             "assist-context" or "assist" => "workctl.assist.context",
             "workspace-context" or "ws-context" => "workspace.context",
+            "complete" => "workctl.complete",
+            "knowledge" => "workctl.knowledge",
             "rm" or "delete" or "del" => "fs.delete",
             "mv" or "move" => "fs.move",
             "cp" or "copy" => "fs.copy",
@@ -129,7 +131,9 @@ public sealed class AgentCli
             WorkingDirectory: flags.WorkingDirectory ?? Environment.CurrentDirectory,
             Caller: CallerSurface.AgentCli,
             Pid: flags.Pid,
-            Compact: flags.Compact);
+            Compact: flags.Compact,
+            CursorPosition: flags.CursorPosition,
+            ShellName: flags.ShellName);
 
         DispatchOutcome outcome = await _dispatcher.DispatchAsync(req, cancellationToken).ConfigureAwait(false);
         JsonSerializerOptions jsonOpts = flags.Pretty ? JsonDefaults.Readable : JsonDefaults.Compact;
@@ -180,6 +184,8 @@ public sealed class AgentCli
         bool includeProjects = false;
         int? limit = null;
         int? pid = null;
+        int? cursorPosition = null;
+        string? shellName = null;
 
         for (int i = 0; i < rest.Length; i++)
         {
@@ -248,6 +254,18 @@ public sealed class AgentCli
                     }
                     limit = parsedLim;
                     break;
+                case "--cursor":
+                    if (i + 1 >= rest.Length || !int.TryParse(rest[++i], NumberStyles.Integer, CultureInfo.InvariantCulture, out int parsedCursor) || parsedCursor < 0)
+                    {
+                        error = "'--cursor' requires a non-negative integer.";
+                        return false;
+                    }
+                    cursorPosition = parsedCursor;
+                    break;
+                case "--shell":
+                    if (i + 1 >= rest.Length) { error = "Missing value for '--shell'."; return false; }
+                    shellName = rest[++i];
+                    break;
                 default:
                     if (!arg.StartsWith('-') && capabilityId == "wsctl.project.inspect" && projectId is null)
                     {
@@ -264,7 +282,7 @@ public sealed class AgentCli
                         pid = posPid;
                         break;
                     }
-                    if (!arg.StartsWith('-') && capabilityId is "workctl.guide" or "packages.list" && query is null)
+                    if (!arg.StartsWith('-') && capabilityId is "workctl.guide" or "packages.list" or "workctl.knowledge" or "workctl.complete" && query is null)
                     {
                         query = arg;
                         break;
@@ -274,7 +292,7 @@ public sealed class AgentCli
             }
         }
 
-        parsed = new ParsedFlags(projectId, category, tag, query, targetPath, workingDir, detailed, compact, pretty, verbose, includeEnvStatus, includeProjects, limit, pid);
+        parsed = new ParsedFlags(projectId, category, tag, query, targetPath, workingDir, detailed, compact, pretty, verbose, includeEnvStatus, includeProjects, limit, pid, cursorPosition, shellName);
         return true;
     }
 
@@ -363,6 +381,8 @@ public sealed class AgentCli
         "  workctl packages [--query <text>] [--limit <n>] --json",
         "  workctl utavo --json",
         "  workctl guide [--query <text>] [--category <provider>] [--limit <n>] --json",
+        "  workctl complete --query <buffer> [--cursor <n>] [--shell <pwsh7|winps|cmd>] [--cwd <dir>] [--limit <n>] --json",
+        "  workctl knowledge [--query <text>] [--detailed] [--limit <n>] --json",
         "  workctl assist-context [--path <file>] [--query <text>] [--cwd <dir>] [--limit <n>] --json",
         "",
         "Legacy Aliases (preserved): projects -> project list, project-inspect -> project inspect, workctl-next -> workctl",
@@ -384,5 +404,7 @@ public sealed class AgentCli
         bool IncludeEnvStatus,
         bool IncludeProjects,
         int? Limit,
-        int? Pid);
+        int? Pid,
+        int? CursorPosition,
+        string? ShellName);
 }

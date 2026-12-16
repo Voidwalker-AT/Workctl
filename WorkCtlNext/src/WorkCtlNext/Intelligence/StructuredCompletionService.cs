@@ -1,0 +1,1074 @@
+using System.Diagnostics;
+using WorkCtlNext.Core;
+using WorkCtlNext.Workspace;
+
+namespace WorkCtlNext.Intelligence;
+
+public enum CompletionShellKind
+{
+    PowerShell7,
+    WindowsPowerShell51,
+    Cmd,
+    WorkCtlTui
+}
+
+public enum CompletionSurfaceMode
+{
+    Terminal,
+    CommandPalette,
+    Assistant,
+    NativeShell
+}
+
+public sealed record StructuredCompletionRequest(
+    string CommandBuffer,
+    int CursorPosition,
+    CompletionShellKind Shell = CompletionShellKind.PowerShell7,
+    string? ShellVersion = null,
+    string? SessionId = null,
+    string? WorkspaceId = null,
+    string? TerminalCwd = null,
+    string? ActiveProjectId = null,
+    string? ActiveProjectRoot = null,
+    string? FilesDirectory = null,
+    string? SelectedFilePath = null,
+    string? EditorTargetFile = null,
+    string? VerificationProjectId = null,
+    string? VerificationRunId = null,
+    long ContextGeneration = 1,
+    CompletionSurfaceMode Mode = CompletionSurfaceMode.Terminal,
+    int MaxItems = 12,
+    IReadOnlyList<ProjectSummary>? KnownProjects = null,
+    IReadOnlyList<CapabilityInfo>? Capabilities = null,
+    IReadOnlyDictionary<string, CommandToolSpec>? RuntimeToolOverrides = null,
+    WorkspaceContextResolution? WorkspaceContext = null,
+    bool EnableCommandKnowledge = true,
+    bool IncludeWorkspaceContext = true,
+    bool EnableContextualRanking = true);
+
+public sealed record CompletionScoreBreakdown(
+    double MatchScore,
+    double ContextBoost,
+    double WorkspaceBoost,
+    double LearningBoost,
+    double RiskAdjustment,
+    double AvailabilityAdjustment)
+{
+    public double Total => Math.Round(MatchScore + ContextBoost + WorkspaceBoost + LearningBoost + RiskAdjustment + AvailabilityAdjustment, 2);
+}
+
+public sealed record StructuredCompletionCandidate(
+    string Label,
+    string InsertText,
+    int ReplaceStart,
+    int ReplaceLength,
+    CompletionCategory Category,
+    string ToolId,
+    double Score,
+    CompletionScoreBreakdown Breakdown,
+    CommandKnowledgeProvenance Provenance,
+    CommandAvailabilityState Availability,
+    CommandRiskLevel Risk,
+    string Reason,
+    string? Description = null,
+    string? GhostSuffix = null,
+    bool IsDestructive = false);
+
+public sealed record StructuredCompletionResult(
+    string CommandBuffer,
+    int CursorPosition,
+    int ReplaceStart,
+    int ReplaceLength,
+    string ActivePrefix,
+    CompletionShellKind Shell,
+    string? InlineGhostSuffix,
+    IReadOnlyList<StructuredCompletionCandidate> Candidates,
+    long ElapsedMicroseconds,
+    bool ContextIsolated);
+
+/// <summary>
+/// Unified deterministic structured completion and contextual ranking engine for WorkCtl R7.1.
+/// Reuses CommandLineParser, CommandKnowledgeCatalog, WorkspaceContextSnapshot, and opt-in LocalLearningStore.
+/// Never auto-executes suggestions, never defaults to destructive commands, and preserves strict context boundaries.
+/// </summary>
+public sealed class StructuredCompletionService
+{
+    private readonly LocalLearningStore? _learningStore;
+    private readonly Func<bool>? _isLearningEnabled;
+
+    public StructuredCompletionService(
+        LocalLearningStore? learningStore = null,
+        Func<bool>? isLearningEnabled = null)
+    {
+        _learningStore = learningStore;
+        _isLearningEnabled = isLearningEnabled;
+    }
+
+    public StructuredCompletionResult Complete(StructuredCompletionRequest request, IntelligenceSettings? settings)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        if (settings is null)
+            return Complete(request);
+
+        // F-06: When both command knowledge and workspace context intelligence are disabled,
+        // emit zero WorkCtl-generated suggestions while preserving native shell authority.
+        if (!settings.EnableCommandKnowledge && !settings.EnableWorkspaceContextIntelligence)
+        {
+            string buf = request.CommandBuffer ?? string.Empty;
+            int cur = Math.Clamp(request.CursorPosition, 0, buf.Length);
+            return new StructuredCompletionResult(
+                CommandBuffer: buf,
+                CursorPosition: cur,
+                ReplaceStart: cur,
+                ReplaceLength: 0,
+                ActivePrefix: string.Empty,
+                Shell: request.Shell,
+                InlineGhostSuffix: null,
+                Candidates: [],
+                ElapsedMicroseconds: 0,
+                ContextIsolated: true);
+        }
+
+        StructuredCompletionRequest gated = request with
+        {
+            EnableCommandKnowledge = request.EnableCommandKnowledge && settings.EnableCommandKnowledge,
+            IncludeWorkspaceContext = request.IncludeWorkspaceContext && settings.EnableWorkspaceContextIntelligence,
+            EnableContextualRanking = request.EnableContextualRanking && settings.EnableContextualRanking
+        };
+        return Complete(gated);
+    }
+
+    public StructuredCompletionResult Complete(StructuredCompletionRequest request)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        var sw = Stopwatch.StartNew();
+
+        string buffer = request.CommandBuffer ?? string.Empty;
+        int cursor = Math.Clamp(request.CursorPosition, 0, buffer.Length);
+
+        (IReadOnlyList<CommandToken> tokens, int activeIndex) = CommandLineParser.TokenizeForCompletion(buffer, cursor);
+
+        int replaceStart;
+        int replaceLen;
+        string prefix;
+        bool isQuotedPrefix = false;
+
+        if (activeIndex >= 0)
+        {
+            CommandToken tok = tokens[activeIndex];
+            replaceStart = tok.StartIndex;
+            replaceLen = tok.EndIndex - tok.StartIndex;
+            int offsetInside = Math.Clamp(cursor - tok.StartIndex, 0, tok.RawText.Length);
+            prefix = tok.RawText[..offsetInside];
+            if (prefix.StartsWith('"') || prefix.StartsWith('\''))
+            {
+                isQuotedPrefix = true;
+                prefix = prefix[1..];
+            }
+        }
+        else
+        {
+            replaceStart = cursor;
+            replaceLen = 0;
+            prefix = string.Empty;
+        }
+
+        // Determine tokens strictly BEFORE the active cursor slot (supports cursor in middle of line!).
+        var precedingTokens = new List<string>();
+        for (int i = 0; i < tokens.Count; i++)
+        {
+            if (i == activeIndex)
+                break;
+            if (tokens[i].EndIndex <= cursor)
+                precedingTokens.Add(tokens[i].UnquotedText);
+        }
+
+        // Also capture all flags already present anywhere on the line (excluding the active token being edited)
+        // so duplicate non-repeatable flags and mutually exclusive groups are respected even with cursor in the middle.
+        var existingFlags = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        for (int i = 0; i < tokens.Count; i++)
+        {
+            if (i == activeIndex) continue;
+            string t = tokens[i].UnquotedText;
+            if (t.StartsWith('-') || (request.Shell == CompletionShellKind.Cmd && t.StartsWith('/')))
+                existingFlags.Add(t);
+        }
+
+        var rawCandidates = new List<StructuredCompletionCandidate>();
+        bool isCommandPosition = precedingTokens.Count == 0;
+
+        if (isCommandPosition)
+        {
+            CollectCommandPositionCandidates(prefix, replaceStart, replaceLen, request, rawCandidates);
+        }
+        else
+        {
+            CollectArgumentPositionCandidates(precedingTokens, existingFlags, prefix, replaceStart, replaceLen, request, rawCandidates);
+        }
+
+        List<StructuredCompletionCandidate> deduped = rawCandidates
+            .GroupBy(c => (c.Category, c.InsertText), new CategoryInsertKeyComparer())
+            .Select(g => g.OrderByDescending(x => x.Score).First())
+            .OrderByDescending(c => c.Score)
+            .ThenBy(c => c.IsDestructive)
+            .ThenBy(c => c.Label, StringComparer.OrdinalIgnoreCase)
+            .Take(Math.Clamp(request.MaxItems, 1, 30))
+            .ToList();
+
+        string? inlineGhost = ComputeInlineGhost(buffer, cursor, replaceStart, replaceLen, prefix, isQuotedPrefix, deduped);
+
+        sw.Stop();
+        long elapsedUs = (long)(sw.Elapsed.TotalMilliseconds * 1000.0);
+
+        return new StructuredCompletionResult(
+            CommandBuffer: buffer,
+            CursorPosition: cursor,
+            ReplaceStart: replaceStart,
+            ReplaceLength: replaceLen,
+            ActivePrefix: prefix,
+            Shell: request.Shell,
+            InlineGhostSuffix: inlineGhost,
+            Candidates: deduped,
+            ElapsedMicroseconds: elapsedUs,
+            ContextIsolated: true);
+    }
+
+    public static string ApplyCandidate(StructuredCompletionResult result, StructuredCompletionCandidate candidate)
+    {
+        string buf = result.CommandBuffer;
+        int start = Math.Clamp(candidate.ReplaceStart, 0, buf.Length);
+        int end = Math.Clamp(start + candidate.ReplaceLength, start, buf.Length);
+        string before = buf[..start];
+        string after = buf[end..];
+        string insert = candidate.InsertText;
+
+        bool addTrailingSpace = start == 0 && string.IsNullOrEmpty(after) && !insert.EndsWith(' ');
+        return before + insert + (addTrailingSpace ? " " : string.Empty) + after;
+    }
+
+    public static string QuoteArgumentForShell(string rawValue, CompletionShellKind shell)
+    {
+        if (string.IsNullOrEmpty(rawValue))
+            return rawValue;
+
+        bool needsQuoting = rawValue.Any(c => char.IsWhiteSpace(c) || c is '&' or '(' or ')' or ';' or '|' or '<' or '>' or '$' or '`' or '"' or '\'');
+        if (!needsQuoting)
+            return rawValue;
+
+        if (shell is CompletionShellKind.PowerShell7 or CompletionShellKind.WindowsPowerShell51)
+        {
+            // PowerShell single-quoted string preserves literal characters, spaces, and Unicode; single quotes double-escape.
+            return "'" + rawValue.Replace("'", "''", StringComparison.Ordinal) + "'";
+        }
+
+        // CMD and WorkCtlTui use double quotes (CMD does NOT treat single quotes as quoting delimiters).
+        return "\"" + rawValue.Replace("\"", "\\\"", StringComparison.Ordinal) + "\"";
+    }
+
+    private void CollectCommandPositionCandidates(
+        string prefix,
+        int replaceStart,
+        int replaceLen,
+        StructuredCompletionRequest request,
+        List<StructuredCompletionCandidate> output)
+    {
+        // 1. Built-in WorkCtl TUI/shell commands (always available as baseline)
+        foreach (BuiltInCommandSpec spec in CommandLineParser.BuiltInCommands)
+        {
+            double match = ScoreTextMatch(spec.Name, prefix);
+            if (!string.IsNullOrEmpty(prefix) && match <= 0)
+                continue;
+
+            CommandRiskLevel risk = spec.RequiresConfirmation ? CommandRiskLevel.Destructive : (spec.MutatesFilesystem ? CommandRiskLevel.Mutating : CommandRiskLevel.ReadOnly);
+            var breakdown = BuildBreakdown(
+                matchScore: string.IsNullOrEmpty(prefix) ? 35.0 : match,
+                contextBoost: request.EnableContextualRanking && request.Mode == CompletionSurfaceMode.Terminal ? 12.0 : 0.0,
+                workspaceBoost: 0.0,
+                learningBoost: GetLearningBoost(spec.Name, request),
+                risk: risk,
+                availability: CommandAvailabilityState.Available,
+                explicitlyPrefixed: !string.IsNullOrEmpty(prefix),
+                enableContextualRanking: request.EnableContextualRanking);
+
+            output.Add(new StructuredCompletionCandidate(
+                Label: spec.Name,
+                InsertText: spec.Name,
+                ReplaceStart: replaceStart,
+                ReplaceLength: replaceLen,
+                Category: CompletionCategory.Command,
+                ToolId: "workctl",
+                Score: breakdown.Total,
+                Breakdown: breakdown,
+                Provenance: CommandKnowledgeProvenance.BuiltInContract,
+                Availability: CommandAvailabilityState.Available,
+                Risk: risk,
+                Reason: "Built-in WorkCtl command",
+                Description: spec.Summary,
+                IsDestructive: risk == CommandRiskLevel.Destructive));
+        }
+
+        // 2. Unified Command Knowledge tools (gated by EnableCommandKnowledge for clean A/B/C/D ablation)
+        if (request.EnableCommandKnowledge)
+        {
+            foreach (CommandToolSpec baseTool in CommandKnowledgeCatalog.All)
+            {
+                CommandToolSpec tool = request.RuntimeToolOverrides is not null &&
+                    request.RuntimeToolOverrides.TryGetValue(baseTool.ToolId, out CommandToolSpec? ov)
+                    ? ov
+                    : baseTool;
+
+                // Never recommend explicitly unavailable tools unless user typed a matching prefix (and even then heavily penalize).
+                double match = ScoreTextMatch(tool.ToolId, prefix);
+                if (!string.IsNullOrEmpty(prefix) && match <= 0)
+                    continue;
+                if (string.IsNullOrEmpty(prefix) && tool.Availability is CommandAvailabilityState.Unavailable or CommandAvailabilityState.Unsupported)
+                    continue;
+
+                double wsBoost = ComputeToolWorkspaceBoost(tool.ToolId, request);
+                double ctxBoost = request.EnableContextualRanking
+                    ? (tool.Priority == 1 ? 18.0 : tool.Priority == 2 ? 10.0 : 4.0)
+                    : 0.0;
+
+                var breakdown = BuildBreakdown(
+                    matchScore: string.IsNullOrEmpty(prefix) ? 40.0 : match,
+                    contextBoost: ctxBoost,
+                    workspaceBoost: wsBoost,
+                    learningBoost: GetLearningBoost(tool.ToolId, request),
+                    risk: CommandRiskLevel.ReadOnly,
+                    availability: tool.Availability,
+                    explicitlyPrefixed: !string.IsNullOrEmpty(prefix),
+                    enableContextualRanking: request.EnableContextualRanking);
+
+                string verTag = string.IsNullOrWhiteSpace(tool.VerifiedVersion) ? string.Empty : $" v{tool.VerifiedVersion}";
+                output.Add(new StructuredCompletionCandidate(
+                    Label: $"{tool.ToolId}{verTag}",
+                    InsertText: tool.ToolId,
+                    ReplaceStart: replaceStart,
+                    ReplaceLength: replaceLen,
+                    Category: CompletionCategory.Tool,
+                    ToolId: tool.ToolId,
+                    Score: breakdown.Total,
+                    Breakdown: breakdown,
+                    Provenance: tool.Provenance,
+                    Availability: tool.Availability,
+                    Risk: CommandRiskLevel.ReadOnly,
+                    Reason: wsBoost > 0 ? $"Priority {tool.Priority} tool matching workspace context" : $"Priority {tool.Priority} command knowledge",
+                    Description: tool.Summary,
+                    IsDestructive: false));
+            }
+        }
+    }
+
+    private void CollectArgumentPositionCandidates(
+        IReadOnlyList<string> precedingTokens,
+        HashSet<string> existingFlags,
+        string prefix,
+        int replaceStart,
+        int replaceLen,
+        StructuredCompletionRequest request,
+        List<StructuredCompletionCandidate> output)
+    {
+        string rootToken = precedingTokens[0];
+        CommandToolSpec? tool = request.EnableCommandKnowledge
+            ? CommandKnowledgeCatalog.FindTool(rootToken, request.RuntimeToolOverrides)
+            : null;
+
+        // If tool is explicitly Unavailable, do not invent subcommands/flags.
+        if (tool is not null && tool.Availability is CommandAvailabilityState.Unavailable or CommandAvailabilityState.Unsupported)
+            return;
+
+        // Extract non-flag subcommand path tokens after the root tool.
+        List<string> subTokens = [];
+        string? awaitingOptionValueFor = null;
+        for (int i = 1; i < precedingTokens.Count; i++)
+        {
+            string tok = precedingTokens[i];
+            if (tok.StartsWith('-') || (request.Shell == CompletionShellKind.Cmd && tok.StartsWith('/')))
+            {
+                awaitingOptionValueFor = tok;
+            }
+            else if (awaitingOptionValueFor is not null && ExpectsOptionValue(tool, subTokens, awaitingOptionValueFor))
+            {
+                awaitingOptionValueFor = null;
+            }
+            else
+            {
+                awaitingOptionValueFor = null;
+                subTokens.Add(tok);
+            }
+        }
+
+        // Case 1: Previous token is an option expecting a specific value (e.g., --color <val>, --project <id>, --cwd <dir>).
+        if (tool is not null && awaitingOptionValueFor is not null)
+        {
+            CommandOptionSpec? optSpec = FindOptionSpec(tool, subTokens, awaitingOptionValueFor);
+            if (optSpec is not null && optSpec.ValueKind != CommandOptionValueKind.Flag)
+            {
+                CollectOptionValueCandidates(tool, optSpec, prefix, replaceStart, replaceLen, request, output);
+                return;
+            }
+        }
+
+        bool typingFlag = prefix.StartsWith('-') || (request.Shell == CompletionShellKind.Cmd && prefix.StartsWith('/'));
+
+        // Case 2: Tool subcommands & options from unified CommandKnowledgeCatalog
+        if (tool is not null)
+        {
+            CommandSubcommandSpec? exactSub = FindExactSubcommand(tool, subTokens);
+
+            if (!typingFlag)
+            {
+                // Offer matching child subcommands at depth == subTokens.Count
+                var offeredSubNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                foreach (CommandSubcommandSpec sub in tool.Subcommands)
+                {
+                    if (sub.Availability is CommandAvailabilityState.Unavailable or CommandAvailabilityState.Unsupported)
+                        continue;
+                    if (sub.Path.Count <= subTokens.Count)
+                        continue;
+                    bool pathMatches = true;
+                    for (int i = 0; i < subTokens.Count; i++)
+                    {
+                        if (!string.Equals(sub.Path[i], subTokens[i], StringComparison.OrdinalIgnoreCase))
+                        {
+                            pathMatches = false;
+                            break;
+                        }
+                    }
+                    if (!pathMatches) continue;
+
+                    string nextSegment = sub.Path[subTokens.Count];
+                    if (!offeredSubNames.Add(nextSegment)) continue;
+
+                    double match = ScoreTextMatch(nextSegment, prefix);
+                    if (!string.IsNullOrEmpty(prefix) && match <= 0)
+                        continue;
+
+                    double wsBoost = ComputeSubcommandWorkspaceBoost(tool.ToolId, sub, request);
+                    double ctxBoost = request.EnableContextualRanking ? ComputeSubcommandContextBoost(tool.ToolId, sub, request) : 0.0;
+
+                    var breakdown = BuildBreakdown(
+                        matchScore: string.IsNullOrEmpty(prefix) ? 55.0 : match,
+                        contextBoost: ctxBoost,
+                        workspaceBoost: wsBoost,
+                        learningBoost: GetLearningBoost($"{tool.ToolId} {sub.FullPath}", request),
+                        risk: sub.Risk,
+                        availability: sub.Availability,
+                        explicitlyPrefixed: !string.IsNullOrEmpty(prefix),
+                        enableContextualRanking: request.EnableContextualRanking);
+
+                    output.Add(new StructuredCompletionCandidate(
+                        Label: nextSegment,
+                        InsertText: nextSegment,
+                        ReplaceStart: replaceStart,
+                        ReplaceLength: replaceLen,
+                        Category: CompletionCategory.Command,
+                        ToolId: tool.ToolId,
+                        Score: breakdown.Total,
+                        Breakdown: breakdown,
+                        Provenance: sub.Provenance,
+                        Availability: sub.Availability,
+                        Risk: sub.Risk,
+                        Reason: wsBoost > 0 ? $"Subcommand '{sub.FullPath}' matches active workspace" : $"Verified subcommand of {tool.DisplayName}",
+                        Description: sub.Summary,
+                        IsDestructive: sub.Risk == CommandRiskLevel.Destructive));
+                }
+
+                // Offer positional argument completions (project IDs, files/dirs in TerminalCwd) when an exact subcommand matches.
+                if (exactSub is not null && exactSub.PositionalArgKinds.Count > 0)
+                {
+                    string argKind = exactSub.PositionalArgKinds[0];
+                    if (string.Equals(argKind, "project", StringComparison.OrdinalIgnoreCase))
+                        CollectProjectIdCandidates(tool.ToolId, prefix, replaceStart, replaceLen, request, output);
+                    else if (argKind is "path" or "directory" or "file")
+                        CollectFilesystemCandidates(tool.ToolId, prefix, replaceStart, replaceLen, directoriesOnly: argKind == "directory", request, output);
+                }
+            }
+
+            // Collect applicable options (subcommand options + global options) with duplicate & mutual-exclusion guards.
+            IEnumerable<CommandOptionSpec> allOptions = exactSub is not null
+                ? exactSub.Options.Concat(tool.GlobalOptions)
+                : tool.GlobalOptions;
+
+            // Compute already-satisfied mutually exclusive groups.
+            var usedMutexGroups = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (CommandOptionSpec opt in allOptions)
+            {
+                if (string.IsNullOrWhiteSpace(opt.MutuallyExclusiveGroup)) continue;
+                if (IsOptionAlreadyUsed(opt, existingFlags))
+                    usedMutexGroups.Add(opt.MutuallyExclusiveGroup!);
+            }
+
+            foreach (CommandOptionSpec opt in allOptions)
+            {
+                if (opt.Availability is CommandAvailabilityState.Unavailable or CommandAvailabilityState.Unsupported)
+                    continue;
+                if (!opt.Repeatable && IsOptionAlreadyUsed(opt, existingFlags))
+                    continue;
+                if (!string.IsNullOrWhiteSpace(opt.MutuallyExclusiveGroup) && usedMutexGroups.Contains(opt.MutuallyExclusiveGroup!))
+                    continue;
+
+                if (!typingFlag && !string.IsNullOrEmpty(prefix))
+                    continue;
+
+                double match = ScoreTextMatch(opt.Name, prefix);
+                if (!string.IsNullOrEmpty(prefix) && match <= 0)
+                    continue;
+
+                double ctxBoost = request.EnableContextualRanking
+                    ? (typingFlag ? 16.0 : (exactSub is not null && opt.Name == "--json" ? 8.0 : 2.0))
+                    : 0.0;
+
+                var breakdown = BuildBreakdown(
+                    matchScore: string.IsNullOrEmpty(prefix) ? (typingFlag ? 50.0 : 25.0) : match,
+                    contextBoost: ctxBoost,
+                    workspaceBoost: 0.0,
+                    learningBoost: 0.0,
+                    risk: opt.Risk,
+                    availability: opt.Availability,
+                    explicitlyPrefixed: !string.IsNullOrEmpty(prefix),
+                    enableContextualRanking: request.EnableContextualRanking);
+
+                output.Add(new StructuredCompletionCandidate(
+                    Label: opt.Name,
+                    InsertText: opt.Name,
+                    ReplaceStart: replaceStart,
+                    ReplaceLength: replaceLen,
+                    Category: CompletionCategory.Flag,
+                    ToolId: tool.ToolId,
+                    Score: breakdown.Total,
+                    Breakdown: breakdown,
+                    Provenance: tool.Provenance,
+                    Availability: opt.Availability,
+                    Risk: opt.Risk,
+                    Reason: $"Option for {tool.DisplayName}",
+                    Description: opt.Description,
+                    IsDestructive: opt.Risk == CommandRiskLevel.Destructive));
+            }
+        }
+        else if (!typingFlag)
+        {
+            // Fallback for built-in commands like cd, ls, preview, project when CommandKnowledgeCatalog doesn't define subcommands.
+            string canonical = CommandLineParser.ResolveCanonicalVerb(rootToken) ?? rootToken.ToLowerInvariant();
+            if (canonical is "cd" or "ls" or "preview" or "stat" or "rm" or "cp" or "mv")
+            {
+                CollectFilesystemCandidates(canonical, prefix, replaceStart, replaceLen, directoriesOnly: canonical == "cd", request, output);
+            }
+            else if (canonical is "project" or "projects")
+            {
+                CollectProjectIdCandidates(canonical, prefix, replaceStart, replaceLen, request, output);
+            }
+        }
+    }
+
+    private void CollectOptionValueCandidates(
+        CommandToolSpec tool,
+        CommandOptionSpec opt,
+        string prefix,
+        int replaceStart,
+        int replaceLen,
+        StructuredCompletionRequest request,
+        List<StructuredCompletionCandidate> output)
+    {
+        if (opt.ValueKind == CommandOptionValueKind.Enum && opt.AllowedValues is not null)
+        {
+            foreach (string val in opt.AllowedValues)
+            {
+                double match = ScoreTextMatch(val, prefix);
+                if (!string.IsNullOrEmpty(prefix) && match <= 0) continue;
+                var bd = BuildBreakdown(string.IsNullOrEmpty(prefix) ? 60.0 : match, 10.0, 0.0, 0.0, CommandRiskLevel.ReadOnly, CommandAvailabilityState.Available, !string.IsNullOrEmpty(prefix), request.EnableContextualRanking);
+                output.Add(new StructuredCompletionCandidate(val, val, replaceStart, replaceLen, CompletionCategory.Action, tool.ToolId, bd.Total, bd, tool.Provenance, CommandAvailabilityState.Available, CommandRiskLevel.ReadOnly, $"Allowed value for {opt.Name}", opt.Description));
+            }
+            return;
+        }
+
+        if (opt.ValueKind == CommandOptionValueKind.ProjectId)
+        {
+            CollectProjectIdCandidates(tool.ToolId, prefix, replaceStart, replaceLen, request, output);
+            return;
+        }
+
+        if (opt.ValueKind is CommandOptionValueKind.Path or CommandOptionValueKind.Directory or CommandOptionValueKind.File)
+        {
+            CollectFilesystemCandidates(tool.ToolId, prefix, replaceStart, replaceLen, directoriesOnly: opt.ValueKind == CommandOptionValueKind.Directory, request, output);
+        }
+    }
+
+    private void CollectProjectIdCandidates(
+        string toolId,
+        string prefix,
+        int replaceStart,
+        int replaceLen,
+        StructuredCompletionRequest request,
+        List<StructuredCompletionCandidate> output)
+    {
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        if (request.IncludeWorkspaceContext && !string.IsNullOrWhiteSpace(request.ActiveProjectId))
+        {
+            string activeId = request.ActiveProjectId!;
+            double match = ScoreTextMatch(activeId, prefix);
+            if (string.IsNullOrEmpty(prefix) || match > 0)
+            {
+                seen.Add(activeId);
+                var bd = BuildBreakdown(
+                    string.IsNullOrEmpty(prefix) ? 60.0 : match,
+                    request.EnableContextualRanking ? 15.0 : 0.0,
+                    request.EnableContextualRanking ? 22.0 : 0.0,
+                    0.0,
+                    CommandRiskLevel.ReadOnly,
+                    CommandAvailabilityState.Available,
+                    !string.IsNullOrEmpty(prefix),
+                    request.EnableContextualRanking);
+                string insert = QuoteArgumentForShell(activeId, request.Shell);
+                output.Add(new StructuredCompletionCandidate(activeId, insert, replaceStart, replaceLen, CompletionCategory.Project, toolId, bd.Total, bd, CommandKnowledgeProvenance.WorkspaceManifest, CommandAvailabilityState.Available, CommandRiskLevel.ReadOnly, "Active workspace project"));
+            }
+        }
+
+        if (request.KnownProjects is not null)
+        {
+            foreach (ProjectSummary proj in request.KnownProjects)
+            {
+                if (!seen.Add(proj.Id)) continue;
+                double match = ScoreTextMatch(proj.Id, prefix);
+                if (!string.IsNullOrEmpty(prefix) && match <= 0) continue;
+
+                bool isActive = string.Equals(proj.Id, request.ActiveProjectId, StringComparison.OrdinalIgnoreCase);
+                double wsBoost = request.IncludeWorkspaceContext && isActive ? 20.0 : 0.0;
+                var bd = BuildBreakdown(
+                    string.IsNullOrEmpty(prefix) ? 45.0 : match,
+                    request.EnableContextualRanking ? 6.0 : 0.0,
+                    wsBoost,
+                    0.0,
+                    CommandRiskLevel.ReadOnly,
+                    proj.Accessible ? CommandAvailabilityState.Available : CommandAvailabilityState.Unavailable,
+                    !string.IsNullOrEmpty(prefix),
+                    request.EnableContextualRanking);
+                string insert = QuoteArgumentForShell(proj.Id, request.Shell);
+                output.Add(new StructuredCompletionCandidate(proj.Id, insert, replaceStart, replaceLen, CompletionCategory.Project, toolId, bd.Total, bd, CommandKnowledgeProvenance.WorkspaceManifest, proj.Accessible ? CommandAvailabilityState.Available : CommandAvailabilityState.Unavailable, CommandRiskLevel.ReadOnly, $"Registered project ({proj.Category})", proj.FullPath));
+            }
+        }
+    }
+
+    /// <summary>
+    /// F-01: Mandatory privacy and security exclusion check for filesystem completion and intelligence surfaces.
+    /// Excludes sensitive files (.env, keys, tokens, credentials, shell history), mandatory security-excluded
+    /// directories (.git, .env, .ssh, .aws, .kube, .gnupg, vault, .ulvo-vault, secrets), and reparse points
+    /// that escape the base directory or target sensitive locations.
+    /// </summary>
+    public static bool IsExcludedSensitivePath(string? candidatePath, string? baseRoot = null)
+    {
+        if (string.IsNullOrWhiteSpace(candidatePath))
+            return false;
+
+        string normalized = candidatePath.Trim().Trim('"', '\'');
+        if (string.IsNullOrWhiteSpace(normalized))
+            return false;
+
+        if (IsSensitivePathCore(normalized))
+            return true;
+
+        try
+        {
+            string fullPath = Path.GetFullPath(normalized);
+            if (IsSensitivePathCore(fullPath))
+                return true;
+
+            if (File.Exists(fullPath) || Directory.Exists(fullPath))
+            {
+                FileAttributes attrs = File.GetAttributes(fullPath);
+                if ((attrs & FileAttributes.ReparsePoint) != 0)
+                {
+                    FileSystemInfo? target = Directory.Exists(fullPath)
+                        ? Directory.ResolveLinkTarget(fullPath, returnFinalTarget: true)
+                        : File.ResolveLinkTarget(fullPath, returnFinalTarget: true);
+                    if (target is null)
+                        return true;
+
+                    string targetFull = Path.GetFullPath(target.FullName);
+                    if (IsSensitivePathCore(targetFull))
+                        return true;
+
+                    if (!string.IsNullOrWhiteSpace(baseRoot))
+                    {
+                        string normBase = Path.GetFullPath(baseRoot).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+                        bool insideBase = string.Equals(targetFull, normBase, StringComparison.OrdinalIgnoreCase)
+                            || targetFull.StartsWith(normBase + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase);
+                        if (!insideBase)
+                            return true;
+                    }
+                }
+            }
+        }
+        catch
+        {
+            // Fail closed if path normalization or reparse inspection fails on a suspicious entry.
+            return true;
+        }
+
+        return false;
+    }
+
+    private static bool IsSensitivePathCore(string path)
+    {
+        if (WorkCtlNext.Assistant.WorkstationContextBuilder.IsSensitiveFilePath(path))
+            return true;
+
+        string[] segments = path.Split(['\\', '/'], StringSplitOptions.RemoveEmptyEntries);
+        foreach (string seg in segments)
+        {
+            if (WorkspaceExclusionPolicy.MandatorySecurityExcludedDirectories.Contains(seg))
+                return true;
+        }
+
+        string fileName = Path.GetFileName(path.TrimEnd('\\', '/'));
+        if (!string.IsNullOrEmpty(fileName))
+        {
+            string ext = Path.GetExtension(fileName);
+            if (!string.IsNullOrEmpty(ext) && WorkspaceExclusionPolicy.SensitiveFileExtensions.Contains(ext))
+                return true;
+
+            string lower = fileName.ToLowerInvariant();
+            if (lower == ".env" || lower.StartsWith(".env.", StringComparison.Ordinal))
+                return true;
+
+            foreach (string token in WorkspaceExclusionPolicy.SensitiveNameTokens)
+            {
+                if (lower.Contains(token, StringComparison.OrdinalIgnoreCase))
+                    return true;
+            }
+        }
+
+        return false;
+    }
+
+    private void CollectFilesystemCandidates(
+        string toolId,
+        string prefix,
+        int replaceStart,
+        int replaceLen,
+        bool directoriesOnly,
+        StructuredCompletionRequest request,
+        List<StructuredCompletionCandidate> output)
+    {
+        // Strict context ownership: filesystem path completion ONLY reads TerminalCwd (never another project's directory!).
+        string? baseDir = request.TerminalCwd;
+        if (string.IsNullOrWhiteSpace(baseDir) || !Directory.Exists(baseDir))
+            return;
+
+        try
+        {
+            string normalizedPrefix = (prefix ?? string.Empty).Trim('"', '\'');
+            string searchDir = baseDir;
+            string leafPrefix = normalizedPrefix;
+            string dirPrefix = string.Empty;
+
+            int lastSep = normalizedPrefix.LastIndexOfAny(['\\', '/']);
+            if (lastSep >= 0)
+            {
+                dirPrefix = normalizedPrefix[..(lastSep + 1)];
+                leafPrefix = normalizedPrefix[(lastSep + 1)..];
+                string combined = Path.IsPathRooted(dirPrefix) ? dirPrefix : Path.Combine(baseDir, dirPrefix);
+                if (Directory.Exists(combined))
+                    searchDir = combined;
+                else
+                    return;
+            }
+
+            // F-01: Never enumerate inside a sensitive/security-excluded directory or escaping reparse target.
+            if (IsExcludedSensitivePath(searchDir, baseDir))
+                return;
+
+            int count = 0;
+            foreach (string entry in Directory.EnumerateFileSystemEntries(searchDir))
+            {
+                if (count >= 80) break;
+
+                // F-01: Apply mandatory sensitive-path exclusions BEFORE matching, ranking, or returning.
+                if (IsExcludedSensitivePath(entry, baseDir))
+                    continue;
+
+                bool isDir = Directory.Exists(entry);
+                if (directoriesOnly && !isDir) continue;
+
+                string name = Path.GetFileName(entry);
+                if (string.IsNullOrEmpty(name)) continue;
+
+                double match = ScoreTextMatch(name, leafPrefix);
+                if (!string.IsNullOrEmpty(leafPrefix) && match <= 0) continue;
+
+                string relValue = dirPrefix + name + (isDir ? Path.DirectorySeparatorChar : string.Empty);
+                string quoted = QuoteArgumentForShell(relValue, request.Shell);
+
+                bool isSelectedFile = request.IncludeWorkspaceContext
+                    && !string.IsNullOrWhiteSpace(request.SelectedFilePath)
+                    && !IsExcludedSensitivePath(request.SelectedFilePath, baseDir)
+                    && string.Equals(Path.GetFullPath(entry), Path.GetFullPath(request.SelectedFilePath), StringComparison.OrdinalIgnoreCase);
+
+                var bd = BuildBreakdown(
+                    string.IsNullOrEmpty(leafPrefix) ? 45.0 : match,
+                    request.EnableContextualRanking ? (isDir ? 6.0 : 4.0) : 0.0,
+                    isSelectedFile ? 14.0 : 0.0,
+                    0.0,
+                    CommandRiskLevel.ReadOnly,
+                    CommandAvailabilityState.Available,
+                    !string.IsNullOrEmpty(leafPrefix),
+                    request.EnableContextualRanking);
+
+                output.Add(new StructuredCompletionCandidate(
+                    Label: isDir ? name + "\\" : name,
+                    InsertText: quoted,
+                    ReplaceStart: replaceStart,
+                    ReplaceLength: replaceLen,
+                    Category: isDir ? CompletionCategory.Directory : CompletionCategory.File,
+                    ToolId: toolId,
+                    Score: bd.Total,
+                    Breakdown: bd,
+                    Provenance: CommandKnowledgeProvenance.WorkspaceManifest,
+                    Availability: CommandAvailabilityState.Available,
+                    Risk: CommandRiskLevel.ReadOnly,
+                    Reason: isSelectedFile ? "Active selected file in terminal CWD" : (isDir ? "Directory in terminal CWD" : "File in terminal CWD")));
+                count++;
+            }
+        }
+        catch
+        {
+            // Bounded read-only failure isolation
+        }
+    }
+
+    private double ComputeToolWorkspaceBoost(string toolId, StructuredCompletionRequest request)
+    {
+        // F-07: Mode C (IncludeWorkspaceContext=true, EnableContextualRanking=false) MUST consume workspace context
+        // independently of Mode D (EnableContextualRanking=true).
+        if (!request.IncludeWorkspaceContext)
+            return 0.0;
+
+        string? cwd = request.TerminalCwd ?? request.ActiveProjectRoot;
+        if (string.IsNullOrWhiteSpace(cwd) || !Directory.Exists(cwd))
+            return 0.0;
+
+        double boost = 0.0;
+        try
+        {
+            if (toolId == "dotnet" && (Directory.EnumerateFiles(cwd, "*.sln").Any() || Directory.EnumerateFiles(cwd, "*.csproj").Any()))
+                boost += 24.0;
+            if (toolId == "python" && (File.Exists(Path.Combine(cwd, "pyproject.toml")) || File.Exists(Path.Combine(cwd, "requirements.txt"))))
+                boost += 24.0;
+            if (toolId == "node" && File.Exists(Path.Combine(cwd, "package.json")))
+                boost += 24.0;
+            if (toolId == "git" && Directory.Exists(Path.Combine(cwd, ".git")))
+                boost += 18.0;
+            if (toolId == "ulvo" && File.Exists(Path.Combine(cwd, ".ulvo", "manifest.toml")))
+                boost += 22.0;
+            if (toolId == "utavo" && !string.IsNullOrWhiteSpace(request.VerificationProjectId))
+                boost += 26.0;
+        }
+        catch
+        {
+            // Ignore filesystem access errors
+        }
+
+        return boost;
+    }
+
+    private static double ComputeSubcommandWorkspaceBoost(string toolId, CommandSubcommandSpec sub, StructuredCompletionRequest request)
+    {
+        // F-07: Workspace-derived boosts belong to Mode C (IncludeWorkspaceContext) independently of Mode D.
+        if (!request.IncludeWorkspaceContext)
+            return 0.0;
+
+        if (toolId == "utavo" && !string.IsNullOrWhiteSpace(request.VerificationProjectId))
+        {
+            if (sub.FullPath is "verify plan" or "verify list") return 18.0;
+            if (sub.FullPath == "verify run") return 10.0;
+        }
+
+        if (toolId == "ulvo" && !string.IsNullOrWhiteSpace(request.TerminalCwd) &&
+            File.Exists(Path.Combine(request.TerminalCwd, ".ulvo", "manifest.toml")))
+        {
+            if (sub.FullPath is "inspect" or "project status" or "run") return 16.0;
+        }
+
+        if (toolId == "dotnet" && !string.IsNullOrWhiteSpace(request.TerminalCwd) &&
+            (Directory.EnumerateFiles(request.TerminalCwd, "*.sln").Any() || Directory.EnumerateFiles(request.TerminalCwd, "*.csproj").Any()))
+        {
+            if (sub.FullPath is "build" or "test") return 16.0;
+        }
+
+        if (toolId == "node" && !string.IsNullOrWhiteSpace(request.TerminalCwd) &&
+            File.Exists(Path.Combine(request.TerminalCwd, "package.json")))
+        {
+            if (sub.FullPath is "test" or "run") return 16.0;
+        }
+
+        return 0.0;
+    }
+
+    private static double ComputeSubcommandContextBoost(string toolId, CommandSubcommandSpec sub, StructuredCompletionRequest request)
+    {
+        if (sub.Risk == CommandRiskLevel.ReadOnly)
+            return 10.0;
+        if (sub.Risk == CommandRiskLevel.Mutating)
+            return 4.0;
+        return 0.0;
+    }
+
+    private double GetLearningBoost(string commandStem, StructuredCompletionRequest request)
+    {
+        if (!request.EnableContextualRanking || _learningStore is null)
+            return 0.0;
+        if (_isLearningEnabled is not null && !_isLearningEnabled())
+            return 0.0;
+        return _learningStore.GetHeuristicFrequencyBoost(commandStem, request.Mode.ToString());
+    }
+
+    private static CompletionScoreBreakdown BuildBreakdown(
+        double matchScore,
+        double contextBoost,
+        double workspaceBoost,
+        double learningBoost,
+        CommandRiskLevel risk,
+        CommandAvailabilityState availability,
+        bool explicitlyPrefixed,
+        bool enableContextualRanking)
+    {
+        // Safety invariant: never default to destructive commands; penalize destructive unless explicitly prefixed.
+        double riskAdj = risk == CommandRiskLevel.Destructive
+            ? (explicitlyPrefixed ? -12.0 : -45.0)
+            : 0.0;
+
+        double availAdj = availability switch
+        {
+            CommandAvailabilityState.Installed => enableContextualRanking ? 6.0 : 0.0,
+            CommandAvailabilityState.Available => enableContextualRanking ? 3.0 : 0.0,
+            CommandAvailabilityState.Deprecated => -25.0,
+            CommandAvailabilityState.Unavailable or CommandAvailabilityState.Unsupported => -60.0,
+            _ => 0.0
+        };
+
+        return new CompletionScoreBreakdown(
+            MatchScore: Math.Round(matchScore, 2),
+            ContextBoost: Math.Round(enableContextualRanking ? contextBoost : 0.0, 2),
+            WorkspaceBoost: Math.Round(workspaceBoost, 2),
+            LearningBoost: Math.Round(enableContextualRanking ? learningBoost : 0.0, 2),
+            RiskAdjustment: Math.Round(riskAdj, 2),
+            AvailabilityAdjustment: Math.Round(availAdj, 2));
+    }
+
+    private static CommandSubcommandSpec? FindExactSubcommand(CommandToolSpec tool, List<string> subTokens)
+    {
+        if (subTokens.Count == 0) return null;
+        foreach (CommandSubcommandSpec sub in tool.Subcommands)
+        {
+            if (sub.Path.Count != subTokens.Count) continue;
+            bool match = true;
+            for (int i = 0; i < subTokens.Count; i++)
+            {
+                if (!string.Equals(sub.Path[i], subTokens[i], StringComparison.OrdinalIgnoreCase))
+                {
+                    match = false;
+                    break;
+                }
+            }
+            if (match) return sub;
+        }
+        return null;
+    }
+
+    private static bool ExpectsOptionValue(CommandToolSpec? tool, List<string> subTokens, string flagToken)
+    {
+        CommandOptionSpec? spec = FindOptionSpec(tool, subTokens, flagToken);
+        return spec is not null && spec.ValueKind != CommandOptionValueKind.Flag;
+    }
+
+    private static CommandOptionSpec? FindOptionSpec(CommandToolSpec? tool, List<string> subTokens, string flagToken)
+    {
+        if (tool is null) return null;
+        CommandSubcommandSpec? exactSub = FindExactSubcommand(tool, subTokens);
+        IEnumerable<CommandOptionSpec> opts = exactSub is not null
+            ? exactSub.Options.Concat(tool.GlobalOptions)
+            : tool.GlobalOptions;
+
+        foreach (CommandOptionSpec opt in opts)
+        {
+            if (string.Equals(opt.Name, flagToken, StringComparison.OrdinalIgnoreCase) ||
+                opt.Aliases.Any(a => string.Equals(a, flagToken, StringComparison.OrdinalIgnoreCase)))
+                return opt;
+        }
+        return null;
+    }
+
+    private static bool IsOptionAlreadyUsed(CommandOptionSpec opt, HashSet<string> existingFlags)
+    {
+        if (existingFlags.Contains(opt.Name)) return true;
+        foreach (string alias in opt.Aliases)
+        {
+            if (existingFlags.Contains(alias)) return true;
+        }
+        return false;
+    }
+
+    private static double ScoreTextMatch(string target, string prefix)
+    {
+        if (string.IsNullOrEmpty(prefix))
+            return 40.0;
+        if (string.Equals(target, prefix, StringComparison.OrdinalIgnoreCase))
+            return 100.0;
+        if (target.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+            return 90.0 - Math.Min(15.0, (target.Length - prefix.Length) * 0.4);
+        int idx = target.IndexOf(prefix, StringComparison.OrdinalIgnoreCase);
+        if (idx > 0)
+            return 65.0 - Math.Min(15.0, idx * 1.2);
+
+        // Fuzzy subsequence match
+        int pi = 0;
+        int boundaries = 0;
+        for (int ti = 0; ti < target.Length && pi < prefix.Length; ti++)
+        {
+            if (char.ToUpperInvariant(target[ti]) == char.ToUpperInvariant(prefix[pi]))
+            {
+                if (ti == 0 || !char.IsLetterOrDigit(target[ti - 1]))
+                    boundaries++;
+                pi++;
+            }
+        }
+        return pi == prefix.Length ? 35.0 + boundaries * 5.0 : 0.0;
+    }
+
+    private static string? ComputeInlineGhost(
+        string buffer,
+        int cursor,
+        int replaceStart,
+        int replaceLen,
+        string prefix,
+        bool isQuotedPrefix,
+        IReadOnlyList<StructuredCompletionCandidate> items)
+    {
+        // Only emit inline ghost suffix when cursor is at the end of the line and the top item is non-destructive and available.
+        if (cursor != buffer.Length || items.Count == 0 || isQuotedPrefix)
+            return null;
+
+        StructuredCompletionCandidate top = items[0];
+        if (top.IsDestructive || top.Availability is CommandAvailabilityState.Unavailable or CommandAvailabilityState.Unsupported)
+            return null;
+
+        if (!string.IsNullOrEmpty(prefix) &&
+            top.InsertText.StartsWith(prefix, StringComparison.OrdinalIgnoreCase) &&
+            top.InsertText.Length > prefix.Length)
+        {
+            return top.InsertText[prefix.Length..];
+        }
+
+        return null;
+    }
+
+    private sealed class CategoryInsertKeyComparer : IEqualityComparer<(CompletionCategory Category, string InsertText)>
+    {
+        public bool Equals((CompletionCategory Category, string InsertText) x, (CompletionCategory Category, string InsertText) y)
+            => x.Category == y.Category && string.Equals(x.InsertText, y.InsertText, StringComparison.OrdinalIgnoreCase);
+
+        public int GetHashCode((CompletionCategory Category, string InsertText) obj)
+            => HashCode.Combine(obj.Category, StringComparer.OrdinalIgnoreCase.GetHashCode(obj.InsertText));
+    }
+}

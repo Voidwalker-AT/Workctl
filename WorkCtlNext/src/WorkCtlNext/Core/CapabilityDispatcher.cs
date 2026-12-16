@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using WorkCtlNext.Assistant;
+using WorkCtlNext.Intelligence;
 using WorkCtlNext.Providers;
 using WorkCtlNext.TerminalEngine;
 
@@ -82,6 +83,9 @@ public sealed class CapabilityDispatcher
     public FileSystemService FileSystem { get; }
     public CapabilityRegistry Registry { get; }
     public ISuggestionRanker Suggestions { get; }
+    public StructuredCompletionService StructuredCompletion { get; }
+    public ProviderKnowledgeDiscoveryService ProviderDiscovery { get; }
+    public SharedIntelligenceService SharedIntelligence { get; }
 
     public CapabilityDispatcher(
         WorkctlPathsConfig config,
@@ -106,6 +110,9 @@ public sealed class CapabilityDispatcher
         Git = gitProvider ?? new GitProvider(config, runner);
         FileSystem = fileSystem ?? new FileSystemService(config);
         Suggestions = suggestionRanker ?? new DeterministicSuggestionRanker();
+        StructuredCompletion = new StructuredCompletionService();
+        ProviderDiscovery = new ProviderKnowledgeDiscoveryService(runner);
+        SharedIntelligence = new SharedIntelligenceService(StructuredCompletion);
         Registry = BuildDefaultRegistry();
     }
 
@@ -231,6 +238,28 @@ public sealed class CapabilityDispatcher
             formats,
             "workspace-context [--path <path>] [--query <text>] [--limit <n>] --json",
             ExecuteWorkspaceContextAsync));
+
+        reg.Register(new RegisteredCapability(
+            "workctl.complete",
+            "Structured Deterministic Completion",
+            "Compute structured, shell-aware, provenance-tagged deterministic completions for a command buffer.",
+            "core",
+            RiskClassification.ReadOnly,
+            [],
+            formats,
+            "complete --query <buffer> [--cursor <n>] [--shell <pwsh7|winps|cmd>] [--cwd <dir>] --json",
+            ExecuteCompleteAsync));
+
+        reg.Register(new RegisteredCapability(
+            "workctl.knowledge",
+            "Unified Command Knowledge",
+            "Inspect version-aware, provenance-tagged command knowledge and discovered provider availability.",
+            "core",
+            RiskClassification.ReadOnly,
+            [],
+            formats,
+            "knowledge [--query <term>] [--detailed] --json",
+            ExecuteKnowledgeAsync));
 
         // Phase 2 / 2.1 read-only machine, task-manager, Git, app, and filesystem inspection capabilities
         reg.Register(new RegisteredCapability(
@@ -1411,6 +1440,85 @@ public sealed class CapabilityDispatcher
         };
 
         return Task.FromResult<object?>(payload);
+    }
+
+    /// <summary>
+    /// Optional settings override for deterministic testing or host-injected settings snapshots.
+    /// When null, ExecuteCompleteAsync loads persisted WorkCtlSettings safely (defaulting to safe defaults if absent).
+    /// </summary>
+    public WorkCtlSettings? SettingsOverride { get; set; }
+
+    private Task<object?> ExecuteCompleteAsync(CapabilityInvocationRequest req, CancellationToken ct)
+    {
+        WorkCtlSettings effectiveSettings = SettingsOverride ?? new WorkCtlSettingsStore().Load().Settings;
+        IntelligenceSettings intel = effectiveSettings.Intelligence ?? new IntelligenceSettings();
+
+        string buffer = req.Query ?? string.Empty;
+        int cursor = req.CursorPosition ?? buffer.Length;
+        CompletionShellKind shell = (req.ShellName ?? "pwsh7").Trim().ToLowerInvariant() switch
+        {
+            "winps" or "powershell51" or "powershell" => CompletionShellKind.WindowsPowerShell51,
+            "cmd" or "cmd.exe" => CompletionShellKind.Cmd,
+            "tui" or "workctl" => CompletionShellKind.WorkCtlTui,
+            _ => CompletionShellKind.PowerShell7
+        };
+
+        IReadOnlyDictionary<string, CommandToolSpec> cachedOverlay = ProviderDiscovery.GetCachedRuntimeCatalogOverlay();
+        var structuredReq = new StructuredCompletionRequest(
+            CommandBuffer: buffer,
+            CursorPosition: cursor,
+            Shell: shell,
+            TerminalCwd: req.WorkingDirectory ?? Environment.CurrentDirectory,
+            ActiveProjectId: req.ProjectId,
+            Mode: CompletionSurfaceMode.NativeShell,
+            MaxItems: req.Limit ?? 12,
+            RuntimeToolOverrides: cachedOverlay.Count > 0 ? cachedOverlay : null,
+            EnableCommandKnowledge: intel.EnableCommandKnowledge,
+            IncludeWorkspaceContext: intel.EnableWorkspaceContextIntelligence,
+            EnableContextualRanking: intel.EnableContextualRanking);
+
+        StructuredCompletionResult res = StructuredCompletion.Complete(structuredReq, intel);
+        return Task.FromResult<object?>(res);
+    }
+
+    private async Task<object?> ExecuteKnowledgeAsync(CapabilityInvocationRequest req, CancellationToken ct)
+    {
+        IReadOnlyList<CommandToolSpec> tools = CommandKnowledgeCatalog.Search(req.Query);
+        if (req.Detailed)
+        {
+            IReadOnlyDictionary<string, CommandToolSpec> overlay = await ProviderDiscovery
+                .BuildRuntimeCatalogOverlayAsync(tools.Select(t => t.ToolId), forceRefresh: false, cancellationToken: ct)
+                .ConfigureAwait(false);
+            tools = tools.Select(t => overlay.TryGetValue(t.ToolId, out CommandToolSpec? ov) ? ov : t).ToList();
+        }
+        else
+        {
+            IReadOnlyDictionary<string, CommandToolSpec> cachedOverlay = ProviderDiscovery.GetCachedRuntimeCatalogOverlay();
+            if (cachedOverlay.Count > 0)
+                tools = tools.Select(t => cachedOverlay.TryGetValue(t.ToolId, out CommandToolSpec? ov) ? ov : t).ToList();
+        }
+
+        int limit = Math.Clamp(req.Limit ?? 25, 1, 50);
+        return new
+        {
+            totalMatched = tools.Count,
+            shellCompatibilityMatrix = WorkCtlNext.ShellIntegration.PowerShellIntegrationScripts.ShellCompatibilityMatrix,
+            tools = tools.Take(limit).Select(t => new
+            {
+                toolId = t.ToolId,
+                displayName = t.DisplayName,
+                priority = t.Priority,
+                verifiedVersion = t.VerifiedVersion,
+                availability = t.Availability.ToString(),
+                provenance = t.Provenance.ToString(),
+                resolutionKind = t.ResolutionKind,
+                executablePath = t.ExecutablePath,
+                resolvedRealPath = t.ResolvedRealPath,
+                subcommandCount = t.Subcommands.Count,
+                globalOptionCount = t.GlobalOptions.Count,
+                summary = t.Summary
+            }).ToList()
+        };
     }
 
     private static DispatchOutcome MakeError(int exitCode, string capId, DateTimeOffset now, long durationMs, ErrorDetail err)

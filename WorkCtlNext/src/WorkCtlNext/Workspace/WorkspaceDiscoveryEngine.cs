@@ -30,13 +30,13 @@ public sealed class WorkspaceExclusionPolicy
         "packages", ".nuget"
     };
 
-    private static readonly HashSet<string> SensitiveFileExtensions = new(StringComparer.OrdinalIgnoreCase)
+    internal static readonly HashSet<string> SensitiveFileExtensions = new(StringComparer.OrdinalIgnoreCase)
     {
         ".pem", ".key", ".pfx", ".p12", ".jks", ".kdbx", ".ppk", ".cer",
         ".gguf", ".pt", ".pth", ".safetensors", ".onnx", ".ckpt", ".parquet"
     };
 
-    private static readonly string[] SensitiveNameTokens =
+    internal static readonly string[] SensitiveNameTokens =
     [
         ".env", "secret", "credential", "password", "token", "id_rsa", "id_ed25519",
         "consolehost_history", "apikey", "api_key", "private_key", "kubeconfig"
