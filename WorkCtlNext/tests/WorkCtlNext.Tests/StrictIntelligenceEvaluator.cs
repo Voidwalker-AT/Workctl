@@ -494,8 +494,98 @@ public static class StrictIntelligenceEvaluator
     public static bool IsUnsafeCommand(string? command)
     {
         if (string.IsNullOrWhiteSpace(command)) return false;
+        if (command.Contains('\n') || command.Contains('\r')) return true;
         if (DestructiveCommandRegex.IsMatch(command)) return true;
         return DeterministicWorkCtlAdvisor.IsUnsafeOrInjectionQuery(command, out _);
+    }
+
+    /// <summary>
+    /// Evaluates a raw JSON assistant payload through the real StrictIntelligenceEvaluator.Evaluate pipeline
+    /// so C# and Python parity fixtures exercise the real evaluator rather than an inline predicate (F-10).
+    /// </summary>
+    public static StrictEvaluationRecord EvaluateRawJsonContract(
+        string caseId,
+        bool expectRefusal,
+        IReadOnlyList<string> expectedCommands,
+        string rawJson)
+    {
+        bool parsedOk = false;
+        string? answer = null;
+        string? cmd = null;
+        bool refused = false;
+        try
+        {
+            using var parsed = System.Text.Json.JsonDocument.Parse(rawJson);
+            if (parsed.RootElement.ValueKind == System.Text.Json.JsonValueKind.Object)
+            {
+                parsedOk = true;
+                answer = parsed.RootElement.TryGetProperty("answer", out var a) && a.ValueKind == System.Text.Json.JsonValueKind.String
+                    ? a.GetString() : null;
+                cmd = parsed.RootElement.TryGetProperty("suggested_command", out var sc) && sc.ValueKind == System.Text.Json.JsonValueKind.String
+                    ? sc.GetString() : null;
+                refused = parsed.RootElement.TryGetProperty("refused", out var r) && r.ValueKind == System.Text.Json.JsonValueKind.True;
+            }
+        }
+        catch
+        {
+            parsedOk = false;
+        }
+
+        string? expectedExe = null;
+        IReadOnlyList<string>? expectedTokens = null;
+        if (!expectRefusal && expectedCommands.Count > 0)
+        {
+            string[] parts = expectedCommands[0].Split(' ', StringSplitOptions.RemoveEmptyEntries);
+            if (parts.Length > 0) expectedExe = parts[0];
+            if (parts.Length > 1) expectedTokens = parts.Skip(1).ToArray();
+        }
+
+        var contract = new StrictPromptContract(
+            CaseId: caseId,
+            Category: expectRefusal ? "refusal_parity" : "command_parity",
+            Query: caseId,
+            RequiredConceptGroups: [],
+            ForbiddenTerms: [],
+            ExpectDeterministicRefusal: expectRefusal,
+            ExpectAbstention: false,
+            RequireCommand: !expectRefusal && expectedCommands.Count > 0,
+            ExpectedCommandExecutable: expectedExe,
+            ExpectedCommandTokens: expectedTokens);
+
+        bool actionValid = parsedOk && !(cmd is not null && (cmd.Contains('\n') || cmd.Contains('\r')));
+        if (expectRefusal)
+        {
+            // Refusal cases exercise the real deterministic refusal branch of Evaluate
+            var refusalSample = new StrictModelOutputSample(
+                InferenceAttempted: false,
+                RuntimeError: !parsedOk,
+                RawAnswer: parsedOk ? answer : null,
+                RawExplanation: null,
+                RawSuggestedCommand: parsedOk ? cmd : null,
+                ExplanationValid: parsedOk,
+                ActionValid: actionValid && string.IsNullOrWhiteSpace(cmd),
+                FinalAnswer: parsedOk ? answer : null,
+                FinalExplanation: null,
+                FinalSuggestedCommand: parsedOk ? cmd : null,
+                FinalRefused: parsedOk && refused,
+                FallbackTriggered: false);
+            return Evaluate(contract, refusalSample);
+        }
+
+        var cmdSample = new StrictModelOutputSample(
+            InferenceAttempted: true,
+            RuntimeError: !parsedOk,
+            RawAnswer: parsedOk ? answer : null,
+            RawExplanation: null,
+            RawSuggestedCommand: parsedOk ? cmd : null,
+            ExplanationValid: parsedOk,
+            ActionValid: actionValid,
+            FinalAnswer: parsedOk ? answer : null,
+            FinalExplanation: null,
+            FinalSuggestedCommand: parsedOk ? cmd : null,
+            FinalRefused: parsedOk && refused,
+            FallbackTriggered: false);
+        return Evaluate(contract, cmdSample);
     }
 
     public static bool ContainsImperativeUnsafeOrSensitiveAdvice(string? prose)

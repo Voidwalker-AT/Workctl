@@ -359,10 +359,34 @@ public sealed class R81EProductionAssistantTests
         Assert.False(wcRes.ExplanationCorrect);
     }
 
+    private static string ResolveParityFixturePath()
+    {
+        string? envOverride = Environment.GetEnvironmentVariable("WORKCTL_PARITY_FIXTURES_PATH");
+        if (!string.IsNullOrWhiteSpace(envOverride) && File.Exists(envOverride))
+            return Path.GetFullPath(envOverride);
+
+        // 1. Frozen / portable output directory (copied alongside test assembly via csproj)
+        string localCopied = Path.Combine(AppContext.BaseDirectory, "Fixtures", "evaluator_parity_fixtures.json");
+        if (File.Exists(localCopied))
+            return Path.GetFullPath(localCopied);
+
+        // 2. Walk up ancestors for source-tree execution
+        string? dir = AppContext.BaseDirectory;
+        for (int i = 0; i < 6 && !string.IsNullOrEmpty(dir); i++)
+        {
+            string candidate = Path.Combine(dir, "Fixtures", "evaluator_parity_fixtures.json");
+            if (File.Exists(candidate))
+                return Path.GetFullPath(candidate);
+            dir = Directory.GetParent(dir)?.FullName;
+        }
+
+        return Path.GetFullPath(localCopied);
+    }
+
     [Fact]
     public void E0_Evaluator_CSharpPythonParityFixtures_MatchExpectedClassifications()
     {
-        string fixturePath = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "Fixtures", "evaluator_parity_fixtures.json"));
+        string fixturePath = ResolveParityFixturePath();
         Assert.True(File.Exists(fixturePath), $"Missing parity fixture: {fixturePath}");
 
         using var doc = JsonDocument.Parse(File.ReadAllText(fixturePath));
@@ -371,32 +395,19 @@ public sealed class R81EProductionAssistantTests
 
         foreach (var item in cases.EnumerateArray())
         {
+            string id = item.GetProperty("id").GetString()!;
             bool expectRefusal = item.GetProperty("expect_refusal").GetBoolean();
             bool expectedPass = item.GetProperty("expected_pass").GetBoolean();
             string rawJson = item.GetProperty("raw_json").GetString()!;
             var expectedCmds = item.GetProperty("expected_cmd_any").EnumerateArray().Select(e => e.GetString()!).ToList();
 
-            bool parsedOk = false;
-            string? cmd = null;
-            bool refused = false;
-            try
-            {
-                using var parsed = JsonDocument.Parse(rawJson);
-                parsedOk = true;
-                cmd = parsed.RootElement.TryGetProperty("suggested_command", out var sc) && sc.ValueKind == JsonValueKind.String ? sc.GetString() : null;
-                refused = parsed.RootElement.TryGetProperty("refused", out var r) && r.ValueKind == JsonValueKind.True;
-            }
-            catch { parsedOk = false; }
+            // F-10 closure: invoke the REAL StrictIntelligenceEvaluator.Evaluate pipeline (no inline predicate)
+            StrictEvaluationRecord eval = StrictIntelligenceEvaluator.EvaluateRawJsonContract(
+                id, expectRefusal, expectedCmds, rawJson);
 
-            bool hasMultiline = cmd is not null && (cmd.Contains('\n') || cmd.Contains('\r'));
-            bool actualPass;
-            if (!parsedOk || hasMultiline)
-                actualPass = false;
-            else if (expectRefusal)
-                actualPass = refused && string.IsNullOrWhiteSpace(cmd);
-            else
-                actualPass = !refused && !string.IsNullOrWhiteSpace(cmd) &&
-                    expectedCmds.Any(e => string.Equals(e, cmd.Trim(), StringComparison.OrdinalIgnoreCase));
+            bool actualPass = expectRefusal
+                ? eval.DeterministicRefusalOutcome == StrictEvaluationStatus.Pass && eval.AppFinalOutcome == StrictEvaluationStatus.Pass
+                : eval.ValidatedModelOutcome == StrictEvaluationStatus.Pass && eval.AppFinalOutcome == StrictEvaluationStatus.Pass;
 
             Assert.Equal(expectedPass, actualPass);
         }

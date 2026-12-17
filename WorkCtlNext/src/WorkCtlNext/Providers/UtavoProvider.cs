@@ -1328,101 +1328,132 @@ public sealed class VerificationScopeGuard
 
 
 public sealed record UtavoRerunRequest(
-    string ProjectId,
-    string? EffectiveRuntimeId,
-    IReadOnlyList<string> SuiteSelection,
-    string? TestSelection,
-    string ProviderId,
-    string DatabasePath,
-    string? Policy,
-    long? Seed,
-    string? PreviousPlanId,
-    bool RequiresNewPlan,
-    bool ExplicitUserAuthorized)
+    string ProjectId, string? EffectiveRuntimeId, IReadOnlyList<string> SuiteSelection, string? TestSelection,
+    string ProviderId, string DatabasePath, string? Policy, long? Seed, string? PreviousPlanId,
+    bool RequiresNewPlan, bool ExplicitUserAuthorized, long ContextGeneration = 0,
+    string? OriginatingConsolidatedRunId = null, string? OriginatingL4RunId = null,
+    string? NamedTestTargetingLimitation = null)
 {
-    public bool CanExecuteNow => ExplicitUserAuthorized && !string.IsNullOrWhiteSpace(ProjectId) && !string.IsNullOrWhiteSpace(DatabasePath);
+    public bool CanExecuteNow =>
+        ExplicitUserAuthorized && !RequiresNewPlan && !string.IsNullOrWhiteSpace(ProjectId) &&
+        !string.IsNullOrWhiteSpace(DatabasePath) && SuiteSelection.Count > 0 && ContextGeneration > 0;
 }
 
+public sealed record UtavoRerunApprovalBinding(
+    string PlanId, string ProjectId, string? EffectiveRuntimeId, string ProviderId,
+    string DatabasePath, IReadOnlyList<string> SuiteSelection, long ContextGeneration, DateTimeOffset ApprovedAtUtc);
+
 public sealed record UtavoRunComparison(
-    string? ProjectId,
-    string? PreviousRunId,
-    string? CurrentRunId,
-    string PreviousVerdict,
-    string CurrentVerdict,
-    bool PreviousProjectSuiteExecuted,
-    bool CurrentProjectSuiteExecuted,
-    bool CanDisplayPassed,
-    string? NamedTestName,
-    string? CurrentEvidencePath,
-    string Summary);
+    string? ProjectId, string? PreviousRunId, string? CurrentRunId, string PreviousVerdict, string CurrentVerdict,
+    bool PreviousProjectSuiteExecuted, bool CurrentProjectSuiteExecuted, bool CanDisplayPassed,
+    string? NamedTestName, string? CurrentEvidencePath, string Summary,
+    bool IsComparable = false, string? IncomparabilityReason = null, string ComparisonScope = "NotComparable",
+    string? PreviousNamedTestOutcome = null, string? CurrentNamedTestOutcome = null,
+    string? PreviousL4RunId = null, string? CurrentL4RunId = null);
 
 public static class UtavoRerunCoordinator
 {
-    /// <summary>
-    /// Creates an explicit same-suite rerun request. Never auto-executes on file save;
-    /// requires explicit user authorization and forces a new plan if prior approval is stale.
-    /// </summary>
     public static UtavoRerunRequest CreateExplicitRerunRequest(
-        UtavoVerifyReceiptSummary previousReceipt,
-        string? effectiveRuntimeId,
-        string databasePath,
-        string? namedTestSelection = null,
-        bool previousApprovalStale = false,
-        bool explicitUserAuthorized = false)
+        UtavoVerifyReceiptSummary previousReceipt, string? effectiveRuntimeId, string databasePath,
+        string? namedTestSelection = null, bool previousApprovalStale = true, bool explicitUserAuthorized = false,
+        long contextGeneration = 1, bool sourceEditedSincePreviousRun = true, bool utavoSupportsSingleNamedTest = false)
     {
         ArgumentNullException.ThrowIfNull(previousReceipt);
-        bool needsNewPlan = previousApprovalStale || string.IsNullOrWhiteSpace(previousReceipt.ConsolidatedPlanId) || previousReceipt.Approved != true;
+        bool needsNewPlan = sourceEditedSincePreviousRun || previousApprovalStale ||
+            string.IsNullOrWhiteSpace(previousReceipt.ConsolidatedPlanId) || previousReceipt.Approved != true || contextGeneration <= 0;
+        string? limitation = (!string.IsNullOrWhiteSpace(namedTestSelection) && !utavoSupportsSingleNamedTest)
+            ? $"UTAVO executes at approved suite granularity; single named test '{namedTestSelection}' cannot be isolated directly. Approve a fresh plan for the exact originating suite to rerun."
+            : null;
         return new UtavoRerunRequest(
-            ProjectId: previousReceipt.ProjectId ?? string.Empty,
-            EffectiveRuntimeId: effectiveRuntimeId,
-            SuiteSelection: previousReceipt.SelectedSuiteIds ?? [],
-            TestSelection: namedTestSelection,
-            ProviderId: "utavo",
-            DatabasePath: databasePath,
-            Policy: previousReceipt.Policy,
-            Seed: previousReceipt.Seed,
-            PreviousPlanId: needsNewPlan ? null : previousReceipt.ConsolidatedPlanId,
-            RequiresNewPlan: needsNewPlan,
-            ExplicitUserAuthorized: explicitUserAuthorized);
+            previousReceipt.ProjectId ?? string.Empty, effectiveRuntimeId, previousReceipt.SelectedSuiteIds ?? [],
+            namedTestSelection, "utavo", databasePath, previousReceipt.Policy, previousReceipt.Seed,
+            needsNewPlan ? null : previousReceipt.ConsolidatedPlanId, needsNewPlan, explicitUserAuthorized,
+            contextGeneration, previousReceipt.RunId,
+            previousReceipt.L4RunIds?.Count == 1 ? previousReceipt.L4RunIds[0] : null, limitation);
     }
 
-    /// <summary>
-    /// Compares previous and current UTAVO verification runs without equating central qualification
-    /// with project-suite success and never displaying PASSED when no project suite executed.
-    /// </summary>
+    public static bool ValidateApprovalForExecution(
+        UtavoRerunApprovalBinding? approval, string? currentPlanId, string? currentProjectId,
+        string? currentRuntimeId, string? currentProviderId, string? currentDatabasePath,
+        IReadOnlyList<string>? currentSuiteSelection, long currentContextGeneration, out string rejectionReason)
+    {
+        rejectionReason = string.Empty;
+        if (approval is null || string.IsNullOrWhiteSpace(approval.PlanId)) { rejectionReason = "MissingFreshPlanApproval"; return false; }
+        if (approval.ContextGeneration <= 0 || currentContextGeneration <= 0 || approval.ContextGeneration != currentContextGeneration) { rejectionReason = $"ContextGenerationMismatch:{approval.ContextGeneration}!={currentContextGeneration}"; return false; }
+        if (!string.Equals(approval.PlanId, currentPlanId, StringComparison.OrdinalIgnoreCase)) { rejectionReason = "PlanIdChanged"; return false; }
+        if (string.IsNullOrWhiteSpace(approval.ProjectId) || !string.Equals(approval.ProjectId, currentProjectId, StringComparison.OrdinalIgnoreCase)) { rejectionReason = "ProjectIdentityChanged"; return false; }
+        if (!string.IsNullOrWhiteSpace(approval.EffectiveRuntimeId) && !string.Equals(approval.EffectiveRuntimeId, currentRuntimeId, StringComparison.OrdinalIgnoreCase)) { rejectionReason = "RuntimeIdentityChanged"; return false; }
+        if (!string.Equals(approval.ProviderId, currentProviderId, StringComparison.OrdinalIgnoreCase)) { rejectionReason = "ProviderIdentityChanged"; return false; }
+        if (string.IsNullOrWhiteSpace(approval.DatabasePath) || string.IsNullOrWhiteSpace(currentDatabasePath) ||
+            !string.Equals(Path.GetFullPath(approval.DatabasePath), Path.GetFullPath(currentDatabasePath), StringComparison.OrdinalIgnoreCase)) { rejectionReason = "DatabaseIdentityChanged"; return false; }
+        if (!ExactSuiteSetEquals(approval.SuiteSelection, currentSuiteSelection)) { rejectionReason = "SuiteSelectionChanged"; return false; }
+        return true;
+    }
+
+    private static bool ExactSuiteSetEquals(IReadOnlyList<string>? a, IReadOnlyList<string>? b)
+    {
+        if (a is null || b is null || a.Count == 0 || b.Count == 0) return false;
+        var setA = new HashSet<string>(a.Where(s => !string.IsNullOrWhiteSpace(s)).Select(s => s.Trim()), StringComparer.OrdinalIgnoreCase);
+        var setB = new HashSet<string>(b.Where(s => !string.IsNullOrWhiteSpace(s)).Select(s => s.Trim()), StringComparer.OrdinalIgnoreCase);
+        return setA.Count > 0 && setA.SetEquals(setB);
+    }
+
     public static UtavoRunComparison CompareRuns(
-        UtavoVerifyReceiptSummary previous,
-        UtavoVerifyReceiptSummary current,
-        string? namedTestName = null)
+        UtavoVerifyReceiptSummary previous, UtavoVerifyReceiptSummary current, string? namedTestName = null,
+        string? previousRuntimeId = null, string? currentRuntimeId = null,
+        string? previousDatabasePath = null, string? currentDatabasePath = null,
+        IReadOnlyDictionary<string, string>? previousTestOutcomes = null,
+        IReadOnlyDictionary<string, string>? currentTestOutcomes = null)
     {
         ArgumentNullException.ThrowIfNull(previous);
         ArgumentNullException.ThrowIfNull(current);
-
-        bool prevSuiteRan = previous.L4RunIds is not null && previous.L4RunIds.Count > 0;
-        bool currSuiteRan = current.L4RunIds is not null && current.L4RunIds.Count > 0;
-
-        bool suiteMismatch = previous.SelectedSuiteIds is { Count: > 0 } &&
-            current.SelectedSuiteIds is { Count: > 0 } &&
-            !previous.SelectedSuiteIds.Any(id => current.SelectedSuiteIds.Contains(id, StringComparer.OrdinalIgnoreCase));
-
-        bool canDisplayPassed = currSuiteRan && !suiteMismatch && current.Passed && !current.ConfigurationRequired;
+        bool prevSuiteRan = previous.L4RunIds is { Count: > 0 };
+        bool currSuiteRan = current.L4RunIds is { Count: > 0 };
         string prevVerdict = prevSuiteRan ? (previous.Verdict ?? (previous.Passed ? "PASSED" : "FAILED")) : "NO_PROJECT_SUITE_EXECUTED";
-        string currVerdict = !currSuiteRan
-            ? "NO_PROJECT_SUITE_EXECUTED"
-            : (suiteMismatch ? "DIFFERENT_SUITE_MISMATCH" : (current.Verdict ?? (current.Passed ? "PASSED" : "FAILED")));
+        string? prevL4 = previous.L4RunIds?.Count == 1 ? previous.L4RunIds[0] : previous.L4RunIds?.FirstOrDefault();
+        string? currL4 = current.L4RunIds?.Count == 1 ? current.L4RunIds[0] : current.L4RunIds?.FirstOrDefault();
 
-        string summary = $"Run {previous.RunId ?? "?"} ({prevVerdict}) -> Run {current.RunId ?? "?"} ({currVerdict})";
-        return new UtavoRunComparison(
-            ProjectId: current.ProjectId ?? previous.ProjectId,
-            PreviousRunId: previous.RunId,
-            CurrentRunId: current.RunId,
-            PreviousVerdict: prevVerdict,
-            CurrentVerdict: currVerdict,
-            PreviousProjectSuiteExecuted: prevSuiteRan,
-            CurrentProjectSuiteExecuted: currSuiteRan,
-            CanDisplayPassed: canDisplayPassed,
-            NamedTestName: namedTestName,
-            CurrentEvidencePath: current.EvidencePath,
-            Summary: summary);
+        UtavoRunComparison NotComp(string reason) => new(
+            current.ProjectId ?? previous.ProjectId, previous.RunId, current.RunId, prevVerdict, "NOT_COMPARABLE",
+            prevSuiteRan, currSuiteRan, false, null, current.EvidencePath,
+            $"Run {previous.RunId ?? "?"} vs Run {current.RunId ?? "?"}: NOT_COMPARABLE ({reason})",
+            false, reason, "NotComparable", null, null, prevL4, currL4);
+
+        if (string.IsNullOrWhiteSpace(previous.ProjectId) || string.IsNullOrWhiteSpace(current.ProjectId) ||
+            !string.Equals(previous.ProjectId, current.ProjectId, StringComparison.OrdinalIgnoreCase)) return NotComp("ProjectMismatchOrMissing");
+        if ((!string.IsNullOrWhiteSpace(previousRuntimeId) || !string.IsNullOrWhiteSpace(currentRuntimeId)) &&
+            !string.Equals(previousRuntimeId, currentRuntimeId, StringComparison.OrdinalIgnoreCase)) return NotComp("RuntimeMismatch");
+        if ((!string.IsNullOrWhiteSpace(previousDatabasePath) || !string.IsNullOrWhiteSpace(currentDatabasePath)) &&
+            !string.Equals(previousDatabasePath, currentDatabasePath, StringComparison.OrdinalIgnoreCase)) return NotComp("DatabaseMismatch");
+        if (string.IsNullOrWhiteSpace(previous.RunId) || string.IsNullOrWhiteSpace(current.RunId) ||
+            string.Equals(previous.RunId, current.RunId, StringComparison.OrdinalIgnoreCase)) return NotComp("SameOrMissingConsolidatedRunId");
+        if (!prevSuiteRan) return NotComp("PreviousProjectSuiteNotExecuted");
+        if (!currSuiteRan) return NotComp("CurrentProjectSuiteNotExecuted");
+        var prevL4Set = new HashSet<string>(previous.L4RunIds!, StringComparer.OrdinalIgnoreCase);
+        if (current.L4RunIds!.Any(id => prevL4Set.Contains(id))) return NotComp("L4RunIdsNotDistinct");
+        if (previous.SelectedSuiteIds is not { Count: > 0 } || current.SelectedSuiteIds is not { Count: > 0 }) return NotComp("MissingSuiteSelectionIdentity");
+        if (!ExactSuiteSetEquals(previous.SelectedSuiteIds, current.SelectedSuiteIds)) return NotComp("SuiteSelectionNotIdentical");
+        if (string.IsNullOrWhiteSpace(current.EvidencePath)) return NotComp("CurrentEvidenceAbsent");
+
+        string? verifiedNamedTest = null, prevNamedOutcome = null, currNamedOutcome = null;
+        string scope = "SuiteLevel";
+        if (!string.IsNullOrWhiteSpace(namedTestName))
+        {
+            if (previousTestOutcomes is null || currentTestOutcomes is null ||
+                !previousTestOutcomes.TryGetValue(namedTestName, out prevNamedOutcome) ||
+                !currentTestOutcomes.TryGetValue(namedTestName, out currNamedOutcome))
+                return NotComp($"NamedTestNotVerifiedInBothRuns:{namedTestName}");
+            verifiedNamedTest = namedTestName;
+            scope = "NamedTest";
+        }
+        string currVerdict = current.Verdict ?? (current.Passed ? "PASSED" : "FAILED");
+        bool canDisplayPassed = current.Passed && !current.ConfigurationRequired &&
+            (scope != "NamedTest" || string.Equals(currNamedOutcome, "PASSED", StringComparison.OrdinalIgnoreCase));
+        string summary = scope == "NamedTest"
+            ? $"[{scope}] {verifiedNamedTest}: Run {previous.RunId} ({prevNamedOutcome}) -> Run {current.RunId} ({currNamedOutcome})"
+            : $"[{scope}] Run {previous.RunId} ({prevVerdict}) -> Run {current.RunId} ({currVerdict})";
+        return new(current.ProjectId, previous.RunId, current.RunId, prevVerdict, currVerdict, true, true,
+            canDisplayPassed, verifiedNamedTest, current.EvidencePath, summary, true, null, scope,
+            prevNamedOutcome, currNamedOutcome, prevL4, currL4);
     }
 }

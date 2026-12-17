@@ -1,3 +1,5 @@
+using WorkCtlNext.Intelligence;
+
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.IO;
@@ -86,8 +88,18 @@ public sealed class VerificationPaneControl : UserControl
     private string? _pinnedUtavoIdentityKey;
     private string? _cachedUtavoVersion;
 
+    private UtavoVerifyReceiptSummary? _previousReceipt;
+    private UtavoRunComparison? _lastComparison;
+    private VerifiedDiagnosticRecord? _selectedVerifiedDiagnostic;
+    private IReadOnlyList<VerifiedDiagnosticRecord> _lastVerifiedDiagnostics = [];
+
     public event Action<string, int, string?>? OpenFailureLocationRequested;
     public event Action<string, string?, string?>? OpenEvidenceInPreviewRequested;
+    public event Action<VerifiedDiagnosticRecord>? ExplainDiagnosticRequested;
+
+    public UtavoRunComparison? LastComparison => _lastComparison;
+    public VerifiedDiagnosticRecord? SelectedVerifiedDiagnostic => _selectedVerifiedDiagnostic;
+    public IReadOnlyList<VerifiedDiagnosticRecord> LastVerifiedDiagnostics => _lastVerifiedDiagnostics;
 
     public WorkCtlNext.Intelligence.SharedIntelligenceService? SharedIntelligence { get; set; }
 
@@ -116,7 +128,7 @@ public sealed class VerificationPaneControl : UserControl
             return (idx >= 0 && idx < locs.Count) ? locs[idx] : locs[0];
         }
     }
-    public string? SelectedFailureL4RunId => SelectedFailureLocation?.RunId ?? _lastReceipt?.L4RunIds?.FirstOrDefault();
+    public string? SelectedFailureL4RunId => SelectedFailureLocation?.RunId ?? (_lastReceipt?.L4RunIds?.Count == 1 ? _lastReceipt.L4RunIds[0] : null);
     public TimeSpan VerificationRunTimeout { get; set; } = TimeSpan.FromSeconds(180);
     public TimeSpan CancelGraceWindow { get; set; } = TimeSpan.FromSeconds(3);
     public string WorkingDirectory => _workingDirectory;
@@ -375,6 +387,10 @@ public sealed class VerificationPaneControl : UserControl
         _resolvedConsolidatedPlanId = null;
         _planWorkingDirectory = null;
         _approvedPlanBinding = null;
+        _previousReceipt = null;
+        _lastComparison = null;
+        _selectedVerifiedDiagnostic = null;
+        _lastVerifiedDiagnostics = [];
         _lastReceipt = null;
         _previewableEvidenceFilePath = null;
         _failureSelector.Items.Clear();
@@ -495,15 +511,81 @@ public sealed class VerificationPaneControl : UserControl
         SetRunning(false);
     }
 
+    public UtavoRerunRequest? CreateExplicitRerunRequest(string databasePath, string? namedTestSelection = null, bool sourceEditedSincePreviousRun = true, bool explicitUserAuthorized = false)
+    {
+        if (_lastReceipt is null) return null;
+        return UtavoRerunCoordinator.CreateExplicitRerunRequest(
+            _lastReceipt,
+            effectiveRuntimeId: null,
+            databasePath: databasePath,
+            namedTestSelection: namedTestSelection ?? SelectedFailureLocation?.TestName,
+            previousApprovalStale: true,
+            explicitUserAuthorized: explicitUserAuthorized,
+            contextGeneration: ContextGeneration,
+            sourceEditedSincePreviousRun: sourceEditedSincePreviousRun);
+    }
+
+    public UtavoRunComparison? RecordAndCompareReceipt(
+        UtavoVerifyReceiptSummary currentReceipt,
+        string? namedTestName = null,
+        IReadOnlyDictionary<string, string>? previousTestOutcomes = null,
+        IReadOnlyDictionary<string, string>? currentTestOutcomes = null)
+    {
+        ArgumentNullException.ThrowIfNull(currentReceipt);
+        UtavoVerifyReceiptSummary? prev = _lastReceipt;
+        _previousReceipt = prev;
+        _lastReceipt = currentReceipt;
+        _lastVerifiedDiagnostics = DeterministicDiagnosticParser.FromUtavoFailures(
+            currentReceipt, _workingDirectory, effectiveRuntimeId: null, contextGeneration: ContextGeneration);
+        _selectedVerifiedDiagnostic = _lastVerifiedDiagnostics.FirstOrDefault();
+
+        if (prev is not null && string.Equals(prev.ProjectId, currentReceipt.ProjectId, StringComparison.OrdinalIgnoreCase))
+        {
+            _lastComparison = UtavoRerunCoordinator.CompareRuns(
+                prev, currentReceipt, namedTestName,
+                previousTestOutcomes: previousTestOutcomes,
+                currentTestOutcomes: currentTestOutcomes);
+            _statusLineText.Text = _lastComparison.Summary;
+            return _lastComparison;
+        }
+        _lastComparison = null;
+        return null;
+    }
+
     private void UpdateSelectedFailureEvidence()
     {
         if (_lastReceipt is null)
         {
             _previewableEvidenceFilePath = null;
+            _selectedVerifiedDiagnostic = null;
             return;
         }
-        // R7.0 F-03: Never substitute another L4 run's log when the selected failure's own evidence is missing.
-        _previewableEvidenceFilePath = ResolvePreviewableEvidencePath(_lastReceipt, SelectedFailureLocation?.RunId);
+        _selectedVerifiedDiagnostic = DeterministicDiagnosticParser.FromUtavoFailure(
+            _lastReceipt, SelectedFailureLocation, _workingDirectory, contextGeneration: ContextGeneration);
+
+        // R7.0 F-03 + R8.1E.1 F-06: Never substitute another L4 run's log; enforce EvidencePreviewOwnership.
+        string? candidatePath = ResolvePreviewableEvidencePath(_lastReceipt, SelectedFailureL4RunId);
+        if (!string.IsNullOrWhiteSpace(candidatePath))
+        {
+            var binding = new WorkCtlNext.Workspaces.EvidencePreviewBinding(
+                _resolvedUtavoProjectId ?? _projectId,
+                _workingDirectory,
+                _lastReceipt.RunId,
+                SelectedFailureL4RunId,
+                ContextGeneration > 0 ? ContextGeneration : 1,
+                candidatePath);
+            var owned = WorkCtlNext.Workspaces.EvidencePreviewOwnership.ResolveForDisplay(
+                binding,
+                activeProjectId: _resolvedUtavoProjectId ?? _projectId,
+                activeContextGeneration: ContextGeneration > 0 ? ContextGeneration : 1,
+                activeProjectRoot: _workingDirectory);
+            _previewableEvidenceFilePath = owned.Available ? owned.ResolvedPath : null;
+        }
+        else
+        {
+            _previewableEvidenceFilePath = null;
+        }
+
         if (SelectedFailureLocation is not null && string.IsNullOrWhiteSpace(_previewableEvidenceFilePath))
         {
             string runTag = SelectedFailureLocation.RunId ?? Path.GetFileName(SelectedFailureLocation.FilePath);
@@ -521,19 +603,53 @@ public sealed class VerificationPaneControl : UserControl
         }
     }
 
+    public void RequestExplainSelectedFailure()
+    {
+        UpdateSelectedFailureEvidence();
+        if (_selectedVerifiedDiagnostic is not null)
+            ExplainDiagnosticRequested?.Invoke(_selectedVerifiedDiagnostic);
+    }
+
     private void OnOpenFailureLocationClick()
     {
+        UpdateSelectedFailureEvidence();
         UtavoFailureLocation? loc = SelectedFailureLocation;
         if (loc is null || string.IsNullOrWhiteSpace(loc.FilePath))
             return;
-        OpenFailureLocationRequested?.Invoke(loc.FilePath, loc.LineNumber, loc.TestName);
+
+        bool hasExactLine = loc.LineNumber > 0;
+        long gen = ContextGeneration > 0 ? ContextGeneration : 1;
+        string activeProj = _resolvedUtavoProjectId ?? _projectId ?? "unknown";
+        var proposal = new VerifiedActionProposal(
+            ActionKind: hasExactLine ? VerifiedActionKind.OpenFailureLocation : VerifiedActionKind.OpenFileLocation,
+            DiagnosticId: _selectedVerifiedDiagnostic?.DiagnosticId,
+            ExpectedProjectId: activeProj,
+            ExpectedRuntimeId: null,
+            ExpectedSessionId: null,
+            ExpectedContextGeneration: gen,
+            TargetFilePath: loc.FilePath,
+            TargetLine: hasExactLine ? loc.LineNumber : null);
+
+        var auth = VerifiedActionAuthorizer.ValidateAndAuthorize(
+            proposal, activeProj, null, null, gen, _workingDirectory);
+        if (!auth.IsAllowed)
+        {
+            _statusLineText.Text = $"Open failure blocked: {auth.RejectionReason}";
+            return;
+        }
+        if (!hasExactLine)
+            _statusLineText.Text = "Exact source line unknown; opening file only.";
+        OpenFailureLocationRequested?.Invoke(loc.FilePath, hasExactLine ? loc.LineNumber : 0, loc.TestName);
     }
 
     private void OnOpenEvidenceInPreviewClick()
     {
         UpdateSelectedFailureEvidence();
         if (string.IsNullOrWhiteSpace(_previewableEvidenceFilePath) || !File.Exists(_previewableEvidenceFilePath))
+        {
+            _statusLineText.Text = "Evidence unavailable for selected failure.";
             return;
+        }
         OpenEvidenceInPreviewRequested?.Invoke(_previewableEvidenceFilePath, _lastReceipt?.RunId, _resolvedUtavoProjectId ?? _projectId);
     }
 

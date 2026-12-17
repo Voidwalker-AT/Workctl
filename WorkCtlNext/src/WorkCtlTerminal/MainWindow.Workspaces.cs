@@ -1049,6 +1049,63 @@ public partial class MainWindow
             ? (targetLineNumber is > 0 ? $"Neovim · {Path.GetFileName(validatedTarget)}:{targetLineNumber.Value}" : $"Neovim · {Path.GetFileName(validatedTarget)}")
             : "Neovim";
 
+        // R8.1E.1 F-05: Route exact failure-line navigation through EditorFailureNavigator.PlanNavigation
+
+        // so dirty buffers are never overwritten and unknown lines never silently default to line 1.
+
+        if (!string.IsNullOrWhiteSpace(validatedTarget) && targetLineNumber is > 0)
+
+        {
+
+            var existingStates = new List<ExistingEditorPaneState>();
+
+            foreach (PaneTabGroup group in DynamicWorkspaceEngine.EnumerateGroups(ws.Root))
+
+            {
+
+                foreach (WorkspacePaneDescriptor p in group.Tabs)
+
+                {
+
+                    if (p.PaneType != WorkspacePaneType.Editor) continue;
+
+                    TerminalPaneRuntime? ed = _paneRegistry.GetTerminal(p.PaneId);
+
+                    if (ed is null || !ed.IsEditor || ed.Session.HasExited) continue;
+
+                    existingStates.Add(new ExistingEditorPaneState(p.PaneId, ed.Session.EditorTargetFilePath ?? p.TargetFilePath, ws.ProjectRootPath, HasUnsavedChanges: false, BufferState: EditorBufferState.Unknown));
+
+                }
+
+            }
+
+            EditorNavigationPlan navPlan = EditorFailureNavigator.PlanNavigation(
+                validatedTarget, targetLineNumber, column: null, projectRoot: ws.ProjectRootPath,
+                existingPanes: existingStates, returnFocusPaneId: _activeTerminalRuntime?.PaneId ?? ws.ActiveGroupId);
+            if (navPlan.Decision is EditorNavigationDecisionKind.RejectedSensitiveOrInvalid or EditorNavigationDecisionKind.RejectedMissingLine)
+
+            {
+
+                StatusText.Text = navPlan.Message ?? "Editor failure navigation rejected.";
+
+                return new EditorOpenOutcome(false, EditorLaunchStatus.EditorLaunchFailed, navPlan.Message ?? "Editor navigation rejected.", null, null, null, cwd, null, validatedTarget);
+
+            }
+
+            if (navPlan.Decision is EditorNavigationDecisionKind.OfferExplicitAlternativeForDirtyBuffer or EditorNavigationDecisionKind.OfferExplicitAlternativeForUnknownBuffer)
+
+            {
+
+                StatusText.Text = navPlan.Message ?? "Existing editor buffer state cannot be safely replaced; existing session preserved.";
+
+                return new EditorOpenOutcome(false, EditorLaunchStatus.EditorLaunchFailed, navPlan.Message ?? "Existing editor session preserved.", navPlan.TargetPaneId, null, null, cwd, null, validatedTarget);
+
+            }
+
+        }
+
+
+
         // Pre-flight launch plan BEFORE mutating workspace panes so missing nvim/config fails honestly.
         NeovimLaunchPlan preflight = NeovimEditorService.BuildLaunchPlan(workingDirectory: cwd, targetFilePath: validatedTarget, useWorkCtlConfig: true, targetLineNumber: targetLineNumber);
         if (!preflight.Ready)
@@ -1409,13 +1466,17 @@ public partial class MainWindow
         {
             if (termRuntime.IsEditor)
             {
-                if (_effectiveSettings.Startup.ConfirmCloseActiveEditor)
+                var editorCloseDecision = EditorCloseSafeguard.EvaluateClose(
+                    [new ExistingEditorPaneState(termRuntime.PaneId, termRuntime.Session.EditorTargetFilePath, ws.ProjectRootPath, HasUnsavedChanges: false, BufferState: EditorBufferState.Unknown)],
+                    confirmCloseActiveEditor: _effectiveSettings.Startup.ConfirmCloseActiveEditor,
+                    confirmCloseRunningTab: _effectiveSettings.Startup.ConfirmCloseRunningTab);
+                if (editorCloseDecision.RequiresConfirmation)
                 {
                     string capturedPaneId = paneId;
                     _telemetryLogger.Emit("WorkCtlTerminal", TelemetryCategory.EssentialDiagnostics, DiagnosticSeverity.Info, "editor.close_confirm_prompted", "prompted");
                     ShowDarkConfirmation(
                         "Confirm Close Neovim Editor",
-                        $"{termRuntime.Label} is active (unsaved buffer state cannot be verified without RPC).\n\nUse :w or :wq inside Neovim to save first, or discard and close this editor pane?",
+                        $"{termRuntime.Label} is active ({editorCloseDecision.Reason ?? "unsaved buffer state cannot be verified without RPC"}).\n\nUse :w or :wq inside Neovim to save first, or discard and close this editor pane?",
                         "Close Editor Pane",
                         () => RequestClosePane(capturedPaneId, bypassRunningConfirm: true));
                     return;
@@ -1466,10 +1527,20 @@ public partial class MainWindow
 
         if (!bypassRunningConfirm && (_effectiveSettings.Startup.ConfirmCloseActiveEditor || _effectiveSettings.Startup.ConfirmCloseRunningTab))
         {
-            List<TerminalPaneRuntime> busy = _paneRegistry.GetTerminalsInWorkspace(workspaceId)
-                .Where(t => !t.Session.HasExited &&
-                    ((t.IsEditor && _effectiveSettings.Startup.ConfirmCloseActiveEditor) ||
-                     (!t.IsEditor && _effectiveSettings.Startup.ConfirmCloseRunningTab && EvaluateTerminalRuntime(t).ShouldConfirmTabClose)))
+            List<TerminalPaneRuntime> liveTerminals = _paneRegistry.GetTerminalsInWorkspace(workspaceId)
+                .Where(t => !t.Session.HasExited)
+                .ToList();
+            List<ExistingEditorPaneState> liveEditors = liveTerminals
+                .Where(t => t.IsEditor)
+                .Select(t => new ExistingEditorPaneState(t.PaneId, t.Session.EditorTargetFilePath, ws.ProjectRootPath, HasUnsavedChanges: false, BufferState: EditorBufferState.Unknown))
+                .ToList();
+            EditorCloseDecision editorCloseDecision = EditorCloseSafeguard.EvaluateClose(
+                liveEditors,
+                confirmCloseActiveEditor: _effectiveSettings.Startup.ConfirmCloseActiveEditor,
+                confirmCloseRunningTab: _effectiveSettings.Startup.ConfirmCloseRunningTab);
+            List<TerminalPaneRuntime> busy = liveTerminals
+                .Where(t => (t.IsEditor && editorCloseDecision.RequiresConfirmation) ||
+                     (!t.IsEditor && _effectiveSettings.Startup.ConfirmCloseRunningTab && EvaluateTerminalRuntime(t).ShouldConfirmTabClose))
                 .ToList();
             if (busy.Count > 0)
             {
@@ -1477,7 +1548,7 @@ public partial class MainWindow
                 int editorCount = busy.Count(t => t.IsEditor);
                 string names = string.Join(", ", busy.Select(t => t.Label));
                 string detail = editorCount > 0
-                    ? $"Workspace '{ws.Name}' has {editorCount} active Neovim editor pane(s) (unsaved buffer state cannot be verified without RPC) and {busy.Count} active session(s) ({names}).\n\nSave with :w/:wq first, or close this workspace and terminate its sessions?"
+                    ? $"Workspace '{ws.Name}' has {editorCount} active Neovim editor pane(s) ({editorCloseDecision.Reason ?? "unsaved buffer state cannot be verified without RPC"}) and {busy.Count} active session(s) ({names}).\n\nSave with :w/:wq first, or close this workspace and terminate its sessions?"
                     : $"Workspace '{ws.Name}' has {busy.Count} active terminal session(s) ({names}).\n\nClose this workspace and terminate its sessions?";
                 ShowDarkConfirmation(
                     editorCount > 0 ? "Confirm Close Workspace With Active Editor" : "Confirm Close Running Workspace",
@@ -1890,10 +1961,21 @@ public partial class MainWindow
         if (!_effectiveSettings.Startup.ConfirmCloseActiveEditor && !_effectiveSettings.Startup.ConfirmCloseRunningTab)
             return;
 
-        List<TerminalPaneRuntime> busy = _paneRegistry.GetAllTerminals()
-            .Where(t => !t.Session.HasExited &&
-                ((t.IsEditor && _effectiveSettings.Startup.ConfirmCloseActiveEditor) ||
-                 (!t.IsEditor && _effectiveSettings.Startup.ConfirmCloseRunningTab && EvaluateTerminalRuntime(t).ShouldConfirmTabClose)))
+        List<TerminalPaneRuntime> liveTerminals = _paneRegistry.GetAllTerminals()
+            .Where(t => !t.Session.HasExited)
+            .ToList();
+        List<ExistingEditorPaneState> liveEditors = liveTerminals
+            .Where(t => t.IsEditor)
+            .Select(t => new ExistingEditorPaneState(t.PaneId, t.Session.EditorTargetFilePath, null, HasUnsavedChanges: false, BufferState: EditorBufferState.Unknown))
+            .ToList();
+        EditorCloseDecision editorCloseDecision = EditorCloseSafeguard.EvaluateClose(
+            liveEditors,
+            confirmCloseActiveEditor: _effectiveSettings.Startup.ConfirmCloseActiveEditor,
+            confirmCloseRunningTab: _effectiveSettings.Startup.ConfirmCloseRunningTab);
+
+        List<TerminalPaneRuntime> busy = liveTerminals
+            .Where(t => (t.IsEditor && editorCloseDecision.RequiresConfirmation) ||
+                 (!t.IsEditor && _effectiveSettings.Startup.ConfirmCloseRunningTab && EvaluateTerminalRuntime(t).ShouldConfirmTabClose))
             .ToList();
         if (busy.Count == 0) return;
 
@@ -1901,7 +1983,7 @@ public partial class MainWindow
         int editorCount = busy.Count(t => t.IsEditor);
         string names = string.Join(", ", busy.Select(t => t.Label));
         string detail = editorCount > 0
-            ? $"This window has {editorCount} active Neovim editor pane(s) (unsaved buffer state cannot be verified without RPC) and {busy.Count} active session(s) ({names}).\n\nSave with :w/:wq first, or close this window anyway?"
+            ? $"This window has {editorCount} active Neovim editor pane(s) ({editorCloseDecision.Reason ?? "unsaved buffer state cannot be verified without RPC"}) and {busy.Count} active session(s) ({names}).\n\nSave with :w/:wq first, or close this window anyway?"
             : $"This window has {busy.Count} running terminal session(s) ({names}).\n\nClose this window anyway?";
         ShowDarkConfirmation(
             editorCount > 0 ? "Confirm Close Window With Active Editor" : "Confirm Close Window",

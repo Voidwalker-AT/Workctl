@@ -283,6 +283,34 @@ public sealed class VisualPreviewPaneControl : UserControl
         RenderedHeightPx = null;
         State = PreviewLifecycleState.Requested;
 
+        // R8.1E.1 F-06: When loading run-bound verification evidence, enforce strict EvidencePreviewOwnership
+        // (project, root, consolidated run, L4 run, generation, and run membership). Fail closed to "Evidence unavailable".
+        if (!string.IsNullOrWhiteSpace(_previewRunId) || !string.IsNullOrWhiteSpace(_previewL4RunId))
+        {
+            var binding = new EvidencePreviewBinding(_projectId, _projectRoot, _previewRunId, _previewL4RunId, _contextGeneration, _currentPath);
+            EvidencePreviewResolution owned = EvidencePreviewOwnership.ResolveForDisplay(
+                binding,
+                activeProjectId: _projectId,
+                activeContextGeneration: _contextGeneration,
+                activeProjectRoot: _projectRoot);
+            if (!owned.Available)
+            {
+                _currentPath = null;
+                LastError = owned.RejectionReason ?? "Evidence unavailable";
+                State = PreviewLifecycleState.Failed;
+                _titleText.Text = "Visual Preview";
+                _metaText.Text = "Evidence unavailable";
+                _stateText.Text = $"Evidence unavailable ({LastError}).";
+                _stateText.Visibility = Visibility.Visible;
+                _imageScroller.Visibility = Visibility.Collapsed;
+                _textPreview.Visibility = Visibility.Collapsed;
+                SetImageControlsEnabled(false);
+                return;
+            }
+            filePath = owned.ResolvedPath ?? filePath;
+            _currentPath = filePath;
+        }
+
         CancellationTokenSource nextCts = new();
         CancellationTokenSource? prevCts = Interlocked.Exchange(ref _loadCts, nextCts);
         try { prevCts?.Cancel(); prevCts?.Dispose(); } catch { }

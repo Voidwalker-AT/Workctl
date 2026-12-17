@@ -382,19 +382,79 @@ public static class NeovimEditorService
 }
 
 
+public enum EditorBufferState
+{
+    Clean = 0,
+    Modified = 1,
+    Unknown = 2
+}
+
 public enum EditorNavigationDecisionKind
 {
     ReuseExistingCleanPane = 0,
     OfferExplicitAlternativeForDirtyBuffer = 1,
     LaunchNewEditorPane = 2,
-    RejectedSensitiveOrInvalid = 3
+    RejectedSensitiveOrInvalid = 3,
+    RejectedMissingLine = 4,
+    OfferExplicitAlternativeForUnknownBuffer = 5
 }
 
 public sealed record ExistingEditorPaneState(
     string PaneId,
     string? OpenFilePath,
     string? ProjectRoot,
-    bool HasUnsavedChanges);
+    bool HasUnsavedChanges,
+    EditorBufferState? BufferState = null)
+{
+    public EditorBufferState EffectiveBufferState =>
+        BufferState ?? (HasUnsavedChanges ? EditorBufferState.Modified : EditorBufferState.Unknown);
+}
+
+public sealed record EditorCloseDecision(
+    bool RequiresConfirmation,
+    int ProtectedEditorCount,
+    int ModifiedEditorCount,
+    int UnknownStateEditorCount,
+    string? Reason);
+
+public static class EditorCloseSafeguard
+{
+    /// <summary>
+    /// Evaluates whether closing an editor pane, workspace, or window requires confirmation.
+    /// Unknown Neovim buffer state is treated fail-closed as potentially modified and remains
+    /// protected whenever confirmCloseActiveEditor is enabled, even if confirmCloseRunningTab is false.
+    /// </summary>
+    public static EditorCloseDecision EvaluateClose(
+        IReadOnlyList<ExistingEditorPaneState>? openEditors,
+        bool confirmCloseActiveEditor,
+        bool confirmCloseRunningTab)
+    {
+        _ = confirmCloseRunningTab; // Editor protection is independent of generic running-tab confirmation.
+        if (openEditors is null || openEditors.Count == 0)
+            return new EditorCloseDecision(false, 0, 0, 0, null);
+
+        int modified = 0;
+        int unknown = 0;
+        foreach (ExistingEditorPaneState ed in openEditors)
+        {
+            if (ed.EffectiveBufferState == EditorBufferState.Modified) modified++;
+            else if (ed.EffectiveBufferState == EditorBufferState.Unknown) unknown++;
+        }
+
+        if (!confirmCloseActiveEditor)
+            return new EditorCloseDecision(false, 0, modified, unknown, null);
+
+        string reason = modified > 0 && unknown > 0
+            ? $"{modified} editor(s) have unsaved changes and {unknown} editor(s) have unknown buffer state."
+            : modified > 0
+                ? $"{modified} editor(s) have unsaved changes."
+                : unknown > 0
+                    ? $"{unknown} active Neovim editor(s) have unknown buffer state (cannot be verified without RPC)."
+                    : $"{openEditors.Count} active Neovim editor(s) are open.";
+
+        return new EditorCloseDecision(true, openEditors.Count, modified, unknown, reason);
+    }
+}
 
 public sealed record EditorNavigationPlan(
     EditorNavigationDecisionKind Decision,
@@ -443,8 +503,16 @@ public static class EditorFailureNavigator
                 LaunchArguments: [], Message: "AI-originated navigation to sensitive or out-of-project path is blocked.");
         }
 
-        int safeLine = line.HasValue && line.Value > 0 ? line.Value : 1;
-        int safeCol = column.HasValue && column.Value > 0 ? column.Value : 1;
+        if (!line.HasValue || line.Value <= 0)
+        {
+            return new EditorNavigationPlan(
+                EditorNavigationDecisionKind.RejectedMissingLine,
+                null, Path.GetFullPath(normalizedPath), null, null, returnFocusPaneId,
+                PreservesTerminalSession: true, PreservesPendingInput: true,
+                LaunchArguments: [], Message: "Exact source line is unknown; use Open file instead of exact failure navigation.");
+        }
+        int safeLine = line.Value;
+        int? safeCol = column.HasValue && column.Value > 0 ? column.Value : null;
         string canonicalTarget = Path.GetFullPath(normalizedPath);
 
         if (existingPanes is not null)
@@ -458,7 +526,7 @@ public static class EditorFailureNavigator
 
                 if (string.Equals(paneCanonical, canonicalTarget, StringComparison.OrdinalIgnoreCase))
                 {
-                    if (pane.HasUnsavedChanges)
+                    if (pane.EffectiveBufferState == EditorBufferState.Modified)
                     {
                         return new EditorNavigationPlan(
                             EditorNavigationDecisionKind.OfferExplicitAlternativeForDirtyBuffer,
@@ -468,18 +536,29 @@ public static class EditorFailureNavigator
                             Message: "Existing editor buffer has unsaved changes; save or open in a separate read-only view instead of replacing the buffer.");
                     }
 
+                    if (pane.EffectiveBufferState == EditorBufferState.Unknown)
+                    {
+                        return new EditorNavigationPlan(
+                            EditorNavigationDecisionKind.OfferExplicitAlternativeForUnknownBuffer,
+                            pane.PaneId, canonicalTarget, safeLine, safeCol, returnFocusPaneId,
+                            PreservesTerminalSession: true, PreservesPendingInput: true,
+                            LaunchArguments: [],
+                            Message: "Existing editor buffer state is unknown (cannot be verified without RPC); existing editor session preserved. Save in Neovim or open a separate view instead of replacing it.");
+                    }
+
                     return new EditorNavigationPlan(
                         EditorNavigationDecisionKind.ReuseExistingCleanPane,
                         pane.PaneId, canonicalTarget, safeLine, safeCol, returnFocusPaneId,
                         PreservesTerminalSession: true, PreservesPendingInput: true,
                         LaunchArguments: [],
-                        Message: $"Reuse existing editor pane {pane.PaneId} at line {safeLine}, column {safeCol}.");
+                        Message: $"Reuse existing clean editor pane {pane.PaneId} at line {safeLine}, column {safeCol}.");
                 }
             }
         }
 
         // Launch new Neovim editor pane with exact +call cursor(line,col) argument (no shell injection, pure Win32 arg vector)
-        var args = new List<string> { $"+call cursor({safeLine},{safeCol})", "--", canonicalTarget };
+        string jumpArg = safeCol.HasValue ? $"+call cursor({safeLine},{safeCol.Value})" : $"+{safeLine}";
+        var args = new List<string> { jumpArg, "--", canonicalTarget };
         return new EditorNavigationPlan(
             EditorNavigationDecisionKind.LaunchNewEditorPane,
             null, canonicalTarget, safeLine, safeCol, returnFocusPaneId,

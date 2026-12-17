@@ -106,7 +106,7 @@ public sealed class R81EUnifiedFailureWorkflowTests
 
         var drift = VerifiedActionAuthorizer.ValidateAndAuthorize(validProp, "proj-B", "dotnet", "sess-1", 5, @"E:\ProjB");
         Assert.False(drift.IsAllowed);
-        Assert.Equal("ContextDriftRejected", drift.RejectionReason);
+        Assert.Equal("ContextDriftOrMissingOwnershipRejected", drift.RejectionReason);
 
         var unapproved = validProp with { ApprovedCommandTemplateId = "freeform.shell" };
         var rej = VerifiedActionAuthorizer.ValidateAndAuthorize(unapproved, "proj-A", "dotnet", "sess-1", 5, @"E:\ProjA");
@@ -144,11 +144,11 @@ public sealed class R81EUnifiedFailureWorkflowTests
             Assert.False(marker.DetailsExpandedByDefault);
             Assert.True(marker.CanOpenLocation);
 
-            // Clean existing pane for Project A reuses pane A (not B)
+            // Clean existing pane for Project A reuses pane A (not B) ONLY when explicitly proven Clean
             var panes = new List<ExistingEditorPaneState>
             {
-                new("pane-B", fileB, projB, HasUnsavedChanges: false),
-                new("pane-A", fileA, projA, HasUnsavedChanges: false)
+                new("pane-B", fileB, projB, HasUnsavedChanges: false, BufferState: EditorBufferState.Clean),
+                new("pane-A", fileA, projA, HasUnsavedChanges: false, BufferState: EditorBufferState.Clean)
             };
             var reusePlan = EditorFailureNavigator.PlanNavigation(fileA, 1, 19, projA, panes, "term-pane-1");
             Assert.Equal(EditorNavigationDecisionKind.ReuseExistingCleanPane, reusePlan.Decision);
@@ -181,14 +181,14 @@ public sealed class R81EUnifiedFailureWorkflowTests
             ProjectId: "proj-A", ConsolidatedPlanId: "plan-1", Approved: true, Policy: "strict", Seed: 42,
             SelectedSuiteIds: ["suite-1"], L4RunIds: ["l4-1"]);
 
-        // Never auto-executes on save without explicit user authorization
+        // Never auto-executes on save without explicit user authorization; R8.1E.1 (F-03) always requires a fresh plan
         var unauth = UtavoRerunCoordinator.CreateExplicitRerunRequest(prev, "python", @"E:\db\iso.db", "test_add", previousApprovalStale: false, explicitUserAuthorized: false);
         Assert.False(unauth.CanExecuteNow);
-        Assert.False(unauth.RequiresNewPlan);
+        Assert.True(unauth.RequiresNewPlan);
 
-        // Stale approval forces new plan
+        // Stale approval forces new plan and cannot execute until fresh plan is approved
         var stale = UtavoRerunCoordinator.CreateExplicitRerunRequest(prev, "python", @"E:\db\iso.db", "test_add", previousApprovalStale: true, explicitUserAuthorized: true);
-        Assert.True(stale.CanExecuteNow);
+        Assert.False(stale.CanExecuteNow);
         Assert.True(stale.RequiresNewPlan);
         Assert.Null(stale.PreviousPlanId);
 
@@ -196,7 +196,8 @@ public sealed class R81EUnifiedFailureWorkflowTests
         var noSuite = new UtavoVerifyReceiptSummary(true, false, "run-2", "PASSED", null, "Central only", ProjectId: "proj-A", SelectedSuiteIds: [], L4RunIds: []);
         var cmpNoSuite = UtavoRerunCoordinator.CompareRuns(prev, noSuite, "test_add");
         Assert.False(cmpNoSuite.CanDisplayPassed);
-        Assert.Equal("NO_PROJECT_SUITE_EXECUTED", cmpNoSuite.CurrentVerdict);
+        Assert.Equal("NOT_COMPARABLE", cmpNoSuite.CurrentVerdict);
+        Assert.Equal("CurrentProjectSuiteNotExecuted", cmpNoSuite.IncomparabilityReason);
 
         // Missing evidence -> "Evidence unavailable", never substitutes another run
         var missingBinding = new EvidencePreviewBinding("proj-A", @"E:\ProjA", "run-1", "l4-1", 3, @"E:\Ev\nonexistent_r81e.json");
@@ -352,22 +353,32 @@ public sealed class R81EUnifiedFailureWorkflowTests
             Assert.Equal(Path.GetFullPath(testFile), navPlan.NormalizedFilePath);
             Assert.Contains("+call cursor(4,1)", navPlan.LaunchArguments);
 
-            // 3. Evidence preview ownership resolves Run 1 evidence cleanly
-            var evBinding = new EvidencePreviewBinding(projId, projRoot, crun1, l4Run1, 10, evRun1File);
+            // 3. Evidence preview ownership resolves Run 1 evidence cleanly (with proven run membership)
+            string evRun1Owned = Path.Combine(projRoot, $"evidence_{crun1}_{l4Run1}.json");
+            File.WriteAllText(evRun1Owned, $"{{\"consolidated_run_id\":\"{crun1}\",\"l4_run_id\":\"{l4Run1}\"}}");
+            string evRun2Owned = Path.Combine(projRoot, $"evidence_{crun2}_{l4Run2}.json");
+            File.WriteAllText(evRun2Owned, $"{{\"consolidated_run_id\":\"{crun2}\",\"l4_run_id\":\"{l4Run2}\"}}");
+            var evBinding = new EvidencePreviewBinding(projId, projRoot, crun1, l4Run1, 10, evRun1Owned);
             var evOk = EvidencePreviewOwnership.ResolveForDisplay(evBinding, projId, 10);
             Assert.True(evOk.Available);
 
             // 4. UtavoRerunCoordinator records explicit rerun + fail-to-pass comparison
-            var prevReceipt = new UtavoVerifyReceiptSummary(false, false, crun1, "not_accepted", evRun1File, "L4 failed",
+            var prevReceipt = new UtavoVerifyReceiptSummary(false, false, crun1, "not_accepted", evRun1Owned, "L4 failed",
                 ProjectId: projId, ConsolidatedPlanId: "plan-1", Approved: true, Policy: "qualification_first", Seed: 20260412,
                 SelectedSuiteIds: [suiteId], L4RunIds: [l4Run1]);
-            var currReceipt = new UtavoVerifyReceiptSummary(true, false, crun2, "accepted", evRun1File, "L4 passed",
+            var currReceipt = new UtavoVerifyReceiptSummary(true, false, crun2, "accepted", evRun2Owned, "L4 passed",
                 ProjectId: projId, ConsolidatedPlanId: "plan-2", Approved: true, Policy: "qualification_first", Seed: 20260412,
                 SelectedSuiteIds: [suiteId], L4RunIds: [l4Run2]);
             var rerunReq = UtavoRerunCoordinator.CreateExplicitRerunRequest(prevReceipt, "native:host_runtime", @"E:\db\utavo_isolated_e2e.db", "tests/test_calc.py::test_add_exact", previousApprovalStale: false, explicitUserAuthorized: true);
-            Assert.True(rerunReq.CanExecuteNow);
+            Assert.True(rerunReq.RequiresNewPlan);
+            Assert.False(rerunReq.CanExecuteNow);
             Assert.Contains(suiteId, rerunReq.SuiteSelection);
-            var cmp = UtavoRerunCoordinator.CompareRuns(prevReceipt, currReceipt, "tests/test_calc.py::test_add_exact");
+            var cmp = UtavoRerunCoordinator.CompareRuns(
+                prevReceipt, currReceipt, "tests/test_calc.py::test_add_exact",
+                previousRuntimeId: "native:host_runtime", currentRuntimeId: "native:host_runtime",
+                previousDatabasePath: @"E:\db\utavo_isolated_e2e.db", currentDatabasePath: @"E:\db\utavo_isolated_e2e.db",
+                previousTestOutcomes: new Dictionary<string, string> { ["tests/test_calc.py::test_add_exact"] = "FAILED" },
+                currentTestOutcomes: new Dictionary<string, string> { ["tests/test_calc.py::test_add_exact"] = "PASSED" });
             Assert.True(cmp.CanDisplayPassed);
 
             // 5. All 7 Negative Controls actively exercise rejection paths:

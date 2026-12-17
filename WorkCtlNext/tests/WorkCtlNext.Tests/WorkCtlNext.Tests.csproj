@@ -15,4 +15,7 @@
   <ItemGroup>
     <ProjectReference Include="..\..\src\WorkCtlNext\WorkCtlNext.csproj" />
   </ItemGroup>
+  <ItemGroup>
+    <None Include="Fixtures\evaluator_parity_fixtures.json" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
 </Project>

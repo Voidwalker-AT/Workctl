@@ -1202,6 +1202,18 @@ public partial class MainWindow : Window
                 long? liveAvailableRamMb = SystemResourceProbe.TryGetAvailablePhysicalMemoryMb();
                 IReadOnlyDictionary<string, CommandToolSpec>? liveRuntimeOverrides = _services.ProviderDiscovery.GetCachedToolOverrides();
 
+                long requestTrustGen = ticket.Generation;
+                StreamingTrustState beginTrust = StreamingTrustBoundary.BeginExplaining(requestTrustGen);
+                _ = Dispatcher.BeginInvoke(() =>
+                {
+                    if (!_windowClosed && _assistantGate.IsCurrent(requestTrustGen) && AssistantOverlay.Visibility == Visibility.Visible)
+                    {
+                        TxtAssistantAnswer.Text = beginTrust.DisplayText;
+                        BtnAssistantInsert.IsEnabled = beginTrust.ActionableControlsEnabled;
+                        BtnAssistantCopy.IsEnabled = beginTrust.ActionableControlsEnabled;
+                    }
+                });
+
                 int streamedChunks = 0;
                 long lastStreamUiTick = 0;
                 AssistantResponse result = await _assistantService.AskAsync(
@@ -1224,8 +1236,17 @@ public partial class MainWindow : Window
                             Volatile.Write(ref lastStreamUiTick, nowTick);
                             Dispatcher.BeginInvoke(() =>
                             {
-                                if (!_windowClosed && _assistantGate.IsCurrent(ticket.Generation) && AssistantOverlay.Visibility == Visibility.Visible)
-                                    TxtAssistantAnswer.Text = $"Reasoning locally... ({count} chunks received)";
+                                if (_windowClosed || AssistantOverlay.Visibility != Visibility.Visible) return;
+                                long currentGen = _assistantGate.IsCurrent(requestTrustGen) ? requestTrustGen : requestTrustGen + 1;
+                                StreamingTrustState partialTrust = StreamingTrustBoundary.FromUnverifiedTokenDelta(
+                                    $"Explaining... (unverified stream, {count} chunks - actions disabled until validated)",
+                                    requestTrustGen, currentGen);
+                                if (partialTrust.Phase != StreamingTrustPhase.StaleRejected)
+                                {
+                                    TxtAssistantAnswer.Text = partialTrust.DisplayText;
+                                    BtnAssistantInsert.IsEnabled = partialTrust.ActionableControlsEnabled;
+                                    BtnAssistantCopy.IsEnabled = partialTrust.ActionableControlsEnabled;
+                                }
                             });
                         }
                     }).ConfigureAwait(false);
@@ -1246,8 +1267,17 @@ public partial class MainWindow : Window
         if (_windowClosed || !_assistantGate.IsCurrent(ticket.Generation) || AssistantOverlay.Visibility != Visibility.Visible)
             return;
 
+        bool hostCmdSafe = !resp.Refused &&
+            (string.IsNullOrWhiteSpace(resp.SuggestedCommand) || !VerifiedActionAuthorizer.HasUnsafeShellConstruct(resp.SuggestedCommand, out _));
+        long liveTrustGen = _assistantGate.IsCurrent(ticket.Generation) ? ticket.Generation : ticket.Generation + 1;
+        StreamingTrustState finalTrust = StreamingTrustBoundary.CompleteValidated(resp, hostCmdSafe, ticket.Generation, liveTrustGen);
+        if (finalTrust.Phase == StreamingTrustPhase.StaleRejected)
+            return;
+
         _lastAssistantResponse = resp;
-        TxtAssistantAnswer.Text = resp.Answer;
+        TxtAssistantAnswer.Text = finalTrust.DisplayText;
+        BtnAssistantCopy.IsEnabled = !resp.Refused && !string.IsNullOrWhiteSpace(resp.SuggestedCommand) && hostCmdSafe;
+        BtnAssistantInsert.IsEnabled = finalTrust.InsertionAllowed;
 
         (string badgeText, string badgeBrushKey) = resp.Refused
             ? ("[BLOCKED · SAFETY POLICY]", "AccentErrorBrush")
@@ -1304,14 +1334,27 @@ public partial class MainWindow : Window
 
     private void OnAssistantCopyCommand(object sender, RoutedEventArgs e)
     {
-        if (!string.IsNullOrWhiteSpace(_lastAssistantResponse?.SuggestedCommand))
-            SafeCopyToClipboard(_lastAssistantResponse.SuggestedCommand);
+        if (_lastAssistantResponse is null || string.IsNullOrWhiteSpace(_lastAssistantResponse.SuggestedCommand) || _lastAssistantResponse.Refused)
+            return;
+        if (VerifiedActionAuthorizer.HasUnsafeShellConstruct(_lastAssistantResponse.SuggestedCommand, out string unsafeCopyReason))
+        {
+            TxtAssistantInsertGuard.Text = $"Copy blocked by WorkCtl safety policy ({unsafeCopyReason}).";
+            StatusText.Text = TxtAssistantInsertGuard.Text;
+            return;
+        }
+        SafeCopyToClipboard(_lastAssistantResponse.SuggestedCommand);
     }
 
     private void OnAssistantInsertCommand(object sender, RoutedEventArgs e)
     {
         if (_lastAssistantResponse is null || string.IsNullOrWhiteSpace(_lastAssistantResponse.SuggestedCommand) || _lastAssistantResponse.Refused)
             return;
+        if (VerifiedActionAuthorizer.HasUnsafeShellConstruct(_lastAssistantResponse.SuggestedCommand, out string unsafeInsertReason))
+        {
+            TxtAssistantInsertGuard.Text = $"Blocked by WorkCtl safety policy ({unsafeInsertReason}).";
+            BtnAssistantInsert.IsEnabled = false;
+            return;
+        }
 
         AssistantRequestContext? reqCtx = _lastAssistantResponse.RequestContext;
         ContextRevalidationResult reval = RevalidateAssistantAgainstLiveState(
@@ -1860,6 +1903,156 @@ public partial class MainWindow : Window
 
     private readonly FailureStatusHintTracker _failureHintTracker = new();
 
+    private VerifiedDiagnosticRecord? _activeVerifiedDiagnostic;
+
+
+
+    private void UpdateFailureMarkerUi(VerifiedDiagnosticRecord? diag)
+
+    {
+
+        _activeVerifiedDiagnostic = diag;
+
+        if (diag is null)
+
+        {
+
+            FailureMarkerStrip.Visibility = Visibility.Collapsed;
+
+            TxtFailureMarkerSummary.Text = string.Empty;
+
+            return;
+
+        }
+
+        string loc = diag.HasExactLocation
+
+            ? $"{Path.GetFileName(diag.FilePath)}:{diag.Line}"
+
+            : (!string.IsNullOrWhiteSpace(diag.FilePath) ? Path.GetFileName(diag.FilePath)! : (diag.DiagnosticCode ?? "failure"));
+
+        TxtFailureMarkerSummary.Text = $"{diag.Summary} · {loc}";
+
+        BtnFailureMarkerOpen.Content = diag.HasExactLocation ? "Open failure" : "Open file";
+
+        BtnFailureMarkerOpen.Visibility = !string.IsNullOrWhiteSpace(diag.FilePath) ? Visibility.Visible : Visibility.Collapsed;
+
+        FailureMarkerStrip.Visibility = Visibility.Visible;
+
+    }
+
+
+
+    private void OnFailureMarkerOpenClick(object sender, RoutedEventArgs e)
+
+    {
+
+        VerifiedDiagnosticRecord? diag = _activeVerifiedDiagnostic;
+
+        WorkspaceTabState? ws = _workspaceEngine.ActiveWorkspace;
+
+        if (diag is null || ws is null || string.IsNullOrWhiteSpace(diag.FilePath)) return;
+
+        long gen = ws.ContextGeneration > 0 ? ws.ContextGeneration : 1;
+
+        string activeProj = ws.ProjectId ?? diag.ProjectId ?? "unknown";
+
+        var proposal = new VerifiedActionProposal(
+
+            ActionKind: diag.HasExactLocation ? VerifiedActionKind.OpenFailureLocation : VerifiedActionKind.OpenFileLocation,
+
+            DiagnosticId: diag.DiagnosticId,
+
+            ExpectedProjectId: diag.ProjectId ?? activeProj,
+
+            ExpectedRuntimeId: diag.EffectiveRuntimeId,
+
+            ExpectedSessionId: diag.SessionId,
+
+            ExpectedContextGeneration: diag.ContextGeneration is > 0 ? diag.ContextGeneration : gen,
+
+            TargetFilePath: diag.FilePath,
+
+            TargetLine: diag.HasExactLocation ? diag.Line : null);
+
+        var auth = VerifiedActionAuthorizer.ValidateAndAuthorize(
+
+            proposal, activeProj, diag.EffectiveRuntimeId, diag.SessionId, gen, ws.ProjectRootPath ?? diag.CanonicalProjectRoot);
+
+        if (!auth.IsAllowed)
+
+        {
+
+            StatusText.Text = $"Open failure blocked: {auth.RejectionReason}";
+
+            return;
+
+        }
+
+        OpenEditorPaneInWorkspace(ws.WorkspaceId, diag.FilePath, ws.ProjectRootPath ?? diag.CanonicalProjectRoot, diag.HasExactLocation ? diag.Line : null);
+
+    }
+
+
+
+    private void OnFailureMarkerExplainClick(object sender, RoutedEventArgs e)
+
+    {
+
+        if (_activeVerifiedDiagnostic is not null)
+
+            OpenAssistantForVerifiedDiagnostic(_activeVerifiedDiagnostic);
+
+    }
+
+
+
+    private void OnFailureMarkerDetailsClick(object sender, RoutedEventArgs e)
+
+    {
+
+        VerifiedDiagnosticRecord? d = _activeVerifiedDiagnostic;
+
+        if (d is null) return;
+
+        StatusText.Text = $"Details: Project={d.ProjectId ?? "n/a"} | Runtime={d.EffectiveRuntimeId ?? "n/a"} | Suite={d.SuiteId ?? d.CommandOrSuiteId ?? "n/a"} | Test={d.NamedTestId ?? "n/a"} | Run={d.ConsolidatedRunId ?? "n/a"} | L4={d.L4RunId ?? "n/a"} | Evidence={d.EvidenceReference ?? "n/a"}";
+
+    }
+
+
+
+    private void OnFailureMarkerDismissClick(object sender, RoutedEventArgs e) => UpdateFailureMarkerUi(null);
+
+
+
+    public async void OpenAssistantForVerifiedDiagnostic(VerifiedDiagnosticRecord diag)
+
+    {
+
+        if (_windowClosed || diag is null) return;
+
+        UpdateFailureMarkerUi(diag);
+
+        string excerptNote = string.Empty;
+
+        if (diag.HasExactLocation && !string.IsNullOrWhiteSpace(diag.CanonicalProjectRoot))
+
+        {
+
+            BoundedSourceExcerptResult ex = await DeterministicDiagnosticParser.ReadBoundedSourceExcerptAsync(
+
+                diag.FilePath, diag.Line, diag.CanonicalProjectRoot, evidenceId: diag.EvidenceReference);
+
+            if (ex.Succeeded && !string.IsNullOrWhiteSpace(ex.Excerpt))
+
+                excerptNote = $" [bounded excerpt lines {ex.ReturnedStartLine}-{ex.ReturnedEndLine}]";
+
+        }
+
+        AssistantOverlay.Visibility = Visibility.Visible;
+        AssistantInput.Text = $"Explain verified diagnostic {diag.DiagnosticCode ?? diag.SourceKind.ToString()}: {diag.Summary}{excerptNote}";
+    }
+
     private void ClearActiveFailureStatusHintIfNeeded(bool cleared)
     {
         if (!cleared || _windowClosed)
@@ -1896,9 +2089,73 @@ public partial class MainWindow : Window
                     out bool clearStatus))
             {
                 if (clearStatus)
+                {
                     StatusText.Text = string.Empty;
+                    UpdateFailureMarkerUi(null);
+                }
                 else if (newMessage is not null)
+                {
                     StatusText.Text = newMessage;
+                    WorkspaceTabState? ws = _workspaceEngine.ActiveWorkspace;
+                    string? rootPath = ws?.ProjectRootPath ?? activeTerm.CurrentWorkingDirectory;
+                    long ctxGen = ws?.ContextGeneration > 0 ? ws.ContextGeneration : 1;
+                    var parsedDiags = DeterministicDiagnosticParser.ParseOutput(
+                        assessment.Outcome.SymptomSummary,
+                        assessment.Outcome.KnownCatalogCommandId ?? assessment.Outcome.ObservedCommandCategory,
+                        projectId: ws?.ProjectId ?? assessment.Outcome.ProjectId,
+                        canonicalProjectRoot: rootPath,
+                        windowId: "main",
+                        workspaceId: ws?.WorkspaceId ?? assessment.Outcome.WorkspaceId,
+                        paneId: activeTerm.PaneId,
+                        sessionId: sessionId,
+                        contextGeneration: ctxGen,
+                        consolidatedRunId: assessment.Outcome.VerificationRunId,
+                        l4RunId: assessment.Outcome.VerificationL4RunId,
+                        evidenceReference: assessment.Outcome.EvidenceRef);
+                    if (parsedDiags.Count > 0)
+                    {
+                        UpdateFailureMarkerUi(parsedDiags[0]);
+                    }
+                    else if (!string.IsNullOrWhiteSpace(assessment.Outcome.FailureFilePath) && !string.IsNullOrWhiteSpace(rootPath))
+                    {
+                        string candidatePath = Path.IsPathRooted(assessment.Outcome.FailureFilePath)
+                            ? Path.GetFullPath(assessment.Outcome.FailureFilePath)
+                            : Path.GetFullPath(Path.Combine(rootPath, assessment.Outcome.FailureFilePath));
+                        string? effectiveProjectId = ws?.ProjectId ?? assessment.Outcome.ProjectId;
+                        if (File.Exists(candidatePath) && !VerifiedActionAuthorizer.IsSensitiveOrOutsideProject(candidatePath, rootPath))
+                        {
+                            var outcomeDiag = new VerifiedDiagnosticRecord(
+                                DiagnosticId: $"outcome-{assessment.Outcome.OutcomeId}",
+                                SourceKind: DiagnosticSourceKind.Unknown,
+                                Provenance: DiagnosticProvenance.Observed,
+                                WindowId: "main",
+                                WorkspaceId: ws?.WorkspaceId ?? assessment.Outcome.WorkspaceId,
+                                PaneId: activeTerm.PaneId,
+                                SessionId: sessionId,
+                                ContextGeneration: ctxGen,
+                                ProjectId: effectiveProjectId,
+                                CanonicalProjectRoot: rootPath,
+                                EffectiveRuntimeId: null,
+                                CommandOrSuiteId: assessment.Outcome.KnownCatalogCommandId ?? assessment.Outcome.ObservedCommandCategory,
+                                ConsolidatedRunId: assessment.Outcome.VerificationRunId,
+                                L4RunId: assessment.Outcome.VerificationL4RunId,
+                                DiagnosticCode: assessment.Outcome.ErrorCategory.ToString(),
+                                Severity: "error",
+                                FilePath: candidatePath,
+                                Line: assessment.Outcome.FailureLineNumber is > 0 ? assessment.Outcome.FailureLineNumber : null,
+                                Column: null,
+                                ExpectedValue: null,
+                                ActualValue: null,
+                                EvidenceReference: assessment.Outcome.EvidenceRef,
+                                TimestampUtc: assessment.Outcome.CompletedAtUtc,
+                                Summary: assessment.Outcome.SymptomSummary,
+                                Ownership: new DiagnosticContextBinding(
+                                    effectiveProjectId, rootPath, effectiveProjectId, effectiveProjectId,
+                                    "main", ws?.WorkspaceId ?? assessment.Outcome.WorkspaceId, activeTerm.PaneId, sessionId, ctxGen));
+                            UpdateFailureMarkerUi(outcomeDiag);
+                        }
+                    }
+                }
             }
         });
     }
