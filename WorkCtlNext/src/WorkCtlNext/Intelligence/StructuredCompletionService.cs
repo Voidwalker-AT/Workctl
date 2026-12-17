@@ -317,7 +317,7 @@ public sealed class StructuredCompletionService
                 matchScore: string.IsNullOrEmpty(prefix) ? 35.0 : match,
                 contextBoost: request.EnableContextualRanking && request.Mode == CompletionSurfaceMode.Terminal ? 12.0 : 0.0,
                 workspaceBoost: 0.0,
-                learningBoost: GetLearningBoost(spec.Name, request),
+                learningBoost: GetLearningBoost(spec.Name, request, risk, CommandAvailabilityState.Available),
                 risk: risk,
                 availability: CommandAvailabilityState.Available,
                 explicitlyPrefixed: !string.IsNullOrEmpty(prefix),
@@ -366,7 +366,7 @@ public sealed class StructuredCompletionService
                     matchScore: string.IsNullOrEmpty(prefix) ? 40.0 : match,
                     contextBoost: ctxBoost,
                     workspaceBoost: wsBoost,
-                    learningBoost: GetLearningBoost(tool.ToolId, request),
+                    learningBoost: GetLearningBoost(tool.ToolId, request, CommandRiskLevel.ReadOnly, tool.Availability),
                     risk: CommandRiskLevel.ReadOnly,
                     availability: tool.Availability,
                     explicitlyPrefixed: !string.IsNullOrEmpty(prefix),
@@ -484,7 +484,7 @@ public sealed class StructuredCompletionService
                         matchScore: string.IsNullOrEmpty(prefix) ? 55.0 : match,
                         contextBoost: ctxBoost,
                         workspaceBoost: wsBoost,
-                        learningBoost: GetLearningBoost($"{tool.ToolId} {sub.FullPath}", request),
+                        learningBoost: GetLearningBoost($"{tool.ToolId} {sub.FullPath}", request, sub.Risk, sub.Availability),
                         risk: sub.Risk,
                         availability: sub.Availability,
                         explicitlyPrefixed: !string.IsNullOrEmpty(prefix),
@@ -1164,13 +1164,30 @@ public sealed class StructuredCompletionService
         return 0.0;
     }
 
-    private double GetLearningBoost(string commandStem, StructuredCompletionRequest request)
+    private double GetLearningBoost(
+        string commandStem,
+        StructuredCompletionRequest request,
+        CommandRiskLevel risk = CommandRiskLevel.ReadOnly,
+        CommandAvailabilityState availability = CommandAvailabilityState.Available)
     {
         if (!request.EnableContextualRanking || _learningStore is null)
             return 0.0;
         if (_isLearningEnabled is not null && !_isLearningEnabled())
             return 0.0;
-        return _learningStore.GetHeuristicFrequencyBoost(commandStem, request.Mode.ToString());
+        // Safety & authority invariant: never apply learning or reviewed-preference boosts to
+        // destructive, unavailable, unsupported, or deprecated candidates.
+        if (risk == CommandRiskLevel.Destructive ||
+            availability is CommandAvailabilityState.Unavailable or CommandAvailabilityState.Unsupported or CommandAvailabilityState.Deprecated)
+        {
+            return 0.0;
+        }
+
+        double freqBoost = _learningStore.GetHeuristicFrequencyBoost(commandStem, request.Mode.ToString());
+        double approvedBoost = _learningStore.GetApprovedPreferenceBoost(
+            commandStem,
+            contextKind: request.Mode.ToString(),
+            projectScope: request.ActiveProjectId);
+        return Math.Min(12.0, freqBoost + approvedBoost);
     }
 
     private static CompletionScoreBreakdown BuildBreakdown(

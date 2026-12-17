@@ -1524,14 +1524,44 @@ public sealed class ConPtyTerminalSession : IDisposable
                                 return "$out$esc]133;B$bel"
                             }
                             if (Get-Module -Name PSReadLine -ErrorAction SilentlyContinue) {
-                                Set-PSReadLineKeyHandler -Key Enter -ScriptBlock {
-                                    $esc = [char]27
-                                    $bel = [char]7
-                                    $script:__wcCmdSubmitted = $true
-                                    $script:__wcPreErrCount = $global:Error.Count
-                                    $script:__wcCmdStartMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
-                                    [Console]::Write("$esc]133;C$bel")
+                                $__wcHasCustomEnter = $false
+                                try {
+                                    $__wcHandlers = Get-PSReadLineKeyHandler -Bound -ErrorAction SilentlyContinue | Where-Object { $_.Key -eq 'Enter' }
+                                    if ($__wcHandlers -and $__wcHandlers[0].Function -eq 'CustomAction') {
+                                        $__wcHasCustomEnter = $true
+                                    }
+                                } catch { }
+                                if (-not $__wcHasCustomEnter) {
+                                    Set-PSReadLineKeyHandler -Key Enter -ScriptBlock {
+                                    $__wcBuf = $null
+                                    $__wcCur = 0
+                                    try { [Microsoft.PowerShell.PSConsoleReadLine]::GetBufferState([ref]$__wcBuf, [ref]$__wcCur) } catch { $__wcBuf = '' }
+                                    if (-not [string]::IsNullOrWhiteSpace($__wcBuf)) {
+                                        $esc = [char]27
+                                        $bel = [char]7
+                                        $script:__wcCmdSubmitted = $true
+                                        $script:__wcPreErrCount = $global:Error.Count
+                                        $script:__wcCmdStartMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+                                        $__wcSafeStem = ''
+                                        try {
+                                            $__wcToks = ($__wcBuf.Trim() -split '\s+') | Where-Object { $_ -ne '' }
+                                            if ($__wcToks.Count -ge 1 -and $__wcToks[0] -match '^[A-Za-z0-9._-]+$') {
+                                                $__wcSafeStem = $__wcToks[0]
+                                                if ($__wcToks.Count -ge 2 -and $__wcToks[1] -match '^[A-Za-z0-9._-]+$' -and (-not $__wcToks[1].StartsWith('-'))) {
+                                                    $__wcSafeStem = "$__wcSafeStem $($__wcToks[1])"
+                                                }
+                                            }
+                                        } catch { $__wcSafeStem = '' }
+                                        if (-not [string]::IsNullOrEmpty($__wcSafeStem)) {
+                                            [Console]::Write("$esc]133;C;cmd=$__wcSafeStem$bel")
+                                        } else {
+                                            [Console]::Write("$esc]133;C$bel")
+                                        }
+                                    } else {
+                                        $script:__wcCmdSubmitted = $false
+                                    }
                                     [Microsoft.PowerShell.PSConsoleReadLine]::AcceptLine()
+                                    }
                                 }
                             }
                         } catch { }

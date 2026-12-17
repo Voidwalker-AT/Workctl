@@ -285,7 +285,10 @@ public partial class MainWindow
         int numericTabId = _paneRegistry.AllocateNumericTabId();
         string sessionId = !string.IsNullOrWhiteSpace(pane.SessionId) ? pane.SessionId : $"term-{Guid.NewGuid():N}"[..13];
         string? startDir = ResolvePaneDirectory(ws, pane);
-        var buffer = new VtTerminalBuffer(120, 32, _effectiveSettings.Terminal.ScrollbackCapacity);
+        var buffer = new VtTerminalBuffer(120, 32, _effectiveSettings.Terminal.ScrollbackCapacity)
+        {
+            CaptureTransientCommandOutput = _effectiveSettings.Intelligence.EnableOutcomeAssistance
+        };
         CompletionShellKind intelShellKind = profile switch
         {
             TerminalShellProfile.PowerShell => CompletionShellKind.PowerShell7,
@@ -304,37 +307,64 @@ public partial class MainWindow
         buffer.WorkingDirectoryChanged += newCwd =>
         {
             _services.SessionIntelligence.UpdateSessionContext(sessionId, newCwd: newCwd);
+            if (_services.SessionIntelligence.TryGetSnapshot(sessionId, out SessionIntelligenceContextSnapshot? updatedSnap) &&
+                updatedSnap is not null)
+            {
+                ClearActiveFailureStatusHintIfNeeded(_failureHintTracker.HandleContextChanged(sessionId, updatedSnap.ContextGeneration));
+            }
         };
 
         buffer.CommandLifecycleSignaled += sig =>
         {
             if (!_effectiveSettings.Intelligence.EnableOutcomeAssistance)
                 return;
+
+            // R7.4 Phase B: Bind command execution start (OSC 133;C) to immutable start context.
+            if (sig.Marker == 'C')
+            {
+                _services.SessionIntelligence.BeginCommandExecution(sessionId, sig.SafeCommandHint);
+                return;
+            }
+
             if (sig.Marker != 'D' || sig.IsEmptyPrompt)
                 return;
             if (!_services.SessionIntelligence.TryGetSnapshot(sessionId, out SessionIntelligenceContextSnapshot? snap) || snap is null)
                 return;
 
-            AuthoritativeProjectMapping mapping = SessionIntelligenceRegistry.ResolveAuthoritativeProjectMapping(
-                snap.TerminalCwd,
+            bool hasStartCtx = _services.SessionIntelligence.TryConsumeCommandStartContext(
+                sessionId,
+                out CommandExecutionStartContext? startCtx);
+
+            string? attributionCwd = !string.IsNullOrWhiteSpace(startCtx?.TerminalCwd)
+                ? startCtx.TerminalCwd
+                : snap.TerminalCwd;
+            long attributionGen = startCtx?.ContextGeneration ?? snap.ContextGeneration;
+
+            AuthoritativeProjectMapping mapping = startCtx?.ProjectMapping ?? SessionIntelligenceRegistry.ResolveAuthoritativeProjectMapping(
+                attributionCwd,
                 snap.KnownProjects,
                 snap.KnownUtavoProjectIds);
 
-            bool wasInterrupted = sig.ExitCode is 130 or -1073741510;
+            string? knownCatalogCmdId = startCtx?.KnownCatalogCommandId;
+
+            bool observedInterrupted = sig.ObservedInterruption;
             bool? observedOk = sig.PowerShellOk ?? (sig.ExitCode.HasValue ? sig.ExitCode.Value == 0 : null);
+            string? transientFailureSnippet = observedOk == false ? sig.TransientOutputSnippet : null;
+
             var input = new CommandOutcomeClassificationInput(
                 SessionId: snap.SessionId,
                 WorkspaceId: snap.WorkspaceId,
-                ContextGeneration: snap.ContextGeneration,
-                LifecycleState: wasInterrupted ? CommandLifecycleState.Interrupted : CommandLifecycleState.Completed,
-                KnownCatalogCommandId: null,
+                ContextGeneration: attributionGen,
+                LifecycleState: observedInterrupted ? CommandLifecycleState.Interrupted : CommandLifecycleState.Completed,
+                KnownCatalogCommandId: knownCatalogCmdId,
                 ObservedSuccess: observedOk,
                 NativeExitCode: sig.ExitCode,
                 PowerShellSucceeded: sig.PowerShellOk,
                 NonTerminatingErrorCount: sig.NonTerminatingErrorCount,
-                WasInterrupted: wasInterrupted,
-                TransientEvidenceSnippet: null,
+                WasInterrupted: observedInterrupted,
+                TransientEvidenceSnippet: transientFailureSnippet,
                 Provenance: OutcomeEvidenceProvenance.TerminalOsc133,
+                StartedAtUtc: startCtx?.StartedAtUtc,
                 ElapsedMs: sig.ElapsedMs,
                 ProjectId: mapping.OwningProjectId,
                 ProjectRoot: mapping.OwningProjectRoot,
@@ -343,7 +373,7 @@ public partial class MainWindow
                 ProjectMapping: mapping);
 
             CommandOutcomeAssessment assessment = _services.SharedIntelligence.AssessCommandOutcome(input);
-            _services.SessionIntelligence.RecordSessionOutcome(sessionId, assessment);
+            _services.SessionIntelligence.RecordSessionOutcome(sessionId, assessment, allowMatchedStartContext: hasStartCtx);
         };
 
         var sessionEnvHints = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
@@ -1409,7 +1439,10 @@ public partial class MainWindow
         _pendingPreloadedPreviewByPaneId.Remove(paneId);
         _pendingEditorLineByPaneId.Remove(paneId);
         if (_paneRegistry.GetTerminal(paneId) is TerminalPaneRuntime closingTerm)
+        {
             _services.SessionIntelligence.UnregisterSession(closingTerm.SessionId);
+            ClearActiveFailureStatusHintIfNeeded(_failureHintTracker.HandleSessionClosed(closingTerm.SessionId));
+        }
         _paneRegistry.GetSurface(paneId)?.PreviewControl?.CancelPendingLoad();
         _paneRegistry.DisposePane(paneId);
         if (removed is not null && string.Equals(_activeTerminalRuntime?.PaneId, removed.PaneId, StringComparison.OrdinalIgnoreCase))
@@ -1493,9 +1526,16 @@ public partial class MainWindow
             if (activeGroup?.ActivePane is { } activePane && _paneRegistry.GetTerminal(activePane.PaneId) is { } termRt)
                 SetActiveTerminalRuntime(ws.WorkspaceId, termRt);
             else
+            {
                 _activeTerminalRuntime = GetPreferredTerminalForWorkspace(ws.WorkspaceId);
+                ClearActiveFailureStatusHintIfNeeded(_failureHintTracker.HandleActivePaneChanged(_activeTerminalRuntime?.SessionId, _activeTerminalRuntime?.PaneId));
+            }
         }
-        else _activeTerminalRuntime = null;
+        else
+        {
+            _activeTerminalRuntime = null;
+            ClearActiveFailureStatusHintIfNeeded(_failureHintTracker.HandleActivePaneChanged(null, null));
+        }
 
         RebuildTabStrip();
         if (_activeTerminalRuntime is not null) UpdateProfileFooter(_activeTerminalRuntime);
@@ -1509,6 +1549,7 @@ public partial class MainWindow
     private void SetActiveTerminalRuntime(string workspaceId, TerminalPaneRuntime runtime)
     {
         _activeTerminalRuntime = runtime;
+        ClearActiveFailureStatusHintIfNeeded(_failureHintTracker.HandleActivePaneChanged(runtime.SessionId, runtime.PaneId));
         _lastActiveTerminalByWorkspace[workspaceId] = runtime.PaneId;
         runtime.Dirty = true;
         Title = $"{runtime.Buffer.WindowTitle} \u00B7 {runtime.Label}";

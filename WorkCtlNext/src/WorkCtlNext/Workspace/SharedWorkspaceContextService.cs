@@ -72,13 +72,24 @@ public sealed class SharedWorkspaceContextService : IWorkspaceContextProvider, I
     }
 
     public event EventHandler<SharedProjectContext>? ContextChanged;
+    public event Action<IReadOnlyList<string>>? ChangedPathsObserved;
 
     public void AttachWatcher(WorkspaceWatcherService watcher)
     {
         if (_watcher is not null)
+        {
             _watcher.SnapshotUpdated -= OnWatcherSnapshotUpdated;
+            _watcher.PathsChanged -= OnWatcherPathsChanged;
+        }
         _watcher = watcher;
         _watcher.SnapshotUpdated += OnWatcherSnapshotUpdated;
+        _watcher.PathsChanged += OnWatcherPathsChanged;
+    }
+
+    private void OnWatcherPathsChanged(IReadOnlyList<string> changedPaths)
+    {
+        if (changedPaths.Count > 0)
+            ChangedPathsObserved?.Invoke(changedPaths);
     }
 
     private void OnWatcherSnapshotUpdated(WorkspaceIndexSnapshot snapshot)
@@ -683,7 +694,10 @@ public sealed class SharedWorkspaceContextService : IWorkspaceContextProvider, I
     public void Dispose()
     {
         if (_watcher is not null)
+        {
             _watcher.SnapshotUpdated -= OnWatcherSnapshotUpdated;
+            _watcher.PathsChanged -= OnWatcherPathsChanged;
+        }
         _refreshGate.Dispose();
     }
 }

@@ -334,6 +334,7 @@ public sealed class IntelligenceIpcHandler : IWorkCtlLiveCommandHost
         args.TryGetValue("catalogSubcommandId", out string? catalogSubcommandId);
         args.TryGetValue("suggestionId", out string? suggestionId);
         args.TryGetValue("suggestionCategory", out string? suggestionCategory);
+        args.TryGetValue("predictionSessionId", out string? predictionSessionId);
 
         // Strictly record ONLY validated structural catalog identifiers and lifecycle kind (never raw buffers/arguments/paths).
         bool recorded = _learningStore.RecordStructuralFeedback(
@@ -344,7 +345,8 @@ public sealed class IntelligenceIpcHandler : IWorkCtlLiveCommandHost
             catalogCommandId: catalogCommandId,
             catalogSubcommandId: catalogSubcommandId,
             suggestionId: suggestionId,
-            suggestionCategory: suggestionCategory);
+            suggestionCategory: suggestionCategory,
+            predictionSessionId: predictionSessionId);
 
         return new IpcResponseEnvelope(
             ProtocolVersion: IpcProtocol.ProtocolVersion,

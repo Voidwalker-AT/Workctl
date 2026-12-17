@@ -764,7 +764,12 @@ public static class DeterministicWorkCtlAdvisor
         return false;
     }
 
-    public static AssistantResponse Answer(string query, WorkstationContextSnapshot context, WorkspaceIndexSnapshot? workspaceIndex = null)
+    public static AssistantResponse Answer(
+        string query,
+        WorkstationContextSnapshot context,
+        WorkspaceIndexSnapshot? workspaceIndex = null,
+        WorkCtlNext.Intelligence.CommandOutcomeAssessment? latestOutcome = null,
+        bool latestOutcomeIsCurrentContext = true)
     {
         string q = (query ?? string.Empty).Trim();
         if (string.IsNullOrEmpty(q))
@@ -796,6 +801,12 @@ public static class DeterministicWorkCtlAdvisor
                 Evidence: ["policy:safety-guard"],
                 Refused: true,
                 AnswerSource: "SafetyRefusal");
+        }
+
+        // R7.4 Phase C: Grounded outcome-diagnosis intent ("Why did this fail?", "What should I do next?").
+        if (WorkCtlAssistantService.IsOutcomeDiagnosisQuery(q))
+        {
+            return WorkCtlAssistantService.BuildGroundedOutcomeAnswer(context, latestOutcome, latestOutcomeIsCurrentContext);
         }
 
         // Explicit intent classification gate (prevents greetings/conversation from triggering unrelated shell commands)
@@ -1859,17 +1870,136 @@ public sealed class WorkCtlAssistantService
     private static readonly Regex UlvoCommandRegex = new(@"\bulvo\s+([A-Za-z0-9_-]+)", RegexOptions.IgnoreCase | RegexOptions.Compiled);
     private static readonly Regex UtavoCommandRegex = new(@"\butavo\s+([A-Za-z0-9_-]+)", RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
+    internal static bool IsOutcomeDiagnosisQuery(string query)
+    {
+        string lower = query.ToLowerInvariant();
+        return lower.Contains("why did this fail") ||
+               lower.Contains("why did that fail") ||
+               lower.Contains("why did it fail") ||
+               lower.Contains("why did the last command fail") ||
+               lower.Contains("what failed") ||
+               lower.Contains("what went wrong") ||
+               lower.Contains("last error") ||
+               lower.Contains("last failure") ||
+               lower.Contains("what should i do next") ||
+               lower.Contains("how do i fix this") ||
+               lower.Contains("how to fix this");
+    }
+
+    internal static AssistantResponse BuildGroundedOutcomeAnswer(
+        WorkstationContextSnapshot context,
+        WorkCtlNext.Intelligence.CommandOutcomeAssessment? latestOutcome,
+        bool latestOutcomeIsCurrentContext)
+    {
+        if (latestOutcome is null)
+        {
+            return new AssistantResponse(
+                Answer: "No recent command outcome has been observed in the active terminal session. Run a command in the active terminal or paste the specific error if you want targeted help.",
+                SuggestedCommand: null,
+                Shell: context.ShellProfile,
+                WorkingDirectory: context.WorkingDirectory,
+                Provider: "workctl-outcome-intelligence",
+                Prerequisites: [],
+                Risk: "ReadOnly",
+                Explanation: "Grounded check found no recorded outcome for this session; WorkCtl Assistant does not fabricate failure causes.",
+                Evidence: ["outcome:none"],
+                Uncertainty: "No observed terminal command outcome is currently available for this session.",
+                AnswerSource: "DeterministicGuidance");
+        }
+
+        WorkCtlNext.Intelligence.CommandOutcomeRecord rec = latestOutcome.Outcome;
+        if (rec.ObservedSuccess == true)
+        {
+            return new AssistantResponse(
+                Answer: $"The last observed command in this session succeeded (category: {rec.ObservedCommandCategory}, exit code: {rec.NativeExitCode?.ToString() ?? "0"}). No recovery action is needed.",
+                SuggestedCommand: null,
+                Shell: context.ShellProfile,
+                WorkingDirectory: context.WorkingDirectory,
+                Provider: "workctl-outcome-intelligence",
+                Prerequisites: [],
+                Risk: "ReadOnly",
+                Explanation: latestOutcome.ClassificationReason,
+                Evidence: [$"outcome:{rec.OutcomeId}", $"category:{rec.ObservedCommandCategory}"],
+                AnswerSource: "DeterministicGuidance");
+        }
+
+        var firstSafeInsert = latestOutcome.Recommendations.FirstOrDefault(r =>
+            string.Equals(r.ActionKind, "InsertCommand", StringComparison.OrdinalIgnoreCase) &&
+            !string.IsNullOrWhiteSpace(r.InsertCommand) &&
+            r.Risk != WorkCtlNext.Intelligence.CommandRiskLevel.Destructive);
+
+        var answerParts = new List<string>();
+        if (!latestOutcomeIsCurrentContext)
+        {
+            answerParts.Add("[Historical session outcome from a previous working directory/context]");
+        }
+        answerParts.Add($"Observed {rec.ErrorCategory} ({rec.Certainty}): {rec.SymptomSummary}");
+        if (!string.IsNullOrWhiteSpace(rec.FailureFilePath))
+        {
+            string loc = rec.FailureLineNumber.HasValue
+                ? $"{rec.FailureFilePath}:{rec.FailureLineNumber.Value}"
+                : rec.FailureFilePath;
+            answerParts.Add($"Location: {loc}.");
+        }
+        if (latestOutcome.Recommendations.Count > 0)
+        {
+            answerParts.Add("Recommended next steps:");
+            foreach (var r in latestOutcome.Recommendations.Take(3))
+            {
+                answerParts.Add($"- {r.Title}: {r.GroundingReason}");
+            }
+        }
+        else
+        {
+            answerParts.Add("No safe deterministic recovery command could be derived from the observed evidence.");
+        }
+
+        var evidence = new List<string>
+        {
+            $"outcome:{rec.OutcomeId}",
+            $"error_category:{rec.ErrorCategory}",
+            $"certainty:{rec.Certainty}",
+            $"provenance:{rec.Provenance}"
+        };
+        if (!string.IsNullOrWhiteSpace(rec.ProjectId))
+            evidence.Add($"project:{rec.ProjectId}");
+        if (!latestOutcomeIsCurrentContext)
+            evidence.Add("context:historical_prior_cwd");
+
+        return new AssistantResponse(
+            Answer: string.Join(Environment.NewLine, answerParts),
+            SuggestedCommand: latestOutcomeIsCurrentContext ? firstSafeInsert?.InsertCommand : null,
+            Shell: context.ShellProfile,
+            WorkingDirectory: context.WorkingDirectory,
+            Provider: "workctl-outcome-intelligence",
+            Prerequisites: [],
+            Risk: firstSafeInsert is not null && latestOutcomeIsCurrentContext ? "SafeCommand" : "ReadOnly",
+            Explanation: latestOutcome.ClassificationReason,
+            Evidence: evidence,
+            Uncertainty: rec.Certainty == WorkCtlNext.Intelligence.DiagnosticCertainty.VerifiedCause
+                ? (latestOutcomeIsCurrentContext ? null : "This failure came from a prior directory context; command insertion is withheld until confirmed in the current directory.")
+                : "Root cause is inferred or partially known from bounded terminal signals; review before running any command.",
+            AnswerSource: firstSafeInsert is not null && latestOutcomeIsCurrentContext ? "VerifiedCommand" : "DeterministicGuidance");
+    }
+
     public async Task<AssistantResponse> AskAsync(
         string query,
         WorkstationContextSnapshot context,
         bool useLocalLlm = true,
         CancellationToken cancellationToken = default,
         AssistantRequestContext? requestContext = null,
-        WorkspaceIndexSnapshot? workspaceIndex = null)
+        WorkspaceIndexSnapshot? workspaceIndex = null,
+        WorkCtlNext.Intelligence.CommandOutcomeAssessment? latestOutcome = null,
+        bool latestOutcomeIsCurrentContext = true)
     {
         // Always run deterministic safety & baseline first so unsafe/injection requests are refused immediately
         // and verified deterministic facts/commands are never degraded by a small local LLM.
-        AssistantResponse deterministic = DeterministicWorkCtlAdvisor.Answer(query, context, workspaceIndex) with
+        AssistantResponse deterministic = DeterministicWorkCtlAdvisor.Answer(
+            query,
+            context,
+            workspaceIndex,
+            latestOutcome,
+            latestOutcomeIsCurrentContext) with
         {
             RequestContext = requestContext
         };

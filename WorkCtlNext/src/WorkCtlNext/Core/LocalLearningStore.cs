@@ -4,6 +4,27 @@ using System.Text.Json;
 
 namespace WorkCtlNext.Core;
 
+public enum LearningReviewState
+{
+    Candidate,
+    PendingReview,
+    Approved,
+    Rejected
+}
+
+public sealed record ReviewedLearningCandidate(
+    string CandidateId,
+    string CommandStem,
+    string ContextKind,
+    int AcceptedCount,
+    int SucceededCount,
+    int FailedCount,
+    LearningReviewState State,
+    DateTimeOffset CreatedAtUtc,
+    DateTimeOffset UpdatedAtUtc,
+    string? ReviewNote = null,
+    string? ProjectScope = null);
+
 public sealed record LocalUsageEvent(
     string CommandStem,
     string ContextKind,
@@ -14,7 +35,8 @@ public sealed record LocalUsageEvent(
     string? CatalogCommandId = null,
     string? CatalogSubcommandId = null,
     string? SuggestionId = null,
-    string? SuggestionCategory = null);
+    string? SuggestionCategory = null,
+    string? PredictionSessionId = null);
 
 public sealed record LocalLearningStats(
     bool Enabled,
@@ -34,7 +56,9 @@ public sealed class LocalLearningStore
     private const int MaxStoredEvents = 500;
     private readonly object _lock = new();
     private readonly string _storagePath;
+    private readonly string _reviewCandidatesPath;
     private readonly List<LocalUsageEvent> _events = [];
+    private readonly List<ReviewedLearningCandidate> _reviewCandidates = [];
     private bool _enabled;
 
     public LocalLearningStore(string? storagePath = null, bool enabled = false)
@@ -45,6 +69,10 @@ public sealed class LocalLearningStore
                 "WorkCtlNext",
                 "local_learning_events.json")
             : storagePath;
+        string? dir = Path.GetDirectoryName(_storagePath);
+        _reviewCandidatesPath = string.IsNullOrWhiteSpace(dir)
+            ? "reviewed_learning_candidates.json"
+            : Path.Combine(dir, "reviewed_learning_candidates.json");
         _enabled = enabled;
     }
 
@@ -73,7 +101,8 @@ public sealed class LocalLearningStore
         string? catalogCommandId = null,
         string? catalogSubcommandId = null,
         string? suggestionId = null,
-        string? suggestionCategory = null)
+        string? suggestionCategory = null,
+        string? predictionSessionId = null)
     {
         lock (_lock)
         {
@@ -85,6 +114,7 @@ public sealed class LocalLearningStore
                 "returned" => "Returned",
                 "displayed" => "Displayed",
                 "accepted" => "Accepted",
+                "editedafteracceptance" => "EditedAfterAcceptance",
                 "rejected" => "Rejected",
                 "submitted" => "Submitted",
                 "executed" => "Executed",
@@ -108,6 +138,7 @@ public sealed class LocalLearningStore
 
             string? safeSuggestionId = SanitizeIdentifier(suggestionId, 64);
             string? safeCategory = SanitizeIdentifier(suggestionCategory, 40);
+            string? safePredSessionId = SanitizeIdentifier(predictionSessionId, 48);
 
             // Strictly count ONLY explicit 'Accepted' events as positive acceptance (never duplicate with Executed/Succeeded).
             bool countsAsAccepted = normalizedKind == "Accepted";
@@ -122,7 +153,8 @@ public sealed class LocalLearningStore
                 CatalogCommandId: validatedCommandId,
                 CatalogSubcommandId: validatedSubcommandId,
                 SuggestionId: safeSuggestionId,
-                SuggestionCategory: safeCategory));
+                SuggestionCategory: safeCategory,
+                PredictionSessionId: safePredSessionId));
 
             if (_events.Count > MaxStoredEvents)
                 _events.RemoveRange(0, _events.Count - MaxStoredEvents);
@@ -307,15 +339,145 @@ public sealed class LocalLearningStore
             return _events.ToArray();
     }
 
+    /// <summary>
+    /// R7.4 Phase D: Reviewed learning candidate lifecycle (Candidate -> PendingReview -> Approved/Rejected).
+    /// Zero automatic promotion and zero automatic model training; only explicitly Approved candidates
+    /// may contribute a bounded deterministic tie-breaker boost (0..4.0).
+    /// </summary>
+    public IReadOnlyList<ReviewedLearningCandidate> GetReviewCandidates()
+    {
+        lock (_lock)
+            return _reviewCandidates.ToArray();
+    }
+
+    public ReviewedLearningCandidate? ProposeCandidateForReview(
+        string commandTextOrStem,
+        string contextKind = "general",
+        string? projectScope = null)
+    {
+        lock (_lock)
+        {
+            if (!TryResolveValidatedStructuralIdentity(
+                    commandTextOrStem,
+                    explicitCommandId: null,
+                    explicitSubcommandId: null,
+                    out _,
+                    out _,
+                    out string validatedStem))
+            {
+                return null;
+            }
+
+            string normCtx = string.IsNullOrWhiteSpace(contextKind) ? "general" : contextKind.Trim();
+            string? normProject = string.IsNullOrWhiteSpace(projectScope) ? null : projectScope.Trim();
+            int accepted = _events.Count(e => e.EventKind == "Accepted" && string.Equals(e.CommandStem, validatedStem, StringComparison.OrdinalIgnoreCase));
+            int succeeded = _events.Count(e => e.EventKind == "Succeeded" && string.Equals(e.CommandStem, validatedStem, StringComparison.OrdinalIgnoreCase));
+            int failed = _events.Count(e => e.EventKind == "Failed" && string.Equals(e.CommandStem, validatedStem, StringComparison.OrdinalIgnoreCase));
+
+            int existingIdx = _reviewCandidates.FindIndex(c =>
+                string.Equals(c.CommandStem, validatedStem, StringComparison.OrdinalIgnoreCase) &&
+                string.Equals(c.ContextKind, normCtx, StringComparison.OrdinalIgnoreCase) &&
+                string.Equals(c.ProjectScope ?? string.Empty, normProject ?? string.Empty, StringComparison.OrdinalIgnoreCase));
+
+            DateTimeOffset now = DateTimeOffset.UtcNow;
+            if (existingIdx >= 0)
+            {
+                ReviewedLearningCandidate existing = _reviewCandidates[existingIdx];
+                ReviewedLearningCandidate updated = existing with
+                {
+                    AcceptedCount = accepted,
+                    SucceededCount = succeeded,
+                    FailedCount = failed,
+                    UpdatedAtUtc = now
+                };
+                _reviewCandidates[existingIdx] = updated;
+                TryPersistLocked();
+                return updated;
+            }
+
+            var candidate = new ReviewedLearningCandidate(
+                CandidateId: "rlc-" + Guid.NewGuid().ToString("N")[..10],
+                CommandStem: validatedStem,
+                ContextKind: normCtx,
+                AcceptedCount: accepted,
+                SucceededCount: succeeded,
+                FailedCount: failed,
+                State: LearningReviewState.PendingReview,
+                CreatedAtUtc: now,
+                UpdatedAtUtc: now,
+                ReviewNote: null,
+                ProjectScope: normProject);
+            _reviewCandidates.Add(candidate);
+            TryPersistLocked();
+            return candidate;
+        }
+    }
+
+    public bool SetCandidateReviewState(string candidateId, LearningReviewState newState, string? reviewNote = null)
+    {
+        if (string.IsNullOrWhiteSpace(candidateId))
+            return false;
+
+        lock (_lock)
+        {
+            int idx = _reviewCandidates.FindIndex(c => string.Equals(c.CandidateId, candidateId.Trim(), StringComparison.OrdinalIgnoreCase));
+            if (idx < 0)
+                return false;
+
+            _reviewCandidates[idx] = _reviewCandidates[idx] with
+            {
+                State = newState,
+                UpdatedAtUtc = DateTimeOffset.UtcNow,
+                ReviewNote = string.IsNullOrWhiteSpace(reviewNote) ? null : reviewNote.Trim()
+            };
+            TryPersistLocked();
+            return true;
+        }
+    }
+
+    /// <summary>
+    /// Returns a bounded tie-breaker boost (0.0..4.0) STRICTLY for explicitly user-Approved candidates.
+    /// Candidate, PendingReview, Rejected, disabled, and other-project-scoped items always return 0.0.
+    /// </summary>
+    public double GetApprovedPreferenceBoost(string commandText, string? contextKind = null, string? projectScope = null)
+    {
+        lock (_lock)
+        {
+            if (!_enabled || _reviewCandidates.Count == 0 || string.IsNullOrWhiteSpace(commandText))
+                return 0.0;
+
+            string stem = ExtractSafeCommandStem(commandText);
+            if (string.IsNullOrEmpty(stem))
+                return 0.0;
+
+            string? normProject = string.IsNullOrWhiteSpace(projectScope) ? null : projectScope.Trim();
+
+            ReviewedLearningCandidate? approved = _reviewCandidates.FirstOrDefault(c =>
+                c.State == LearningReviewState.Approved &&
+                string.Equals(c.CommandStem, stem, StringComparison.OrdinalIgnoreCase) &&
+                (string.IsNullOrWhiteSpace(contextKind) ||
+                 string.Equals(c.ContextKind, contextKind, StringComparison.OrdinalIgnoreCase) ||
+                 string.Equals(c.ContextKind, "general", StringComparison.OrdinalIgnoreCase)) &&
+                (string.IsNullOrWhiteSpace(c.ProjectScope) ||
+                 (!string.IsNullOrWhiteSpace(normProject) &&
+                  string.Equals(c.ProjectScope, normProject, StringComparison.OrdinalIgnoreCase))));
+
+            return approved is not null ? 4.0 : 0.0;
+        }
+    }
+
     public void Clear()
     {
         lock (_lock)
         {
             _events.Clear();
+            _reviewCandidates.Clear();
             try
             {
                 if (File.Exists(_storagePath))
                     File.Delete(_storagePath);
+                if (File.Exists(_reviewCandidatesPath))
+                    File.Delete(_reviewCandidatesPath);
             }
             catch
             {
@@ -328,14 +490,23 @@ public sealed class LocalLearningStore
         lock (_lock)
         {
             _events.Clear();
+            _reviewCandidates.Clear();
             try
             {
-                if (!File.Exists(_storagePath))
-                    return;
-                string json = File.ReadAllText(_storagePath);
-                List<LocalUsageEvent>? loaded = JsonSerializer.Deserialize<List<LocalUsageEvent>>(json);
-                if (loaded is not null)
-                    _events.AddRange(loaded.TakeLast(MaxStoredEvents));
+                if (File.Exists(_storagePath))
+                {
+                    string json = File.ReadAllText(_storagePath);
+                    List<LocalUsageEvent>? loaded = JsonSerializer.Deserialize<List<LocalUsageEvent>>(json);
+                    if (loaded is not null)
+                        _events.AddRange(loaded.TakeLast(MaxStoredEvents));
+                }
+                if (File.Exists(_reviewCandidatesPath))
+                {
+                    string rjson = File.ReadAllText(_reviewCandidatesPath);
+                    List<ReviewedLearningCandidate>? loadedCands = JsonSerializer.Deserialize<List<ReviewedLearningCandidate>>(rjson);
+                    if (loadedCands is not null)
+                        _reviewCandidates.AddRange(loadedCands);
+                }
             }
             catch
             {
@@ -352,6 +523,11 @@ public sealed class LocalLearningStore
                 Directory.CreateDirectory(dir);
             string json = JsonSerializer.Serialize(_events, JsonDefaults.Compact);
             File.WriteAllText(_storagePath, json, new UTF8Encoding(false));
+            if (_reviewCandidates.Count > 0 || File.Exists(_reviewCandidatesPath))
+            {
+                string rjson = JsonSerializer.Serialize(_reviewCandidates, JsonDefaults.Compact);
+                File.WriteAllText(_reviewCandidatesPath, rjson, new UTF8Encoding(false));
+            }
         }
         catch
         {

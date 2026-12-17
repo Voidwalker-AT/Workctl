@@ -46,7 +46,10 @@ public sealed record VtCommandLifecycleSignal(
     bool? PowerShellOk,
     int NonTerminatingErrorCount,
     long? ElapsedMs,
-    bool IsEmptyPrompt);
+    bool IsEmptyPrompt,
+    string? SafeCommandHint = null,
+    string? TransientOutputSnippet = null,
+    bool ObservedInterruption = false);
 
 /// <summary>
 /// Thread-safe VT100/ANSI screen buffer with scrollback ring, SGR 16/256/TrueColor support,
@@ -141,7 +144,18 @@ public sealed class VtTerminalBuffer
     /// </summary>
     public event Action<VtCommandLifecycleSignal>? CommandLifecycleSignaled;
 
-    private readonly List<VtCommandLifecycleSignal> _pendingLifecycleSignals = [];
+    private readonly List<(bool IsCwd, string? Cwd, VtCommandLifecycleSignal? Signal)> _pendingOrderedEvents = [];
+    private readonly StringBuilder _commandOutputBuffer = new();
+    private bool _capturingCommandOutput;
+    private int _capturedCommandOutputLines;
+    public const int MaxCapturedCommandOutputChars = 4096;
+    public const int MaxCapturedCommandOutputLines = 32;
+
+    /// <summary>
+    /// Opt-in flag (default false) to capture bounded in-memory transient text strictly between
+    /// OSC 133;C and OSC 133;D (never persisted; cleared on 133;A/B/C and alternate screen).
+    /// </summary>
+    public bool CaptureTransientCommandOutput { get; set; }
     public bool CursorVisible { get { lock (_lock) return _cursorVisible; } }
     public bool IsAlternateScreen { get { lock (_lock) return _isAlternateScreen; } }
     public bool ApplicationCursorKeys { get { lock (_lock) return _applicationCursorKeys; } }
@@ -275,36 +289,33 @@ public sealed class VtTerminalBuffer
         if (string.IsNullOrEmpty(text))
             return;
 
-        string? cwdBefore;
-        string? cwdAfter;
-        List<VtCommandLifecycleSignal>? emittedSignals = null;
+        List<(bool IsCwd, string? Cwd, VtCommandLifecycleSignal? Signal)>? orderedEvents = null;
         lock (_lock)
         {
-            cwdBefore = _currentWorkingDirectory;
-            _pendingLifecycleSignals.Clear();
+            _pendingOrderedEvents.Clear();
             foreach (char ch in text)
             {
                 ProcessChar(ch);
             }
-            cwdAfter = _currentWorkingDirectory;
-            if (_pendingLifecycleSignals.Count > 0)
+            if (_pendingOrderedEvents.Count > 0)
             {
-                emittedSignals = [.. _pendingLifecycleSignals];
-                _pendingLifecycleSignals.Clear();
+                orderedEvents = [.. _pendingOrderedEvents];
+                _pendingOrderedEvents.Clear();
             }
         }
 
-        if (!string.IsNullOrWhiteSpace(cwdAfter) &&
-            !string.Equals(cwdBefore, cwdAfter, StringComparison.OrdinalIgnoreCase))
+        if (orderedEvents is not null)
         {
-            WorkingDirectoryChanged?.Invoke(cwdAfter);
-        }
-
-        if (emittedSignals is not null)
-        {
-            foreach (VtCommandLifecycleSignal sig in emittedSignals)
+            foreach (var ev in orderedEvents)
             {
-                CommandLifecycleSignaled?.Invoke(sig);
+                if (ev.IsCwd && !string.IsNullOrWhiteSpace(ev.Cwd))
+                {
+                    WorkingDirectoryChanged?.Invoke(ev.Cwd);
+                }
+                else if (ev.Signal is not null)
+                {
+                    CommandLifecycleSignaled?.Invoke(ev.Signal);
+                }
             }
         }
     }
@@ -765,7 +776,18 @@ public sealed class VtTerminalBuffer
             case ParseState.Normal:
                 if (ch == '\u001b') { _state = ParseState.Escape; return; }
                 if (ch == '\r') { _cursorX = 0; return; }
-                if (ch == '\n') { NewLine(); return; }
+                if (ch == '\n')
+                {
+                    if (_capturingCommandOutput && !_isAlternateScreen &&
+                        _commandOutputBuffer.Length < MaxCapturedCommandOutputChars &&
+                        _capturedCommandOutputLines < MaxCapturedCommandOutputLines)
+                    {
+                        _commandOutputBuffer.Append('\n');
+                        _capturedCommandOutputLines++;
+                    }
+                    NewLine();
+                    return;
+                }
                 if (ch == '\b') { if (_cursorX > 0) _cursorX--; return; }
                 if (ch == '\t')
                 {
@@ -776,6 +798,12 @@ public sealed class VtTerminalBuffer
                 if (ch == '\a') return;
                 if (ch >= ' ')
                 {
+                    if (_capturingCommandOutput && !_isAlternateScreen &&
+                        _commandOutputBuffer.Length < MaxCapturedCommandOutputChars &&
+                        _capturedCommandOutputLines < MaxCapturedCommandOutputLines)
+                    {
+                        _commandOutputBuffer.Append(ch);
+                    }
                     PutChar(ch);
                 }
                 return;
@@ -947,6 +975,9 @@ public sealed class VtTerminalBuffer
         _grid = new TerminalCell[_rows, _cols];
         _gridSoftWrapped = new bool[_rows];
         _isAlternateScreen = true;
+        _capturingCommandOutput = false;
+        _commandOutputBuffer.Clear();
+        _capturedCommandOutputLines = 0;
         _bufferGeneration++;
         _scrollTop = 0;
         _scrollBottom = _rows - 1;
@@ -1018,8 +1049,11 @@ public sealed class VtTerminalBuffer
         {
             // ConPTY / Windows Terminal OSC 9;9;<cwd> working directory notification
             string cwd = payload[4..].Trim().Trim('"');
-            if (!string.IsNullOrEmpty(cwd))
+            if (!string.IsNullOrEmpty(cwd) && !string.Equals(_currentWorkingDirectory, cwd, StringComparison.OrdinalIgnoreCase))
+            {
                 _currentWorkingDirectory = cwd;
+                _pendingOrderedEvents.Add((true, cwd, null));
+            }
         }
         else if (payload.StartsWith("7;", StringComparison.Ordinal))
         {
@@ -1027,8 +1061,11 @@ public sealed class VtTerminalBuffer
             if (Uri.TryCreate(uriText, UriKind.Absolute, out Uri? uri) && uri.IsFile)
             {
                 string localPath = uri.LocalPath;
-                if (!string.IsNullOrEmpty(localPath))
+                if (!string.IsNullOrEmpty(localPath) && !string.Equals(_currentWorkingDirectory, localPath, StringComparison.OrdinalIgnoreCase))
+                {
                     _currentWorkingDirectory = localPath;
+                    _pendingOrderedEvents.Add((true, localPath, null));
+                }
             }
         }
         else if (payload.StartsWith("133;", StringComparison.Ordinal))
@@ -1045,27 +1082,58 @@ public sealed class VtTerminalBuffer
                     case 'A':
                         _promptState = ShellPromptState.PromptReady;
                         _hasCommandInputStart = false;
+                        _capturingCommandOutput = false;
+                        _commandOutputBuffer.Clear();
+                        _capturedCommandOutputLines = 0;
                         _promptSequenceCount++;
                         break;
                     case 'B':
                         _promptState = ShellPromptState.CommandEditing;
                         _hasCommandInputStart = true;
+                        _capturingCommandOutput = false;
+                        _commandOutputBuffer.Clear();
+                        _capturedCommandOutputLines = 0;
                         _commandInputStartRow = _cursorY;
                         _commandInputStartCol = _cursorX;
                         break;
                     case 'C':
                         _promptState = ShellPromptState.CommandRunning;
                         _hasCommandInputStart = false;
-                        _pendingLifecycleSignals.Add(new VtCommandLifecycleSignal('C', null, null, 0, null, false));
+                        _commandOutputBuffer.Clear();
+                        _capturedCommandOutputLines = 0;
+                        _capturingCommandOutput = CaptureTransientCommandOutput && !_isAlternateScreen;
+                        string? safeCmdHint = null;
+                        string[] cParts = body.Split(';', StringSplitOptions.RemoveEmptyEntries);
+                        for (int i = 1; i < cParts.Length; i++)
+                        {
+                            string tok = cParts[i].Trim();
+                            if (tok.StartsWith("cmd=", StringComparison.OrdinalIgnoreCase))
+                            {
+                                safeCmdHint = SanitizeSafeCommandHint(tok[4..]);
+                            }
+                        }
+                        _pendingOrderedEvents.Add((false, null, new VtCommandLifecycleSignal('C', null, null, 0, null, false, safeCmdHint)));
                         break;
                     case 'D':
                         _promptState = ShellPromptState.PromptReady;
                         _hasCommandInputStart = false;
+                        string? capturedSnippet = null;
+                        if (_capturingCommandOutput && _commandOutputBuffer.Length > 0)
+                        {
+                            capturedSnippet = _commandOutputBuffer.ToString().Trim();
+                            if (string.IsNullOrWhiteSpace(capturedSnippet))
+                                capturedSnippet = null;
+                        }
+                        _capturingCommandOutput = false;
+                        _commandOutputBuffer.Clear();
+                        _capturedCommandOutputLines = 0;
+
                         int? parsedEc = null;
                         bool? parsedOk = null;
                         int parsedErrDelta = 0;
                         long? parsedMs = null;
                         bool isEmpty = false;
+                        bool observedInt = false;
                         string[] dParts = body.Split(';', StringSplitOptions.RemoveEmptyEntries);
                         for (int i = 1; i < dParts.Length; i++)
                         {
@@ -1093,12 +1161,41 @@ public sealed class VtTerminalBuffer
                             {
                                 parsedMs = Math.Max(0, msVal);
                             }
+                            else if (tok.StartsWith("int=", StringComparison.OrdinalIgnoreCase))
+                            {
+                                string v = tok[4..];
+                                observedInt = v == "1" || v.Equals("true", StringComparison.OrdinalIgnoreCase);
+                            }
                         }
-                        _pendingLifecycleSignals.Add(new VtCommandLifecycleSignal('D', parsedEc, parsedOk, parsedErrDelta, parsedMs, isEmpty));
+                        _pendingOrderedEvents.Add((false, null, new VtCommandLifecycleSignal(
+                            'D',
+                            parsedEc,
+                            parsedOk,
+                            parsedErrDelta,
+                            parsedMs,
+                            isEmpty,
+                            SafeCommandHint: null,
+                            TransientOutputSnippet: isEmpty ? null : capturedSnippet,
+                            ObservedInterruption: observedInt)));
                         break;
                 }
             }
         }
+    }
+
+    private static string? SanitizeSafeCommandHint(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw))
+            return null;
+        var sb = new StringBuilder(Math.Min(raw.Length, 48));
+        foreach (char c in raw.Trim())
+        {
+            if (sb.Length >= 48) break;
+            if (char.IsLetterOrDigit(c) || c is '.' or '-' or '_' or ' ')
+                sb.Append(c);
+        }
+        string cleaned = sb.ToString().Trim();
+        return string.IsNullOrWhiteSpace(cleaned) ? null : cleaned;
     }
 
     private void HandleCsi(char finalChar, string rawParams)

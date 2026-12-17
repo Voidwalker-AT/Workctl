@@ -27,6 +27,7 @@ public sealed class WorkspaceWatcherService : IDisposable
     private WorkspaceIndexSnapshot _current;
 
     public event Action<WorkspaceIndexSnapshot>? SnapshotUpdated;
+    public event Action<IReadOnlyList<string>>? PathsChanged;
 
     public WorkspaceIndexSnapshot CurrentSnapshot
     {
@@ -172,11 +173,23 @@ public sealed class WorkspaceWatcherService : IDisposable
         if (_disposed) return;
         bool hadOverflow = _overflowOccurred;
         _overflowOccurred = false;
-        int drained = _pendingPaths.Count;
+        string[] drainedPaths = _pendingPaths.Keys.ToArray();
+        int drained = drainedPaths.Length;
         _pendingPaths.Clear();
 
         if (!hadOverflow && drained == 0)
             return;
+
+        if (drainedPaths.Length > 0)
+        {
+            try
+            {
+                PathsChanged?.Invoke(drainedPaths);
+            }
+            catch
+            {
+            }
+        }
 
         try
         {

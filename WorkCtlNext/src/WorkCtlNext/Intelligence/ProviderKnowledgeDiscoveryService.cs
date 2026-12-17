@@ -3,6 +3,16 @@ using WorkCtlNext.Core;
 
 namespace WorkCtlNext.Intelligence;
 
+public enum KnowledgeFreshnessState
+{
+    Unknown,
+    Known,
+    Verified,
+    Stale,
+    Unavailable,
+    Ambiguous
+}
+
 public sealed record DiscoveredProviderSnapshot(
     string ToolId,
     CommandAvailabilityState Availability,
@@ -48,6 +58,130 @@ public sealed class ProviderKnowledgeDiscoveryService
     {
         if (!string.IsNullOrWhiteSpace(toolId))
             _cache.TryRemove(toolId.Trim(), out _);
+    }
+
+    /// <summary>
+    /// Registers a verified provider snapshot into the in-memory discovery cache using the
+    /// live file identity stamp of its target executable path.
+    /// </summary>
+    public void CacheSnapshot(DiscoveredProviderSnapshot snapshot, DateTimeOffset? expiresAtUtc = null)
+    {
+        ArgumentNullException.ThrowIfNull(snapshot);
+        string normalized = CommandKnowledgeCatalog.NormalizeToolToken(snapshot.ToolId);
+        if (string.IsNullOrWhiteSpace(normalized))
+            return;
+
+        string? targetPath = snapshot.ResolvedRealPath ?? snapshot.ExecutablePath;
+        string stamp = !string.IsNullOrWhiteSpace(targetPath) && File.Exists(targetPath)
+            ? BuildFastFileIdentityStamp(targetPath)
+            : "missing";
+        _cache[normalized] = new CacheEntry(stamp, snapshot, expiresAtUtc ?? DateTimeOffset.UtcNow.Add(_cacheTtl));
+    }
+
+    /// <summary>
+    /// Targeted invalidation when an executable or project path changes without flushing unrelated tools (R7.4 Phase D).
+    /// Enforces canonical path normalization and strict directory-separator boundaries so e.g.
+    /// C:\Tools\Provider never matches C:\Tools\ProviderBackup.
+    /// </summary>
+    public int InvalidateForPathChange(string? changedPath)
+    {
+        if (!TryNormalizeCanonicalPath(changedPath, out string normChanged))
+            return 0;
+
+        int removed = 0;
+        foreach (KeyValuePair<string, CacheEntry> kv in _cache)
+        {
+            string? exe = kv.Value.Snapshot.ExecutablePath;
+            string? real = kv.Value.Snapshot.ResolvedRealPath;
+            if (IsSameOrDescendantPath(exe, normChanged) ||
+                IsSameOrDescendantPath(real, normChanged))
+            {
+                if (_cache.TryRemove(kv.Key, out _))
+                    removed++;
+            }
+        }
+        return removed;
+    }
+
+    internal static bool TryNormalizeCanonicalPath(string? rawPath, out string normalized)
+    {
+        normalized = string.Empty;
+        if (string.IsNullOrWhiteSpace(rawPath))
+            return false;
+
+        string trimmed = rawPath.Trim();
+        if (trimmed.Any(char.IsControl))
+            return false;
+
+        try
+        {
+            string full = Path.GetFullPath(trimmed);
+            string? root = Path.GetPathRoot(full);
+            if (!string.IsNullOrEmpty(root) && string.Equals(full, root, StringComparison.OrdinalIgnoreCase))
+            {
+                normalized = full;
+            }
+            else
+            {
+                normalized = full.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            }
+            return !string.IsNullOrEmpty(normalized);
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    internal static bool IsSameOrDescendantPath(string? candidatePath, string normalizedChangedPath)
+    {
+        if (!TryNormalizeCanonicalPath(candidatePath, out string normCand))
+            return false;
+
+        if (string.Equals(normCand, normalizedChangedPath, StringComparison.OrdinalIgnoreCase))
+            return true;
+
+        string boundaryPrefix = normalizedChangedPath.EndsWith(Path.DirectorySeparatorChar)
+            ? normalizedChangedPath
+            : normalizedChangedPath + Path.DirectorySeparatorChar;
+        return normCand.StartsWith(boundaryPrefix, StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>
+    /// Explicit knowledge freshness state (Known, Verified, Stale, Unavailable, Ambiguous, Unknown) (R7.4 Phase D).
+    /// </summary>
+    public KnowledgeFreshnessState GetFreshnessState(string toolId)
+    {
+        string normalized = CommandKnowledgeCatalog.NormalizeToolToken(toolId);
+        if (string.IsNullOrWhiteSpace(normalized))
+            return KnowledgeFreshnessState.Unknown;
+
+        if (!_cache.TryGetValue(normalized, out CacheEntry? entry))
+        {
+            return CommandKnowledgeCatalog.FindTool(normalized) is not null
+                ? KnowledgeFreshnessState.Known
+                : KnowledgeFreshnessState.Unknown;
+        }
+
+        if (entry.Snapshot.Availability == CommandAvailabilityState.Unavailable)
+            return KnowledgeFreshnessState.Unavailable;
+
+        if (DateTimeOffset.UtcNow >= entry.ExpiresAtUtc)
+            return KnowledgeFreshnessState.Stale;
+
+        string? targetPath = entry.Snapshot.ResolvedRealPath ?? entry.Snapshot.ExecutablePath;
+        if (!string.IsNullOrWhiteSpace(targetPath))
+        {
+            if (!File.Exists(targetPath))
+                return KnowledgeFreshnessState.Stale;
+            string currentStamp = BuildFastFileIdentityStamp(targetPath);
+            if (!string.Equals(currentStamp, entry.IdentityStamp, StringComparison.Ordinal))
+                return KnowledgeFreshnessState.Stale;
+        }
+
+        return entry.Snapshot.Provenance is CommandKnowledgeProvenance.VerifiedCliProbe or CommandKnowledgeProvenance.BuiltInContract
+            ? KnowledgeFreshnessState.Verified
+            : KnowledgeFreshnessState.Known;
     }
 
     public async Task<DiscoveredProviderSnapshot> DiscoverToolAsync(

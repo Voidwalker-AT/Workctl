@@ -8,6 +8,7 @@ using System.Windows.Media;
 using System.Windows.Threading;
 using WorkCtlNext.Assistant;
 using WorkCtlNext.Core;
+using WorkCtlNext.Intelligence;
 using WorkCtlNext.Observability;
 using WorkCtlNext.Providers;
 using WorkCtlNext.TerminalEngine;
@@ -98,6 +99,7 @@ public partial class MainWindow : Window
 
         _workspaceEngine = new DynamicWorkspaceEngine(_telemetryLogger);
         _paneRegistry = new PaneRuntimeRegistry(_windowId);
+        _services.SessionIntelligence.OutcomeRecorded += OnSessionOutcomeRecorded;
         InitializeWorkspaceViewport();
 
         _initialCwd = initialCwd;
@@ -223,6 +225,7 @@ public partial class MainWindow : Window
 
         Closed += (_, _) =>
         {
+            _services.SessionIntelligence.OutcomeRecorded -= OnSessionOutcomeRecorded;
             _services.UnregisterWindow(this);
             SystemParameters.StaticPropertyChanged -= OnSystemParametersChanged;
             CancelShortcutCaptureIfActive();
@@ -1132,13 +1135,28 @@ public partial class MainWindow : Window
                 }
 
                 WorkstationContextSnapshot ctx = WorkstationContextBuilder.Build(profile, cwd, contextFile, owningProj, ulvoRuntime: ulvoRuntime);
+                CommandOutcomeAssessment? activeOutcome = null;
+                bool activeOutcomeIsCurrent = true;
+                string? activeTermSessionId = _activeTerminalRuntime?.SessionId;
+                if (_effectiveSettings.Intelligence.EnableOutcomeAssistance && !string.IsNullOrWhiteSpace(activeTermSessionId))
+                {
+                    activeOutcome = _services.SessionIntelligence.GetLatestCurrentContextOutcome(activeTermSessionId);
+                    if (activeOutcome is null)
+                    {
+                        activeOutcome = _services.SessionIntelligence.GetLatestOutcome(activeTermSessionId, currentContextOnly: false);
+                        activeOutcomeIsCurrent = false;
+                    }
+                }
+
                 AssistantResponse result = await _assistantService.AskAsync(
                     query,
                     ctx,
                     useLocalLlm: useLlm,
                     cancellationToken: ct,
                     requestContext: reqCtx,
-                    workspaceIndex: wsSnap).ConfigureAwait(false);
+                    workspaceIndex: wsSnap,
+                    latestOutcome: activeOutcome,
+                    latestOutcomeIsCurrentContext: activeOutcomeIsCurrent).ConfigureAwait(false);
                 _telemetryLogger.Emit(
                     "WorkCtlTerminal",
                     TelemetryCategory.EssentialDiagnostics,
@@ -1773,6 +1791,51 @@ public partial class MainWindow : Window
 
     private void OnPaletteFilterChanged(object sender, TextChangedEventArgs e) => ApplyPaletteFilter();
 
+    private readonly FailureStatusHintTracker _failureHintTracker = new();
+
+    private void ClearActiveFailureStatusHintIfNeeded(bool cleared)
+    {
+        if (!cleared || _windowClosed)
+            return;
+
+        if (Dispatcher.CheckAccess())
+            StatusText.Text = string.Empty;
+        else
+            Dispatcher.BeginInvoke(() => { if (!_windowClosed) StatusText.Text = string.Empty; });
+    }
+
+    private void OnSessionOutcomeRecorded(string sessionId, CommandOutcomeAssessment assessment)
+    {
+        if (_windowClosed || !_effectiveSettings.Intelligence.EnableOutcomeAssistance)
+            return;
+
+        Dispatcher.BeginInvoke(() =>
+        {
+            if (_windowClosed || !_effectiveSettings.Intelligence.EnableOutcomeAssistance)
+                return;
+
+            TerminalPaneRuntime? activeTerm = _activeTerminalRuntime;
+            if (activeTerm is null)
+                return;
+
+            // Quiet on success (clears obsolete failure hint for this session);
+            // non-intrusive dismissible status hint on meaningful failure (zero focus theft).
+            if (_failureHintTracker.HandleOutcomeRecorded(
+                    activeTerm.SessionId,
+                    activeTerm.PaneId,
+                    sessionId,
+                    assessment,
+                    out string? newMessage,
+                    out bool clearStatus))
+            {
+                if (clearStatus)
+                    StatusText.Text = string.Empty;
+                else if (newMessage is not null)
+                    StatusText.Text = newMessage;
+            }
+        });
+    }
+
     private void ApplyPaletteFilter()
     {
         string filter = PaletteFilterBox.Text.Trim();
@@ -1785,6 +1848,95 @@ public partial class MainWindow : Window
                 i.Category.Contains(filter, StringComparison.OrdinalIgnoreCase) ||
                 i.Shortcut.Contains(filter, StringComparison.OrdinalIgnoreCase) ||
                 i.SearchAliases.Contains(filter, StringComparison.OrdinalIgnoreCase)).ToList();
+
+        // R7.4 Phase B/C: Current-context failure assistance actions (never auto-executes, never steals focus).
+        if (_effectiveSettings.Intelligence.EnableOutcomeAssistance &&
+            _activeTerminalRuntime is { } activeOutcomeTerm &&
+            !string.IsNullOrWhiteSpace(activeOutcomeTerm.SessionId))
+        {
+            CommandOutcomeAssessment? latestFailure = _services.SessionIntelligence.GetLatestCurrentContextOutcome(activeOutcomeTerm.SessionId);
+            if (latestFailure is not null &&
+                latestFailure.Outcome.ObservedSuccess == false &&
+                !_failureHintTracker.IsDismissed(latestFailure.Outcome.OutcomeId))
+            {
+                var failureItems = new List<CommandPaletteItem>();
+                foreach (RecoveryRecommendation rec in latestFailure.Recommendations.Take(4))
+                {
+                    if (rec.Risk == CommandRiskLevel.Destructive)
+                        continue;
+
+                    if (string.Equals(rec.ActionKind, "InsertCommand", StringComparison.OrdinalIgnoreCase) && !string.IsNullOrWhiteSpace(rec.InsertCommand))
+                    {
+                        string insertCmd = rec.InsertCommand;
+                        failureItems.Add(new CommandPaletteItem(
+                            Category: "FAILURE ASSISTANCE",
+                            Label: $"{rec.Title} — {insertCmd}",
+                            Shortcut: "INSERT",
+                            SearchAliases: $"failure error fix recovery insert {latestFailure.Outcome.ErrorCategory} {insertCmd}",
+                            Execute: () => TrySafeInsertIntoActiveShell(insertCmd, contextKind: "OutcomeRecovery")));
+                    }
+                    else if (string.Equals(rec.ActionKind, "OpenFileLocation", StringComparison.OrdinalIgnoreCase) && !string.IsNullOrWhiteSpace(rec.TargetFilePath))
+                    {
+                        string targetFile = rec.TargetFilePath;
+                        int? targetLine = rec.TargetLineNumber;
+                        failureItems.Add(new CommandPaletteItem(
+                            Category: "FAILURE ASSISTANCE",
+                            Label: targetLine.HasValue ? $"{rec.Title} ({Path.GetFileName(targetFile)}:{targetLine.Value})" : $"{rec.Title} ({Path.GetFileName(targetFile)})",
+                            Shortcut: "EDITOR",
+                            SearchAliases: $"failure error open editor file {targetFile}",
+                            Execute: () =>
+                            {
+                                if (_workspaceEngine.ActiveWorkspace is { } ws)
+                                    OpenEditorPaneInWorkspace(ws.WorkspaceId, targetFile, targetLineNumber: targetLine);
+                            }));
+                    }
+                    else if (string.Equals(rec.ActionKind, "InspectVerificationEvidence", StringComparison.OrdinalIgnoreCase) && !string.IsNullOrWhiteSpace(rec.TargetFilePath))
+                    {
+                        string evidenceFile = rec.TargetFilePath;
+                        string? projId = latestFailure.Outcome.ProjectId;
+                        failureItems.Add(new CommandPaletteItem(
+                            Category: "FAILURE ASSISTANCE",
+                            Label: $"{rec.Title} ({Path.GetFileName(evidenceFile)})",
+                            Shortcut: "PREVIEW",
+                            SearchAliases: $"failure error evidence preview utavo {evidenceFile}",
+                            Execute: () =>
+                            {
+                                if (_workspaceEngine.ActiveWorkspace is { } ws)
+                                    OpenPreviewPaneInWorkspace(ws.WorkspaceId, evidenceFile, projectId: projId, projectRoot: activeOutcomeTerm.CurrentWorkingDirectory);
+                            }));
+                    }
+                }
+
+                string capturedOutcomeId = latestFailure.Outcome.OutcomeId;
+                failureItems.Add(new CommandPaletteItem(
+                    Category: "FAILURE ASSISTANCE",
+                    Label: $"Ask Assistant: Why did the last command fail? ({latestFailure.Outcome.ErrorCategory})",
+                    Shortcut: "ASSIST",
+                    SearchAliases: $"failure error assistant explain why {latestFailure.Outcome.ErrorCategory}",
+                    Execute: () => ToggleAssistantOverlay("Why did this fail?", latestFailure.Outcome.FailureFilePath)));
+
+                failureItems.Add(new CommandPaletteItem(
+                    Category: "FAILURE ASSISTANCE",
+                    Label: "Dismiss last command failure hint",
+                    Shortcut: "DISMISS",
+                    SearchAliases: "failure error dismiss clear hide",
+                    Execute: () =>
+                    {
+                        _failureHintTracker.DismissOutcome(capturedOutcomeId);
+                        StatusText.Text = string.Empty;
+                    }));
+
+                IEnumerable<CommandPaletteItem> matchedFailureItems = string.IsNullOrWhiteSpace(filter)
+                    ? failureItems
+                    : failureItems.Where(i =>
+                        i.Label.Contains(filter, StringComparison.OrdinalIgnoreCase) ||
+                        i.Category.Contains(filter, StringComparison.OrdinalIgnoreCase) ||
+                        i.Shortcut.Contains(filter, StringComparison.OrdinalIgnoreCase) ||
+                        i.SearchAliases.Contains(filter, StringComparison.OrdinalIgnoreCase));
+
+                _paletteFilteredItems.InsertRange(0, matchedFailureItems);
+            }
+        }
 
         // Shared Intelligence Command Knowledge suggestions (read-only copy; never auto-executes).
         if (!string.IsNullOrWhiteSpace(filter) && _effectiveSettings.Intelligence.EnableCommandKnowledge)

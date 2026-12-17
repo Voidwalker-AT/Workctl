@@ -306,8 +306,11 @@ public sealed class WorkCtlNativePredictor : ICommandPredictor
     private const int MaxResponseBytes = 65536;
     private readonly bool _feedbackEnabled;
     private readonly object _corrLock = new object();
-    private readonly Dictionary<string, (string SuggestionId, string ToolId, string Category)> _returnedSuggestions = new Dictionary<string, (string, string, string)>(StringComparer.OrdinalIgnoreCase);
-    private (string CommandLine, string SuggestionId, string ToolId, string Category)? _lastAccepted;
+    private readonly Dictionary<string, (string PredictionSessionId, string SuggestionId, string ToolId, string Category)> _returnedSuggestions = new Dictionary<string, (string, string, string, string)>(StringComparer.OrdinalIgnoreCase);
+    private readonly Queue<string> _returnedOrder = new Queue<string>();
+    private readonly HashSet<string> _acceptedSuggestionIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+    private readonly Queue<string> _acceptedOrder = new Queue<string>();
+    private (string CommandLine, string PredictionSessionId, string SuggestionId, string ToolId, string Category)? _lastAccepted;
 
     public WorkCtlNativePredictor() : this(false) { }
     public WorkCtlNativePredictor(bool feedbackEnabled)
@@ -452,11 +455,9 @@ public sealed class WorkCtlNativePredictor : ICommandPredictor
 
             if (dataEl.TryGetProperty("candidates", out JsonElement cands) && cands.ValueKind == JsonValueKind.Array)
             {
-                lock (_corrLock)
-                {
-                    if (_returnedSuggestions.Count > 32) _returnedSuggestions.Clear();
-                }
-
+                // Hoist predictionSessionId ONCE per GetSuggestion call so all candidates in this batch
+                // share one predictionSessionId while keeping distinct per-candidate suggestionIds.
+                string predSessId = "ps-" + Guid.NewGuid().ToString("N").Substring(0, 8);
                 int idx = 0;
                 foreach (JsonElement cand in cands.EnumerateArray())
                 {
@@ -480,12 +481,22 @@ public sealed class WorkCtlNativePredictor : ICommandPredictor
                             : (cand.TryGetProperty("reason", out JsonElement rEl) && rEl.ValueKind == JsonValueKind.String ? rEl.GetString() : "WorkCtl");
                         string toolId = cand.TryGetProperty("toolId", out JsonElement tEl) && tEl.ValueKind == JsonValueKind.String ? tEl.GetString() : "";
                         string category = cand.TryGetProperty("category", out JsonElement catEl) && catEl.ValueKind == JsonValueKind.String ? catEl.GetString() : "Command";
-                        string sugId = "sug-" + idx.ToString();
+                        string sugId = predSessId + "-" + idx.ToString();
                         idx++;
 
                         lock (_corrLock)
                         {
-                            _returnedSuggestions[candidateLine] = (sugId, toolId, category);
+                            if (!_returnedSuggestions.ContainsKey(candidateLine))
+                            {
+                                _returnedOrder.Enqueue(candidateLine);
+                            }
+                            _returnedSuggestions[candidateLine] = (predSessId, sugId, toolId, category);
+                            while (_returnedOrder.Count > 32)
+                            {
+                                string oldest = _returnedOrder.Dequeue();
+                                if (!string.Equals(oldest, candidateLine, StringComparison.OrdinalIgnoreCase))
+                                    _returnedSuggestions.Remove(oldest);
+                            }
                         }
                         list.Add(new PredictiveSuggestion(candidateLine, tip));
                     }
@@ -511,7 +522,7 @@ public sealed class WorkCtlNativePredictor : ICommandPredictor
         return true;
     }
 
-    private void SendStructuralFeedbackAsync(string eventKind, string catalogCommandId, string suggestionId, string category)
+    private void SendStructuralFeedbackAsync(string eventKind, string catalogCommandId, string suggestionId, string category, string predictionSessionId)
     {
         if (!_feedbackEnabled || string.IsNullOrWhiteSpace(catalogCommandId)) return;
 
@@ -540,7 +551,8 @@ public sealed class WorkCtlNativePredictor : ICommandPredictor
                         ["eventKind"] = eventKind,
                         ["catalogCommandId"] = catalogCommandId,
                         ["suggestionId"] = suggestionId ?? string.Empty,
-                        ["suggestionCategory"] = category ?? string.Empty
+                        ["suggestionCategory"] = category ?? string.Empty,
+                        ["predictionSessionId"] = predictionSessionId ?? string.Empty
                     }
                 });
                 byte[] reqBytes = Encoding.UTF8.GetBytes(reqJson);
@@ -558,31 +570,55 @@ public sealed class WorkCtlNativePredictor : ICommandPredictor
     public void OnSuggestionAccepted(PredictionClient client, uint session, string acceptedSuggestion)
     {
         if (!_feedbackEnabled || string.IsNullOrWhiteSpace(acceptedSuggestion)) return;
-        (string SuggestionId, string ToolId, string Category) meta;
+        (string PredictionSessionId, string SuggestionId, string ToolId, string Category) meta;
         lock (_corrLock)
         {
             if (!_returnedSuggestions.TryGetValue(acceptedSuggestion, out meta))
                 return; // Only attribute suggestions actually returned by WorkCtlNativePredictor.
-            _lastAccepted = (acceptedSuggestion, meta.SuggestionId, meta.ToolId, meta.Category);
+            if (!_acceptedSuggestionIds.Add(meta.SuggestionId))
+                return; // Deduplicate duplicate acceptance callbacks for the same suggestionId.
+            _acceptedOrder.Enqueue(meta.SuggestionId);
+            while (_acceptedOrder.Count > 64)
+            {
+                string oldSug = _acceptedOrder.Dequeue();
+                _acceptedSuggestionIds.Remove(oldSug);
+            }
+            _lastAccepted = (acceptedSuggestion, meta.PredictionSessionId, meta.SuggestionId, meta.ToolId, meta.Category);
         }
-        SendStructuralFeedbackAsync("Accepted", meta.ToolId, meta.SuggestionId, meta.Category);
+        SendStructuralFeedbackAsync("Accepted", meta.ToolId, meta.SuggestionId, meta.Category, meta.PredictionSessionId);
     }
     public void OnCommandLineAccepted(PredictionClient client, IReadOnlyList<string> history) { }
     public void OnCommandLineExecuted(PredictionClient client, string commandLine, bool success)
     {
         if (!_feedbackEnabled || string.IsNullOrWhiteSpace(commandLine)) return;
-        (string CommandLine, string SuggestionId, string ToolId, string Category)? corr;
+        (string CommandLine, string PredictionSessionId, string SuggestionId, string ToolId, string Category)? corr;
         lock (_corrLock)
         {
             corr = _lastAccepted;
             _lastAccepted = null;
         }
-        // Only correlate execution when it matches the actively accepted WorkCtl suggestion;
-        // never attribute arbitrary user shell commands as accepted predictions.
-        if (corr.HasValue && commandLine.StartsWith(corr.Value.CommandLine, StringComparison.OrdinalIgnoreCase))
+        if (!corr.HasValue) return;
+
+        // Require exact match or whitespace-delimited argument extension; abstain on bare prefix overlap
+        // (e.g. "workctl do" must NOT attribute execution of "workctl doctor").
+        string execTrim = commandLine.Trim();
+        string accTrim = corr.Value.CommandLine.Trim();
+        if (string.IsNullOrEmpty(accTrim)) return;
+
+        bool exactMatch = string.Equals(execTrim, accTrim, StringComparison.OrdinalIgnoreCase);
+        bool spaceBoundaryExtension = !exactMatch &&
+            execTrim.Length > accTrim.Length &&
+            execTrim.StartsWith(accTrim, StringComparison.OrdinalIgnoreCase) &&
+            char.IsWhiteSpace(execTrim[accTrim.Length]);
+
+        if (!exactMatch && !spaceBoundaryExtension)
+            return;
+
+        if (spaceBoundaryExtension)
         {
-            SendStructuralFeedbackAsync(success ? "Succeeded" : "Failed", corr.Value.ToolId, corr.Value.SuggestionId, corr.Value.Category);
+            SendStructuralFeedbackAsync("EditedAfterAcceptance", corr.Value.ToolId, corr.Value.SuggestionId, corr.Value.Category, corr.Value.PredictionSessionId);
         }
+        SendStructuralFeedbackAsync(success ? "Succeeded" : "Failed", corr.Value.ToolId, corr.Value.SuggestionId, corr.Value.Category, corr.Value.PredictionSessionId);
     }
 }
 '@

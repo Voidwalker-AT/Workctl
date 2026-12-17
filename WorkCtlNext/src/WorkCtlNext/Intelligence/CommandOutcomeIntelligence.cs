@@ -158,25 +158,44 @@ public sealed record CommandOutcomeAssessment(
 public static partial class CommandOutcomeIntelligence
 {
     public const int MaxEvidenceSnippetChars = 4096;
+    public const int MaxEvidenceSnippetLines = 32;
     public const int MaxRecommendations = 5;
 
-    [GeneratedRegex(@"(?i)(token|password|secret|apikey|api_key|bearer|authorization)\s*[:=]\s*[^\s""']+", RegexOptions.Compiled)]
+    // 1. Key=Value / Key: Value (including quoted values)
+    [GeneratedRegex(@"(?i)(token|password|passwd|pwd|secret|apikey|api_key|api-key|client_secret|access_token|refresh_token|authorization)\s*[:=]\s*(?:""[^""\r\n]*""|'[^'\r\n]*'|[^\s""']+)", RegexOptions.Compiled)]
     private static partial Regex SecretAssignRegex();
 
-    [GeneratedRegex(@"(?i)(ghp_[A-Za-z0-9]{16,}|sk-[A-Za-z0-9]{16,}|AIza[0-9A-Za-z_-]{20,})", RegexOptions.Compiled)]
+    // 2. Authorization: Bearer <token> or Bearer <token> (whitespace-delimited)
+    [GeneratedRegex(@"(?i)\b(bearer|basic)\s+(?:""[^""\r\n]*""|'[^'\r\n]*'|[^\s""']+)", RegexOptions.Compiled)]
+    private static partial Regex BearerSchemeRegex();
+
+    // 3. CLI flag whitespace-delimited secrets: --token <val>, --password <val>, --api-key <val>, --secret <val>
+    [GeneratedRegex(@"(?i)(--(?:token|password|passwd|api-key|apikey|api_key|secret|access-token|client-secret)|-p)\s+(?:""[^""\r\n]*""|'[^'\r\n]*'|[^\s""']+)", RegexOptions.Compiled)]
+    private static partial Regex CliSecretFlagRegex();
+
+    // 4. Credential-bearing URLs: scheme://user:pass@host
+    [GeneratedRegex(@"(?i)([a-z][a-z0-9+.-]*://)([^\s/@:]+):([^\s/@]+)@", RegexOptions.Compiled)]
+    private static partial Regex CredentialUrlRegex();
+
+    // 5. Known token prefixes (GitHub, OpenAI, Google, Slack, AWS)
+    [GeneratedRegex(@"(?i)(ghp_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{16,}|AIza[0-9A-Za-z_-]{20,}|xox[bp]-[A-Za-z0-9-]{16,}|AKIA[0-9A-Z]{16})", RegexOptions.Compiled)]
     private static partial Regex KnownSecretTokenRegex();
 
-    [GeneratedRegex(@"File ""([^""]+\.py)"",\s*line\s+(\d+)", RegexOptions.Compiled)]
+    // Supports spaces, Unicode, Windows drive paths, and relative paths
+    [GeneratedRegex(@"File ""([^""\r\n]+\.py)"",\s*line\s+(\d+)", RegexOptions.Compiled)]
     private static partial Regex PythonFileLineRegex();
 
-    [GeneratedRegex(@"([^\s""'<>|]+\.(?:cs|fs|vb|csproj))\((\d+)(?:,\d+)?\):\s*error\s+[A-Z]+\d+", RegexOptions.Compiled | RegexOptions.IgnoreCase)]
+    [GeneratedRegex(@"(?m)^\s*(?:[A-Za-z]:\\|\\\\|\.{1,2}[\\/]|[^:\r\n""<>|*?\x00-\x1F]+)?[^\r\n""<>|*?\x00-\x1F]*?\.(?:cs|fs|vb|csproj)\((\d+)(?:,(\d+))?\):\s*error\s+[A-Z]+\d+", RegexOptions.Compiled | RegexOptions.IgnoreCase)]
     private static partial Regex DotnetFileLineRegex();
 
     [GeneratedRegex(@"ModuleNotFoundError:\s+No module named ['""]([^'""]+)['""]", RegexOptions.Compiled)]
     private static partial Regex PythonMissingModuleRegex();
 
+    [GeneratedRegex(@"(?i)(?:'([A-Za-z0-9._-]+)'\s+is not recognized as|The executable\s+'([A-Za-z0-9._-]+)'\s+is not installed|([A-Za-z0-9._-]+):\s+command not found)", RegexOptions.Compiled)]
+    private static partial Regex MissingCommandNameRegex();
+
     /// <summary>
-    /// Redacts obvious secret values before surfacing any symptom summary.
+    /// Redacts secret patterns BEFORE truncation so truncation never conceals a sensitive suffix.
     /// Never persists raw stderr.
     /// </summary>
     public static string RedactSensitiveText(string? input, int maxLen = 240)
@@ -184,13 +203,51 @@ public static partial class CommandOutcomeIntelligence
         if (string.IsNullOrWhiteSpace(input))
             return string.Empty;
 
-        string bounded = input.Length > MaxEvidenceSnippetChars
-            ? input[..MaxEvidenceSnippetChars]
-            : input;
-        string cleaned = SecretAssignRegex().Replace(bounded, "$1=[REDACTED]");
+        // Redact on full input (capped at 64 KB safety ceiling) BEFORE applying output truncation.
+        string working = input.Length > 65536 ? input[..65536] : input;
+        string cleaned = CredentialUrlRegex().Replace(working, "$1$2:[REDACTED]@");
+        cleaned = BearerSchemeRegex().Replace(cleaned, "$1 [REDACTED]");
+        cleaned = CliSecretFlagRegex().Replace(cleaned, "$1 [REDACTED]");
+        cleaned = SecretAssignRegex().Replace(cleaned, "$1=[REDACTED]");
         cleaned = KnownSecretTokenRegex().Replace(cleaned, "[REDACTED_TOKEN]");
         cleaned = cleaned.Replace('\r', ' ').Replace('\n', ' ').Trim();
         return cleaned.Length > maxLen ? cleaned[..maxLen] + "..." : cleaned;
+    }
+
+    /// <summary>
+    /// Validates that a parsed source file path does not escape the owning project root via traversal.
+    /// Returns the resolved normalized path if valid, or null if traversal/out-of-project.
+    /// </summary>
+    public static string? ValidateProjectOwnedPath(string? candidatePath, string? projectRoot)
+    {
+        if (string.IsNullOrWhiteSpace(candidatePath))
+            return null;
+        string trimmed = candidatePath.Trim().Trim('"', '\'');
+        if (string.IsNullOrWhiteSpace(trimmed))
+            return null;
+
+        // Reject raw parent-traversal segments when no project root can canonicalize them safely
+        if (string.IsNullOrWhiteSpace(projectRoot))
+        {
+            string[] segs = trimmed.Split(['\\', '/'], StringSplitOptions.RemoveEmptyEntries);
+            if (segs.Any(s => s == ".."))
+                return null;
+            return trimmed;
+        }
+
+        try
+        {
+            string normRoot = Path.GetFullPath(projectRoot.Trim()).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            string combined = Path.IsPathRooted(trimmed) ? trimmed : Path.Combine(normRoot, trimmed);
+            string normCandidate = Path.GetFullPath(combined);
+            bool inside = normCandidate.Equals(normRoot, StringComparison.OrdinalIgnoreCase) ||
+                          normCandidate.StartsWith(normRoot + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase);
+            return inside ? normCandidate : null;
+        }
+        catch
+        {
+            return null;
+        }
     }
 
     public static CommandOutcomeAssessment Assess(CommandOutcomeClassificationInput input)
@@ -207,10 +264,10 @@ public static partial class CommandOutcomeIntelligence
 
         string cmdCategory = ResolveCommandCategory(input.KnownCatalogCommandId);
 
-        // 1. Interruption takes precedence when explicitly observed (Ctrl+C / SIGINT / 0xC000013A / 130).
-        if (input.WasInterrupted ||
-            input.LifecycleState == CommandLifecycleState.Interrupted ||
-            input.NativeExitCode is 130 or -1073741510)
+        // 1. Interruption: strictly distinguish observed Ctrl+C signal from inferred interrupt-like numeric exit codes (130 / 0xC000013A).
+        bool observedInterrupt = input.WasInterrupted || input.LifecycleState == CommandLifecycleState.Interrupted;
+        bool inferredInterruptCode = !observedInterrupt && input.NativeExitCode is 130 or -1073741510;
+        if (observedInterrupt || inferredInterruptCode)
         {
             var interruptedOutcome = new CommandOutcomeRecord(
                 OutcomeId: outcomeId,
@@ -218,7 +275,7 @@ public static partial class CommandOutcomeIntelligence
                 WorkspaceId: input.WorkspaceId,
                 ProjectId: input.ProjectId,
                 ContextGeneration: input.ContextGeneration,
-                LifecycleState: CommandLifecycleState.Interrupted,
+                LifecycleState: observedInterrupt ? CommandLifecycleState.Interrupted : CommandLifecycleState.Completed,
                 ObservedCommandCategory: cmdCategory,
                 KnownCatalogCommandId: input.KnownCatalogCommandId,
                 StartedAtUtc: input.StartedAtUtc,
@@ -228,15 +285,19 @@ public static partial class CommandOutcomeIntelligence
                 NativeExitCode: input.NativeExitCode,
                 PowerShellSucceeded: false,
                 NonTerminatingErrorCount: input.NonTerminatingErrorCount,
-                WasInterrupted: true,
+                WasInterrupted: observedInterrupt,
                 ErrorCategory: CommandErrorCategory.InterruptedExecution,
-                Certainty: DiagnosticCertainty.VerifiedCause,
-                SymptomSummary: "Command execution was interrupted by user signal (Ctrl+C).",
+                Certainty: observedInterrupt ? DiagnosticCertainty.VerifiedCause : DiagnosticCertainty.InferredCause,
+                SymptomSummary: observedInterrupt
+                    ? "Command execution was interrupted by user signal (Ctrl+C)."
+                    : $"Command exited with interrupt-like status code ({input.NativeExitCode}); Ctrl+C was not directly observed.",
                 Provenance: input.Provenance);
 
             return new CommandOutcomeAssessment(
                 interruptedOutcome,
-                "Observed explicit command interruption (Ctrl+C / interrupt exit code).",
+                observedInterrupt
+                    ? "Observed explicit command interruption (Ctrl+C)."
+                    : "Inferred possible interruption from numeric exit code (130 / 0xC000013A) without direct Ctrl+C signal.",
                 []);
         }
 
@@ -307,8 +368,10 @@ public static partial class CommandOutcomeIntelligence
         }
 
         // 4. Deterministic failure classification from structured provider signals and bounded normalized evidence.
-        (CommandErrorCategory category, DiagnosticCertainty certainty, string reason, string symptom, string? filePath, int? lineNum, string? missingModule) =
+        (CommandErrorCategory category, DiagnosticCertainty certainty, string reason, string symptom, string? rawFilePath, int? lineNum, string? missingTarget) =
             ClassifyFailure(input, boundedSnippet);
+
+        string? validatedFilePath = ValidateProjectOwnedPath(rawFilePath, input.ProjectRoot);
 
         var failedOutcome = new CommandOutcomeRecord(
             OutcomeId: outcomeId,
@@ -331,15 +394,15 @@ public static partial class CommandOutcomeIntelligence
             Certainty: certainty,
             SymptomSummary: RedactSensitiveText(symptom),
             Provenance: input.Provenance,
-            FailureFilePath: filePath,
-            FailureLineNumber: lineNum,
+            FailureFilePath: validatedFilePath,
+            FailureLineNumber: validatedFilePath is not null ? lineNum : null,
             VerificationPlanId: input.VerificationPlanId,
             VerificationRunId: input.VerificationRunId,
             VerificationL4RunId: input.VerificationL4RunId,
             FailedRequirement: input.FailedRequirement,
             EvidenceRef: input.EvidenceRef);
 
-        IReadOnlyList<RecoveryRecommendation> recs = BuildRecommendations(failedOutcome, input, missingModule);
+        IReadOnlyList<RecoveryRecommendation> recs = BuildRecommendations(failedOutcome, input, missingTarget);
         return new CommandOutcomeAssessment(failedOutcome, reason, recs);
     }
 
@@ -411,12 +474,21 @@ public static partial class CommandOutcomeIntelligence
                 pyFile, pyLine, mod);
         }
 
-        // .NET build failure
+        // .NET build failure (supports spaces, Unicode, Windows drive paths, and line,col references)
         Match dotnetMatch = DotnetFileLineRegex().Match(text);
         if (dotnetMatch.Success || (lower.Contains("build failed") && (cmd == "dotnet" || lower.Contains("msb") || lower.Contains("error cs"))))
         {
-            string? csFile = dotnetMatch.Success ? dotnetMatch.Groups[1].Value : null;
-            int? csLine = dotnetMatch.Success && int.TryParse(dotnetMatch.Groups[2].Value, out int ln) ? ln : null;
+            string? csFile = null;
+            int? csLine = null;
+            if (dotnetMatch.Success)
+            {
+                string fullMatch = dotnetMatch.Value.Trim();
+                int parenIdx = fullMatch.IndexOf('(');
+                if (parenIdx > 0)
+                    csFile = fullMatch[..parenIdx].Trim();
+                if (int.TryParse(dotnetMatch.Groups[1].Value, out int ln))
+                    csLine = ln;
+            }
             return (CommandErrorCategory.DotnetBuildFailure, DiagnosticCertainty.VerifiedCause,
                 "MSBuild/C# compiler reported compilation error.",
                 csFile is not null ? $".NET build error in {Path.GetFileName(csFile)}:{csLine}." : ".NET build failed with compilation errors.",
@@ -467,24 +539,34 @@ public static partial class CommandOutcomeIntelligence
                 "Automated test run reported failing test(s).", pyFile, pyLine, null);
         }
 
-        // Command not found / unavailable executable
-        if (lower.Contains("is not recognized as the name of a cmdlet") ||
-            lower.Contains("is not recognized as an internal or external command") ||
-            lower.Contains("commandnotfoundexception"))
-        {
-            return (CommandErrorCategory.CommandNotFound, DiagnosticCertainty.VerifiedCause,
-                "Shell reported command/cmdlet not found.",
-                "Command or executable was not found in the current session.", null, null, null);
-        }
+        // Unavailable executable vs Command not found (check explicit executable-unavailable markers first)
         if (lower.Contains("the system cannot find the file specified") ||
             lower.Contains("win32exception") ||
             lower.Contains("executable not found") ||
             lower.Contains("executable not installed") ||
-            lower.Contains("not installed in path"))
+            lower.Contains("not installed in path") ||
+            lower.Contains("not installed or unavailable on path"))
         {
+            string? missingExe = ExtractMissingCommandName(text) ?? input.KnownCatalogCommandId;
             return (CommandErrorCategory.UnavailableExecutable, DiagnosticCertainty.VerifiedCause,
                 "Process launch reported unavailable executable binary.",
-                "Target executable binary is unavailable on this workstation.", null, null, null);
+                missingExe is not null
+                    ? $"Target executable '{missingExe}' is unavailable on this workstation."
+                    : "Target executable binary is unavailable on this workstation.",
+                null, null, missingExe);
+        }
+        if (lower.Contains("is not recognized as the name of a cmdlet") ||
+            lower.Contains("is not recognized as an internal or external command") ||
+            lower.Contains("commandnotfoundexception") ||
+            lower.Contains(": command not found"))
+        {
+            string? missingCmd = ExtractMissingCommandName(text) ?? input.KnownCatalogCommandId;
+            return (CommandErrorCategory.CommandNotFound, DiagnosticCertainty.VerifiedCause,
+                "Shell reported command/cmdlet not found.",
+                missingCmd is not null
+                    ? $"Command or executable '{missingCmd}' was not found in the current session."
+                    : "Command or executable was not found in the current session.",
+                null, null, missingCmd);
         }
 
         // Invalid command or option
@@ -767,14 +849,29 @@ public static partial class CommandOutcomeIntelligence
 
             case CommandErrorCategory.CommandNotFound:
             case CommandErrorCategory.UnavailableExecutable:
-                recs.Add(new RecoveryRecommendation(
-                    "rec-check-cmd",
-                    "Check executable availability in current session",
-                    "InsertCommand",
-                    "Get-Command -ErrorAction SilentlyContinue",
-                    CommandRiskLevel.ReadOnly,
-                    AutoExecute: false,
-                    GroundingReason: "Inspect resolved executable paths without modifying PATH."));
+                string? safeTargetCmd = SanitizeExecutableName(missingModule);
+                if (!string.IsNullOrWhiteSpace(safeTargetCmd))
+                {
+                    recs.Add(new RecoveryRecommendation(
+                        "rec-check-cmd",
+                        $"Check availability of '{safeTargetCmd}' in current session",
+                        "InsertCommand",
+                        $"Get-Command {safeTargetCmd} -ErrorAction SilentlyContinue",
+                        CommandRiskLevel.ReadOnly,
+                        AutoExecute: false,
+                        GroundingReason: $"Checks resolved executable path for '{safeTargetCmd}' without modifying PATH."));
+                }
+                else
+                {
+                    recs.Add(new RecoveryRecommendation(
+                        "rec-check-cmd-guidance",
+                        "Verify the command spelling or tool installation",
+                        "ExplainOnly",
+                        null,
+                        CommandRiskLevel.ReadOnly,
+                        AutoExecute: false,
+                        GroundingReason: "Missing executable name could not be safely verified; run 'Get-Command <name>' manually."));
+                }
                 break;
 
             case CommandErrorCategory.UnknownOrAmbiguousFailure:
@@ -807,6 +904,31 @@ public static partial class CommandOutcomeIntelligence
             "workctl" or "wctl" or "workctl-next" or "wsctl" => "workctl",
             _ => "shell"
         };
+
+    private static string? ExtractMissingCommandName(string text)
+    {
+        Match m = MissingCommandNameRegex().Match(text);
+        if (!m.Success) return null;
+        for (int i = 1; i <= 3; i++)
+        {
+            if (m.Groups[i].Success && !string.IsNullOrWhiteSpace(m.Groups[i].Value))
+                return SanitizeExecutableName(m.Groups[i].Value);
+        }
+        return null;
+    }
+
+    private static string? SanitizeExecutableName(string? name)
+    {
+        if (string.IsNullOrWhiteSpace(name)) return null;
+        string trimmed = name.Trim();
+        if (trimmed.Length > 64) return null;
+        foreach (char c in trimmed)
+        {
+            if (!(char.IsLetterOrDigit(c) || c is '.' or '-' or '_'))
+                return null;
+        }
+        return trimmed;
+    }
 
     private static string SanitizeModuleName(string mod)
     {

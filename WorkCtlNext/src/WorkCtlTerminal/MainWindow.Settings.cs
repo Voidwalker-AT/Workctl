@@ -8,6 +8,7 @@ using System.Windows.Media;
 using Microsoft.Win32;
 using WorkCtlNext.Assistant;
 using WorkCtlNext.Core;
+using WorkCtlNext.Intelligence;
 using WorkCtlNext.Observability;
 using WorkCtlNext.Providers;
 using WorkCtlNext.TerminalEngine;
@@ -1315,7 +1316,7 @@ public partial class MainWindow
         AddSettingRow("Contextual Ranking", "Rank safe, workspace-relevant commands and options higher while keeping destructive actions suppressed on broad prefixes.", "IMMEDIATE",
             MakeCheckBox("Enable contextual ranking", d.Intelligence.EnableContextualRanking, v => { d.Intelligence.EnableContextualRanking = v; MarkSettingsDirty(); }));
 
-        AddSettingRow("Command Outcome & Error Assistance (Opt-In)", "Capture session-scoped command lifecycle outcomes (OSC 133 / $? / $LASTEXITCODE) in a bounded in-memory ring buffer and offer insert-only contextual recovery advice on meaningful failures (never persists raw command buffers or raw stderr).", "IMMEDIATE · PWSH 7+",
+        AddSettingRow("Command Outcome & Error Assistance (Opt-In)", "Capture session-scoped command lifecycle outcomes (OSC 133 / $? / $LASTEXITCODE) in a bounded in-memory ring buffer and offer insert-only contextual recovery advice on meaningful failures (never persists raw command buffers or raw stderr).", "NEW PANES · PWSH 7+",
             MakeCheckBox("Enable command outcome and error assistance", d.Intelligence.EnableOutcomeAssistance, v => { d.Intelligence.EnableOutcomeAssistance = v; MarkSettingsDirty(); }));
 
         SettingsContentHost.Children.Add(MakeHelpText("LEARNING AND PRIVACY", "TextPrimaryBrush"));
@@ -1331,7 +1332,15 @@ public partial class MainWindow
 
         string ipcStatus = _services.IsLiveControlRunning ? $"Warm IPC Active ({_services.ActivePipeName})" : "Warm IPC Standby (starts when LiveControl or Native Shell is enabled)";
         int liveSessions = _services.SessionIntelligence.ActiveSessionCount;
+        IReadOnlyList<ReviewedLearningCandidate> reviewCands = _learningStore.GetReviewCandidates();
+        int pendingReviews = reviewCands.Count(c => c.State == LearningReviewState.PendingReview);
+        int approvedReviews = reviewCands.Count(c => c.State == LearningReviewState.Approved);
+        KnowledgeFreshnessState ulvoFresh = _services.ProviderDiscovery.GetFreshnessState("ulvo");
+        KnowledgeFreshnessState utavoFresh = _services.ProviderDiscovery.GetFreshnessState("utavo");
+
+        SettingsContentHost.Children.Add(MakeHelpText("DETAILS & REVIEWED LEARNING", "TextPrimaryBrush"));
         SettingsContentHost.Children.Add(MakeHelpText($"• Runtime Status: {ipcStatus}  |  Registered Sessions: {liveSessions}", "TextPrimaryBrush"));
+        SettingsContentHost.Children.Add(MakeHelpText($"• Knowledge Freshness: ULVO={ulvoFresh} · UTAVO={utavoFresh}  |  Reviewed Learning: {approvedReviews} approved, {pendingReviews} pending review (zero auto-promotion/training)."));
         SettingsContentHost.Children.Add(MakeHelpText("• Privacy & Safety Invariants: Zero subprocess fallback · Zero $PROFILE edits · Zero global PATH changes · Zero auto-execution · Zero raw buffer/stderr persistence · CMD/Neovim ownership preserved."));
     }
 

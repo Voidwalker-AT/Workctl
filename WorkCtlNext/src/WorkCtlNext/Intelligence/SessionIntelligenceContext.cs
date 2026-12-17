@@ -404,6 +404,36 @@ public sealed class WorkspaceFactsCache
 /// Enables warm Named Pipe completion without any WPF UI dispatcher hop and strictly rejects
 /// unauthorized, unknown, or closed sessions without falling back to the active pane.
 /// </summary>
+/// <summary>
+/// Immutable execution context captured at OSC 133;C (command start) so command completion
+/// (OSC 133;D) is attributed to the directory, project, runtime, and generation where the
+/// command actually started—never the post-cd or active-pane context (R7.4 Phase A).
+/// </summary>
+public sealed record CommandExecutionStartContext(
+    string ExecutionId,
+    string WindowId,
+    string WorkspaceId,
+    string PaneId,
+    string SessionId,
+    long ContextGeneration,
+    string? TerminalCwd,
+    string? OwningProjectId,
+    string? OwningProjectRoot,
+    SessionRuntimeBinding RuntimeBinding,
+    SessionWorkspaceFacts WorkspaceFacts,
+    AuthoritativeProjectMapping ProjectMapping,
+    string? KnownCatalogCommandId,
+    string? KnownSubcommandId,
+    string CommandIdentityConfidence,
+    DateTimeOffset StartedAtUtc);
+
+/// <summary>
+/// Explicit current-vs-historical outcome history wrapper (R7.4 Phase A).
+/// </summary>
+public sealed record SessionOutcomeHistoryEntry(
+    CommandOutcomeAssessment Assessment,
+    bool IsCurrentContext);
+
 public sealed class SessionIntelligenceRegistry
 {
     public const int MaxOutcomesPerSession = 25;
@@ -415,6 +445,7 @@ public sealed class SessionIntelligenceRegistry
         public volatile SessionIntelligenceContextSnapshot Snapshot = null!;
         public object OutcomeLock { get; } = new();
         public LinkedList<CommandOutcomeAssessment> RecentOutcomes { get; } = new();
+        public CommandExecutionStartContext? ActiveCommandStart;
     }
 
     private readonly ConcurrentDictionary<string, SessionEntry> _sessions = new(StringComparer.OrdinalIgnoreCase);
@@ -523,20 +554,109 @@ public sealed class SessionIntelligenceRegistry
 
         SessionRuntimeBinding effectiveRuntime = runtimeBinding ?? DeriveRuntimeBinding(facts);
 
-        var updated = prev with
+        lock (entry.OutcomeLock)
         {
-            TerminalCwd = effectiveCwd,
-            OwningProjectId = owner?.Id,
-            OwningProjectRoot = owner?.FullPath,
-            WorkspaceFacts = facts,
-            RuntimeBinding = effectiveRuntime,
-            KnownProjects = projects,
-            KnownUtavoProjectIds = utavoIds,
-            ContextGeneration = prev.ContextGeneration + 1,
-            UpdatedAtUtc = DateTimeOffset.UtcNow
-        };
-        entry.Snapshot = updated;
-        return updated;
+            if (!entry.Snapshot.IsAlive)
+                return null;
+
+            var updated = entry.Snapshot with
+            {
+                TerminalCwd = effectiveCwd,
+                OwningProjectId = owner?.Id,
+                OwningProjectRoot = owner?.FullPath,
+                WorkspaceFacts = facts,
+                RuntimeBinding = effectiveRuntime,
+                KnownProjects = projects,
+                KnownUtavoProjectIds = utavoIds,
+                ContextGeneration = entry.Snapshot.ContextGeneration + 1,
+                UpdatedAtUtc = DateTimeOffset.UtcNow
+            };
+            entry.Snapshot = updated;
+            return updated;
+        }
+    }
+
+    /// <summary>
+    /// Captures an immutable CommandExecutionStartContext on OSC 133;C inside the session lock (R7.4 Phase A/B).
+    /// Resolves known catalog command/subcommand IDs strictly from validated catalog entries without persisting raw buffers.
+    /// </summary>
+    public CommandExecutionStartContext? BeginCommandExecution(string? sessionId, string? safeCommandHint = null)
+    {
+        if (string.IsNullOrWhiteSpace(sessionId) || !_sessions.TryGetValue(sessionId.Trim(), out SessionEntry? entry))
+            return null;
+
+        lock (entry.OutcomeLock)
+        {
+            SessionIntelligenceContextSnapshot snap = entry.Snapshot;
+            if (!snap.IsAlive)
+                return null;
+
+            string? knownCmdId = null;
+            string? knownSubId = null;
+            string confidence = "UnknownCommandIdentity";
+
+            if (!string.IsNullOrWhiteSpace(safeCommandHint))
+            {
+                if (LocalLearningStore.TryResolveValidatedStructuralIdentity(
+                        safeCommandHint,
+                        explicitCommandId: null,
+                        explicitSubcommandId: null,
+                        out string cmdId,
+                        out string? subId,
+                        out _))
+                {
+                    knownCmdId = cmdId;
+                    knownSubId = subId;
+                    confidence = "ObservedCatalogIdentity";
+                }
+            }
+
+            AuthoritativeProjectMapping mapping = ResolveAuthoritativeProjectMapping(
+                snap.TerminalCwd,
+                snap.KnownProjects,
+                snap.KnownUtavoProjectIds);
+
+            var startCtx = new CommandExecutionStartContext(
+                ExecutionId: "exec-" + Guid.NewGuid().ToString("N")[..12],
+                WindowId: snap.WindowId,
+                WorkspaceId: snap.WorkspaceId,
+                PaneId: snap.PaneId,
+                SessionId: snap.SessionId,
+                ContextGeneration: snap.ContextGeneration,
+                TerminalCwd: snap.TerminalCwd,
+                OwningProjectId: mapping.OwningProjectId ?? snap.OwningProjectId,
+                OwningProjectRoot: mapping.OwningProjectRoot ?? snap.OwningProjectRoot,
+                RuntimeBinding: snap.RuntimeBinding,
+                WorkspaceFacts: snap.WorkspaceFacts,
+                ProjectMapping: mapping,
+                KnownCatalogCommandId: knownCmdId,
+                KnownSubcommandId: knownSubId,
+                CommandIdentityConfidence: confidence,
+                StartedAtUtc: DateTimeOffset.UtcNow);
+
+            entry.ActiveCommandStart = startCtx;
+            return startCtx;
+        }
+    }
+
+    /// <summary>
+    /// Atomically consumes and clears the active CommandExecutionStartContext when OSC 133;D arrives.
+    /// </summary>
+    public bool TryConsumeCommandStartContext(string? sessionId, out CommandExecutionStartContext? startContext)
+    {
+        startContext = null;
+        if (string.IsNullOrWhiteSpace(sessionId) || !_sessions.TryGetValue(sessionId.Trim(), out SessionEntry? entry))
+            return false;
+
+        lock (entry.OutcomeLock)
+        {
+            if (!entry.Snapshot.IsAlive || entry.ActiveCommandStart is null)
+                return false;
+
+            startContext = entry.ActiveCommandStart;
+            entry.ActiveCommandStart = null;
+            return true;
+        }
     }
 
     /// <summary>
@@ -587,25 +707,29 @@ public sealed class SessionIntelligenceRegistry
 
         if (_sessions.TryRemove(sessionId.Trim(), out SessionEntry? entry))
         {
-            entry.Snapshot = entry.Snapshot with
-            {
-                IsAlive = false,
-                ContextGeneration = entry.Snapshot.ContextGeneration + 1,
-                UpdatedAtUtc = DateTimeOffset.UtcNow
-            };
             lock (entry.OutcomeLock)
             {
+                entry.Snapshot = entry.Snapshot with
+                {
+                    IsAlive = false,
+                    ContextGeneration = entry.Snapshot.ContextGeneration + 1,
+                    UpdatedAtUtc = DateTimeOffset.UtcNow
+                };
+                entry.ActiveCommandStart = null;
                 entry.RecentOutcomes.Clear();
             }
         }
     }
 
     /// <summary>
-    /// Records a bounded in-memory command outcome assessment for a live session (R7.3B).
-    /// Rejects closed/unknown sessions and stale context generations so cross-session leakage is impossible.
-    /// Never persists raw output or command text to disk.
+    /// Records a bounded in-memory command outcome assessment for a live session (R7.3B / R7.4 Phase A).
+    /// Validates IsAlive, SessionId, and ContextGeneration atomically INSIDE entry.OutcomeLock so
+    /// concurrent CWD/session transitions can never race with late outcome writes.
+    /// When allowMatchedStartContext is true (bound to an observed OSC 133;C CommandExecutionStartContext),
+    /// an outcome from a command that changed CWD during execution is retained in bounded history without
+    /// driving stale current-context advice.
     /// </summary>
-    public bool RecordSessionOutcome(string? sessionId, CommandOutcomeAssessment? assessment)
+    public bool RecordSessionOutcome(string? sessionId, CommandOutcomeAssessment? assessment, bool allowMatchedStartContext = false)
     {
         if (string.IsNullOrWhiteSpace(sessionId) || assessment is null)
             return false;
@@ -614,19 +738,16 @@ public sealed class SessionIntelligenceRegistry
         if (!_sessions.TryGetValue(key, out SessionEntry? entry))
             return false;
 
-        SessionIntelligenceContextSnapshot snap = entry.Snapshot;
-        if (!snap.IsAlive)
-            return false;
-
-        if (!string.Equals(assessment.Outcome.SessionId, snap.SessionId, StringComparison.OrdinalIgnoreCase))
-            return false;
-
-        if (assessment.Outcome.ContextGeneration < snap.ContextGeneration)
-            return false;
-
         lock (entry.OutcomeLock)
         {
-            if (!entry.Snapshot.IsAlive)
+            SessionIntelligenceContextSnapshot snap = entry.Snapshot;
+            if (!snap.IsAlive)
+                return false;
+
+            if (!string.Equals(assessment.Outcome.SessionId, snap.SessionId, StringComparison.OrdinalIgnoreCase))
+                return false;
+
+            if (!allowMatchedStartContext && assessment.Outcome.ContextGeneration < snap.ContextGeneration)
                 return false;
 
             entry.RecentOutcomes.AddLast(assessment);
@@ -648,31 +769,64 @@ public sealed class SessionIntelligenceRegistry
         return true;
     }
 
-    public CommandOutcomeAssessment? GetLatestOutcome(string? sessionId)
+    /// <summary>
+    /// Returns the latest outcome for the session. By default (currentContextOnly = true),
+    /// excludes outcomes from prior CWD/context generations so stale pre-cd outcomes never
+    /// drive automatic contextual advice (R7.4 Phase A).
+    /// </summary>
+    public CommandOutcomeAssessment? GetLatestOutcome(string? sessionId, bool currentContextOnly = true)
     {
         if (string.IsNullOrWhiteSpace(sessionId) || !_sessions.TryGetValue(sessionId.Trim(), out SessionEntry? entry))
             return null;
 
-        if (!entry.Snapshot.IsAlive)
-            return null;
-
         lock (entry.OutcomeLock)
         {
-            return entry.RecentOutcomes.Last?.Value;
+            SessionIntelligenceContextSnapshot snap = entry.Snapshot;
+            if (!snap.IsAlive)
+                return null;
+
+            CommandOutcomeAssessment? latest = entry.RecentOutcomes.Last?.Value;
+            if (latest is null)
+                return null;
+
+            if (currentContextOnly && latest.Outcome.ContextGeneration != snap.ContextGeneration)
+                return null;
+
+            return latest;
         }
     }
+
+    public CommandOutcomeAssessment? GetLatestCurrentContextOutcome(string? sessionId)
+        => GetLatestOutcome(sessionId, currentContextOnly: true);
 
     public IReadOnlyList<CommandOutcomeAssessment> GetRecentOutcomes(string? sessionId)
     {
         if (string.IsNullOrWhiteSpace(sessionId) || !_sessions.TryGetValue(sessionId.Trim(), out SessionEntry? entry))
             return [];
 
-        if (!entry.Snapshot.IsAlive)
+        lock (entry.OutcomeLock)
+        {
+            if (!entry.Snapshot.IsAlive)
+                return [];
+
+            return entry.RecentOutcomes.ToArray();
+        }
+    }
+
+    public IReadOnlyList<SessionOutcomeHistoryEntry> GetRecentOutcomesWithContextStatus(string? sessionId)
+    {
+        if (string.IsNullOrWhiteSpace(sessionId) || !_sessions.TryGetValue(sessionId.Trim(), out SessionEntry? entry))
             return [];
 
         lock (entry.OutcomeLock)
         {
-            return entry.RecentOutcomes.ToArray();
+            SessionIntelligenceContextSnapshot snap = entry.Snapshot;
+            if (!snap.IsAlive)
+                return [];
+
+            return entry.RecentOutcomes
+                .Select(o => new SessionOutcomeHistoryEntry(o, o.Outcome.ContextGeneration == snap.ContextGeneration))
+                .ToArray();
         }
     }
 
