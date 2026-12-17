@@ -1017,7 +1017,29 @@ public sealed class StructuredCompletionService
 
         try
         {
-            string normalizedPrefix = (prefix ?? string.Empty).Trim('"', '\'');
+            int safeStart = Math.Clamp(replaceStart, 0, request.CommandBuffer.Length);
+            int safeLen = Math.Clamp(replaceLen, 0, request.CommandBuffer.Length - safeStart);
+            string rawToken = safeLen > 0
+                ? request.CommandBuffer.Substring(safeStart, safeLen)
+                : (prefix ?? string.Empty);
+            char? openingQuote = rawToken.Length > 0 && (rawToken[0] == '"' || rawToken[0] == '\'')
+                ? rawToken[0]
+                : null;
+            bool hasTrailingClosingQuoteInToken = openingQuote.HasValue && rawToken.Length >= 2 && rawToken[^1] == openingQuote.Value;
+            int afterTokenIdx = Math.Clamp(safeStart + safeLen, 0, request.CommandBuffer.Length);
+            bool hasFollowingClosingQuote = openingQuote.HasValue
+                && !hasTrailingClosingQuoteInToken
+                && afterTokenIdx < request.CommandBuffer.Length
+                && request.CommandBuffer[afterTokenIdx] == openingQuote.Value;
+
+            // Reject ambiguous/corrupt mid-token unescaped quotes rather than corrupting user input (F-01).
+            string innerPrefix = openingQuote.HasValue
+                ? (hasTrailingClosingQuoteInToken ? rawToken[1..^1] : rawToken[1..])
+                : rawToken;
+            if (openingQuote.HasValue && innerPrefix.Contains(openingQuote.Value))
+                return;
+
+            string normalizedPrefix = innerPrefix;
             if (WorkspaceFactsCache.IsNetworkOrUncPath(normalizedPrefix))
                 return;
             string searchDir = baseDir;
@@ -1061,7 +1083,24 @@ public sealed class StructuredCompletionService
                 if (!string.IsNullOrEmpty(leafPrefix) && match <= 0) continue;
 
                 string relValue = dirPrefix + name + (isDir ? Path.DirectorySeparatorChar : string.Empty);
-                string quoted = QuoteArgumentForShell(relValue, request.Shell);
+                string quoted;
+                if (openingQuote.HasValue)
+                {
+                    char q = openingQuote.Value;
+                    string escaped = q == '\''
+                        ? relValue.Replace("'", "''", StringComparison.Ordinal)
+                        : (request.Shell is CompletionShellKind.PowerShell7 or CompletionShellKind.WindowsPowerShell51
+                            ? relValue.Replace("\"", "`\"", StringComparison.Ordinal)
+                            : relValue.Replace("\"", "\\\"", StringComparison.Ordinal));
+                    // Preserve opening quote; avoid duplicating an already-present closing quote right after the token.
+                    quoted = hasFollowingClosingQuote
+                        ? $"{q}{escaped}"
+                        : $"{q}{escaped}{q}";
+                }
+                else
+                {
+                    quoted = QuoteArgumentForShell(relValue, request.Shell);
+                }
 
                 bool isSelectedFile = request.IncludeWorkspaceContext
                     && !string.IsNullOrWhiteSpace(request.SelectedFilePath)

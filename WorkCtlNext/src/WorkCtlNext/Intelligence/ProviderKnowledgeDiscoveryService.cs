@@ -233,7 +233,7 @@ public sealed class ProviderKnowledgeDiscoveryService
                 false);
         }
 
-        if (normalized is "workctl" or "workctl-next")
+        if (normalized is "workctl" or "workctl-next" or "wctl")
         {
             string? procPath = Environment.ProcessPath;
             return new DiscoveredProviderSnapshot(

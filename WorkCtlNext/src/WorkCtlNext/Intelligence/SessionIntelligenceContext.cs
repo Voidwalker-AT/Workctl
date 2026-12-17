@@ -101,6 +101,15 @@ public sealed record SessionIntelligenceContextSnapshot(
     bool IsAlive,
     DateTimeOffset UpdatedAtUtc);
 
+public enum WorkspaceFactsCacheState
+{
+    Missing,
+    Fresh,
+    Stale,
+    RefreshPending,
+    RefreshFailed
+}
+
 /// <summary>
 /// Bounded, zero-subprocess, UNC-safe workspace & Git metadata scanner with TTL caching.
 /// Designed to run off the hot keystroke path and feed immutable SessionWorkspaceFacts snapshots.
@@ -164,41 +173,113 @@ public sealed class WorkspaceFactsCache
         return null;
     }
 
+    public const int MaxConcurrentBackgroundScans = 2;
+    public const int MaxQueuedBackgroundScans = 16;
+
+    private readonly SemaphoreSlim _backgroundConcurrencyGate = new(MaxConcurrentBackgroundScans, MaxConcurrentBackgroundScans);
+    private readonly ConcurrentDictionary<string, DateTimeOffset> _failedBackgroundScans = new(StringComparer.OrdinalIgnoreCase);
+    private CancellationTokenSource _backgroundCts = new();
+    private int _activeBackgroundScans;
+    private int _maxObservedConcurrentScans;
+    private int _rejectedOverBudgetScans;
+
+    public int ActiveBackgroundScanCount => Volatile.Read(ref _activeBackgroundScans);
+    public int MaxObservedConcurrentScans => Volatile.Read(ref _maxObservedConcurrentScans);
+    public int RejectedOverBudgetScans => Volatile.Read(ref _rejectedOverBudgetScans);
+
+    public WorkspaceFactsCacheState GetDirectoryCacheState(string? directory)
+    {
+        if (string.IsNullOrWhiteSpace(directory) || IsNetworkOrUncPath(directory))
+            return WorkspaceFactsCacheState.Missing;
+
+        string key = NormalizeKey(directory);
+        if (_inFlightBackgroundScans.ContainsKey(key))
+            return WorkspaceFactsCacheState.RefreshPending;
+        if (_cache.TryGetValue(key, out CacheItem? existing))
+            return DateTimeOffset.UtcNow < existing.ExpiresAtUtc
+                ? WorkspaceFactsCacheState.Fresh
+                : WorkspaceFactsCacheState.Stale;
+        if (_failedBackgroundScans.ContainsKey(key))
+            return WorkspaceFactsCacheState.RefreshFailed;
+        return WorkspaceFactsCacheState.Missing;
+    }
+
+    public void CancelPendingBackgroundRefreshes()
+    {
+        CancellationTokenSource old = Interlocked.Exchange(ref _backgroundCts, new CancellationTokenSource());
+        try { old.Cancel(); } catch { }
+        old.Dispose();
+    }
+
     /// <summary>
-    /// Non-blocking, coalesced background refresh for keystroke/IPC hot paths (R8.1F).
-    /// Returns true if a new background scan was queued, false if invalid, UNC, already fresh, or already in-flight.
+    /// Non-blocking, coalesced, concurrency-bounded background refresh for keystroke/IPC hot paths (R8.1F / R8.1F.1 F-14).
+    /// Returns true if a new background scan was queued, false if invalid, UNC, already fresh, already in-flight, or queue cap reached.
     /// </summary>
     public bool RequestBackgroundRefresh(
         string? directory,
         bool force = false,
-        Action<string, SessionWorkspaceFacts>? onCompleted = null)
+        Action<string, SessionWorkspaceFacts>? onCompleted = null,
+        CancellationToken externalCancellation = default)
     {
-        if (string.IsNullOrWhiteSpace(directory) || IsNetworkOrUncPath(directory))
+        if (string.IsNullOrWhiteSpace(directory) || IsNetworkOrUncPath(directory) || externalCancellation.IsCancellationRequested)
             return false;
 
         string key = NormalizeKey(directory);
         if (!force && _cache.TryGetValue(key, out CacheItem? existing) && DateTimeOffset.UtcNow < existing.ExpiresAtUtc)
             return false;
 
+        if (_inFlightBackgroundScans.Count >= MaxQueuedBackgroundScans)
+        {
+            Interlocked.Increment(ref _rejectedOverBudgetScans);
+            return false;
+        }
+
         if (!_inFlightBackgroundScans.TryAdd(key, 0))
             return false;
 
-        _ = Task.Run(() =>
+        CancellationToken sharedToken = _backgroundCts.Token;
+        _ = Task.Run(async () =>
         {
+            bool gateAcquired = false;
             try
             {
-                using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(500));
-                SessionWorkspaceFacts scanned = ScanDirectoryBounded(key, cts.Token);
-                _cache[key] = new CacheItem(scanned, DateTimeOffset.UtcNow.Add(_ttl));
-                Interlocked.Increment(ref _backgroundScansCompleted);
-                onCompleted?.Invoke(key, scanned);
+                using var linked = CancellationTokenSource.CreateLinkedTokenSource(sharedToken, externalCancellation);
+                linked.CancelAfter(TimeSpan.FromMilliseconds(500));
+                await _backgroundConcurrencyGate.WaitAsync(linked.Token).ConfigureAwait(false);
+                gateAcquired = true;
+
+                int current = Interlocked.Increment(ref _activeBackgroundScans);
+                int prevMax;
+                while (current > (prevMax = Volatile.Read(ref _maxObservedConcurrentScans)))
+                {
+                    if (Interlocked.CompareExchange(ref _maxObservedConcurrentScans, current, prevMax) == prevMax)
+                        break;
+                }
+
+                try
+                {
+                    SessionWorkspaceFacts scanned = ScanDirectoryBounded(key, linked.Token);
+                    if (!linked.Token.IsCancellationRequested)
+                    {
+                        _failedBackgroundScans.TryRemove(key, out _);
+                        Interlocked.Increment(ref _backgroundScansCompleted);
+                        _cache[key] = new CacheItem(scanned, DateTimeOffset.UtcNow.Add(_ttl));
+                        onCompleted?.Invoke(key, scanned);
+                    }
+                }
+                finally
+                {
+                    Interlocked.Decrement(ref _activeBackgroundScans);
+                }
             }
             catch
             {
-                // Best-effort background refresh; never crash thread pool.
+                _failedBackgroundScans[key] = DateTimeOffset.UtcNow;
             }
             finally
             {
+                if (gateAcquired)
+                    _backgroundConcurrencyGate.Release();
                 _inFlightBackgroundScans.TryRemove(key, out _);
             }
         });

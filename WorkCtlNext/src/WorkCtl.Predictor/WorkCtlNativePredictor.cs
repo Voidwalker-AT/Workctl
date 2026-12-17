@@ -26,12 +26,13 @@ public sealed class WorkCtlNativePredictor : ICommandPredictor
 
     private readonly bool _feedbackEnabled;
     private readonly object _corrLock = new();
-    private readonly Dictionary<string, (string PredictionSessionId, string SuggestionId, string ToolId, string Category)> _returnedSuggestions
+    private readonly Dictionary<string, (string PredictionSessionId, string SuggestionId, string ToolId, string Category, string? Cwd, uint? NativeSession)> _returnedSuggestions
         = new(StringComparer.OrdinalIgnoreCase);
     private readonly Queue<string> _returnedOrder = new();
     private readonly HashSet<string> _acceptedSuggestionIds = new(StringComparer.OrdinalIgnoreCase);
     private readonly Queue<string> _acceptedOrder = new();
-    private (string CommandLine, string PredictionSessionId, string SuggestionId, string ToolId, string Category)? _lastAccepted;
+    private (string CommandLine, string PredictionSessionId, string SuggestionId, string ToolId, string Category, string? Cwd, uint NativeSession)? _lastAccepted;
+    private uint? _lastDisplayedNativeSession;
 
     public WorkCtlNativePredictor() : this(false) { }
 
@@ -161,6 +162,10 @@ public sealed class WorkCtlNativePredictor : ICommandPredictor
             ? cwd
             : Environment.GetEnvironmentVariable("WORKCTL_SESSION_CWD");
 
+        string requestId = string.Concat("pred-", Guid.NewGuid().ToString("N").AsSpan(0, 10));
+        string? expectedGenEnv = Environment.GetEnvironmentVariable("WORKCTL_CONTEXT_GENERATION");
+        long expectedContextGeneration = long.TryParse(expectedGenEnv, out long parsedGen) && parsedGen > 0 ? parsedGen : 0;
+
         var bufferWriter = new ArrayBufferWriter<byte>(512);
         // Reserve 4 bytes for length prefix
         Span<byte> headerSpan = bufferWriter.GetSpan(4);
@@ -170,7 +175,7 @@ public sealed class WorkCtlNativePredictor : ICommandPredictor
         {
             writer.WriteStartObject();
             writer.WriteNumber("protocolVersion", 1);
-            writer.WriteString("requestId", string.Concat("pred-", Guid.NewGuid().ToString("N").AsSpan(0, 10)));
+            writer.WriteString("requestId", requestId);
             writer.WriteString("command", "intelligence.complete");
             writer.WriteString("targetSessionId", sessionId);
             writer.WriteStartObject("arguments");
@@ -181,6 +186,8 @@ public sealed class WorkCtlNativePredictor : ICommandPredictor
             writer.WriteString("maxItems", Math.Clamp(maxItems, 1, 24).ToString());
             if (!string.IsNullOrWhiteSpace(effectiveCwd))
                 writer.WriteString("cwd", effectiveCwd);
+            if (expectedContextGeneration > 0)
+                writer.WriteString("expectedContextGeneration", expectedContextGeneration.ToString());
             writer.WriteEndObject();
             writer.WriteEndObject();
         }
@@ -211,11 +218,69 @@ public sealed class WorkCtlNativePredictor : ICommandPredictor
         {
             if (!await ReadExactAsync(pipe, respBuf, respLen, dTok).ConfigureAwait(false))
                 return null;
+
+            // F-13: Fail-fast rejection of complete malformed JSON frames without waiting for timeout.
+            if (!IsValidJsonObjectFrame(respBuf.AsSpan(0, respLen), requestId, sessionId, expectedContextGeneration))
+                return null;
+
             return Encoding.UTF8.GetString(respBuf, 0, respLen);
         }
         finally
         {
             ArrayPool<byte>.Shared.Return(respBuf);
+        }
+    }
+
+    private static bool IsValidJsonObjectFrame(
+        ReadOnlySpan<byte> utf8Bytes,
+        string expectedRequestId,
+        string expectedSessionId,
+        long expectedContextGeneration)
+    {
+        try
+        {
+            var reader = new Utf8JsonReader(utf8Bytes, isFinalBlock: true, state: default);
+            if (!reader.Read() || reader.TokenType != JsonTokenType.StartObject)
+                return false;
+
+            while (reader.Read())
+            {
+                if (reader.TokenType == JsonTokenType.PropertyName && reader.CurrentDepth == 1)
+                {
+                    if (reader.ValueTextEquals("requestId"u8) && reader.Read() && reader.TokenType == JsonTokenType.String)
+                    {
+                        string? respReqId = reader.GetString();
+                        if (!string.IsNullOrEmpty(respReqId) && !string.Equals(respReqId, expectedRequestId, StringComparison.Ordinal))
+                            return false;
+                    }
+                    else if (reader.ValueTextEquals("data"u8) && reader.Read() && reader.TokenType == JsonTokenType.StartObject)
+                    {
+                        int dataDepth = reader.CurrentDepth;
+                        while (reader.Read() && reader.CurrentDepth >= dataDepth)
+                        {
+                            if (reader.TokenType == JsonTokenType.PropertyName && reader.CurrentDepth == dataDepth)
+                            {
+                                if (reader.ValueTextEquals("sessionId"u8) && reader.Read() && reader.TokenType == JsonTokenType.String)
+                                {
+                                    string? respSid = reader.GetString();
+                                    if (!string.IsNullOrEmpty(respSid) && !string.Equals(respSid, expectedSessionId, StringComparison.Ordinal))
+                                        return false;
+                                }
+                                else if (expectedContextGeneration > 0 && reader.ValueTextEquals("contextGeneration"u8) && reader.Read() && reader.TokenType == JsonTokenType.Number)
+                                {
+                                    if (reader.TryGetInt64(out long respGen) && respGen > 0 && respGen < expectedContextGeneration)
+                                        return false;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            return true;
+        }
+        catch
+        {
+            return false;
         }
     }
 
@@ -277,7 +342,7 @@ public sealed class WorkCtlNativePredictor : ICommandPredictor
                             if (!_returnedSuggestions.ContainsKey(candidateLine))
                                 _returnedOrder.Enqueue(candidateLine);
 
-                            _returnedSuggestions[candidateLine] = (predSessId, sugId, toolId, category);
+                            _returnedSuggestions[candidateLine] = (predSessId, sugId, toolId, category, sessionCwd, null);
                             while (_returnedOrder.Count > 32)
                             {
                                 string oldest = _returnedOrder.Dequeue();
@@ -374,17 +439,33 @@ public sealed class WorkCtlNativePredictor : ICommandPredictor
 
     public bool CanAcceptFeedback(PredictionClient client, PredictorFeedbackKind feedback) => _feedbackEnabled;
 
-    public void OnSuggestionDisplayed(PredictionClient client, uint session, int countOrIndex) { }
+    public void OnSuggestionDisplayed(PredictionClient client, uint session, int countOrIndex)
+    {
+        if (!_feedbackEnabled)
+            return;
+
+        lock (_corrLock)
+        {
+            _lastDisplayedNativeSession = session;
+        }
+    }
 
     public void OnSuggestionAccepted(PredictionClient client, uint session, string acceptedSuggestion)
     {
         if (!_feedbackEnabled || string.IsNullOrWhiteSpace(acceptedSuggestion))
             return;
 
-        (string PredictionSessionId, string SuggestionId, string ToolId, string Category) meta;
+        string? currentCwd = Environment.GetEnvironmentVariable("WORKCTL_SESSION_CWD");
+        (string PredictionSessionId, string SuggestionId, string ToolId, string Category, string? Cwd, uint? NativeSession) meta;
         lock (_corrLock)
         {
+            // F-08: Require native prediction-session correlation and matching CWD; abstain if ambiguous.
+            if (!_lastDisplayedNativeSession.HasValue || _lastDisplayedNativeSession.Value != session)
+                return;
             if (!_returnedSuggestions.TryGetValue(acceptedSuggestion, out meta))
+                return;
+            if (!string.IsNullOrWhiteSpace(meta.Cwd) && !string.IsNullOrWhiteSpace(currentCwd) &&
+                !string.Equals(meta.Cwd, currentCwd, StringComparison.OrdinalIgnoreCase))
                 return;
             if (!_acceptedSuggestionIds.Add(meta.SuggestionId))
                 return;
@@ -395,7 +476,7 @@ public sealed class WorkCtlNativePredictor : ICommandPredictor
                 string oldSug = _acceptedOrder.Dequeue();
                 _acceptedSuggestionIds.Remove(oldSug);
             }
-            _lastAccepted = (acceptedSuggestion, meta.PredictionSessionId, meta.SuggestionId, meta.ToolId, meta.Category);
+            _lastAccepted = (acceptedSuggestion, meta.PredictionSessionId, meta.SuggestionId, meta.ToolId, meta.Category, meta.Cwd, session);
         }
 
         SendStructuralFeedbackAsync("Accepted", meta.ToolId, meta.SuggestionId, meta.Category, meta.PredictionSessionId);
@@ -408,13 +489,19 @@ public sealed class WorkCtlNativePredictor : ICommandPredictor
         if (!_feedbackEnabled || string.IsNullOrWhiteSpace(commandLine))
             return;
 
-        (string CommandLine, string PredictionSessionId, string SuggestionId, string ToolId, string Category)? corr;
+        string? currentCwd = Environment.GetEnvironmentVariable("WORKCTL_SESSION_CWD");
+        (string CommandLine, string PredictionSessionId, string SuggestionId, string ToolId, string Category, string? Cwd, uint NativeSession)? corr;
         lock (_corrLock)
         {
             corr = _lastAccepted;
             _lastAccepted = null;
         }
         if (!corr.HasValue)
+            return;
+
+        // F-08: Do not attribute execution if CWD changed between acceptance and execution.
+        if (!string.IsNullOrWhiteSpace(corr.Value.Cwd) && !string.IsNullOrWhiteSpace(currentCwd) &&
+            !string.Equals(corr.Value.Cwd, currentCwd, StringComparison.OrdinalIgnoreCase))
             return;
 
         string execTrim = commandLine.Trim();

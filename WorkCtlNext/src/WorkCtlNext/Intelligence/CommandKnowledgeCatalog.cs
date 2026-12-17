@@ -191,7 +191,7 @@ public static class CommandKnowledgeCatalog
         return new CommandToolSpec(
             ToolId: "workctl",
             DisplayName: "WorkCtl Next",
-            Aliases: ["workctl-next"],
+            Aliases: ["workctl-next", "wctl"],
             Priority: 1,
             Summary: "Native Windows workstation environment and read-only agent/intelligence CLI.",
             VerifiedVersion: WorkCtlNext.Core.WorkCtlVersionInfo.GetCurrent().Version,

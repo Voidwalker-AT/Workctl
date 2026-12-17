@@ -7,9 +7,15 @@
     <Nullable>enable</Nullable>
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
     <CopyLocalLockFileAssemblies>false</CopyLocalLockFileAssemblies>
+    <PowerShellSmaPath Condition="'$(PowerShellSmaPath)' == '' and '$(WorkCtlSmaReferencePath)' != ''">$(WorkCtlSmaReferencePath)</PowerShellSmaPath>
     <PowerShellSmaPath Condition="'$(PowerShellSmaPath)' == '' and Exists('$(USERPROFILE)\scoop\apps\pwsh\current\System.Management.Automation.dll')">$(USERPROFILE)\scoop\apps\pwsh\current\System.Management.Automation.dll</PowerShellSmaPath>
     <PowerShellSmaPath Condition="'$(PowerShellSmaPath)' == '' and Exists('C:\Program Files\PowerShell\7\System.Management.Automation.dll')">C:\Program Files\PowerShell\7\System.Management.Automation.dll</PowerShellSmaPath>
   </PropertyGroup>
+
+  <Target Name="VerifyPowerShellSmaReference" BeforeTargets="ResolveAssemblyReferences">
+    <Error Condition="'$(PowerShellSmaPath)' == '' or !Exists('$(PowerShellSmaPath)')"
+           Text="WorkCtl.Predictor requires a local PowerShell 7+ System.Management.Automation.dll compile-time reference (Private=false, never bundled). Install PowerShell 7+ or pass -p:WorkCtlSmaReferencePath=&lt;path-to-System.Management.Automation.dll&gt;." />
+  </Target>
 
   <ItemGroup>
     <Reference Include="System.Management.Automation">

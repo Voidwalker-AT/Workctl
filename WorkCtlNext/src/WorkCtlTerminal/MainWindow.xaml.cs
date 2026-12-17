@@ -716,10 +716,10 @@ public partial class MainWindow : Window
             case "terminal.zoom_in": ActiveTerminalCanvas?.AdjustFontSize(1.0); e.Handled = true; return;
             case "terminal.zoom_out": ActiveTerminalCanvas?.AdjustFontSize(-1.0); e.Handled = true; return;
             case "terminal.zoom_reset": ActiveTerminalCanvas?.ResetFontSize(); e.Handled = true; return;
-            case "terminal.prev_command": NavigateObservedCommand(previous: true, failuresOnly: false); e.Handled = true; return;
-            case "terminal.next_command": NavigateObservedCommand(previous: false, failuresOnly: false); e.Handled = true; return;
-            case "terminal.prev_failure": NavigateObservedCommand(previous: true, failuresOnly: true); e.Handled = true; return;
-            case "terminal.next_failure": NavigateObservedCommand(previous: false, failuresOnly: true); e.Handled = true; return;
+            case "terminal.prev_command": if (NavigateObservedCommand(previous: true, failuresOnly: false)) e.Handled = true; return;
+            case "terminal.next_command": if (NavigateObservedCommand(previous: false, failuresOnly: false)) e.Handled = true; return;
+            case "terminal.prev_failure": if (NavigateObservedCommand(previous: true, failuresOnly: true)) e.Handled = true; return;
+            case "terminal.next_failure": if (NavigateObservedCommand(previous: false, failuresOnly: true)) e.Handled = true; return;
             case "workspace.split_right": SplitActivePane(SplitOrientation.Vertical); e.Handled = true; return;
             case "workspace.split_down": SplitActivePane(SplitOrientation.Horizontal); e.Handled = true; return;
             case "workspace.new_internal_tab":
@@ -1767,9 +1767,17 @@ public partial class MainWindow : Window
             return;
 
         ApplyModuleCategoryHeader("REFERENCE", "AccentNeutralBrush", activeProj?.DisplayName ?? "Command Guide");
+        IReadOnlyCollection<string>? activeRuntimes = activeProj is not null && !string.IsNullOrWhiteSpace(activeProj.RuntimeProvider)
+            ? [activeProj.RuntimeProvider]
+            : null;
+        var contextualHits = GuideCatalog.SearchContextual(
+            query: string.Empty,
+            runtimeFamilies: activeRuntimes,
+            toolStatuses: null,
+            limit: GuideCatalog.All.Count);
         IEnumerable<GuideEntry> ordered = _learningStore.Enabled
-            ? GuideCatalog.All.OrderByDescending(g => _learningStore.GetHeuristicFrequencyBoost(g.Example, "guide"))
-            : GuideCatalog.All;
+            ? contextualHits.Select(h => h.Entry).OrderByDescending(g => _learningStore.GetHeuristicFrequencyBoost(g.Example, "guide"))
+            : contextualHits.Select(h => h.Entry);
 
         var items = new List<DrawerItem>();
         if (activeProj is not null)
@@ -1997,7 +2005,12 @@ public partial class MainWindow : Window
 
         }
 
-        OpenEditorPaneInWorkspace(ws.WorkspaceId, diag.FilePath, ws.ProjectRootPath ?? diag.CanonicalProjectRoot, diag.HasExactLocation ? diag.Line : null);
+        OpenEditorPaneInWorkspace(
+            ws.WorkspaceId,
+            diag.FilePath,
+            ws.ProjectRootPath ?? diag.CanonicalProjectRoot,
+            diag.HasExactLocation ? diag.Line : null,
+            diag.HasExactColumn ? diag.Column : null);
 
     }
 
@@ -2524,19 +2537,48 @@ public partial class MainWindow : Window
 
         if (_activeModule == "guide" && item.Payload is GuideEntry guide)
         {
-            bool hasLiveShellDestination = ActiveTerminalCanvas is not null;
-            string destNote = hasLiveShellDestination
-                ? $"Provider: {guide.Provider} | Category: {guide.Category}"
-                : $"Provider: {guide.Provider} | Category: {guide.Category} | Insert disabled (no live shell destination)";
-            OverlayDetailText.Text = $"{guide.Command}\n{guide.Summary}\nExample: {guide.Example}\n{destNote}";
+            TerminalPaneRuntime? destRuntime = _activeTerminalRuntime;
+            bool hasLiveShellDestination = ActiveTerminalCanvas is not null && destRuntime is not null;
+            int? expectedTabId = null;
+            int? expectedPid = destRuntime?.Session.ProcessId;
+            TerminalShellProfile? expectedProfile = destRuntime?.Profile;
+            string? expectedCwd = destRuntime?.Buffer.CurrentWorkingDirectory;
+
+            ShellActionDecision? precheck = hasLiveShellDestination
+                ? EvaluateActiveShellAction(
+                    ShellActionKind.InsertNoEnter,
+                    guide.Example,
+                    expectedTabId,
+                    expectedPid,
+                    expectedProfile,
+                    expectedCwd)
+                : null;
+            bool insertAllowed = precheck is not null && precheck.Allowed;
+
+            string destLabel = hasLiveShellDestination
+                ? $"Destination: Pane {destRuntime!.PaneId} · {expectedProfile} · {expectedCwd ?? "(unknown cwd)"}"
+                : "Destination: none (no active terminal pane)";
+            string safetyNote = insertAllowed
+                ? "Safe to insert (no Enter; revalidated on click)."
+                : $"Insert disabled ({precheck?.Reason ?? "No live shell destination."}) — use Copy Command instead.";
+
+            OverlayDetailText.Text = $"{guide.Command}\n{guide.Summary}\nExample: {guide.Example}\nProvider: {guide.Provider} | Category: {guide.Category}\n{destLabel}\n{safetyNote}";
             OverlayDetailPanel.Visibility = Visibility.Visible;
             OverlayActionButtons.Children.Add(MakeDrawerButton("Copy Command", (_, _) => SafeCopyToClipboard(guide.Example)));
             Button insertBtn = MakeDrawerButton("Insert into Shell (No Run)", (_, _) =>
             {
-                if (TrySafeInsertIntoActiveShell(guide.Example, contextKind: "guide"))
+                if (TrySafeInsertIntoActiveShell(
+                    guide.Example,
+                    contextKind: "guide",
+                    expectedTabId: expectedTabId,
+                    expectedSessionPid: expectedPid,
+                    expectedProfile: expectedProfile,
+                    expectedWorkingDirectory: expectedCwd))
+                {
                     CloseOverlay();
+                }
             }, 0xE6E6E6, 0x0A0A0A);
-            insertBtn.IsEnabled = hasLiveShellDestination;
+            insertBtn.IsEnabled = hasLiveShellDestination && insertAllowed;
             OverlayActionButtons.Children.Add(insertBtn);
             return;
         }
@@ -2544,12 +2586,19 @@ public partial class MainWindow : Window
         OverlayDetailPanel.Visibility = Visibility.Collapsed;
     }
 
-    private void NavigateObservedCommand(bool previous, bool failuresOnly)
+    private bool NavigateObservedCommand(bool previous, bool failuresOnly)
     {
         if (ActiveTerminalCanvas is null)
-            return;
+            return false;
 
-        _ = ActiveTerminalCanvas.TryNavigateCommandBlock(previous, failuresOnly);
+        CommandNavigationResult res = ActiveTerminalCanvas.TryNavigateCommandBlock(previous, failuresOnly);
+        if (res.SuppressedInAlternateScreen)
+            return false;
+
+        if (!string.IsNullOrWhiteSpace(res.StatusMessage))
+            StatusText.Text = res.StatusMessage;
+
+        return true;
     }
 
     [DllImport("dwmapi.dll", PreserveSig = true)]

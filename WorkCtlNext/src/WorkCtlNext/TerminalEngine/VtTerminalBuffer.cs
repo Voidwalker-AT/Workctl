@@ -52,7 +52,18 @@ public sealed record VtCommandLifecycleSignal(
     bool ObservedInterruption = false);
 
 /// <summary>
-/// Observed OSC 133 command block tracked in VtTerminalBuffer for command/failure navigation (R8.1F).
+public enum CommandBlockOutcome
+{
+    Unknown,
+    Running,
+    Succeeded,
+    Failed,
+    Cancelled,
+    Interrupted
+}
+
+/// <summary>
+/// Observed OSC 133 command block tracked in VtTerminalBuffer for command/failure navigation (R8.1F / R8.1F.1).
 /// Only created from real observed shell integration markers; never fabricated from heuristics.
 /// </summary>
 public sealed record ObservedCommandBlock(
@@ -66,7 +77,8 @@ public sealed record ObservedCommandBlock(
     bool IsFailure,
     bool IsCompleted,
     bool IsEvicted,
-    long BufferGeneration);
+    long BufferGeneration,
+    CommandBlockOutcome Outcome = CommandBlockOutcome.Unknown);
 
 public sealed record CommandNavigationResult(
     bool Found,
@@ -74,7 +86,10 @@ public sealed record CommandNavigationResult(
     bool TargetEvicted,
     int TargetScrollOffsetFromBottom,
     ObservedCommandBlock? Block,
-    string StatusMessage);
+    string StatusMessage,
+    bool MovedSelection = false,
+    bool MovedViewport = false,
+    bool AtBoundary = false);
 
 /// <summary>
 /// Thread-safe VT100/ANSI screen buffer with scrollback ring, SGR 16/256/TrueColor support,
@@ -100,6 +115,7 @@ public sealed class VtTerminalBuffer
     private int _scrollbackCount;
     private const int MaxObservedCommandBlocks = 256;
     private readonly List<ObservedCommandBlock> _observedCommandBlocks = [];
+    private long? _selectedCommandBlockId;
     private long _nextCommandBlockId = 1;
     private long? _pendingPromptLineSeqId;
     private int _activeCommandBlockIndex = -1;
@@ -428,54 +444,134 @@ public sealed class VtTerminalBuffer
             int viewportTopIdx = Math.Max(0, totalLines - _rows - offset);
             long viewportTopSeq = _baseSeqId + viewportTopIdx;
 
-            ObservedCommandBlock? bestLive = null;
+            var eligibleLive = new List<ObservedCommandBlock>();
             ObservedCommandBlock? bestEvicted = null;
-
-            if (previous)
+            for (int i = 0; i < _observedCommandBlocks.Count; i++)
             {
-                for (int i = _observedCommandBlocks.Count - 1; i >= 0; i--)
+                ObservedCommandBlock raw = _observedCommandBlocks[i];
+                if (failuresOnly && raw.Outcome != CommandBlockOutcome.Failed)
+                    continue;
+
+                bool evicted = raw.BufferGeneration != _bufferGeneration || raw.CommandStartLineSeqId < _baseSeqId;
+                ObservedCommandBlock b = evicted != raw.IsEvicted ? raw with { IsEvicted = evicted } : raw;
+                if (evicted)
                 {
-                    ObservedCommandBlock raw = _observedCommandBlocks[i];
-                    if (failuresOnly && !raw.IsFailure)
-                        continue;
+                    bestEvicted = b;
+                }
+                else
+                {
+                    eligibleLive.Add(b);
+                }
+            }
 
-                    bool evicted = raw.BufferGeneration != _bufferGeneration || raw.CommandStartLineSeqId < _baseSeqId;
-                    ObservedCommandBlock b = evicted != raw.IsEvicted ? raw with { IsEvicted = evicted } : raw;
+            if (eligibleLive.Count == 0)
+            {
+                if (bestEvicted is not null)
+                {
+                    return new CommandNavigationResult(
+                        Found: false,
+                        SuppressedInAlternateScreen: false,
+                        TargetEvicted: true,
+                        TargetScrollOffsetFromBottom: currentScrollOffsetFromBottom,
+                        Block: bestEvicted,
+                        StatusMessage: failuresOnly
+                            ? "Earlier failed command was evicted from scrollback."
+                            : "Earlier command block was evicted from scrollback.");
+                }
 
-                    if (evicted)
+                return new CommandNavigationResult(
+                    Found: false,
+                    SuppressedInAlternateScreen: false,
+                    TargetEvicted: false,
+                    TargetScrollOffsetFromBottom: currentScrollOffsetFromBottom,
+                    Block: null,
+                    StatusMessage: previous
+                        ? (failuresOnly ? "No earlier observed failed command." : "No earlier observed command block.")
+                        : (failuresOnly ? "No later observed failed command." : "No later observed command block."),
+                    AtBoundary: true);
+            }
+
+            long? prevSelectedId = _selectedCommandBlockId;
+            int selectedIdx = -1;
+            if (prevSelectedId.HasValue)
+            {
+                for (int i = 0; i < eligibleLive.Count; i++)
+                {
+                    if (eligibleLive[i].BlockId == prevSelectedId.Value)
                     {
-                        bestEvicted ??= b;
-                        continue;
-                    }
-
-                    long targetSeq = Math.Max(_baseSeqId, b.PromptLineSeqId);
-                    if (targetSeq < viewportTopSeq)
-                    {
-                        bestLive = b;
+                        selectedIdx = i;
                         break;
                     }
                 }
             }
-            else
+
+            ObservedCommandBlock? bestLive = null;
+            bool hitBoundary = false;
+
+            if (selectedIdx >= 0)
             {
-                for (int i = 0; i < _observedCommandBlocks.Count; i++)
+                if (previous)
                 {
-                    ObservedCommandBlock raw = _observedCommandBlocks[i];
-                    if (failuresOnly && !raw.IsFailure)
-                        continue;
-
-                    bool evicted = raw.BufferGeneration != _bufferGeneration || raw.CommandStartLineSeqId < _baseSeqId;
-                    ObservedCommandBlock b = evicted != raw.IsEvicted ? raw with { IsEvicted = evicted } : raw;
-                    if (evicted)
-                        continue;
-
-                    long targetSeq = Math.Max(_baseSeqId, b.PromptLineSeqId);
-                    if (targetSeq > viewportTopSeq)
+                    if (selectedIdx > 0)
                     {
-                        bestLive = b;
+                        bestLive = eligibleLive[selectedIdx - 1];
+                    }
+                    else if (bestEvicted is not null)
+                    {
+                        return new CommandNavigationResult(
+                            Found: false,
+                            SuppressedInAlternateScreen: false,
+                            TargetEvicted: true,
+                            TargetScrollOffsetFromBottom: currentScrollOffsetFromBottom,
+                            Block: bestEvicted,
+                            StatusMessage: failuresOnly
+                                ? "Earlier failed command was evicted from scrollback."
+                                : "Earlier command block was evicted from scrollback.",
+                            AtBoundary: true);
+                    }
+                    else
+                    {
+                        hitBoundary = true;
+                    }
+                }
+                else
+                {
+                    if (selectedIdx + 1 < eligibleLive.Count)
+                    {
+                        bestLive = eligibleLive[selectedIdx + 1];
+                    }
+                    else
+                    {
+                        hitBoundary = true;
+                    }
+                }
+            }
+            else if (previous)
+            {
+                for (int i = eligibleLive.Count - 1; i >= 0; i--)
+                {
+                    long targetSeq = Math.Max(_baseSeqId, eligibleLive[i].PromptLineSeqId);
+                    if (targetSeq < viewportTopSeq)
+                    {
+                        bestLive = eligibleLive[i];
                         break;
                     }
                 }
+                // If all live blocks are already in the current viewport, select the most recent eligible block.
+                bestLive ??= eligibleLive[^1];
+            }
+            else
+            {
+                for (int i = 0; i < eligibleLive.Count; i++)
+                {
+                    long targetSeq = Math.Max(_baseSeqId, eligibleLive[i].PromptLineSeqId);
+                    if (targetSeq >= viewportTopSeq)
+                    {
+                        bestLive = eligibleLive[i];
+                        break;
+                    }
+                }
+                bestLive ??= eligibleLive[0];
             }
 
             if (bestLive is not null)
@@ -483,8 +579,28 @@ public sealed class VtTerminalBuffer
                 long targetSeq = Math.Max(_baseSeqId, bestLive.PromptLineSeqId);
                 int targetLineIdx = (int)(targetSeq - _baseSeqId);
                 int desiredOffset = Math.Clamp(totalLines - _rows - targetLineIdx, 0, _scrollbackCount);
+                bool movedSelection = prevSelectedId != bestLive.BlockId;
+                bool movedViewport = desiredOffset != offset;
+                _selectedCommandBlockId = bestLive.BlockId;
+
+                if (!movedSelection && !movedViewport)
+                {
+                    return new CommandNavigationResult(
+                        Found: false,
+                        SuppressedInAlternateScreen: false,
+                        TargetEvicted: false,
+                        TargetScrollOffsetFromBottom: offset,
+                        Block: bestLive,
+                        StatusMessage: previous
+                            ? "Already at earliest observed command block."
+                            : "Already at latest observed command block.",
+                        MovedSelection: false,
+                        MovedViewport: false,
+                        AtBoundary: true);
+                }
+
                 string label = !string.IsNullOrWhiteSpace(bestLive.SafeCommandHint) ? bestLive.SafeCommandHint : $"Command #{bestLive.BlockId}";
-                string status = bestLive.IsFailure
+                string status = bestLive.Outcome == CommandBlockOutcome.Failed
                     ? $"Jumped to failed command: {label} (exit {bestLive.ExitCode?.ToString() ?? "error"})."
                     : $"Jumped to command: {label}.";
                 return new CommandNavigationResult(
@@ -493,20 +609,10 @@ public sealed class VtTerminalBuffer
                     TargetEvicted: false,
                     TargetScrollOffsetFromBottom: desiredOffset,
                     Block: bestLive,
-                    StatusMessage: status);
-            }
-
-            if (bestEvicted is not null)
-            {
-                return new CommandNavigationResult(
-                    Found: false,
-                    SuppressedInAlternateScreen: false,
-                    TargetEvicted: true,
-                    TargetScrollOffsetFromBottom: currentScrollOffsetFromBottom,
-                    Block: bestEvicted,
-                    StatusMessage: failuresOnly
-                        ? "Earlier failed command was evicted from scrollback."
-                        : "Earlier command block was evicted from scrollback.");
+                    StatusMessage: status,
+                    MovedSelection: movedSelection,
+                    MovedViewport: movedViewport,
+                    AtBoundary: false);
             }
 
             return new CommandNavigationResult(
@@ -514,10 +620,68 @@ public sealed class VtTerminalBuffer
                 SuppressedInAlternateScreen: false,
                 TargetEvicted: false,
                 TargetScrollOffsetFromBottom: currentScrollOffsetFromBottom,
-                Block: null,
+                Block: selectedIdx >= 0 ? eligibleLive[selectedIdx] : null,
                 StatusMessage: previous
                     ? (failuresOnly ? "No earlier observed failed command." : "No earlier observed command block.")
-                    : (failuresOnly ? "No later observed failed command." : "No later observed command block."));
+                    : (failuresOnly ? "No later observed failed command." : "No later observed command block."),
+                MovedSelection: false,
+                MovedViewport: false,
+                AtBoundary: hitBoundary || true);
+        }
+    }
+
+    /// <summary>
+    /// Maps the currently selected command block (set by command navigation) to its visible
+    /// viewport row for a restrained visual anchor. Returns false in alternate screen, when no
+    /// block is selected, when the selected block has been evicted from scrollback (clearing the
+    /// stale selection), or when the block is currently scrolled outside the visible viewport.
+    /// </summary>
+    public bool TryGetSelectedCommandBlockViewportRow(int scrollOffsetFromBottom, out int viewportRow, out bool isFailure)
+    {
+        viewportRow = -1;
+        isFailure = false;
+        lock (_lock)
+        {
+            if (_isAlternateScreen || !_selectedCommandBlockId.HasValue || _rows <= 0)
+                return false;
+
+            long selectedId = _selectedCommandBlockId.Value;
+            ObservedCommandBlock? selected = null;
+            for (int i = _observedCommandBlocks.Count - 1; i >= 0; i--)
+            {
+                if (_observedCommandBlocks[i].BlockId == selectedId)
+                {
+                    selected = _observedCommandBlocks[i];
+                    break;
+                }
+            }
+
+            if (selected is null)
+            {
+                _selectedCommandBlockId = null;
+                return false;
+            }
+
+            bool evicted = selected.BufferGeneration != _bufferGeneration || selected.CommandStartLineSeqId < _baseSeqId;
+            if (evicted)
+            {
+                _selectedCommandBlockId = null;
+                return false;
+            }
+
+            int offset = Math.Clamp(scrollOffsetFromBottom, 0, _scrollbackCount);
+            int totalLines = _scrollbackCount + _rows;
+            int viewportTopIdx = Math.Max(0, totalLines - _rows - offset);
+            long vpStartSeq = _baseSeqId + viewportTopIdx;
+            long vpEndSeq = vpStartSeq + _rows - 1;
+
+            long anchorSeq = Math.Max(_baseSeqId, selected.PromptLineSeqId);
+            if (anchorSeq < vpStartSeq || anchorSeq > vpEndSeq)
+                return false;
+
+            viewportRow = (int)(anchorSeq - vpStartSeq);
+            isFailure = selected.Outcome == CommandBlockOutcome.Failed;
+            return true;
         }
     }
 
@@ -1341,7 +1505,8 @@ public sealed class VtTerminalBuffer
                                 IsFailure: false,
                                 IsCompleted: false,
                                 IsEvicted: false,
-                                BufferGeneration: _bufferGeneration);
+                                BufferGeneration: _bufferGeneration,
+                                Outcome: CommandBlockOutcome.Running);
                             _observedCommandBlocks.Add(block);
                             if (_observedCommandBlocks.Count > MaxObservedCommandBlocks)
                                 _observedCommandBlocks.RemoveAt(0);
@@ -1405,18 +1570,32 @@ public sealed class VtTerminalBuffer
                         if (!_isAlternateScreen && !isEmpty && _activeCommandBlockIndex >= 0 && _activeCommandBlockIndex < _observedCommandBlocks.Count)
                         {
                             ObservedCommandBlock activeBlock = _observedCommandBlocks[_activeCommandBlockIndex];
-                            bool failed = (parsedEc.HasValue && parsedEc.Value != 0)
+                            bool failed = !observedInt && ((parsedEc.HasValue && parsedEc.Value != 0)
                                 || (parsedOk.HasValue && !parsedOk.Value)
-                                || parsedErrDelta > 0;
-                            bool succeeded = !failed && ((parsedEc.HasValue && parsedEc.Value == 0) || (parsedOk.HasValue && parsedOk.Value));
+                                || parsedErrDelta > 0);
+                            bool explicitSuccess = !observedInt && !failed && ((parsedEc.HasValue && parsedEc.Value == 0) || (parsedOk.HasValue && parsedOk.Value));
+                            CommandBlockOutcome outcome = observedInt
+                                ? CommandBlockOutcome.Interrupted
+                                : failed
+                                    ? CommandBlockOutcome.Failed
+                                    : explicitSuccess
+                                        ? CommandBlockOutcome.Succeeded
+                                        : CommandBlockOutcome.Unknown;
+                            bool? succeededTriState = outcome switch
+                            {
+                                CommandBlockOutcome.Succeeded => true,
+                                CommandBlockOutcome.Failed => false,
+                                _ => null
+                            };
                             long endSeq = _baseSeqId + _scrollbackCount + _cursorY;
                             _observedCommandBlocks[_activeCommandBlockIndex] = activeBlock with
                             {
                                 CommandEndLineSeqId = endSeq,
                                 ExitCode = parsedEc,
-                                Succeeded = succeeded,
-                                IsFailure = failed,
-                                IsCompleted = true
+                                Succeeded = succeededTriState,
+                                IsFailure = outcome == CommandBlockOutcome.Failed,
+                                IsCompleted = true,
+                                Outcome = outcome
                             };
                         }
                         _activeCommandBlockIndex = -1;

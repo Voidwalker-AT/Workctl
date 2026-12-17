@@ -53,9 +53,9 @@ public sealed class R81FNativePerformanceIntelligenceTests
         string cwd = Directory.GetCurrentDirectory();
 
         Assert.Null(cache.TryGetCached(cwd));
-        Assert.False(cache.RequestBackgroundRefresh(@"\\server\share\repo")); // UNC rejected
+        Assert.False(cache.RequestBackgroundRefresh(@"\\server\share\repo", externalCancellation: TestContext.Current.CancellationToken)); // UNC rejected
 
-        bool queued = cache.RequestBackgroundRefresh(cwd);
+        bool queued = cache.RequestBackgroundRefresh(cwd, externalCancellation: TestContext.Current.CancellationToken);
         Assert.True(queued);
 
         // Wait up to 2s for background scan to finish

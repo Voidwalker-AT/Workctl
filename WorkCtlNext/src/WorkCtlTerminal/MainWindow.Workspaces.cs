@@ -972,7 +972,7 @@ public partial class MainWindow
         string? ActualWorkingDirectory,
         string? TargetFilePath);
 
-    private EditorOpenOutcome OpenEditorPaneInWorkspace(string workspaceId, string? targetPath = null, string? explicitCwd = null, int? targetLineNumber = null)
+    private EditorOpenOutcome OpenEditorPaneInWorkspace(string workspaceId, string? targetPath = null, string? explicitCwd = null, int? targetLineNumber = null, int? targetColumn = null)
     {
         WorkspaceTabState? ws = _workspaceEngine.Workspaces.FirstOrDefault(w => string.Equals(w.WorkspaceId, workspaceId, StringComparison.OrdinalIgnoreCase));
         if (ws is null)
@@ -1080,7 +1080,7 @@ public partial class MainWindow
             }
 
             EditorNavigationPlan navPlan = EditorFailureNavigator.PlanNavigation(
-                validatedTarget, targetLineNumber, column: null, projectRoot: ws.ProjectRootPath,
+                validatedTarget, targetLineNumber, column: targetColumn is > 0 ? targetColumn : null, projectRoot: ws.ProjectRootPath,
                 existingPanes: existingStates, returnFocusPaneId: _activeTerminalRuntime?.PaneId ?? ws.ActiveGroupId);
             if (navPlan.Decision is EditorNavigationDecisionKind.RejectedSensitiveOrInvalid or EditorNavigationDecisionKind.RejectedMissingLine)
 

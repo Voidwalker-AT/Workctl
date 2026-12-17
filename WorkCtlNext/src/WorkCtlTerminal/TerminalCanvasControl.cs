@@ -29,6 +29,10 @@ public sealed class TerminalCanvasControl : FrameworkElement
     private SolidColorBrush _selectionBrush;
     private readonly SolidColorBrush _searchMatchBrush;
     private readonly SolidColorBrush _blockCursorBrush;
+    private readonly SolidColorBrush _commandAnchorMarkerBrush;
+    private readonly SolidColorBrush _commandAnchorRowBrush;
+    private readonly SolidColorBrush _failedCommandAnchorMarkerBrush;
+    private readonly SolidColorBrush _failedCommandAnchorRowBrush;
     private readonly WheelScrollAccumulator _wheelAccumulator = new();
     private double _cellWidth = 8.4;
     private double _cellHeight = 18.0;
@@ -94,6 +98,14 @@ public sealed class TerminalCanvasControl : FrameworkElement
         _searchMatchBrush.Freeze();
         _blockCursorBrush = new SolidColorBrush(Color.FromArgb(0x66, 0xE8, 0xE8, 0xE8));
         _blockCursorBrush.Freeze();
+        _commandAnchorMarkerBrush = new SolidColorBrush(Color.FromArgb(0xCC, 0x7A, 0xA2, 0xF7));
+        _commandAnchorMarkerBrush.Freeze();
+        _commandAnchorRowBrush = new SolidColorBrush(Color.FromArgb(0x1A, 0x7A, 0xA2, 0xF7));
+        _commandAnchorRowBrush.Freeze();
+        _failedCommandAnchorMarkerBrush = new SolidColorBrush(Color.FromArgb(0xD9, 0xE0, 0x6C, 0x75));
+        _failedCommandAnchorMarkerBrush.Freeze();
+        _failedCommandAnchorRowBrush = new SolidColorBrush(Color.FromArgb(0x20, 0xE0, 0x6C, 0x75));
+        _failedCommandAnchorRowBrush.Freeze();
 
         _resizeDebounceTimer = new System.Windows.Threading.DispatcherTimer(System.Windows.Threading.DispatcherPriority.Background)
         {
@@ -866,6 +878,10 @@ public sealed class TerminalCanvasControl : FrameworkElement
             _scrollOffset = Math.Clamp(res.TargetScrollOffsetFromBottom, 0, Math.Max(0, _buffer.ScrollbackCount));
             InvalidateVisual();
         }
+        else if (res.TargetEvicted)
+        {
+            InvalidateVisual();
+        }
         return res;
     }
 
@@ -887,6 +903,11 @@ public sealed class TerminalCanvasControl : FrameworkElement
         const double padX = 8.0;
         const double padY = 6.0;
 
+        bool hasSelectedCommandAnchor = _buffer.TryGetSelectedCommandBlockViewportRow(
+            _scrollOffset,
+            out int selectedCommandRow,
+            out bool selectedCommandIsFailure);
+
         bool hasVisibleSelection = false;
         int normStartR = 0, normStartC = 0, normEndR = 0, normEndC = 0;
         if (_selection is { } activeSel)
@@ -904,6 +925,23 @@ public sealed class TerminalCanvasControl : FrameworkElement
         for (int r = 0; r < rows; r++)
         {
             double y = padY + r * _cellHeight;
+
+            // R8.1F.1 (S-04): Restrained visual anchor for the currently selected command block.
+            // Suppressed in alternate screen, cleared on eviction, drawn beneath text so glyphs are never obscured.
+            if (hasSelectedCommandAnchor && r == selectedCommandRow)
+            {
+                if (SystemParameters.HighContrast)
+                {
+                    dc.DrawRectangle(SystemColors.HighlightBrush, null, new Rect(2.0, y, 3.0, _cellHeight));
+                }
+                else
+                {
+                    Brush rowBrush = selectedCommandIsFailure ? _failedCommandAnchorRowBrush : _commandAnchorRowBrush;
+                    Brush markerBrush = selectedCommandIsFailure ? _failedCommandAnchorMarkerBrush : _commandAnchorMarkerBrush;
+                    dc.DrawRectangle(rowBrush, null, new Rect(padX, y, Math.Max(0.0, cols * _cellWidth), _cellHeight));
+                    dc.DrawRectangle(markerBrush, null, new Rect(2.0, y, 3.0, _cellHeight));
+                }
+            }
 
             // Search highlight overlay on matching substrings
             if (!string.IsNullOrEmpty(_searchHighlightQuery))
