@@ -323,9 +323,10 @@ public sealed class CorrectnessHardeningTests
             Environment.CurrentDirectory,
             overrideTools: ["pwsh", "git", "ulvo"]);
 
+        var llmSettings = new AssistantSettings { Mode = "DeterministicWithLocalAiExplanation" };
         // Local 1.5B LLM hallucinates an inferior/wrong command for 'ulvo ls' -> verified command preserved and conflicting enrichment rejected
         var inferiorLlm = new StubLlmClient("""{"answer":"Lists runtimes.","suggested_command":"ulvo --list-all-bogus","risk":"ReadOnly","explanation":"Shows managed ULVO runtimes."}""");
-        var svc = new WorkCtlAssistantService(inferiorLlm);
+        var svc = new WorkCtlAssistantService(inferiorLlm, llmSettings);
 
         AssistantResponse res = await svc.AskAsync("list managed ulvo runtimes", ctx, useLocalLlm: true, cancellationToken: ct);
         Assert.Equal("ulvo ls", res.SuggestedCommand); // Verified deterministic command preserved!
@@ -334,7 +335,7 @@ public sealed class CorrectnessHardeningTests
 
         // Non-conflicting LLM enrichment on 'ulvo ls' -> verified command preserved and explanation enriched
         var validEnrichmentLlm = new StubLlmClient("""{"answer":"Lists runtimes.","suggested_command":"ulvo ls","risk":"ReadOnly","explanation":"Shows managed ULVO runtimes."}""");
-        var svcValid = new WorkCtlAssistantService(validEnrichmentLlm);
+        var svcValid = new WorkCtlAssistantService(validEnrichmentLlm, llmSettings);
         AssistantResponse resValid = await svcValid.AskAsync("list managed ulvo runtimes", ctx, useLocalLlm: true, cancellationToken: ct);
         Assert.Equal("ulvo ls", resValid.SuggestedCommand);
         Assert.Equal("AiAssistedExplanation", resValid.AnswerSource);
@@ -343,7 +344,7 @@ public sealed class CorrectnessHardeningTests
 
         // Unmatched query -> LLM suggestion explicitly labeled UnverifiedAiSuggestion
         var novelLlm = new StubLlmClient("""{"answer":"Edit .wslconfig.","suggested_command":"wsl --shutdown","risk":"Mutating","explanation":"Restarts WSL2 to apply .wslconfig."}""");
-        var svc2 = new WorkCtlAssistantService(novelLlm);
+        var svc2 = new WorkCtlAssistantService(novelLlm, llmSettings);
         AssistantResponse res2 = await svc2.AskAsync("wsl2 vhdx hyperv", ctx, useLocalLlm: true, cancellationToken: ct);
         Assert.Equal("UnverifiedAiSuggestion", res2.AnswerSource);
         Assert.False(string.IsNullOrWhiteSpace(res2.Uncertainty));

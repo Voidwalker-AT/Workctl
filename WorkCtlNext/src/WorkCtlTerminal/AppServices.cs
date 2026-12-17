@@ -42,6 +42,7 @@ public sealed class AppServices : IDisposable
     public UtavoProvider UtavoProvider { get; }
     public PackageProvider PackageProvider { get; }
     public FileSystemService FileSystemService { get; }
+    public LocalAiRuntimeClient LocalAiClient { get; }
     public WorkCtlAssistantService AssistantService { get; }
     public WorkCtlTelemetryLogger TelemetryLogger { get; }
     public WorkspaceKnowledgeService WorkspaceKnowledgeService { get; }
@@ -87,7 +88,8 @@ public sealed class AppServices : IDisposable
         UtavoProvider = new UtavoProvider(Runner);
         PackageProvider = new PackageProvider(Runner, Config);
         FileSystemService = new FileSystemService(Config);
-        AssistantService = new WorkCtlAssistantService(new LocalOpenAiCompatibleLlmClient());
+        LocalAiClient = new LocalAiRuntimeClient();
+        AssistantService = new WorkCtlAssistantService(LocalAiClient);
 
         string? isolatedRoot = !string.IsNullOrWhiteSpace(explicitSettingsPath)
             ? Path.GetDirectoryName(Path.GetFullPath(explicitSettingsPath))
@@ -220,6 +222,7 @@ public sealed class AppServices : IDisposable
             _ipcServer = null;
         }
         SharedWorkspaceContext.Dispose();
+        LocalAiClient.Dispose();
         Runner.TerminateActiveSubprocesses();
         TelemetryLogger.Dispose();
     }

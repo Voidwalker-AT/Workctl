@@ -61,6 +61,35 @@ public sealed class ProviderKnowledgeDiscoveryService
     }
 
     /// <summary>
+    /// Builds authoritative runtime CommandToolSpec overrides from currently cached, non-expired
+    /// provider discovery snapshots so Assistant validation reflects verified live tool availability.
+    /// </summary>
+    public IReadOnlyDictionary<string, CommandToolSpec>? GetCachedToolOverrides()
+    {
+        if (_cache.IsEmpty)
+            return null;
+
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+        var overrides = new Dictionary<string, CommandToolSpec>(StringComparer.OrdinalIgnoreCase);
+        foreach (KeyValuePair<string, CacheEntry> kv in _cache)
+        {
+            if (kv.Value.ExpiresAtUtc <= now)
+                continue;
+            CommandToolSpec? baseSpec = CommandKnowledgeCatalog.FindTool(kv.Key);
+            if (baseSpec is null)
+                continue;
+            DiscoveredProviderSnapshot snap = kv.Value.Snapshot;
+            overrides[baseSpec.ToolId] = baseSpec with
+            {
+                Availability = snap.Availability,
+                Provenance = snap.Provenance
+            };
+        }
+
+        return overrides.Count > 0 ? overrides : null;
+    }
+
+    /// <summary>
     /// Registers a verified provider snapshot into the in-memory discovery cache using the
     /// live file identity stamp of its target executable path.
     /// </summary>

@@ -78,6 +78,7 @@ public partial class MainWindow
 
         _taskSortMode = s.Modules.TaskManagerDefaultSort;
         _services.UpdateActiveIntelligenceSettings(s.Intelligence);
+        _assistantService.ApplySettings(s.Assistant);
         _learningStore.Enabled = s.Learning.Enabled || s.Intelligence.EnableSuggestionFeedbackCapture;
         if (_learningStore.Enabled)
             _learningStore.LoadFromDisk();
@@ -1346,22 +1347,55 @@ public partial class MainWindow
 
     private void RenderAssistantPage(WorkCtlSettings d)
     {
-        MakeSectionHeader("AI Assistant", "Default: DeterministicOnly (32/40 verified parity with hybrid; 7/7 safety). Loopback-only local inference, zero auto-execution, strict context revalidation.");
+        MakeSectionHeader("AI Assistant (Local-Only R8.1)", "Default: DeterministicOnly. Loopback-only local inference (Ollama native / OpenAI-compatible), BM25 lexical RAG, single-flight concurrency gate, zero auto-execution.");
 
-        AddSettingRow("Assistant Mode", "Deterministic advisor remains primary; local 1.5B LLM is optional and never replaces verified commands.", "FUTURE REQUESTS",
+        AddSettingRow("Assistant Mode", "Deterministic advisor remains primary; local LLM is optional and never overwrites verified catalog commands.", "IMMEDIATE",
             MakeCombo(["Disabled", "DeterministicOnly", "DeterministicWithLocalAiExplanation", "GroundedLocalAiFallback"], d.Assistant.Mode, v => { d.Assistant.Mode = v; MarkSettingsDirty(); }));
 
-        AddSettingRow("Local Loopback Endpoint (http:// loopback only)", "Strictly restricted to 127.0.0.1 / localhost / ::1. Remote endpoints are blocked.", "FUTURE REQUESTS",
+        AddSettingRow("Local API Profile", "Auto detects Ollama native (/api/chat, port 11434) vs OpenAI-compatible (/v1/chat/completions).", "IMMEDIATE",
+            MakeCombo(["Auto", "OllamaNative", "OpenAiCompatible"], d.Assistant.ApiProfile, v => { d.Assistant.ApiProfile = v; MarkSettingsDirty(); }));
+
+        AddSettingRow("Resource-Aware Routing", "DeterministicFirst keeps fast verified paths; AutoResourceAware escalates complex queries only when free RAM permits.", "IMMEDIATE",
+            MakeCombo(["DeterministicFirst", "Lightweight", "AutoResourceAware"], d.Assistant.RoutingMode, v => { d.Assistant.RoutingMode = v; MarkSettingsDirty(); }));
+
+        AddSettingRow("Local Loopback Endpoint (http:// loopback only)", "Strictly restricted to 127.0.0.1 / localhost / ::1. Remote endpoints and redirects are blocked.", "IMMEDIATE",
             MakeTextBox(d.Assistant.LocalEndpointUrl, 440, v => { d.Assistant.LocalEndpointUrl = v.Trim(); MarkSettingsDirty(); }));
 
-        AddSettingRow("Model Name", "Identifier sent to your local OpenAI-compatible runtime.", "FUTURE REQUESTS",
+        AddSettingRow("Lightweight Model Name", "Primary fast local model (e.g. qwen3:1.7b or qwen2.5-coder-1.5b-instruct-q4_k_m.gguf).", "IMMEDIATE",
             MakeTextBox(d.Assistant.ModelName, 360, v => { d.Assistant.ModelName = v.Trim(); MarkSettingsDirty(); }));
 
-        AddSettingRow("Request Timeout (3–120 seconds)", "Maximum wait time per assistant request.", "FUTURE REQUESTS",
+        AddSettingRow("Deeper Reasoning Model Name", "Optional escalation model for complex troubleshooting when free RAM permits (e.g. qwen3:4b).", "IMMEDIATE",
+            MakeTextBox(d.Assistant.DeeperModelName, 360, v => { d.Assistant.DeeperModelName = v.Trim(); MarkSettingsDirty(); }));
+
+        AddSettingRow("Context Window (num_ctx, 512–8,192)", "Bounded token window sent to Ollama native runtime (2,048 recommended for 4 GiB VRAM).", "IMMEDIATE",
+            MakeTextBox(d.Assistant.NumCtx.ToString(), 100, v => { if (int.TryParse(v, out int n)) { d.Assistant.NumCtx = n; MarkSettingsDirty(); } }));
+
+        AddSettingRow("Model Keep-Alive (0–1,800 seconds)", "How long Ollama retains the model in VRAM after a request (0 = immediate unload).", "IMMEDIATE",
+            MakeTextBox(d.Assistant.KeepAliveSeconds.ToString(), 100, v => { if (int.TryParse(v, out int n)) { d.Assistant.KeepAliveSeconds = n; MarkSettingsDirty(); } }));
+
+        AddSettingRow("Request Timeout (3–120 seconds)", "Maximum overall wait time per assistant request.", "IMMEDIATE",
             MakeTextBox(d.Assistant.RequestTimeoutSeconds.ToString(), 100, v => { if (int.TryParse(v, out int n)) { d.Assistant.RequestTimeoutSeconds = n; MarkSettingsDirty(); } }));
 
-        AddSettingRow("Context Budget (500–8,000 chars)", "Bounded local context submitted when local AI is enabled (secrets always excluded).", "FUTURE REQUESTS",
+        AddSettingRow("Context Budget (500–8,000 chars)", "Bounded local context packet submitted when local AI is enabled (secrets always excluded).", "IMMEDIATE",
             MakeTextBox(d.Assistant.ContextBudgetChars.ToString(), 100, v => { if (int.TryParse(v, out int n)) { d.Assistant.ContextBudgetChars = n; MarkSettingsDirty(); } }));
+
+        AddSettingRow("Streaming & Lightweight BM25 RAG", "Stream local tokens incrementally and ground prompts with local BM25 Guide/Catalog retrieval.", "IMMEDIATE",
+            MakeCheckBox("Enable streaming responses", d.Assistant.EnableStreaming, v => { d.Assistant.EnableStreaming = v; MarkSettingsDirty(); }));
+
+        AddSettingRow("Lightweight Lexical RAG", "Attach top-K BM25-matched local GuideCatalog & CommandKnowledgeCatalog snippets (project-isolated).", "IMMEDIATE",
+            MakeCheckBox("Enable local BM25 retrieval", d.Assistant.EnableLightweightRag, v => { d.Assistant.EnableLightweightRag = v; MarkSettingsDirty(); }));
+
+        AddSettingRow("Thinking Mode (Opt-In)", "Off by default for Qwen3 to keep latency low; enable only for deeper troubleshooting.", "IMMEDIATE",
+            MakeCheckBox("Allow model thinking tokens on deeper tier", d.Assistant.EnableThinkingMode, v => { d.Assistant.EnableThinkingMode = v; MarkSettingsDirty(); }));
+
+        var aiActionRow = new WrapPanel { Margin = new Thickness(0, 4, 0, 8) };
+        aiActionRow.Children.Add(MakeDrawerButton("Unload Configured Models (keep_alive=0)", async (_, _) =>
+        {
+            StatusText.Text = "Requesting local Ollama unload for configured models...";
+            LocalModelUnloadSummary res = await _assistantService.UnloadConfiguredModelsAsync(d.Assistant);
+            StatusText.Text = res.Summary;
+        }));
+        SettingsContentHost.Children.Add(aiActionRow);
 
         // Bounded Context Preview
         string previewCtx = $"Shell: {_activeTerminalRuntime?.Profile.ToString() ?? d.Startup.DefaultShell} | CWD: {_activeTerminalRuntime?.Buffer.CurrentWorkingDirectory ?? _currentFileBrowserDir} | Secret files (.env, .pem, .key, id_rsa) excluded.";

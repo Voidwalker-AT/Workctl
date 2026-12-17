@@ -16,25 +16,87 @@ public sealed record ActiveFailureHintState(
 /// </summary>
 public sealed class FailureStatusHintTracker
 {
+    public const int MaxDismissedOutcomeIds = 512;
+
+    private readonly object _sync = new();
     private readonly HashSet<string> _dismissedOutcomeIds = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Queue<string> _dismissedOrder = new();
+    private readonly Dictionary<string, List<string>> _dismissedBySession = new(StringComparer.OrdinalIgnoreCase);
+    private ActiveFailureHintState? _activeHint;
 
-    public ActiveFailureHintState? ActiveHint { get; private set; }
+    public int DismissedCount
+    {
+        get
+        {
+            lock (_sync)
+            {
+                return _dismissedOutcomeIds.Count;
+            }
+        }
+    }
 
-    public bool IsDismissed(string? outcomeId) =>
-        !string.IsNullOrWhiteSpace(outcomeId) && _dismissedOutcomeIds.Contains(outcomeId);
+    public ActiveFailureHintState? ActiveHint
+    {
+        get
+        {
+            lock (_sync)
+            {
+                return _activeHint;
+            }
+        }
+    }
 
-    public bool DismissOutcome(string? outcomeId)
+    public bool IsDismissed(string? outcomeId)
     {
         if (string.IsNullOrWhiteSpace(outcomeId))
             return false;
 
-        _dismissedOutcomeIds.Add(outcomeId);
-        if (ActiveHint is not null && string.Equals(ActiveHint.OutcomeId, outcomeId, StringComparison.OrdinalIgnoreCase))
+        lock (_sync)
         {
-            ActiveHint = null;
-            return true;
+            return _dismissedOutcomeIds.Contains(outcomeId);
         }
-        return false;
+    }
+
+    public bool DismissOutcome(string? outcomeId, string? sessionId = null)
+    {
+        if (string.IsNullOrWhiteSpace(outcomeId))
+            return false;
+
+        lock (_sync)
+        {
+            string? effectiveSession = !string.IsNullOrWhiteSpace(sessionId)
+                ? sessionId
+                : (_activeHint is not null && string.Equals(_activeHint.OutcomeId, outcomeId, StringComparison.OrdinalIgnoreCase)
+                    ? _activeHint.SessionId
+                    : null);
+
+            if (_dismissedOutcomeIds.Add(outcomeId))
+            {
+                _dismissedOrder.Enqueue(outcomeId);
+                if (!string.IsNullOrWhiteSpace(effectiveSession))
+                {
+                    if (!_dismissedBySession.TryGetValue(effectiveSession, out List<string>? list))
+                    {
+                        list = [];
+                        _dismissedBySession[effectiveSession] = list;
+                    }
+                    list.Add(outcomeId);
+                }
+
+                while (_dismissedOutcomeIds.Count > MaxDismissedOutcomeIds && _dismissedOrder.Count > 0)
+                {
+                    string oldest = _dismissedOrder.Dequeue();
+                    _dismissedOutcomeIds.Remove(oldest);
+                }
+            }
+
+            if (_activeHint is not null && string.Equals(_activeHint.OutcomeId, outcomeId, StringComparison.OrdinalIgnoreCase))
+            {
+                _activeHint = null;
+                return true;
+            }
+            return false;
+        }
     }
 
     /// <summary>
@@ -60,77 +122,126 @@ public sealed class FailureStatusHintTracker
             return false;
         }
 
-        if (assessment.Outcome.ObservedSuccess == true)
+        lock (_sync)
         {
-            if (ActiveHint is not null &&
-                string.Equals(ActiveHint.SessionId, sessionId, StringComparison.OrdinalIgnoreCase))
+            if (assessment.Outcome.ObservedSuccess == true)
             {
-                ActiveHint = null;
-                clearStatus = true;
-                return true;
+                if (_activeHint is not null &&
+                    string.Equals(_activeHint.SessionId, sessionId, StringComparison.OrdinalIgnoreCase))
+                {
+                    _activeHint = null;
+                    clearStatus = true;
+                    return true;
+                }
+                return false;
             }
-            return false;
+
+            if (assessment.Outcome.ObservedSuccess != false)
+                return false;
+
+            if (_dismissedOutcomeIds.Contains(assessment.Outcome.OutcomeId))
+                return false;
+
+            string hint = $"Last command failed ({assessment.Outcome.ErrorCategory}): {assessment.Outcome.SymptomSummary}";
+            if (assessment.Recommendations.Count > 0)
+                hint += " — Ctrl+Shift+P for recovery actions or Ask Assistant.";
+
+            _activeHint = new ActiveFailureHintState(
+                SessionId: sessionId,
+                PaneId: activePaneId,
+                OutcomeId: assessment.Outcome.OutcomeId,
+                ProjectId: assessment.Outcome.ProjectId,
+                ContextGeneration: assessment.Outcome.ContextGeneration,
+                Message: hint);
+            newMessage = hint;
+            return true;
         }
-
-        if (assessment.Outcome.ObservedSuccess != false)
-            return false;
-
-        if (_dismissedOutcomeIds.Contains(assessment.Outcome.OutcomeId))
-            return false;
-
-        string hint = $"Last command failed ({assessment.Outcome.ErrorCategory}): {assessment.Outcome.SymptomSummary}";
-        if (assessment.Recommendations.Count > 0)
-            hint += " — Ctrl+Shift+P for recovery actions or Ask Assistant.";
-
-        ActiveHint = new ActiveFailureHintState(
-            SessionId: sessionId,
-            PaneId: activePaneId,
-            OutcomeId: assessment.Outcome.OutcomeId,
-            ProjectId: assessment.Outcome.ProjectId,
-            ContextGeneration: assessment.Outcome.ContextGeneration,
-            Message: hint);
-        newMessage = hint;
-        return true;
     }
 
     public bool HandleContextChanged(string sessionId, long newContextGeneration)
     {
-        if (ActiveHint is null)
-            return false;
-
-        if (string.Equals(ActiveHint.SessionId, sessionId, StringComparison.OrdinalIgnoreCase) &&
-            ActiveHint.ContextGeneration != newContextGeneration)
+        lock (_sync)
         {
-            ActiveHint = null;
-            return true;
+            if (_activeHint is null)
+                return false;
+
+            if (string.Equals(_activeHint.SessionId, sessionId, StringComparison.OrdinalIgnoreCase) &&
+                _activeHint.ContextGeneration != newContextGeneration)
+            {
+                _activeHint = null;
+                return true;
+            }
+            return false;
         }
-        return false;
     }
 
     public bool HandleActivePaneChanged(string? newSessionId, string? newPaneId)
     {
-        if (ActiveHint is null)
-            return false;
-
-        if (!string.Equals(ActiveHint.SessionId, newSessionId ?? string.Empty, StringComparison.OrdinalIgnoreCase) ||
-            !string.Equals(ActiveHint.PaneId, newPaneId ?? string.Empty, StringComparison.OrdinalIgnoreCase))
+        lock (_sync)
         {
-            ActiveHint = null;
-            return true;
+            if (_activeHint is null)
+                return false;
+
+            if (!string.Equals(_activeHint.SessionId, newSessionId ?? string.Empty, StringComparison.OrdinalIgnoreCase) ||
+                !string.Equals(_activeHint.PaneId, newPaneId ?? string.Empty, StringComparison.OrdinalIgnoreCase))
+            {
+                _activeHint = null;
+                return true;
+            }
+            return false;
         }
-        return false;
     }
 
     public bool HandleSessionClosed(string? sessionId)
     {
-        if (ActiveHint is null || string.IsNullOrWhiteSpace(sessionId))
+        if (string.IsNullOrWhiteSpace(sessionId))
             return false;
 
-        if (string.Equals(ActiveHint.SessionId, sessionId, StringComparison.OrdinalIgnoreCase))
+        lock (_sync)
         {
-            ActiveHint = null;
-            return true;
+            if (_dismissedBySession.Remove(sessionId, out List<string>? sessionOutcomes))
+            {
+                foreach (string id in sessionOutcomes)
+                    _dismissedOutcomeIds.Remove(id);
+            }
+
+            if (_activeHint is null)
+                return false;
+
+            if (string.Equals(_activeHint.SessionId, sessionId, StringComparison.OrdinalIgnoreCase))
+            {
+                _activeHint = null;
+                return true;
+            }
+            return false;
         }
-        return false;
+    }
+
+    public bool HandleWorkspaceClosed(string? projectId)
+    {
+        if (string.IsNullOrWhiteSpace(projectId))
+            return false;
+
+        lock (_sync)
+        {
+            if (_activeHint is not null &&
+                string.Equals(_activeHint.ProjectId, projectId, StringComparison.OrdinalIgnoreCase))
+            {
+                _activeHint = null;
+                return true;
+            }
+            return false;
+        }
+    }
+
+    public void ClearAll()
+    {
+        lock (_sync)
+        {
+            _activeHint = null;
+            _dismissedOutcomeIds.Clear();
+            _dismissedOrder.Clear();
+            _dismissedBySession.Clear();
+        }
     }
 }

@@ -942,6 +942,50 @@ public partial class MainWindow : Window
             _ = ExecuteAssistantQueryAsync(q);
     }
 
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, string?> _liveRuntimeBindingsByDir = new(StringComparer.OrdinalIgnoreCase);
+
+    private ContextRevalidationResult RevalidateAssistantAgainstLiveState(AssistantRequestContext? reqCtx, string suggestedCommand)
+    {
+        TerminalPaneRuntime? liveTerm = _activeTerminalRuntime;
+        WorkspaceTabState? liveWs = _workspaceEngine.ActiveWorkspace;
+        bool targetTabOpen = reqCtx is not null && _paneRegistry.GetAllTerminals().Any(t =>
+            t.NumericTabId == reqCtx.TabId &&
+            (string.IsNullOrWhiteSpace(reqCtx.PaneId) || string.Equals(t.PaneId, reqCtx.PaneId, StringComparison.OrdinalIgnoreCase)) &&
+            !t.Session.HasExited);
+
+        ShellReadinessSnapshot? currentSnap = BuildActiveShellReadinessSnapshot();
+        long? liveContextGen = null;
+        string? liveProjectId = liveWs?.ProjectId;
+        if (liveTerm is not null && _services.SessionIntelligence.TryGetSnapshot(liveTerm.SessionId, out SessionIntelligenceContextSnapshot? liveIntelSnap) && liveIntelSnap is not null)
+        {
+            liveContextGen = liveIntelSnap.ContextGeneration;
+            if (!string.IsNullOrWhiteSpace(liveIntelSnap.OwningProjectId))
+                liveProjectId = liveIntelSnap.OwningProjectId;
+        }
+
+        string? liveCwd = liveTerm?.CurrentWorkingDirectory ?? liveWs?.ProjectRootPath;
+        string? liveRuntimeBinding = null;
+        if (!string.IsNullOrWhiteSpace(liveCwd))
+        {
+            string normDir = liveCwd.TrimEnd('\\', '/');
+            _liveRuntimeBindingsByDir.TryGetValue(normDir, out liveRuntimeBinding);
+        }
+
+        return AssistantContextValidator.RevalidateForInsertion(
+            reqCtx,
+            currentSnap,
+            suggestedCommand,
+            currentSelectedFile: _assistantContextFile,
+            currentProjectId: liveProjectId,
+            currentRuntimeBinding: liveRuntimeBinding,
+            targetTabStillOpen: targetTabOpen,
+            currentWindowId: WindowId,
+            currentWorkspaceId: liveTerm?.WorkspaceId ?? liveWs?.WorkspaceId,
+            currentPaneId: liveTerm?.PaneId,
+            currentSessionId: liveTerm?.SessionId,
+            currentContextGeneration: liveContextGen);
+    }
+
     private void RevalidateAssistantInsertUi()
     {
         if (AssistantOverlay.Visibility != Visibility.Visible || _lastAssistantResponse is null)
@@ -949,17 +993,9 @@ public partial class MainWindow : Window
         if (string.IsNullOrWhiteSpace(_lastAssistantResponse.SuggestedCommand) || _lastAssistantResponse.Refused)
             return;
 
-        AssistantRequestContext? reqCtx = _lastAssistantResponse.RequestContext;
-        bool targetTabOpen = reqCtx is not null && _paneRegistry.GetAllTerminals().Any(t => t.NumericTabId == reqCtx.TabId && !t.Session.HasExited);
-        ShellReadinessSnapshot? currentSnap = BuildActiveShellReadinessSnapshot();
-        ContextRevalidationResult reval = AssistantContextValidator.RevalidateForInsertion(
-            reqCtx,
-            currentSnap,
-            _lastAssistantResponse.SuggestedCommand,
-            currentSelectedFile: _assistantContextFile,
-            currentProjectId: reqCtx?.ProjectId,
-            currentRuntimeBinding: reqCtx?.RuntimeBinding,
-            targetTabStillOpen: targetTabOpen);
+        ContextRevalidationResult reval = RevalidateAssistantAgainstLiveState(
+            _lastAssistantResponse.RequestContext,
+            _lastAssistantResponse.SuggestedCommand);
 
         BtnAssistantInsert.IsEnabled = reval.IsValid;
         BtnAssistantRegenerate.Visibility = reval.IsValid ? Visibility.Collapsed : Visibility.Visible;
@@ -1108,6 +1144,16 @@ public partial class MainWindow : Window
                 string? runtimeBinding = ulvoRuntime is { HasConnector: true }
                     ? $"{ulvoRuntime.ManifestName ?? "ulvo"}:{ulvoRuntime.PythonVersion ?? "managed"}"
                     : null;
+                if (!string.IsNullOrWhiteSpace(cwd))
+                    _liveRuntimeBindingsByDir[cwd.TrimEnd('\\', '/')] = runtimeBinding;
+
+                long? boundContextGen = null;
+                if (boundTab is not null &&
+                    _services.SessionIntelligence.TryGetSnapshot(boundTab.SessionId, out SessionIntelligenceContextSnapshot? boundIntelSnap) &&
+                    boundIntelSnap is not null)
+                {
+                    boundContextGen = boundIntelSnap.ContextGeneration;
+                }
 
                 var reqCtx = new AssistantRequestContext(
                     RequestId: Guid.NewGuid().ToString("N")[..12],
@@ -1116,8 +1162,13 @@ public partial class MainWindow : Window
                     ShellProfile: profile,
                     WorkingDirectory: cwd,
                     SelectedFilePath: contextFile,
-                    ProjectId: owningProj?.Id,
-                    RuntimeBinding: runtimeBinding);
+                    ProjectId: owningProj?.Id ?? activeWsProject,
+                    RuntimeBinding: runtimeBinding,
+                    WindowId: WindowId,
+                    WorkspaceId: boundTab?.WorkspaceId ?? activeWs?.WorkspaceId,
+                    PaneId: boundTab?.PaneId,
+                    SessionId: boundTab?.SessionId,
+                    ContextGeneration: boundContextGen);
 
                 WorkspaceIndexSnapshot? wsSnap = null;
                 try
@@ -1137,7 +1188,7 @@ public partial class MainWindow : Window
                 WorkstationContextSnapshot ctx = WorkstationContextBuilder.Build(profile, cwd, contextFile, owningProj, ulvoRuntime: ulvoRuntime);
                 CommandOutcomeAssessment? activeOutcome = null;
                 bool activeOutcomeIsCurrent = true;
-                string? activeTermSessionId = _activeTerminalRuntime?.SessionId;
+                string? activeTermSessionId = boundTab?.SessionId;
                 if (_effectiveSettings.Intelligence.EnableOutcomeAssistance && !string.IsNullOrWhiteSpace(activeTermSessionId))
                 {
                     activeOutcome = _services.SessionIntelligence.GetLatestCurrentContextOutcome(activeTermSessionId);
@@ -1148,6 +1199,11 @@ public partial class MainWindow : Window
                     }
                 }
 
+                long? liveAvailableRamMb = SystemResourceProbe.TryGetAvailablePhysicalMemoryMb();
+                IReadOnlyDictionary<string, CommandToolSpec>? liveRuntimeOverrides = _services.ProviderDiscovery.GetCachedToolOverrides();
+
+                int streamedChunks = 0;
+                long lastStreamUiTick = 0;
                 AssistantResponse result = await _assistantService.AskAsync(
                     query,
                     ctx,
@@ -1156,7 +1212,23 @@ public partial class MainWindow : Window
                     requestContext: reqCtx,
                     workspaceIndex: wsSnap,
                     latestOutcome: activeOutcome,
-                    latestOutcomeIsCurrentContext: activeOutcomeIsCurrent).ConfigureAwait(false);
+                    latestOutcomeIsCurrentContext: activeOutcomeIsCurrent,
+                    availableSystemRamMb: liveAvailableRamMb,
+                    runtimeToolOverrides: liveRuntimeOverrides,
+                    onTokenDelta: _ =>
+                    {
+                        int count = Interlocked.Increment(ref streamedChunks);
+                        long nowTick = Environment.TickCount64;
+                        if (nowTick - Volatile.Read(ref lastStreamUiTick) >= 120)
+                        {
+                            Volatile.Write(ref lastStreamUiTick, nowTick);
+                            Dispatcher.BeginInvoke(() =>
+                            {
+                                if (!_windowClosed && _assistantGate.IsCurrent(ticket.Generation) && AssistantOverlay.Visibility == Visibility.Visible)
+                                    TxtAssistantAnswer.Text = $"Reasoning locally... ({count} chunks received)";
+                            });
+                        }
+                    }).ConfigureAwait(false);
                 _telemetryLogger.Emit(
                     "WorkCtlTerminal",
                     TelemetryCategory.EssentialDiagnostics,
@@ -1214,11 +1286,13 @@ public partial class MainWindow : Window
 
         var detailLines = new List<string>
         {
-            $"Source: {resp.AnswerSource} (Backend: {resp.BackendUsed})",
+            $"Source: {resp.AnswerSource} (Backend: {resp.BackendUsed} · Tier: {resp.RoutingTier ?? "Deterministic"})",
             $"Provenance: Fact={resp.FactSource ?? resp.AnswerSource} · Explanation={resp.ExplanationSource ?? "Deterministic"} · Validation={resp.EnrichmentValidationOutcome ?? "None"}",
             $"Explanation: {resp.Explanation}",
             $"Evidence: {string.Join(", ", resp.Evidence)}"
         };
+        if (!string.IsNullOrWhiteSpace(resp.ContextPacketId))
+            detailLines.Add($"Context Packet: {resp.ContextPacketId} (fingerprint: {resp.ContextFingerprint ?? "n/a"})");
         if (resp.RequestContext is not null)
             detailLines.Add($"Bound Context: Tab #{resp.RequestContext.TabId} (PID {resp.RequestContext.SessionPid}) · {resp.RequestContext.ShellProfile} · {resp.RequestContext.WorkingDirectory}");
         if (resp.Prerequisites.Count > 0)
@@ -1240,16 +1314,9 @@ public partial class MainWindow : Window
             return;
 
         AssistantRequestContext? reqCtx = _lastAssistantResponse.RequestContext;
-        bool targetTabOpen = reqCtx is not null && _paneRegistry.GetAllTerminals().Any(t => t.NumericTabId == reqCtx.TabId && !t.Session.HasExited);
-        ShellReadinessSnapshot? currentSnap = BuildActiveShellReadinessSnapshot();
-        ContextRevalidationResult reval = AssistantContextValidator.RevalidateForInsertion(
+        ContextRevalidationResult reval = RevalidateAssistantAgainstLiveState(
             reqCtx,
-            currentSnap,
-            _lastAssistantResponse.SuggestedCommand,
-            currentSelectedFile: _assistantContextFile,
-            currentProjectId: reqCtx?.ProjectId,
-            currentRuntimeBinding: reqCtx?.RuntimeBinding,
-            targetTabStillOpen: targetTabOpen);
+            _lastAssistantResponse.SuggestedCommand);
 
         if (!reval.IsValid)
         {

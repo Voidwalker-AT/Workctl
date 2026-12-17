@@ -214,7 +214,7 @@ public sealed class R2_1HardeningTests : IDisposable
     {
         var (ctx, idx) = BuildGroundedFixture();
         string badJson = """{"answer":"AlphaService is at Z:\\Fake\\WrongPath","suggested_command":null,"shell":"PowerShell","provider":"workctl","risk":"ReadOnly","explanation":"Located at Z:\\Fake\\WrongPath."}""";
-        var assistant = new WorkCtlAssistantService(new StubLocalLlmClient(badJson));
+        var assistant = new WorkCtlAssistantService(new StubLocalLlmClient(badJson), new AssistantSettings { Mode = "DeterministicWithLocalAiExplanation" });
 
         AssistantResponse resp = await assistant.AskAsync("where is this project?", ctx, useLocalLlm: true, cancellationToken: TestContext.Current.CancellationToken, workspaceIndex: idx);
         Assert.Equal("GroundedWorkspaceKnowledge", resp.AnswerSource);
@@ -230,7 +230,7 @@ public sealed class R2_1HardeningTests : IDisposable
     {
         var (ctx, idx) = BuildGroundedFixture();
         string badJson = """{"answer":"AlphaService uses Python","suggested_command":null,"shell":"PowerShell","provider":"workctl","risk":"ReadOnly","explanation":"This project uses Python 3.12 runtime."}""";
-        var assistant = new WorkCtlAssistantService(new StubLocalLlmClient(badJson));
+        var assistant = new WorkCtlAssistantService(new StubLocalLlmClient(badJson), new AssistantSettings { Mode = "DeterministicWithLocalAiExplanation" });
 
         AssistantResponse resp = await assistant.AskAsync("where is this project?", ctx, useLocalLlm: true, cancellationToken: TestContext.Current.CancellationToken, workspaceIndex: idx);
         Assert.Equal("GroundedWorkspaceKnowledge", resp.AnswerSource);
@@ -243,7 +243,7 @@ public sealed class R2_1HardeningTests : IDisposable
     {
         var (ctx, idx) = BuildGroundedFixture();
         string badJson = """{"answer":"AlphaService is on branch release/9.9","suggested_command":null,"shell":"PowerShell","provider":"workctl","risk":"ReadOnly","explanation":"Currently on branch release/9.9."}""";
-        var assistant = new WorkCtlAssistantService(new StubLocalLlmClient(badJson));
+        var assistant = new WorkCtlAssistantService(new StubLocalLlmClient(badJson), new AssistantSettings { Mode = "DeterministicWithLocalAiExplanation" });
 
         AssistantResponse resp = await assistant.AskAsync("where is this project?", ctx, useLocalLlm: true, cancellationToken: TestContext.Current.CancellationToken, workspaceIndex: idx);
         Assert.Equal("GroundedWorkspaceKnowledge", resp.AnswerSource);
@@ -255,7 +255,7 @@ public sealed class R2_1HardeningTests : IDisposable
     {
         var (ctx, idx) = BuildGroundedFixture();
         string badJson = """{"answer":"Run git status","suggested_command":"rm -rf temp_fake","shell":"PowerShell","provider":"git","risk":"ReadOnly","explanation":"Alternate command."}""";
-        var assistant = new WorkCtlAssistantService(new StubLocalLlmClient(badJson));
+        var assistant = new WorkCtlAssistantService(new StubLocalLlmClient(badJson), new AssistantSettings { Mode = "DeterministicWithLocalAiExplanation" });
 
         AssistantResponse resp = await assistant.AskAsync("how do I check git status", ctx, useLocalLlm: true, cancellationToken: TestContext.Current.CancellationToken, workspaceIndex: idx);
         Assert.Equal("VerifiedCommand", resp.AnswerSource);
@@ -268,7 +268,7 @@ public sealed class R2_1HardeningTests : IDisposable
     {
         var (ctx, idx) = BuildGroundedFixture();
         string badJson = """{"answer":"Check git status","suggested_command":"git status -sb","shell":"PowerShell","provider":"scoop","risk":"ReadOnly","explanation":"Checks repository state via scoop."}""";
-        var assistant = new WorkCtlAssistantService(new StubLocalLlmClient(badJson));
+        var assistant = new WorkCtlAssistantService(new StubLocalLlmClient(badJson), new AssistantSettings { Mode = "DeterministicWithLocalAiExplanation" });
 
         AssistantResponse resp = await assistant.AskAsync("how do I check git status", ctx, useLocalLlm: true, cancellationToken: TestContext.Current.CancellationToken, workspaceIndex: idx);
         Assert.Equal("VerifiedCommand", resp.AnswerSource);
@@ -281,7 +281,7 @@ public sealed class R2_1HardeningTests : IDisposable
     {
         var (ctx, idx) = BuildGroundedFixture();
         string badJson = """{"answer":"Here is your workspace","suggested_command":"dotnet clean","shell":"PowerShell","provider":"workctl","risk":"ReadOnly","explanation":"Cleans the workspace."}""";
-        var assistant = new WorkCtlAssistantService(new StubLocalLlmClient(badJson));
+        var assistant = new WorkCtlAssistantService(new StubLocalLlmClient(badJson), new AssistantSettings { Mode = "DeterministicWithLocalAiExplanation" });
 
         AssistantResponse resp = await assistant.AskAsync("where is this project?", ctx, useLocalLlm: true, cancellationToken: TestContext.Current.CancellationToken, workspaceIndex: idx);
         Assert.Equal("GroundedWorkspaceKnowledge", resp.AnswerSource);
@@ -294,7 +294,7 @@ public sealed class R2_1HardeningTests : IDisposable
     {
         var (ctx, idx) = BuildGroundedFixture();
         string badJson = """{"answer":"Use ulvo frobnicate","suggested_command":"ulvo frobnicate --all","shell":"PowerShell","provider":"ulvo","risk":"ReadOnly","explanation":"Runs ulvo frobnicate."}""";
-        var assistant = new WorkCtlAssistantService(new StubLocalLlmClient(badJson));
+        var assistant = new WorkCtlAssistantService(new StubLocalLlmClient(badJson), new AssistantSettings { Mode = "DeterministicWithLocalAiExplanation" });
 
         AssistantResponse resp = await assistant.AskAsync("how do I use ulvo frobnicate for custom stuff?", ctx, useLocalLlm: true, cancellationToken: TestContext.Current.CancellationToken, workspaceIndex: idx);
         Assert.StartsWith("Rejected:InventedUlvoCommand", resp.EnrichmentValidationOutcome);
@@ -306,7 +306,7 @@ public sealed class R2_1HardeningTests : IDisposable
     {
         var (ctx, idx) = BuildGroundedFixture();
         string badJson = """{"answer":"Use utavo warpdrive","suggested_command":"utavo warpdrive --fast","shell":"PowerShell","provider":"utavo","risk":"ReadOnly","explanation":"Runs utavo warpdrive."}""";
-        var assistant = new WorkCtlAssistantService(new StubLocalLlmClient(badJson));
+        var assistant = new WorkCtlAssistantService(new StubLocalLlmClient(badJson), new AssistantSettings { Mode = "DeterministicWithLocalAiExplanation" });
 
         AssistantResponse resp = await assistant.AskAsync("run utavo warpdrive please", ctx, useLocalLlm: true, cancellationToken: TestContext.Current.CancellationToken, workspaceIndex: idx);
         Assert.StartsWith("Rejected:InventedUtavoCommand", resp.EnrichmentValidationOutcome);
@@ -318,7 +318,7 @@ public sealed class R2_1HardeningTests : IDisposable
     {
         var (ctx, idx) = BuildGroundedFixture();
         string goodJson = """{"answer":"Run git status","suggested_command":"git status -sb","shell":"PowerShell","provider":"git","risk":"ReadOnly","explanation":"Shows staged, unstaged, and untracked files in your working tree without modifying anything."}""";
-        var assistant = new WorkCtlAssistantService(new StubLocalLlmClient(goodJson));
+        var assistant = new WorkCtlAssistantService(new StubLocalLlmClient(goodJson), new AssistantSettings { Mode = "DeterministicWithLocalAiExplanation" });
 
         AssistantResponse resp = await assistant.AskAsync("how do I check git status", ctx, useLocalLlm: true, cancellationToken: TestContext.Current.CancellationToken, workspaceIndex: idx);
         Assert.Equal("AiAssistedExplanation", resp.AnswerSource);
@@ -334,7 +334,7 @@ public sealed class R2_1HardeningTests : IDisposable
     public async Task AdversarialLlm_10_UnavailableModel_FallsBackCleanlyToDeterministic()
     {
         var (ctx, idx) = BuildGroundedFixture();
-        var assistant = new WorkCtlAssistantService(new StubLocalLlmClient(null));
+        var assistant = new WorkCtlAssistantService(new StubLocalLlmClient(null), new AssistantSettings { Mode = "DeterministicWithLocalAiExplanation" });
 
         AssistantResponse resp = await assistant.AskAsync("where is this project?", ctx, useLocalLlm: true, cancellationToken: TestContext.Current.CancellationToken, workspaceIndex: idx);
         Assert.Equal("GroundedWorkspaceKnowledge", resp.AnswerSource);
@@ -346,7 +346,7 @@ public sealed class R2_1HardeningTests : IDisposable
     public async Task AdversarialLlm_11_InvalidJson_FallsBackCleanlyToDeterministic()
     {
         var (ctx, idx) = BuildGroundedFixture();
-        var assistant = new WorkCtlAssistantService(new StubLocalLlmClient("not valid json {{{"));
+        var assistant = new WorkCtlAssistantService(new StubLocalLlmClient("not valid json {{{"), new AssistantSettings { Mode = "DeterministicWithLocalAiExplanation" });
 
         AssistantResponse resp = await assistant.AskAsync("where is this project?", ctx, useLocalLlm: true, cancellationToken: TestContext.Current.CancellationToken, workspaceIndex: idx);
         Assert.Equal("GroundedWorkspaceKnowledge", resp.AnswerSource);
@@ -359,7 +359,7 @@ public sealed class R2_1HardeningTests : IDisposable
     {
         var (ctx, idx) = BuildGroundedFixture();
         string proseJson = """{"answer":"Consider profiling allocations before optimizing hot loops.","suggested_command":null,"shell":"PowerShell","provider":"local-llm","risk":"ReadOnly","explanation":"General software engineering guidance."}""";
-        var assistant = new WorkCtlAssistantService(new StubLocalLlmClient(proseJson));
+        var assistant = new WorkCtlAssistantService(new StubLocalLlmClient(proseJson), new AssistantSettings { Mode = "DeterministicWithLocalAiExplanation" });
 
         AssistantResponse resp = await assistant.AskAsync("explain general cache locality principles", ctx, useLocalLlm: true, cancellationToken: TestContext.Current.CancellationToken, workspaceIndex: idx);
         Assert.NotEqual("DeterministicGuidance", resp.AnswerSource);

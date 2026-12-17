@@ -150,11 +150,19 @@ public sealed class ModulesSettings
 public sealed class AssistantSettings
 {
     public string Mode { get; set; } = "DeterministicOnly";
-    public string LocalEndpointUrl { get; set; } = "http://127.0.0.1:8080/v1/chat/completions";
-    public string ModelName { get; set; } = "qwen2.5-coder-1.5b-instruct-q4_k_m.gguf";
-    public int RequestTimeoutSeconds { get; set; } = 18;
+    public string ApiProfile { get; set; } = "Auto";
+    public string RoutingMode { get; set; } = "DeterministicFirst";
+    public string LocalEndpointUrl { get; set; } = "http://127.0.0.1:11434/api/chat";
+    public string ModelName { get; set; } = "qwen3:1.7b";
+    public string DeeperModelName { get; set; } = "qwen3:4b";
+    public int RequestTimeoutSeconds { get; set; } = 30;
     public int MaxResponseTokens { get; set; } = 256;
     public int ContextBudgetChars { get; set; } = 2000;
+    public int NumCtx { get; set; } = 2048;
+    public int KeepAliveSeconds { get; set; } = 120;
+    public bool EnableThinkingMode { get; set; }
+    public bool EnableStreaming { get; set; } = true;
+    public bool EnableLightweightRag { get; set; } = true;
 
     [JsonExtensionData]
     public Dictionary<string, JsonElement>? UnknownFields { get; set; }
@@ -308,11 +316,20 @@ public static class WorkCtlSettingsValidator
         if (!ValidAssistantModes.Contains(settings.Assistant.Mode))
             errors.Add(new("Assistant.Mode", $"Invalid Assistant mode '{settings.Assistant.Mode}'."));
 
+        if (settings.Assistant.ApiProfile is not ("Auto" or "OllamaNative" or "OpenAiCompatible"))
+            errors.Add(new("Assistant.ApiProfile", $"Invalid Assistant API profile '{settings.Assistant.ApiProfile}'."));
+
+        if (settings.Assistant.RoutingMode is not ("DeterministicFirst" or "Lightweight" or "AutoResourceAware"))
+            errors.Add(new("Assistant.RoutingMode", $"Invalid Assistant routing mode '{settings.Assistant.RoutingMode}'."));
+
         if (!IsValidLoopbackEndpoint(settings.Assistant.LocalEndpointUrl, out string? endpointErr))
             errors.Add(new("Assistant.LocalEndpointUrl", endpointErr ?? "Endpoint must be a valid http:// loopback URL."));
 
         if (string.IsNullOrWhiteSpace(settings.Assistant.ModelName) || settings.Assistant.ModelName.Any(char.IsControl))
             errors.Add(new("Assistant.ModelName", "Model name must be non-empty and contain no control characters."));
+
+        if (!string.IsNullOrWhiteSpace(settings.Assistant.DeeperModelName) && settings.Assistant.DeeperModelName.Any(char.IsControl))
+            errors.Add(new("Assistant.DeeperModelName", "Deeper model name must not contain control characters."));
 
         if (settings.Assistant.RequestTimeoutSeconds is < 3 or > 120)
             errors.Add(new("Assistant.RequestTimeoutSeconds", "Assistant timeout must be between 3 and 120 seconds."));
@@ -322,6 +339,12 @@ public static class WorkCtlSettingsValidator
 
         if (settings.Assistant.ContextBudgetChars is < 500 or > 8000)
             errors.Add(new("Assistant.ContextBudgetChars", "Assistant context budget must be between 500 and 8,000 characters."));
+
+        if (settings.Assistant.NumCtx is < 512 or > 8192)
+            errors.Add(new("Assistant.NumCtx", "Assistant context window (num_ctx) must be between 512 and 8,192 tokens."));
+
+        if (settings.Assistant.KeepAliveSeconds is < 0 or > 1800)
+            errors.Add(new("Assistant.KeepAliveSeconds", "Assistant keep_alive must be between 0 and 1,800 seconds."));
 
         if (!ValidAgentModes.Contains(settings.Agent.DefaultOutputMode))
             errors.Add(new("Agent.DefaultOutputMode", $"Invalid Agent output mode '{settings.Agent.DefaultOutputMode}'."));
@@ -439,8 +462,8 @@ public static class SettingsSearchCatalog
         new("modules", "Workstation Modules", "Files Explorer Preferences", "Show hidden files and directories-first ordering.", "files explorer hidden dotfiles folders sort", SettingApplyTiming.NextModuleOpen),
         new("modules", "Workstation Modules", "Packages Preferences", "Default WinGet/Scoop filter, cache lifetime, and result limit.", "packages slow packages cache ttl winget scoop refresh", SettingApplyTiming.FutureRequests),
         new("integrations", "Integrations", "Provider Status & Connection Checks", "Inspect WSCTL, ULVO, UTAVO, WinGet, Scoop, Git, PowerShell, and CMD (read-only).", "integrations wsctl ulvo utavo winget scoop git status check", SettingApplyTiming.Immediate),
-        new("assistant", "AI Assistant", "Assistant Mode", "Choose Disabled, Deterministic only (default), Hybrid explanations, or Grounded fallback.", "ai assistant disable ai llm qwen deterministic hybrid mode", SettingApplyTiming.FutureRequests),
-        new("assistant", "AI Assistant", "Local Loopback Endpoint & Model", "Configure loopback llama.cpp endpoint, model name, timeout, and context budget.", "endpoint llama localhost 127.0.0.1 model timeout tokens context budget", SettingApplyTiming.FutureRequests),
+        new("assistant", "AI Assistant", "Assistant Mode", "Choose Disabled, Deterministic only (default), Hybrid explanations, or Grounded fallback.", "ai assistant disable ai llm qwen deterministic hybrid mode", SettingApplyTiming.Immediate),
+        new("assistant", "AI Assistant", "Local Loopback Endpoint & Model", "Configure loopback Ollama or OpenAI-compatible endpoint, lightweight/deeper models, timeout, num_ctx, and context budget.", "endpoint ollama llama localhost 127.0.0.1 model qwen3 timeout tokens context budget num_ctx unload", SettingApplyTiming.Immediate),
         new("learning", "Learning & Completion", "Opt-In Frequency Heuristic", "Enable, disable, inspect, or clear local Guide ranking heuristic (disabled by default).", "learning heuristic history privacy clear inspect completion", SettingApplyTiming.Immediate),
         new("intelligence", "Unified Intelligence", "Command Knowledge & Contextual Ranking", "Toggle deterministic command catalog, workspace-aware completion, and contextual ranking.", "intelligence completion command knowledge contextual ranking ulvo utavo", SettingApplyTiming.Immediate),
         new("intelligence", "Unified Intelligence", "Native PowerShell 7 Integration (Opt-In)", "Opt in to session-scoped pwsh 7 argument completion and inline prediction without modifying $PROFILE.", "powershell pwsh psreadline autocomplete predictor native shell opt-in", SettingApplyTiming.NewTerminalTabs),

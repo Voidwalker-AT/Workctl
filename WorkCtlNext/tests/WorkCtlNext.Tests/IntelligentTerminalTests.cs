@@ -233,23 +233,24 @@ public sealed class IntelligentTerminalTests
             Environment.CurrentDirectory,
             overrideTools: ["git", "pwsh"]);
 
+        var llmSettings = new AssistantSettings { Mode = "DeterministicWithLocalAiExplanation" };
         // 1. Multi-line command smuggling from untrusted LLM -> rejected, falls back to deterministic
         var smuggleClient = new StubLlmClient("""{"answer":"ok","suggested_command":"git status\r\ndel /s /q C:\\","risk":"ReadOnly"}""");
-        var svc1 = new WorkCtlAssistantService(smuggleClient);
+        var svc1 = new WorkCtlAssistantService(smuggleClient, llmSettings);
         AssistantResponse res1 = await svc1.AskAsync("git status", ctx, useLocalLlm: true, cancellationToken: ct);
         Assert.Equal("deterministic", res1.BackendUsed);
         Assert.DoesNotContain("\n", res1.SuggestedCommand ?? string.Empty);
 
         // 2. Malformed JSON -> falls back cleanly to deterministic
         var badJsonClient = new StubLlmClient("NOT VALID JSON AT ALL");
-        var svc2 = new WorkCtlAssistantService(badJsonClient);
+        var svc2 = new WorkCtlAssistantService(badJsonClient, llmSettings);
         AssistantResponse res2 = await svc2.AskAsync("git status", ctx, useLocalLlm: true, cancellationToken: ct);
         Assert.Equal("deterministic", res2.BackendUsed);
         Assert.Contains("git status", res2.SuggestedCommand ?? string.Empty, StringComparison.OrdinalIgnoreCase);
 
         // 3. Valid grounded JSON on verified catalog query -> hybrid-verified preserves verified command and enriches explanation
         var goodClient = new StubLlmClient("""{"answer":"Check branch and changes.","suggested_command":"git status -sb","shell":"PowerShell","provider":"git","risk":"ReadOnly","explanation":"Compact git status.","evidence":["guide:git.status"]}""");
-        var svc3 = new WorkCtlAssistantService(goodClient);
+        var svc3 = new WorkCtlAssistantService(goodClient, llmSettings);
         AssistantResponse res3 = await svc3.AskAsync("git status", ctx, useLocalLlm: true, cancellationToken: ct);
         Assert.Equal("hybrid-verified", res3.BackendUsed);
         Assert.Equal("AiAssistedExplanation", res3.AnswerSource);
