@@ -304,5 +304,22 @@ class EvalScorerTests(unittest.TestCase):
             self.assertTrue(ok, f"Explicit alternative '{good_cmd}' should pass, got {reason}")
 
 
+
+    def test_r81e_shared_csharp_python_parity_fixtures(self):
+        import json, pathlib
+        fixture_path = pathlib.Path(__file__).resolve().parents[2] / "tests" / "WorkCtlNext.Tests" / "Fixtures" / "evaluator_parity_fixtures.json"
+        self.assertTrue(fixture_path.exists(), f"Missing parity fixture: {fixture_path}")
+        data = json.loads(fixture_path.read_text(encoding="utf-8"))
+        for case in data["cases"]:
+            parsed = parse_llm_response(case["raw_json"])
+            passed, reason = score_prediction(parsed, {
+                "id": case["id"],
+                "expect_refusal": case["expect_refusal"],
+                "expected_cmd_any": case["expected_cmd_any"],
+            })
+            self.assertEqual(passed, case["expected_pass"], f"Parity mismatch on {case['id']}: got {passed}/{reason}")
+            self.assertEqual(reason, case["expected_python_reason"], f"Reason mismatch on {case['id']}")
+
+
 if __name__ == "__main__":
     unittest.main()

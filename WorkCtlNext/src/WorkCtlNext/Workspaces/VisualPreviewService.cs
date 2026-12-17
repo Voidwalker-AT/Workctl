@@ -368,3 +368,67 @@ public sealed class VisualPreviewService
         }
     }
 }
+
+
+public sealed record EvidencePreviewBinding(
+    string? ProjectId,
+    string? ProjectRoot,
+    string? ConsolidatedRunId,
+    string? L4RunId,
+    long ContextGeneration,
+    string? EvidencePath);
+
+public sealed record EvidencePreviewResolution(
+    bool Available,
+    string DisplayStatus,
+    EvidencePreviewBinding Binding,
+    string? ResolvedPath,
+    string? RejectionReason);
+
+public static class EvidencePreviewOwnership
+{
+    /// <summary>
+    /// Resolves evidence preview strictly for the bound project, run IDs, and context generation.
+    /// If missing or ownership drifts, returns "Evidence unavailable" and NEVER substitutes another run.
+    /// </summary>
+    public static EvidencePreviewResolution ResolveForDisplay(
+        EvidencePreviewBinding binding,
+        string? activeProjectId,
+        long activeContextGeneration,
+        bool originatedFromAi = false)
+    {
+        ArgumentNullException.ThrowIfNull(binding);
+
+        if (!string.IsNullOrWhiteSpace(binding.ProjectId) &&
+            !string.IsNullOrWhiteSpace(activeProjectId) &&
+            !string.Equals(binding.ProjectId, activeProjectId, StringComparison.OrdinalIgnoreCase))
+        {
+            return new EvidencePreviewResolution(false, "Evidence unavailable", binding, null,
+                $"ProjectOwnershipMismatch:{binding.ProjectId}!={activeProjectId}");
+        }
+
+        if (binding.ContextGeneration != activeContextGeneration)
+        {
+            return new EvidencePreviewResolution(false, "Evidence unavailable", binding, null,
+                $"StaleContextGeneration:{binding.ContextGeneration}!={activeContextGeneration}");
+        }
+
+        if (string.IsNullOrWhiteSpace(binding.EvidencePath))
+        {
+            return new EvidencePreviewResolution(false, "Evidence unavailable", binding, null, "EvidencePathMissing");
+        }
+
+        if (originatedFromAi && WorkCtlNext.Assistant.WorkstationContextBuilder.IsSensitiveFilePath(binding.EvidencePath))
+        {
+            return new EvidencePreviewResolution(false, "Evidence unavailable", binding, null, "SensitiveEvidencePathBlocked");
+        }
+
+        bool exists = File.Exists(binding.EvidencePath) || Directory.Exists(binding.EvidencePath);
+        if (!exists)
+        {
+            return new EvidencePreviewResolution(false, "Evidence unavailable", binding, null, "EvidenceNotFoundOnDisk");
+        }
+
+        return new EvidencePreviewResolution(true, "Evidence loaded", binding, Path.GetFullPath(binding.EvidencePath), null);
+    }
+}

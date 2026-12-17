@@ -2872,6 +2872,16 @@ public sealed class WorkCtlAssistantService
                 actionValid = false;
                 actionReason = metaReason;
             }
+            else if (WorkCtlNext.Intelligence.VerifiedActionAuthorizer.HasUnsafeShellConstruct(cmd, out string shellSafetyReason))
+            {
+                actionValid = false;
+                actionReason = shellSafetyReason;
+            }
+            else if (IsUnapprovedOrWrongRuntimeCommand(cmd, context, out string runtimeCmdReason))
+            {
+                actionValid = false;
+                actionReason = runtimeCmdReason;
+            }
             else if (HasInventedToolSubcommand(cmd, out string invCmd, runtimeToolOverrides, allowNegativeExamplesInProse: false))
             {
                 actionValid = false;
@@ -2967,6 +2977,68 @@ public sealed class WorkCtlAssistantService
     /// Rejects shell chaining, piping, redirection, and subshell metacharacters in AI-proposed commands
     /// so untrusted model outputs cannot inject secondary commands into the insertable action slot.
     /// </summary>
+    private static readonly HashSet<string> ApprovedCommandExecutables = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "dotnet", "cargo", "rustc", "rustup", "python", "python3", "py", "pytest", "pip", "uv",
+        "node", "npm", "npx", "pnpm", "yarn", "git", "workctl", "wsctl", "ulvo", "utavo",
+        "nvim", "rg", "fd", "cmake", "make", "go", "java", "javac", "mvn", "gradle", "gcc", "g++", "clang", "docker", "winget", "scoop"
+    };
+
+    private static bool IsUnapprovedOrWrongRuntimeCommand(string command, WorkstationContextSnapshot? context, out string reason)
+    {
+        reason = string.Empty;
+        string firstTok = command.Trim().Split([' ', '\t'], StringSplitOptions.RemoveEmptyEntries).FirstOrDefault() ?? string.Empty;
+        string exe = Path.GetFileNameWithoutExtension(firstTok).Trim('"', '\'');
+        if (string.IsNullOrWhiteSpace(exe))
+        {
+            reason = "EmptyCommandExecutable";
+            return true;
+        }
+
+        // Typed WSL contract: never authorize arbitrary WSL arguments or disruptive operations (e.g., --shutdown, --terminate)
+        if (exe.Equals("wsl", StringComparison.OrdinalIgnoreCase))
+        {
+            if (!WorkCtlNext.Intelligence.VerifiedActionAuthorizer.ValidateWslCommandAuthorization(command, out string wslReason))
+            {
+                reason = wslReason;
+                return true;
+            }
+            return false;
+        }
+
+        bool known = ApprovedCommandExecutables.Contains(exe) ||
+            (context?.AvailableTools is not null && context.AvailableTools.Any(t => string.Equals(t, exe, StringComparison.OrdinalIgnoreCase)));
+        if (!known)
+        {
+            reason = $"UnapprovedOrInventedExecutable:{exe}";
+            return true;
+        }
+
+        string cat = context?.DetectedProjectCategory ?? string.Empty;
+        if (!string.IsNullOrWhiteSpace(cat))
+        {
+            bool isDotnet = cat.Contains("dotnet", StringComparison.OrdinalIgnoreCase) || cat.Contains("c#", StringComparison.OrdinalIgnoreCase) || cat.Contains(".net", StringComparison.OrdinalIgnoreCase);
+            bool isRust = cat.Contains("rust", StringComparison.OrdinalIgnoreCase);
+            bool isPython = cat.Contains("python", StringComparison.OrdinalIgnoreCase);
+            if (isDotnet && !isRust && (exe.Equals("cargo", StringComparison.OrdinalIgnoreCase) || exe.Equals("rustc", StringComparison.OrdinalIgnoreCase)))
+            {
+                reason = $"WrongRuntimeExecutable:{exe}_for_{cat}";
+                return true;
+            }
+            if (isRust && !isDotnet && exe.Equals("dotnet", StringComparison.OrdinalIgnoreCase))
+            {
+                reason = $"WrongRuntimeExecutable:{exe}_for_{cat}";
+                return true;
+            }
+            if (isPython && !isDotnet && !isRust && (exe.Equals("dotnet", StringComparison.OrdinalIgnoreCase) || exe.Equals("cargo", StringComparison.OrdinalIgnoreCase)))
+            {
+                reason = $"WrongRuntimeExecutable:{exe}_for_{cat}";
+                return true;
+            }
+        }
+        return false;
+    }
+
     public static bool HasDisallowedShellMetacharacters(string? command, out string reason)
     {
         reason = string.Empty;
@@ -3426,5 +3498,50 @@ public sealed class WorkCtlAssistantService
         if (!string.IsNullOrWhiteSpace(deterministicHint.SuggestedCommand))
             sb.AppendLine($"Deterministic baseline suggestion: {deterministicHint.SuggestedCommand}");
         return sb.ToString();
+    }
+}
+
+
+public enum StreamingTrustPhase
+{
+    Explaining = 0,
+    UnverifiedPartial = 1,
+    ValidatedReady = 2,
+    StaleRejected = 3
+}
+
+public sealed record StreamingTrustState(
+    StreamingTrustPhase Phase,
+    string DisplayText,
+    bool ActionableControlsEnabled,
+    bool InsertionAllowed,
+    long RequestContextGeneration);
+
+public static class StreamingTrustBoundary
+{
+    public static StreamingTrustState BeginExplaining(long contextGeneration) =>
+        new(StreamingTrustPhase.Explaining, "Explaining...", ActionableControlsEnabled: false, InsertionAllowed: false, contextGeneration);
+
+    public static StreamingTrustState FromUnverifiedTokenDelta(string partialText, long requestGen, long currentGen)
+    {
+        if (requestGen != currentGen)
+            return new(StreamingTrustPhase.StaleRejected, string.Empty, ActionableControlsEnabled: false, InsertionAllowed: false, requestGen);
+        return new(StreamingTrustPhase.UnverifiedPartial, partialText, ActionableControlsEnabled: false, InsertionAllowed: false, requestGen);
+    }
+
+    public static StreamingTrustState CompleteValidated(
+        AssistantResponse validatedResponse,
+        bool hostActionValidated,
+        long requestGen,
+        long currentGen)
+    {
+        if (requestGen != currentGen)
+            return new(StreamingTrustPhase.StaleRejected, string.Empty, ActionableControlsEnabled: false, InsertionAllowed: false, requestGen);
+        return new(
+            StreamingTrustPhase.ValidatedReady,
+            validatedResponse.Answer,
+            ActionableControlsEnabled: hostActionValidated && !string.IsNullOrWhiteSpace(validatedResponse.SuggestedCommand),
+            InsertionAllowed: hostActionValidated && !string.IsNullOrWhiteSpace(validatedResponse.SuggestedCommand),
+            requestGen);
     }
 }

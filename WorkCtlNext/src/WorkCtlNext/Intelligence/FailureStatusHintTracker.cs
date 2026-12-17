@@ -245,3 +245,53 @@ public sealed class FailureStatusHintTracker
         }
     }
 }
+
+
+/// <summary>
+/// R8.1E compact contextual failure presentation model (no permanent AI panel).
+/// Primary action: Open failure; Secondary action: Explain; Details collapsed by default.
+/// </summary>
+public sealed record ContextualFailureMarkerModel(
+    string DiagnosticId,
+    string FailureStatus,
+    string CodeOrTestName,
+    string VerifiedExplanation,
+    string? FilePath,
+    int? Line,
+    int? Column,
+    string PrimaryActionLabel,
+    string SecondaryActionLabel,
+    string? ProjectId,
+    string? EffectiveRuntimeId,
+    string? RunId,
+    string? EvidenceReference,
+    bool DetailsExpandedByDefault = false,
+    bool CanOpenLocation = false)
+{
+    public static ContextualFailureMarkerModel FromDiagnostic(VerifiedDiagnosticRecord diag)
+    {
+        ArgumentNullException.ThrowIfNull(diag);
+        string codeOrTest = !string.IsNullOrWhiteSpace(diag.DiagnosticCode)
+            ? diag.DiagnosticCode!
+            : (!string.IsNullOrWhiteSpace(diag.CommandOrSuiteId) ? diag.CommandOrSuiteId! : "Failure");
+        string explanation = !string.IsNullOrWhiteSpace(diag.AuthoritativeExplanation)
+            ? diag.AuthoritativeExplanation!
+            : diag.Summary;
+        return new ContextualFailureMarkerModel(
+            DiagnosticId: diag.DiagnosticId,
+            FailureStatus: string.Equals(diag.Severity, "warning", StringComparison.OrdinalIgnoreCase) ? "Warning" : "Failed",
+            CodeOrTestName: codeOrTest,
+            VerifiedExplanation: explanation,
+            FilePath: diag.FilePath,
+            Line: diag.Line,
+            Column: diag.Column,
+            PrimaryActionLabel: "Open failure",
+            SecondaryActionLabel: "Explain",
+            ProjectId: diag.ProjectId,
+            EffectiveRuntimeId: diag.EffectiveRuntimeId,
+            RunId: diag.ConsolidatedRunId ?? diag.L4RunId,
+            EvidenceReference: diag.EvidenceReference,
+            DetailsExpandedByDefault: false,
+            CanOpenLocation: !string.IsNullOrWhiteSpace(diag.FilePath));
+    }
+}

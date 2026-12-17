@@ -188,4 +188,33 @@ public static class GuideCatalog
         "hi", "hey", "hello", "thanks", "thank", "please", "ok", "okay", "yes", "no", "yo",
         "system", "management", "tool", "overview"
     };
+
+    private static readonly IReadOnlyDictionary<string, string> AuthoritativeDiagnosticDefinitions =
+        new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["CS0103"] = "The name does not exist in the current context.",
+            ["CS0246"] = "The type or namespace name could not be found (missing using directive or assembly reference).",
+            ["CS1002"] = "Syntax error: semicolon (;) expected.",
+            ["CS0029"] = "Cannot implicitly convert between incompatible types.",
+            ["E0382"] = "Borrow of moved value: value used after ownership moved in Rust.",
+            ["E0425"] = "Cannot find value or identifier in this scope.",
+            ["E0308"] = "Mismatched types in Rust expression or signature.",
+            ["AssertionError"] = "A test assertion evaluated to false (actual value did not match expected value).",
+            ["NameError"] = "Python identifier is not defined in the current scope.",
+            ["ModuleNotFoundError"] = "Python module could not be located in the active environment.",
+            ["SyntaxError"] = "Python source contains invalid syntax.",
+            ["TypeError"] = "Operation or function applied to an object of inappropriate type."
+        };
+
+    public static bool TryGetAuthoritativeDiagnosticExplanation(string? diagnosticCode, out string explanation)
+    {
+        if (!string.IsNullOrWhiteSpace(diagnosticCode) &&
+            AuthoritativeDiagnosticDefinitions.TryGetValue(diagnosticCode.Trim(), out string? found))
+        {
+            explanation = found;
+            return true;
+        }
+        explanation = string.Empty;
+        return false;
+    }
 }

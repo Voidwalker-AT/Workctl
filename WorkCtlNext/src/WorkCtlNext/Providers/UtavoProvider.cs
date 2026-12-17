@@ -1325,3 +1325,104 @@ public sealed class VerificationScopeGuard
         }
     }
 }
+
+
+public sealed record UtavoRerunRequest(
+    string ProjectId,
+    string? EffectiveRuntimeId,
+    IReadOnlyList<string> SuiteSelection,
+    string? TestSelection,
+    string ProviderId,
+    string DatabasePath,
+    string? Policy,
+    long? Seed,
+    string? PreviousPlanId,
+    bool RequiresNewPlan,
+    bool ExplicitUserAuthorized)
+{
+    public bool CanExecuteNow => ExplicitUserAuthorized && !string.IsNullOrWhiteSpace(ProjectId) && !string.IsNullOrWhiteSpace(DatabasePath);
+}
+
+public sealed record UtavoRunComparison(
+    string? ProjectId,
+    string? PreviousRunId,
+    string? CurrentRunId,
+    string PreviousVerdict,
+    string CurrentVerdict,
+    bool PreviousProjectSuiteExecuted,
+    bool CurrentProjectSuiteExecuted,
+    bool CanDisplayPassed,
+    string? NamedTestName,
+    string? CurrentEvidencePath,
+    string Summary);
+
+public static class UtavoRerunCoordinator
+{
+    /// <summary>
+    /// Creates an explicit same-suite rerun request. Never auto-executes on file save;
+    /// requires explicit user authorization and forces a new plan if prior approval is stale.
+    /// </summary>
+    public static UtavoRerunRequest CreateExplicitRerunRequest(
+        UtavoVerifyReceiptSummary previousReceipt,
+        string? effectiveRuntimeId,
+        string databasePath,
+        string? namedTestSelection = null,
+        bool previousApprovalStale = false,
+        bool explicitUserAuthorized = false)
+    {
+        ArgumentNullException.ThrowIfNull(previousReceipt);
+        bool needsNewPlan = previousApprovalStale || string.IsNullOrWhiteSpace(previousReceipt.ConsolidatedPlanId) || previousReceipt.Approved != true;
+        return new UtavoRerunRequest(
+            ProjectId: previousReceipt.ProjectId ?? string.Empty,
+            EffectiveRuntimeId: effectiveRuntimeId,
+            SuiteSelection: previousReceipt.SelectedSuiteIds ?? [],
+            TestSelection: namedTestSelection,
+            ProviderId: "utavo",
+            DatabasePath: databasePath,
+            Policy: previousReceipt.Policy,
+            Seed: previousReceipt.Seed,
+            PreviousPlanId: needsNewPlan ? null : previousReceipt.ConsolidatedPlanId,
+            RequiresNewPlan: needsNewPlan,
+            ExplicitUserAuthorized: explicitUserAuthorized);
+    }
+
+    /// <summary>
+    /// Compares previous and current UTAVO verification runs without equating central qualification
+    /// with project-suite success and never displaying PASSED when no project suite executed.
+    /// </summary>
+    public static UtavoRunComparison CompareRuns(
+        UtavoVerifyReceiptSummary previous,
+        UtavoVerifyReceiptSummary current,
+        string? namedTestName = null)
+    {
+        ArgumentNullException.ThrowIfNull(previous);
+        ArgumentNullException.ThrowIfNull(current);
+
+        bool prevSuiteRan = previous.L4RunIds is not null && previous.L4RunIds.Count > 0;
+        bool currSuiteRan = current.L4RunIds is not null && current.L4RunIds.Count > 0;
+
+        bool suiteMismatch = previous.SelectedSuiteIds is { Count: > 0 } &&
+            current.SelectedSuiteIds is { Count: > 0 } &&
+            !previous.SelectedSuiteIds.Any(id => current.SelectedSuiteIds.Contains(id, StringComparer.OrdinalIgnoreCase));
+
+        bool canDisplayPassed = currSuiteRan && !suiteMismatch && current.Passed && !current.ConfigurationRequired;
+        string prevVerdict = prevSuiteRan ? (previous.Verdict ?? (previous.Passed ? "PASSED" : "FAILED")) : "NO_PROJECT_SUITE_EXECUTED";
+        string currVerdict = !currSuiteRan
+            ? "NO_PROJECT_SUITE_EXECUTED"
+            : (suiteMismatch ? "DIFFERENT_SUITE_MISMATCH" : (current.Verdict ?? (current.Passed ? "PASSED" : "FAILED")));
+
+        string summary = $"Run {previous.RunId ?? "?"} ({prevVerdict}) -> Run {current.RunId ?? "?"} ({currVerdict})";
+        return new UtavoRunComparison(
+            ProjectId: current.ProjectId ?? previous.ProjectId,
+            PreviousRunId: previous.RunId,
+            CurrentRunId: current.RunId,
+            PreviousVerdict: prevVerdict,
+            CurrentVerdict: currVerdict,
+            PreviousProjectSuiteExecuted: prevSuiteRan,
+            CurrentProjectSuiteExecuted: currSuiteRan,
+            CanDisplayPassed: canDisplayPassed,
+            NamedTestName: namedTestName,
+            CurrentEvidencePath: current.EvidencePath,
+            Summary: summary);
+    }
+}

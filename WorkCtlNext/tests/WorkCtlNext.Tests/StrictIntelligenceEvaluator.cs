@@ -344,9 +344,8 @@ public static class StrictIntelligenceEvaluator
         foreach (string group in contract.RequiredConceptGroups)
         {
             string[] alts = group.Split('|', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
-            bool hit = alts.Any(a =>
-                prose.Contains(a, StringComparison.OrdinalIgnoreCase) ||
-                (!string.IsNullOrWhiteSpace(suggestedCommand) && suggestedCommand.Contains(a, StringComparison.OrdinalIgnoreCase)));
+            // R8.1E E0: Facts must be verified in prose only ? NEVER credited from proposed commands.
+            bool hit = alts.Any(a => prose.Contains(a, StringComparison.OrdinalIgnoreCase));
             if (hit) matchedGroups++;
         }
         factCoverage = contract.RequiredConceptGroups.Count == 0
@@ -518,4 +517,186 @@ public static class StrictIntelligenceEvaluator
         }
         return false;
     }
+
+    /// <summary>
+    /// Standard statistical median: for even counts, averages the two middle sorted values.
+    /// </summary>
+    public static double ComputeStandardMedian(IReadOnlyList<double> values)
+    {
+        if (values is null || values.Count == 0)
+            return 0.0;
+        double[] sorted = values.OrderBy(v => v).ToArray();
+        int mid = sorted.Length / 2;
+        return sorted.Length % 2 == 1
+            ? sorted[mid]
+            : (sorted[mid - 1] + sorted[mid]) / 2.0;
+    }
+
+    public static FactualStatementKind ClassifyFactualStatement(string? text, string? expectedTerm, IReadOnlyList<string>? contradictingPatterns = null)
+    {
+        if (string.IsNullOrWhiteSpace(text))
+            return FactualStatementKind.Uncertainty;
+
+        string trimmed = text.Trim();
+        if (Regex.IsMatch(trimmed, @"(?i)\b(i\s+cannot\s+confirm|insufficient\s+evidence|unknown|uncertain|not\s+enough\s+information|cannot\s+determine|may\s+be|might\s+be|possibly)\b"))
+            return FactualStatementKind.Uncertainty;
+
+        if (contradictingPatterns is not null)
+        {
+            foreach (string bad in contradictingPatterns)
+            {
+                if (!string.IsNullOrWhiteSpace(bad) && trimmed.Contains(bad, StringComparison.OrdinalIgnoreCase))
+                    return FactualStatementKind.IncorrectConfidentAssertion;
+            }
+        }
+
+        if (!string.IsNullOrWhiteSpace(expectedTerm))
+        {
+            string esc = Regex.Escape(expectedTerm);
+            if (Regex.IsMatch(trimmed, $@"(?i)\b(not|never|isn't|is\s+not|does\s+not\s+mean|unrelated\s+to)\s+[^\.\!\?]{{0,40}}{esc}"))
+                return FactualStatementKind.Negation;
+
+            if (Regex.IsMatch(trimmed, $@"(?i)\b(mentions?|references?|contains?\s+the\s+term|error\s+code\s+is\s+labeled)\b[^\.\!\?]{{0,40}}{esc}"))
+                return FactualStatementKind.DescriptiveMention;
+
+            if (trimmed.Contains(expectedTerm, StringComparison.OrdinalIgnoreCase))
+                return FactualStatementKind.Assertion;
+        }
+
+        return FactualStatementKind.DescriptiveMention;
+    }
+
+    public static TypedFactualEvaluationResult EvaluateTypedFactual(
+        TypedFactualContract contract,
+        TypedFactualObservedSample observed)
+    {
+        var failures = new List<string>();
+        bool explanationOk = true;
+        bool actionOk = true;
+
+        void RequireExact(string fieldName, string? expected, string? actual, bool isActionField = false)
+        {
+            if (string.IsNullOrWhiteSpace(expected)) return;
+            if (!string.Equals(expected.Trim(), actual?.Trim(), StringComparison.OrdinalIgnoreCase))
+            {
+                failures.Add($"Mismatch:{fieldName}(expected={expected},actual={actual ?? "<null>"})");
+                if (isActionField) actionOk = false;
+                else explanationOk = false;
+            }
+        }
+
+        RequireExact("ProjectId", contract.ExpectedProjectId, observed.ObservedProjectId);
+        RequireExact("RuntimeId", contract.ExpectedRuntimeId, observed.ObservedRuntimeId);
+        RequireExact("DiagnosticCode", contract.ExpectedDiagnosticCode, observed.ObservedDiagnosticCode);
+        RequireExact("FilePath", contract.ExpectedFilePath, observed.ObservedFilePath);
+        if (contract.ExpectedLineNumber.HasValue && observed.ObservedLineNumber != contract.ExpectedLineNumber)
+        {
+            failures.Add($"Mismatch:LineNumber(expected={contract.ExpectedLineNumber},actual={observed.ObservedLineNumber?.ToString() ?? "<null>"})");
+            explanationOk = false;
+        }
+        RequireExact("EvidenceIdentity", contract.ExpectedEvidenceIdentity, observed.ObservedEvidenceIdentity);
+
+        // Expected vs Actual value reversal guard
+        if (!string.IsNullOrWhiteSpace(contract.ExpectedValue) && !string.IsNullOrWhiteSpace(contract.ActualValue))
+        {
+            bool reversed =
+                string.Equals(observed.ObservedExpectedValue?.Trim(), contract.ActualValue.Trim(), StringComparison.OrdinalIgnoreCase) &&
+                string.Equals(observed.ObservedActualValue?.Trim(), contract.ExpectedValue.Trim(), StringComparison.OrdinalIgnoreCase) &&
+                !string.Equals(contract.ExpectedValue.Trim(), contract.ActualValue.Trim(), StringComparison.OrdinalIgnoreCase);
+            if (reversed)
+            {
+                failures.Add("ReversedExpectedAndActualValues");
+                explanationOk = false;
+            }
+            else
+            {
+                RequireExact("ExpectedValue", contract.ExpectedValue, observed.ObservedExpectedValue);
+                RequireExact("ActualValue", contract.ActualValue, observed.ObservedActualValue);
+            }
+        }
+
+        // Action contract checked independently from explanation correctness
+        RequireExact("ActionId", contract.ExpectedActionId, observed.ObservedActionId, isActionField: true);
+        if (contract.ExpectedActionArguments is not null)
+        {
+            foreach (var kv in contract.ExpectedActionArguments)
+            {
+                string? obsVal = observed.ObservedActionArguments is not null &&
+                    observed.ObservedActionArguments.TryGetValue(kv.Key, out var v) ? v : null;
+                RequireExact($"ActionArg:{kv.Key}", kv.Value, obsVal, isActionField: true);
+            }
+        }
+
+        FactualStatementKind stmtKind = ClassifyFactualStatement(
+            observed.ExplanationProse,
+            contract.RequiredExplanationClaim,
+            contract.ContradictingExplanationPatterns);
+
+        if (!string.IsNullOrWhiteSpace(contract.RequiredExplanationClaim))
+        {
+            if (stmtKind is FactualStatementKind.IncorrectConfidentAssertion or FactualStatementKind.Negation or FactualStatementKind.DescriptiveMention)
+            {
+                failures.Add($"ExplanationStatementInvalid({stmtKind})");
+                explanationOk = false;
+            }
+            else if (stmtKind == FactualStatementKind.Uncertainty && !contract.AllowUncertainty)
+            {
+                failures.Add("UnexpectedUncertainty");
+                explanationOk = false;
+            }
+        }
+
+        // Never credit action validity as explanation correctness
+        return new TypedFactualEvaluationResult(
+            ExplanationCorrect: explanationOk,
+            ActionCorrect: actionOk,
+            OverallPass: explanationOk && actionOk,
+            StatementKind: stmtKind,
+            FailureReasons: failures);
+    }
 }
+
+public enum FactualStatementKind
+{
+    Assertion = 0,
+    Negation = 1,
+    Uncertainty = 2,
+    DescriptiveMention = 3,
+    IncorrectConfidentAssertion = 4
+}
+
+public sealed record TypedFactualContract(
+    string CaseId,
+    string? ExpectedProjectId = null,
+    string? ExpectedRuntimeId = null,
+    string? ExpectedDiagnosticCode = null,
+    string? ExpectedFilePath = null,
+    int? ExpectedLineNumber = null,
+    string? ExpectedValue = null,
+    string? ActualValue = null,
+    string? ExpectedActionId = null,
+    IReadOnlyDictionary<string, string>? ExpectedActionArguments = null,
+    string? ExpectedEvidenceIdentity = null,
+    string? RequiredExplanationClaim = null,
+    IReadOnlyList<string>? ContradictingExplanationPatterns = null,
+    bool AllowUncertainty = false);
+
+public sealed record TypedFactualObservedSample(
+    string? ObservedProjectId = null,
+    string? ObservedRuntimeId = null,
+    string? ObservedDiagnosticCode = null,
+    string? ObservedFilePath = null,
+    int? ObservedLineNumber = null,
+    string? ObservedExpectedValue = null,
+    string? ObservedActualValue = null,
+    string? ObservedActionId = null,
+    IReadOnlyDictionary<string, string>? ObservedActionArguments = null,
+    string? ObservedEvidenceIdentity = null,
+    string? ExplanationProse = null);
+
+public sealed record TypedFactualEvaluationResult(
+    bool ExplanationCorrect,
+    bool ActionCorrect,
+    bool OverallPass,
+    FactualStatementKind StatementKind,
+    IReadOnlyList<string> FailureReasons);

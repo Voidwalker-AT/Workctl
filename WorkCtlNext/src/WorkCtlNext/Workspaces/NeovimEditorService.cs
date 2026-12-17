@@ -380,3 +380,111 @@ public static class NeovimEditorService
         return sb.ToString();
     }
 }
+
+
+public enum EditorNavigationDecisionKind
+{
+    ReuseExistingCleanPane = 0,
+    OfferExplicitAlternativeForDirtyBuffer = 1,
+    LaunchNewEditorPane = 2,
+    RejectedSensitiveOrInvalid = 3
+}
+
+public sealed record ExistingEditorPaneState(
+    string PaneId,
+    string? OpenFilePath,
+    string? ProjectRoot,
+    bool HasUnsavedChanges);
+
+public sealed record EditorNavigationPlan(
+    EditorNavigationDecisionKind Decision,
+    string? TargetPaneId,
+    string? NormalizedFilePath,
+    int? TargetLine,
+    int? TargetColumn,
+    string? ReturnFocusPaneId,
+    bool PreservesTerminalSession,
+    bool PreservesPendingInput,
+    IReadOnlyList<string> LaunchArguments,
+    string? Message);
+
+public static class EditorFailureNavigator
+{
+    /// <summary>
+    /// Plans exact failure location navigation into native Neovim without discarding dirty buffers,
+    /// without injecting unsafe editor commands, and without recreating ConPTY or restarting Neovim.
+    /// </summary>
+    public static EditorNavigationPlan PlanNavigation(
+        string? filePath,
+        int? line,
+        int? column,
+        string? projectRoot,
+        IReadOnlyList<ExistingEditorPaneState>? existingPanes,
+        string? returnFocusPaneId,
+        bool originatedFromAi = false)
+    {
+        string? err = null;
+        if (string.IsNullOrWhiteSpace(filePath) ||
+            !NeovimEditorService.TryValidateEditorTargetPath(filePath, out string normalizedPath, out err))
+        {
+            return new EditorNavigationPlan(
+                EditorNavigationDecisionKind.RejectedSensitiveOrInvalid,
+                null, null, line, column, returnFocusPaneId,
+                PreservesTerminalSession: true, PreservesPendingInput: true,
+                LaunchArguments: [], Message: err ?? "Invalid diagnostic file path.");
+        }
+
+        if (originatedFromAi && WorkCtlNext.Intelligence.VerifiedActionAuthorizer.IsSensitiveOrOutsideProject(normalizedPath, projectRoot))
+        {
+            return new EditorNavigationPlan(
+                EditorNavigationDecisionKind.RejectedSensitiveOrInvalid,
+                null, null, line, column, returnFocusPaneId,
+                PreservesTerminalSession: true, PreservesPendingInput: true,
+                LaunchArguments: [], Message: "AI-originated navigation to sensitive or out-of-project path is blocked.");
+        }
+
+        int safeLine = line.HasValue && line.Value > 0 ? line.Value : 1;
+        int safeCol = column.HasValue && column.Value > 0 ? column.Value : 1;
+        string canonicalTarget = Path.GetFullPath(normalizedPath);
+
+        if (existingPanes is not null)
+        {
+            foreach (var pane in existingPanes)
+            {
+                if (string.IsNullOrWhiteSpace(pane.OpenFilePath)) continue;
+                string paneCanonical;
+                try { paneCanonical = Path.GetFullPath(pane.OpenFilePath); }
+                catch { continue; }
+
+                if (string.Equals(paneCanonical, canonicalTarget, StringComparison.OrdinalIgnoreCase))
+                {
+                    if (pane.HasUnsavedChanges)
+                    {
+                        return new EditorNavigationPlan(
+                            EditorNavigationDecisionKind.OfferExplicitAlternativeForDirtyBuffer,
+                            pane.PaneId, canonicalTarget, safeLine, safeCol, returnFocusPaneId,
+                            PreservesTerminalSession: true, PreservesPendingInput: true,
+                            LaunchArguments: [],
+                            Message: "Existing editor buffer has unsaved changes; save or open in a separate read-only view instead of replacing the buffer.");
+                    }
+
+                    return new EditorNavigationPlan(
+                        EditorNavigationDecisionKind.ReuseExistingCleanPane,
+                        pane.PaneId, canonicalTarget, safeLine, safeCol, returnFocusPaneId,
+                        PreservesTerminalSession: true, PreservesPendingInput: true,
+                        LaunchArguments: [],
+                        Message: $"Reuse existing editor pane {pane.PaneId} at line {safeLine}, column {safeCol}.");
+                }
+            }
+        }
+
+        // Launch new Neovim editor pane with exact +call cursor(line,col) argument (no shell injection, pure Win32 arg vector)
+        var args = new List<string> { $"+call cursor({safeLine},{safeCol})", "--", canonicalTarget };
+        return new EditorNavigationPlan(
+            EditorNavigationDecisionKind.LaunchNewEditorPane,
+            null, canonicalTarget, safeLine, safeCol, returnFocusPaneId,
+            PreservesTerminalSession: true, PreservesPendingInput: true,
+            LaunchArguments: args,
+            Message: $"Open {Path.GetFileName(canonicalTarget)} at line {safeLine}, column {safeCol} in native Neovim.");
+    }
+}

@@ -1093,3 +1093,24 @@ public sealed class LocalAiRuntimeClient : IStreamingLocalLlmClient, IDisposable
         }
     }
 }
+
+
+/// <summary>
+/// R8.1E E4 separated cancellation responsiveness telemetry.
+/// Distinguishes immediate UI ack and context invalidation from HTTP cancellation,
+/// backend drain, model residency, verified unload, and bounded recovery deadline fallback.
+/// </summary>
+public sealed record CancellationResponsivenessTelemetry(
+    double UiCancellationAckMs,
+    double ContextInvalidationMs,
+    double HttpCancellationMs,
+    double BackendDrainMs,
+    bool BackendGenerationStopped,
+    string ModelResidencyStatus,
+    bool VerifiedUnloaded,
+    string ResourceRecoveryStatus,
+    bool BoundedDrainDeadlineExceeded,
+    bool FellBackToDeterministic)
+{
+    public const int DefaultBoundedDrainDeadlineMs = 10_000;
+}

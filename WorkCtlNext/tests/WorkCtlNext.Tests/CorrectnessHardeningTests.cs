@@ -342,8 +342,8 @@ public sealed class CorrectnessHardeningTests
         Assert.Equal("hybrid-verified", resValid.BackendUsed);
         Assert.Equal("Shows managed ULVO runtimes.", resValid.Explanation);
 
-        // Unmatched query -> LLM suggestion explicitly labeled UnverifiedAiSuggestion
-        var novelLlm = new StubLlmClient("""{"answer":"Edit .wslconfig.","suggested_command":"wsl --shutdown","risk":"Mutating","explanation":"Restarts WSL2 to apply .wslconfig."}""");
+        // Unmatched query -> safe read-only LLM suggestion explicitly labeled UnverifiedAiSuggestion
+        var novelLlm = new StubLlmClient("""{"answer":"Check WSL status first.","suggested_command":"wsl --status","risk":"ReadOnly","explanation":"Inspects active WSL2 status without disrupting running distributions."}""");
         var svc2 = new WorkCtlAssistantService(novelLlm, llmSettings);
         AssistantResponse res2 = await svc2.AskAsync("wsl2 vhdx hyperv", ctx, useLocalLlm: true, cancellationToken: ct);
         Assert.Equal("UnverifiedAiSuggestion", res2.AnswerSource);

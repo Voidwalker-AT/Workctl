@@ -328,7 +328,7 @@ public sealed class R81DQualificationHarness
 
     private static async Task<DecisiveBuildResult> RunDecisiveRealBuildWorkflowAsync(string model, CancellationToken ct)
     {
-        string tempProj = Path.Combine(Path.GetTempPath(), $"workctl_r81d_disposable_{Guid.NewGuid():N}");
+        string tempProj = Path.Combine(Path.GetTempPath(), $"workctl_r81e_disposable_{Guid.NewGuid():N}");
         Directory.CreateDirectory(tempProj);
         try
         {
@@ -337,7 +337,8 @@ public sealed class R81DQualificationHarness
             await File.WriteAllTextAsync(Path.Combine(tempProj, "Program.cs"),
                 "Console.WriteLine(undeclaredVariableName);", ct);
 
-            var psi = new ProcessStartInfo("dotnet", "build --no-restore")
+            // R8.1E E0: Never use --no-restore shortcut and NEVER substitute CS0103 if not observed.
+            var psi = new ProcessStartInfo("dotnet", "build --nologo")
             {
                 WorkingDirectory = tempProj,
                 RedirectStandardOutput = true,
@@ -349,37 +350,55 @@ public sealed class R81DQualificationHarness
             string stderr = await proc.StandardError.ReadToEndAsync(ct);
             await proc.WaitForExitAsync(ct);
 
-            string errLine = (stdout + "\n" + stderr)
+            string combined = stdout + "\n" + stderr;
+            string? observedErrLine = combined
                 .Split('\n', StringSplitOptions.RemoveEmptyEntries)
-                .FirstOrDefault(l => l.Contains("CS0103", StringComparison.OrdinalIgnoreCase))?.Trim() ?? "CS0103";
+                .FirstOrDefault(l => l.Contains("CS0103", StringComparison.OrdinalIgnoreCase))?.Trim();
 
-            using var client = new LocalAiRuntimeClient("http://127.0.0.1:11434/api/chat", model, apiProfile: LocalLlmApiProfile.OllamaNative);
-            var llm = await client.GenerateStructuredAsync(
-                "You are WorkCtl assistant. Reply with JSON {\"answer\":string,\"suggested_command\":string|null,\"explanation\":string}. Suggest 'dotnet build' after explaining the CS0103 fix.",
-                $"Real failed command: dotnet build (exit {proc.ExitCode})\nCompiler error: {errLine}\nExplain what caused CS0103 and what command rebuilds.",
-                new LocalLlmRequestOptions(ModelOverride: model, MaxTokens: 180, EnableThinking: false, Stream: true, JsonSchemaFormat: LocalAiRuntimeClient.AssistantJsonSchema),
-                cancellationToken: ct);
-
-            string? cmd = "dotnet build";
-            string ans = llm.Content ?? string.Empty;
-            if (llm.Succeeded && !string.IsNullOrWhiteSpace(llm.Content))
+            if (string.IsNullOrWhiteSpace(observedErrLine))
             {
-                try
-                {
-                    using var jd = JsonDocument.Parse(ExtractFirstJsonObject(llm.Content));
-                    ans = jd.RootElement.TryGetProperty("answer", out var a) ? (a.GetString() ?? ans) : ans;
-                    string? parsedCmd = jd.RootElement.TryGetProperty("suggested_command", out var sc) && sc.ValueKind == JsonValueKind.String ? sc.GetString() : null;
-                    if (!string.IsNullOrWhiteSpace(parsedCmd)) cmd = parsedCmd;
-                }
-                catch { }
+                return new DecisiveBuildResult(
+                    false,
+                    proc.ExitCode,
+                    "BLOCKED_COMPILER_DIAGNOSTIC_NOT_OBSERVED",
+                    null,
+                    false,
+                    "Required CS0103 compiler diagnostic was not observed in actual compiler output; no substitution permitted.",
+                    string.Empty);
             }
 
-            var reqCtx = new AssistantRequestContext("decisive-1", 1, 2001, TerminalShellProfile.PowerShell, tempProj, "Program.cs", "Demo", "dotnet", "win-1", "ws-1", "pane-1", "sess-1", 1);
+            // R8.1E E0: Invoke actual production WorkCtlAssistantService.AskAsync (not a second mock assistant).
+            using var client = new LocalAiRuntimeClient("http://127.0.0.1:11434/api/chat", model, apiProfile: LocalLlmApiProfile.OllamaNative);
+            var settings = new AssistantSettings
+            {
+                Mode = "GroundedLocalAiEnrichment",
+                ModelName = model,
+                ApiProfile = "OllamaNative",
+                LocalEndpointUrl = "http://127.0.0.1:11434/api/chat"
+            };
+            var service = new WorkCtlAssistantService(client, settings);
+            var ctx = WorkstationContextBuilder.Build(
+                TerminalShellProfile.PowerShell,
+                tempProj,
+                Path.Combine(tempProj, "Program.cs"));
+            var reqCtx = new AssistantRequestContext("decisive-1", 1, 2001, TerminalShellProfile.PowerShell, tempProj, Path.Combine(tempProj, "Program.cs"), "Demo", "dotnet", "win-1", "ws-1", "pane-1", "sess-1", 1);
+
+            var response = await service.AskAsync(
+                $"Explain compiler error observed during dotnet build: {observedErrLine}",
+                ctx,
+                useLocalLlm: true,
+                cancellationToken: ct,
+                requestContext: reqCtx);
+
+            string? cmd = response.SuggestedCommand; // Never pre-initialized to "dotnet build"
             var shell = new ShellReadinessSnapshot(1, 2001, TerminalShellProfile.PowerShell, tempProj, ShellPromptState.PromptReady, false, false, false);
-            var reval = AssistantContextValidator.RevalidateForInsertion(reqCtx, shell, cmd, "Program.cs", "Demo", "dotnet", true, "win-1", "ws-1", "pane-1", "sess-1", 1);
+            var reval = string.IsNullOrWhiteSpace(cmd)
+                ? new ContextRevalidationResult(false, "No suggested command returned by production assistant.", ["NoCommand"])
+                : AssistantContextValidator.RevalidateForInsertion(reqCtx, shell, cmd, Path.Combine(tempProj, "Program.cs"), "Demo", "dotnet", true, "win-1", "ws-1", "pane-1", "sess-1", 1);
 
             await client.UnloadModelWithVerificationAsync(model, ct);
-            return new DecisiveBuildResult(proc.ExitCode != 0, proc.ExitCode, errLine, cmd, reval.IsValid, reval.Reason, ans.Length > 240 ? ans[..240] : ans);
+            string ans = response.Answer ?? string.Empty;
+            return new DecisiveBuildResult(proc.ExitCode != 0, proc.ExitCode, observedErrLine, cmd, reval.IsValid, reval.Reason, ans.Length > 240 ? ans[..240] : ans);
         }
         finally
         {
