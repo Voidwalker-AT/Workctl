@@ -131,6 +131,14 @@ public sealed class LocalAiR81PhaseBTests
 
         var handler = new StubHttpMessageHandler(async (req, ct) =>
         {
+            if (string.Equals(req.RequestUri?.AbsolutePath, "/api/ps", StringComparison.OrdinalIgnoreCase))
+            {
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent("{\"models\":[]}", Encoding.UTF8, "application/json")
+                };
+            }
+
             string body = req.Content is null ? string.Empty : await req.Content.ReadAsStringAsync(ct);
             if (body.Contains("\"keep_alive\":0"))
             {
@@ -244,11 +252,18 @@ public sealed class LocalAiR81PhaseBTests
         };
         var baseline = new AssistantResponse("Clarify", null, "PowerShell7", @"E:\Work", "workctl", [], "ReadOnly", "ok", [], AnswerSource: "ClarificationRequested");
 
+        var ampleSnap = new HostResourceSnapshot(4096, 16384, 6000, 6000, 500, 5500, "MockGPU", "DXGI", true);
         AssistantRoutingDecision highRam = AssistantModelRouter.Route(
             "Explain why this race condition deadlock occurred in the architecture",
-            baseline, settings, useLocalLlm: true, availableSystemRamMb: 4096);
+            baseline, settings, useLocalLlm: true, availableSystemRamMb: 4096, resourceSnapshot: ampleSnap);
         Assert.Equal(AssistantRoutingTier.DeeperReasoning, highRam.Tier);
         Assert.Equal("qwen3:4b", highRam.SelectedModel);
+
+        AssistantRoutingDecision ramOnlyNoGpu = AssistantModelRouter.Route(
+            "Explain why this race condition deadlock occurred in the architecture",
+            baseline, settings, useLocalLlm: true, availableSystemRamMb: 4096);
+        Assert.Equal(AssistantRoutingTier.Lightweight, ramOnlyNoGpu.Tier);
+        Assert.Equal("DowngradedToLightweightVramUnknown", ramOnlyNoGpu.Reason);
 
         AssistantRoutingDecision lowRam = AssistantModelRouter.Route(
             "Explain why this race condition deadlock occurred in the architecture",

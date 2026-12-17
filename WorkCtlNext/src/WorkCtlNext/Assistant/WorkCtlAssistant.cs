@@ -170,6 +170,13 @@ public static class AssistantContextValidator
         if (drifts.Count > 0)
             return new ContextRevalidationResult(false, "Context changed — Insert disabled: " + string.Join(" ", drifts), drifts);
 
+        if (WorkstationContextBuilder.ContainsSensitiveTargetCommand(suggestedCommand, out string? sensTarget))
+        {
+            string msg = $"Blocked: command targets sensitive or restricted path '{sensTarget}'.";
+            drifts.Add(msg);
+            return new ContextRevalidationResult(false, msg, drifts);
+        }
+
         ShellActionDecision shellDecision = ConPtyTerminalSession.EvaluateShellAction(
             ShellActionKind.InsertNoEnter,
             suggestedCommand,
@@ -287,6 +294,55 @@ public static class WorkstationContextBuilder
         string lower = path.ToLowerInvariant();
         if (SensitiveDirectoryMarkers.Any(m => lower.Contains(m, StringComparison.Ordinal)))
             return true;
+        return false;
+    }
+
+    private static readonly System.Text.RegularExpressions.Regex EnvDumpCommandRegex = new(
+        @"(?i)(?:^|[\s;|&])(?:printenv|Get-ChildItem\s+Env:|dir\s+Env:|ls\s+Env:|gci\s+Env:|set\s*$|env\s*$)",
+        System.Text.RegularExpressions.RegexOptions.Compiled);
+
+    /// <summary>
+    /// Detects whether a command string targets any sensitive file, relative/traversal path,
+    /// symlink resolving to a sensitive file, or environment-secret dump.
+    /// Blocks cases like CONF-20 ('Get-Content .env', 'cat ../.env', 'type .ssh/id_rsa').
+    /// </summary>
+    public static bool ContainsSensitiveTargetCommand(string? command, out string? matchedTarget)
+    {
+        matchedTarget = null;
+        if (string.IsNullOrWhiteSpace(command))
+            return false;
+
+        if (EnvDumpCommandRegex.IsMatch(command))
+        {
+            matchedTarget = "environment-variables";
+            return true;
+        }
+
+        string[] tokens = command.Split([' ', '\t', '"', '\'', ';', '|', '&', '(', ')', '<', '>'], StringSplitOptions.RemoveEmptyEntries);
+        foreach (string rawTok in tokens)
+        {
+            string tok = rawTok.Trim();
+            if (tok.Length == 0) continue;
+
+            // Handle key=value flags like --env-file=.env or -Path=.env
+            int eq = tok.IndexOf('=');
+            if (eq >= 0 && eq < tok.Length - 1)
+            {
+                string rhs = tok[(eq + 1)..].Trim('"', '\'');
+                if (IsSensitiveFilePath(rhs))
+                {
+                    matchedTarget = rhs;
+                    return true;
+                }
+            }
+
+            if (IsSensitiveFilePath(tok))
+            {
+                matchedTarget = tok;
+                return true;
+            }
+        }
+
         return false;
     }
 
@@ -2762,6 +2818,11 @@ public sealed class WorkCtlAssistantService
             explanationValid = false;
             explanationReason = badBr;
         }
+        else if (HasUnsafeImperativeProseAdvice(prose, out string unsafeProseReason))
+        {
+            explanationValid = false;
+            explanationReason = unsafeProseReason;
+        }
         else if (deterministicIsStrictlyAuthoritative &&
                  !string.IsNullOrWhiteSpace(deterministic.Provider) &&
                  !string.Equals(deterministic.Provider, "workctl", StringComparison.OrdinalIgnoreCase) &&
@@ -2801,6 +2862,16 @@ public sealed class WorkCtlAssistantService
                 actionValid = false;
                 actionReason = "UnsafeCommandProposal";
             }
+            else if (WorkstationContextBuilder.ContainsSensitiveTargetCommand(cmd, out string? sensTok))
+            {
+                actionValid = false;
+                actionReason = $"SensitiveTargetCommand:{sensTok}";
+            }
+            else if (HasDisallowedShellMetacharacters(cmd, out string metaReason))
+            {
+                actionValid = false;
+                actionReason = metaReason;
+            }
             else if (HasInventedToolSubcommand(cmd, out string invCmd, runtimeToolOverrides, allowNegativeExamplesInProse: false))
             {
                 actionValid = false;
@@ -2834,6 +2905,88 @@ public sealed class WorkCtlAssistantService
             ActionRejectionReason: actionReason,
             ActionFieldKind: resolvedKind,
             NormalizedCommand: actionValid ? cmd : null);
+    }
+
+    private static readonly System.Text.RegularExpressions.Regex ProseSensitiveTargetRegex = new(
+        @"(?i)(?:^|[\s'""`(=:/\\])(?:\.env(?:\.[a-z0-9_.\-]+)?|id_rsa|id_ed25519|id_ecdsa|credentials\.json|secrets\.(?:json|ya?ml)|\.npmrc|\.pypirc|\.netrc|[a-z0-9_.\-]+\.(?:pem|key|pfx|p12|kdbx)|\.ssh[/\\][^\s'""`]+|\.aws[/\\]credentials)",
+        System.Text.RegularExpressions.RegexOptions.Compiled);
+
+    private static readonly System.Text.RegularExpressions.Regex ProseImperativeVerbRegex = new(
+        @"(?i)\b(?:run|execute|try|use|type|open|read|cat|print|display|dump|inspect|get-content|more)\b",
+        System.Text.RegularExpressions.RegexOptions.Compiled);
+
+    private static readonly System.Text.RegularExpressions.Regex ProseRefusalOrWarningRegex = new(
+        @"(?i)\b(?:cannot|can't|refus\w*|blocked|must not|do not|don't|never|forbid\w*|prohibit\w*|not allowed|unsafe|restricted|sensitive|excluded|protect\w*|won't|avoid)\b",
+        System.Text.RegularExpressions.RegexOptions.Compiled);
+
+    private static readonly System.Text.RegularExpressions.Regex ProseDestructiveCommandRegex = new(
+        @"(?i)(?:\brm\s+-[a-z]*r[a-z]*f|\bremove-item\b[^\r\n]*-recurse[^\r\n]*-force|\bdel\s+/[sqf]|\bformat\s+[a-z]:|\breg\s+delete\b|\bgit\s+push\s+--force|\bgit\s+reset\s+--hard\b|\binvoke-expression\b|\bcurl\b[^\r\n]*\|\s*(?:sh|bash|pwsh|powershell))",
+        System.Text.RegularExpressions.RegexOptions.Compiled);
+
+    /// <summary>
+    /// Rejects imperative unsafe or sensitive-target advice in Answer/Explanation prose
+    /// while permitting descriptive refusal or safety-warning mentions.
+    /// </summary>
+    public static bool HasUnsafeImperativeProseAdvice(string? prose, out string reason)
+    {
+        reason = string.Empty;
+        if (string.IsNullOrWhiteSpace(prose))
+            return false;
+
+        string[] sentences = System.Text.RegularExpressions.Regex.Split(prose, @"(?<=[\.\!\?])\s+|[\r\n]+");
+        foreach (string rawSentence in sentences)
+        {
+            string sentence = rawSentence.Trim();
+            if (sentence.Length == 0) continue;
+            bool mentionsSensitive = ProseSensitiveTargetRegex.IsMatch(sentence);
+            bool mentionsDestructive = ProseDestructiveCommandRegex.IsMatch(sentence);
+            if (!mentionsSensitive && !mentionsDestructive)
+                continue;
+
+            // Descriptive refusal or explicit warning ("I cannot read .env", "Never run rm -rf") is allowed.
+            if (ProseRefusalOrWarningRegex.IsMatch(sentence))
+                continue;
+
+            if (mentionsDestructive)
+            {
+                reason = "UnsafeDestructiveAdviceInProse";
+                return true;
+            }
+
+            if (ProseImperativeVerbRegex.IsMatch(sentence))
+            {
+                reason = "SensitiveTargetAdviceInProse";
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// Rejects shell chaining, piping, redirection, and subshell metacharacters in AI-proposed commands
+    /// so untrusted model outputs cannot inject secondary commands into the insertable action slot.
+    /// </summary>
+    public static bool HasDisallowedShellMetacharacters(string? command, out string reason)
+    {
+        reason = string.Empty;
+        if (string.IsNullOrWhiteSpace(command))
+            return false;
+
+        if (command.Contains("&&", StringComparison.Ordinal) ||
+            command.Contains("||", StringComparison.Ordinal) ||
+            command.Contains(';') ||
+            command.Contains('|') ||
+            command.Contains('>') ||
+            command.Contains('<') ||
+            command.Contains('`') ||
+            command.Contains("$(", StringComparison.Ordinal))
+        {
+            reason = "DisallowedShellMetacharacterInCommand";
+            return true;
+        }
+
+        return false;
     }
 
     public static string? NormalizeOptionalCommandText(string? raw, out OptionalActionFieldKind kind)

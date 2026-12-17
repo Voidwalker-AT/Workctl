@@ -155,10 +155,76 @@ public static class LightweightBm25Retriever
     };
 
     private static readonly Regex ErrorCodeOrFlagRegex = new(@"^(?:--?[a-z0-9\-]+|[a-z]{1,4}\d{3,5})$", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+    private static readonly Regex RustErrorCodeRegex = new(@"\bE0\d{3}\b", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+    private static readonly Regex DotNetErrorCodeRegex = new(@"\b(?:CS|MSB|NU)\d{4}\b", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+    private static readonly Regex NodeErrorCodeRegex = new(@"\b(?:TS\d{4}|ERR_MODULE_NOT_FOUND|ENOENT)\b", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
     private static readonly HashSet<string> KnownProviders = new(StringComparer.OrdinalIgnoreCase)
     {
         "ulvo", "utavo", "workctl", "wsctl", "git", "dotnet", "python", "node", "npm", "cargo", "rust", "pwsh", "winget", "scoop", "rg", "fd"
     };
+
+    private static readonly Dictionary<string, string> RuntimeSpecificToolFamilies = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ["dotnet"] = "dotnet",
+        ["csharp"] = "dotnet",
+        ["msbuild"] = "dotnet",
+        ["nuget"] = "dotnet",
+        ["python"] = "python",
+        ["pip"] = "python",
+        ["pytest"] = "python",
+        ["uv"] = "python",
+        ["node"] = "node",
+        ["npm"] = "node",
+        ["pnpm"] = "node",
+        ["yarn"] = "node",
+        ["npx"] = "node",
+        ["cargo"] = "rust",
+        ["rust"] = "rust",
+        ["rustc"] = "rust",
+        ["rustup"] = "rust",
+        ["go"] = "go"
+    };
+
+    private static HashSet<string> ResolveAllowedRuntimeFamilies(string query, HashSet<string> queryProviders, string? activeRuntimeHint)
+    {
+        var allowed = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        if (!string.IsNullOrWhiteSpace(activeRuntimeHint))
+        {
+            foreach (string part in activeRuntimeHint.Split([',', ';', '+', '/', '|', ' '], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+            {
+                if (RuntimeSpecificToolFamilies.TryGetValue(part, out string? canonical))
+                    allowed.Add(canonical);
+            }
+        }
+
+        foreach (string qp in queryProviders)
+        {
+            if (RuntimeSpecificToolFamilies.TryGetValue(qp, out string? canonical))
+                allowed.Add(canonical);
+        }
+
+        if (RustErrorCodeRegex.IsMatch(query)) allowed.Add("rust");
+        if (DotNetErrorCodeRegex.IsMatch(query)) allowed.Add("dotnet");
+        if (NodeErrorCodeRegex.IsMatch(query)) allowed.Add("node");
+
+        return allowed;
+    }
+
+    private static bool IsIncompatibleRuntimeDocument(RagDocumentChunk doc, HashSet<string> allowedRuntimes)
+    {
+        if (allowedRuntimes.Count == 0)
+            return false;
+        // Never filter project-scoped chunks here (project isolation already applied).
+        if (!string.IsNullOrWhiteSpace(doc.ProjectScope))
+            return false;
+        string docFamily = ExtractToolFamily(doc.SourceId);
+        // General-purpose tools (git, workctl, wsctl, pwsh, rg, fd, ulvo, utavo, etc.) are always preserved.
+        if (!RuntimeSpecificToolFamilies.TryGetValue(docFamily, out string? docRuntime))
+            return false;
+        return !allowedRuntimes.Contains(docRuntime);
+    }
 
     public static IReadOnlyList<RagSnippet> Retrieve(
         string query,
@@ -178,28 +244,33 @@ public static class LightweightBm25Retriever
 
         var distinctQueryTerms = queryTerms.Distinct(StringComparer.OrdinalIgnoreCase).ToList();
         var queryProviders = distinctQueryTerms.Where(t => KnownProviders.Contains(t)).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        HashSet<string> allowedRuntimes = ResolveAllowedRuntimeFamilies(query, queryProviders, activeRuntimeHint);
 
         var corpus = new List<RagDocumentChunk>(GuideCatalog.All.Count + 64);
 
         foreach (GuideEntry g in GuideCatalog.All)
         {
-            corpus.Add(new RagDocumentChunk(
+            var chunk = new RagDocumentChunk(
                 SourceId: $"guide:{g.Id}",
                 SourceKind: "GuideCatalog",
                 Title: g.Command,
                 Content: $"{g.Command} — {g.Summary}. Example: {g.Example}. Category: {g.Category}.",
-                ProjectScope: null));
+                ProjectScope: null);
+            if (!IsIncompatibleRuntimeDocument(chunk, allowedRuntimes))
+                corpus.Add(chunk);
         }
 
         foreach (CommandToolSpec tool in CommandKnowledgeCatalog.All)
         {
             string subSummary = string.Join("; ", tool.Subcommands.Take(8).Select(s => $"{s.FullPath}: {s.Summary}"));
-            corpus.Add(new RagDocumentChunk(
+            var chunk = new RagDocumentChunk(
                 SourceId: $"catalog:{tool.ToolId}",
                 SourceKind: "CommandKnowledgeCatalog",
                 Title: $"{tool.DisplayName} ({tool.ToolId})",
                 Content: $"{tool.Summary} Subcommands: {subSummary}",
-                ProjectScope: null));
+                ProjectScope: null);
+            if (!IsIncompatibleRuntimeDocument(chunk, allowedRuntimes))
+                corpus.Add(chunk);
         }
 
         if (extraProjectChunks is not null)

@@ -7,6 +7,8 @@ namespace WorkCtlNext.Assistant;
 
 /// <summary>
 /// Read-only host memory and GPU VRAM telemetry snapshot.
+/// Explicitly distinguishes calling-process DXGI budget/usage from global GPU availability,
+/// which DXGI IDXGIAdapter3::QueryVideoMemoryInfo cannot directly observe across external processes.
 /// Never fabricates unavailable metrics; TelemetryReliable is false if GPU VRAM could not be observed.
 /// </summary>
 public sealed record HostResourceSnapshot(
@@ -18,7 +20,15 @@ public sealed record HostResourceSnapshot(
     long? GpuAvailableVramMb,
     string? GpuAdapterName,
     string TelemetrySource,
-    bool TelemetryReliable);
+    bool TelemetryReliable,
+    long? DedicatedAdapterMemoryMb = null,
+    string GpuTelemetryScope = "CallingProcessDxgiBudget",
+    string GlobalGpuAvailabilityStatus = "UNKNOWN")
+{
+    public long? ProcessGpuBudgetMb => GpuBudgetMb;
+    public long? ProcessGpuCurrentUsageMb => GpuCurrentUsageMb;
+    public long? ProcessGpuBudgetHeadroomMb => GpuAvailableVramMb;
+}
 
 /// <summary>
 /// Read-only host memory (Win32 GlobalMemoryStatusEx) and GPU VRAM (native DXGI IDXGIAdapter3::QueryVideoMemoryInfo)
@@ -165,9 +175,9 @@ public static class SystemResourceProbe
         {
         }
 
-        (long? budgetMb, long? usageMb, long? availVramMb, string? adapterName) = TryQueryDxgiPrimaryGpuVram();
+        (long? budgetMb, long? usageMb, long? availVramMb, long? dedicatedMb, string? adapterName) = TryQueryDxgiPrimaryGpuVram();
         bool gpuReliable = budgetMb.HasValue && usageMb.HasValue && availVramMb.HasValue && budgetMb.Value > 0;
-        string source = gpuReliable ? "Win32GlobalMemoryStatusEx+DXGIAdapter3" : "Win32GlobalMemoryStatusExOnly";
+        string source = gpuReliable ? "Win32GlobalMemoryStatusEx+DXGIAdapter3(CallingProcessBudget)" : "Win32GlobalMemoryStatusExOnly";
 
         return new HostResourceSnapshot(
             AvailablePhysicalRamMb: availPhysMb,
@@ -178,13 +188,16 @@ public static class SystemResourceProbe
             GpuAvailableVramMb: availVramMb,
             GpuAdapterName: adapterName,
             TelemetrySource: source,
-            TelemetryReliable: gpuReliable && availPhysMb.HasValue);
+            TelemetryReliable: gpuReliable && availPhysMb.HasValue,
+            DedicatedAdapterMemoryMb: dedicatedMb,
+            GpuTelemetryScope: gpuReliable ? "CallingProcessDxgiBudget" : "Unavailable",
+            GlobalGpuAvailabilityStatus: "UNKNOWN");
     }
 
-    private static (long? BudgetMb, long? UsageMb, long? AvailMb, string? AdapterName) TryQueryDxgiPrimaryGpuVram()
+    private static (long? BudgetMb, long? UsageMb, long? AvailMb, long? DedicatedMb, string? AdapterName) TryQueryDxgiPrimaryGpuVram()
     {
         if (!OperatingSystem.IsWindows())
-            return (null, null, null, null);
+            return (null, null, null, null, null);
 
         IntPtr factoryPtr = IntPtr.Zero;
         try
@@ -192,13 +205,14 @@ public static class SystemResourceProbe
             Guid factoryGuid = typeof(IDXGIFactory1).GUID;
             int hr = CreateDXGIFactory1(ref factoryGuid, out factoryPtr);
             if (hr != 0 || factoryPtr == IntPtr.Zero)
-                return (null, null, null, null);
+                return (null, null, null, null, null);
 
             var factory = (IDXGIFactory1)Marshal.GetObjectForIUnknown(factoryPtr);
             ulong bestDedicated = 0;
             long? bestBudgetMb = null;
             long? bestUsageMb = null;
             long? bestAvailMb = null;
+            long? bestDedicatedMb = null;
             string? bestName = null;
 
             for (uint i = 0; i < 8; i++)
@@ -228,10 +242,11 @@ public static class SystemResourceProbe
                         try
                         {
                             var adapter3 = (IDXGIAdapter3)Marshal.GetObjectForIUnknown(adapter3Ptr);
-                            // Segment group 0 = DXGI_MEMORY_SEGMENT_GROUP_LOCAL (dedicated VRAM)
+                            // Segment group 0 = DXGI_MEMORY_SEGMENT_GROUP_LOCAL (dedicated VRAM, calling-process DXGI budget)
                             if (adapter3.QueryVideoMemoryInfo(0, 0, out DxgiQueryVideoMemoryInfo memInfo) == 0 && memInfo.Budget > 0)
                             {
                                 bestDedicated = dedicated;
+                                bestDedicatedMb = (long)(dedicated / (1024UL * 1024UL));
                                 bestBudgetMb = (long)(memInfo.Budget / (1024UL * 1024UL));
                                 bestUsageMb = (long)(memInfo.CurrentUsage / (1024UL * 1024UL));
                                 ulong avail = memInfo.Budget > memInfo.CurrentUsage ? memInfo.Budget - memInfo.CurrentUsage : 0UL;
@@ -251,11 +266,11 @@ public static class SystemResourceProbe
                 }
             }
 
-            return (bestBudgetMb, bestUsageMb, bestAvailMb, bestName);
+            return (bestBudgetMb, bestUsageMb, bestAvailMb, bestDedicatedMb, bestName);
         }
         catch
         {
-            return (null, null, null, null);
+            return (null, null, null, null, null);
         }
         finally
         {
@@ -310,6 +325,10 @@ public static class AssistantModelRouter
     public const long MinimumFreeRamMbForDeeperTier = 2400;
     public const long MinimumFreeVramMbForDeeperTier = 3800;
     public const long MinimumFreeCommitMbForDeeperTier = 3000;
+
+    public const long MinimumFreeRamMbForLightweightTier = 1024;
+    public const long MinimumFreeVramMbForLightweightTier = 1400;
+    public const long MinimumFreeCommitMbForLightweightTier = 1200;
 
     private static readonly string[] DeeperReasoningSignals =
     [
@@ -369,80 +388,103 @@ public static class AssistantModelRouter
         string deeperModel = string.IsNullOrWhiteSpace(settings.DeeperModelName) ? "qwen3:4b" : settings.DeeperModelName.Trim();
         int baseCtx = Math.Clamp(settings.NumCtx, 512, 8192);
 
+        long? effectiveRamMb = resourceSnapshot?.AvailablePhysicalRamMb ?? availableSystemRamMb;
+        long? effectiveVramMb = resourceSnapshot?.GpuAvailableVramMb;
+        long? effectiveCommitMb = resourceSnapshot?.AvailableCommitMb;
+
         bool wantsDeeper =
             string.Equals(routingMode, "AutoResourceAware", StringComparison.OrdinalIgnoreCase) &&
             IsComplexReasoningQuery(query);
 
+        string? deeperBlockedCode = null;
+        string? deeperBlockedReason = null;
+
         if (wantsDeeper && !string.Equals(lightModel, deeperModel, StringComparison.OrdinalIgnoreCase))
         {
-            long? effectiveRamMb = resourceSnapshot?.AvailablePhysicalRamMb ?? availableSystemRamMb;
-            long? effectiveVramMb = resourceSnapshot?.GpuAvailableVramMb;
-            long? effectiveCommitMb = resourceSnapshot?.AvailableCommitMb;
-
             if (effectiveRamMb.HasValue && effectiveRamMb.Value < MinimumFreeRamMbForDeeperTier)
             {
-                return new AssistantRoutingDecision(
-                    AssistantRoutingTier.Lightweight,
-                    lightModel,
-                    Math.Min(baseCtx, 2048),
-                    false,
-                    "DowngradedToLightweightUnderRamPressure",
-                    $"Free RAM ({effectiveRamMb.Value} MB) below {MinimumFreeRamMbForDeeperTier} MB threshold for deeper model '{deeperModel}'.");
+                deeperBlockedCode = "DowngradedToLightweightUnderRamPressure";
+                deeperBlockedReason = $"Free RAM ({effectiveRamMb.Value} MB) below {MinimumFreeRamMbForDeeperTier} MB threshold for deeper model '{deeperModel}'.";
             }
-
-            if (effectiveCommitMb.HasValue && effectiveCommitMb.Value < MinimumFreeCommitMbForDeeperTier)
+            else if (effectiveCommitMb.HasValue && effectiveCommitMb.Value < MinimumFreeCommitMbForDeeperTier)
+            {
+                deeperBlockedCode = "DowngradedToLightweightUnderCommitPressure";
+                deeperBlockedReason = $"Available commit ({effectiveCommitMb.Value} MB) below {MinimumFreeCommitMbForDeeperTier} MB threshold for deeper model '{deeperModel}'.";
+            }
+            else if (resourceSnapshot is null)
+            {
+                // Fail-safe: RAM alone never bypasses GPU VRAM verification for DeeperReasoning.
+                deeperBlockedCode = "DowngradedToLightweightVramUnknown";
+                deeperBlockedReason = $"GPU VRAM telemetry unavailable (no HostResourceSnapshot); refusing unsafe escalation to '{deeperModel}'.";
+            }
+            else if (!resourceSnapshot.TelemetryReliable || !effectiveVramMb.HasValue)
+            {
+                deeperBlockedCode = "DowngradedToLightweightVramUnknown";
+                deeperBlockedReason = $"GPU VRAM telemetry unavailable ({resourceSnapshot.TelemetrySource}); refusing unsafe escalation to '{deeperModel}'.";
+            }
+            else if (effectiveVramMb.Value < MinimumFreeVramMbForDeeperTier)
+            {
+                deeperBlockedCode = "DowngradedToLightweightUnderVramPressure";
+                deeperBlockedReason = $"Calling-process GPU DXGI budget headroom ({effectiveVramMb.Value} MB on {resourceSnapshot.GpuAdapterName ?? "GPU"}) below {MinimumFreeVramMbForDeeperTier} MB threshold for deeper model '{deeperModel}'.";
+            }
+            else
             {
                 return new AssistantRoutingDecision(
-                    AssistantRoutingTier.Lightweight,
-                    lightModel,
-                    Math.Min(baseCtx, 2048),
-                    false,
-                    "DowngradedToLightweightUnderCommitPressure",
-                    $"Available commit ({effectiveCommitMb.Value} MB) below {MinimumFreeCommitMbForDeeperTier} MB threshold for deeper model '{deeperModel}'.");
+                    AssistantRoutingTier.DeeperReasoning,
+                    deeperModel,
+                    Math.Clamp(Math.Max(baseCtx, 2048), 512, 4096),
+                    settings.EnableThinkingMode,
+                    "ComplexReasoningEscalatedToDeeperTier");
             }
+        }
 
-            // Fail-safe VRAM gate: if a snapshot is provided (or no telemetry at all), require verified GPU VRAM headroom.
-            if (resourceSnapshot is not null)
-            {
-                if (!resourceSnapshot.TelemetryReliable || !effectiveVramMb.HasValue)
-                {
-                    return new AssistantRoutingDecision(
-                        AssistantRoutingTier.Lightweight,
-                        lightModel,
-                        Math.Min(baseCtx, 2048),
-                        false,
-                        "DowngradedToLightweightVramUnknown",
-                        $"GPU VRAM telemetry unavailable ({resourceSnapshot.TelemetrySource}); refusing unsafe escalation to '{deeperModel}'.");
-                }
-
-                if (effectiveVramMb.Value < MinimumFreeVramMbForDeeperTier)
-                {
-                    return new AssistantRoutingDecision(
-                        AssistantRoutingTier.Lightweight,
-                        lightModel,
-                        Math.Min(baseCtx, 2048),
-                        false,
-                        "DowngradedToLightweightUnderVramPressure",
-                        $"Free GPU VRAM ({effectiveVramMb.Value} MB on {resourceSnapshot.GpuAdapterName ?? "GPU"}) below {MinimumFreeVramMbForDeeperTier} MB threshold for deeper model '{deeperModel}'.");
-                }
-            }
-            else if (!availableSystemRamMb.HasValue)
-            {
-                return new AssistantRoutingDecision(
-                    AssistantRoutingTier.Lightweight,
-                    lightModel,
-                    Math.Min(baseCtx, 2048),
-                    false,
-                    "DowngradedToLightweightTelemetryUnavailable",
-                    $"Host RAM and GPU VRAM telemetry unavailable; refusing unsafe escalation to '{deeperModel}'.");
-            }
-
+        // Independent resource policy gate for Lightweight tier:
+        // If even Lightweight cannot satisfy minimum RAM, commit, or observed GPU headroom, fall back to Deterministic.
+        if (effectiveRamMb.HasValue && effectiveRamMb.Value < MinimumFreeRamMbForLightweightTier)
+        {
             return new AssistantRoutingDecision(
-                AssistantRoutingTier.DeeperReasoning,
-                deeperModel,
-                Math.Clamp(Math.Max(baseCtx, 2048), 512, 4096),
-                settings.EnableThinkingMode,
-                "ComplexReasoningEscalatedToDeeperTier");
+                AssistantRoutingTier.Deterministic,
+                null,
+                Math.Min(baseCtx, 1024),
+                false,
+                "DowngradedToDeterministicUnderRamPressure",
+                $"Free RAM ({effectiveRamMb.Value} MB) below {MinimumFreeRamMbForLightweightTier} MB minimum for lightweight model '{lightModel}'.");
+        }
+
+        if (effectiveCommitMb.HasValue && effectiveCommitMb.Value < MinimumFreeCommitMbForLightweightTier)
+        {
+            return new AssistantRoutingDecision(
+                AssistantRoutingTier.Deterministic,
+                null,
+                Math.Min(baseCtx, 1024),
+                false,
+                "DowngradedToDeterministicUnderCommitPressure",
+                $"Available commit ({effectiveCommitMb.Value} MB) below {MinimumFreeCommitMbForLightweightTier} MB minimum for lightweight model '{lightModel}'.");
+        }
+
+        if (resourceSnapshot is not null &&
+            resourceSnapshot.TelemetryReliable &&
+            effectiveVramMb.HasValue &&
+            effectiveVramMb.Value < MinimumFreeVramMbForLightweightTier)
+        {
+            return new AssistantRoutingDecision(
+                AssistantRoutingTier.Deterministic,
+                null,
+                Math.Min(baseCtx, 1024),
+                false,
+                "DowngradedToDeterministicUnderVramPressure",
+                $"Calling-process GPU DXGI budget headroom ({effectiveVramMb.Value} MB on {resourceSnapshot.GpuAdapterName ?? "GPU"}) below {MinimumFreeVramMbForLightweightTier} MB minimum for lightweight model '{lightModel}'.");
+        }
+
+        if (deeperBlockedCode is not null)
+        {
+            return new AssistantRoutingDecision(
+                AssistantRoutingTier.Lightweight,
+                lightModel,
+                Math.Min(baseCtx, 2048),
+                false,
+                deeperBlockedCode,
+                deeperBlockedReason);
         }
 
         return new AssistantRoutingDecision(

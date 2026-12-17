@@ -60,9 +60,25 @@ public sealed record OllamaLoadedModelInfo(
     long SizeBytes,
     long SizeVramBytes);
 
+public enum LocalAiCancellationState
+{
+    Idle = 0,
+    Queued = 1,
+    Connecting = 2,
+    AwaitingFirstToken = 3,
+    Streaming = 4,
+    CancelRequested = 5,
+    CancellingTransport = 6,
+    DrainingPostCancel = 7,
+    CancelledClean = 8,
+    UnloadRequested = 9,
+    UnloadedVerified = 10,
+    UnloadStatusUnknown = 11
+}
+
 /// <summary>
 /// Process-wide single-flight concurrency gate with bounded waiting queue (default max 2 waiters)
-/// to protect constrained local GPU VRAM (4 GiB) and host RAM from concurrent local LLM pileups.
+/// and explicit post-cancel drain guard so a new generation cannot overlap a draining cancelled stream.
 /// </summary>
 public sealed class LocalAiConcurrencyGate
 {
@@ -71,6 +87,8 @@ public sealed class LocalAiConcurrencyGate
     private readonly SemaphoreSlim _semaphore = new(1, 1);
     private readonly int _maxQueuedWaiters;
     private int _waitingCount;
+    private long _drainingUntilUtcTicks;
+    private int _cancellationState = (int)LocalAiCancellationState.Idle;
 
     public LocalAiConcurrencyGate(int maxQueuedWaiters = 2)
     {
@@ -79,8 +97,44 @@ public sealed class LocalAiConcurrencyGate
 
     public int CurrentWaitingCount => Volatile.Read(ref _waitingCount);
 
+    public LocalAiCancellationState CurrentCancellationState => (LocalAiCancellationState)Volatile.Read(ref _cancellationState);
+
+    public bool IsDrainingPostCancel => DateTime.UtcNow.Ticks < Volatile.Read(ref _drainingUntilUtcTicks);
+
+    public void SetCancellationState(LocalAiCancellationState state)
+    {
+        Volatile.Write(ref _cancellationState, (int)state);
+    }
+
+    public void MarkPostCancelDrain(TimeSpan drainDuration)
+    {
+        if (drainDuration <= TimeSpan.Zero)
+        {
+            Volatile.Write(ref _drainingUntilUtcTicks, 0);
+            SetCancellationState(LocalAiCancellationState.CancelledClean);
+            return;
+        }
+
+        long targetTicks = DateTime.UtcNow.Add(drainDuration).Ticks;
+        Volatile.Write(ref _drainingUntilUtcTicks, targetTicks);
+        SetCancellationState(LocalAiCancellationState.DrainingPostCancel);
+    }
+
     public async Task<IDisposable?> TryAcquireAsync(TimeSpan waitTimeout, CancellationToken cancellationToken)
     {
+        // Enforce post-cancel drain gate: block or wait until any cancelled in-flight generation finishes draining.
+        long drainUntil = Volatile.Read(ref _drainingUntilUtcTicks);
+        long nowTicks = DateTime.UtcNow.Ticks;
+        if (drainUntil > nowTicks)
+        {
+            TimeSpan remaining = TimeSpan.FromTicks(drainUntil - nowTicks);
+            if (remaining > waitTimeout)
+                return null;
+            await Task.Delay(remaining, cancellationToken).ConfigureAwait(false);
+            if (CurrentCancellationState == LocalAiCancellationState.DrainingPostCancel)
+                SetCancellationState(LocalAiCancellationState.CancelledClean);
+        }
+
         // Fast-path uncontended acquisition.
         if (_semaphore.Wait(0))
             return new Lease(_semaphore);
@@ -118,7 +172,8 @@ public sealed record LocalModelUnloadResult(
     string Model,
     bool RequestSucceeded,
     bool VerifiedUnloaded,
-    string Detail);
+    string Detail,
+    string VerificationStatus = "UNKNOWN");
 
 public sealed record LocalModelUnloadSummary(
     IReadOnlyList<LocalModelUnloadResult> Results,
@@ -446,8 +501,10 @@ public sealed class LocalAiRuntimeClient : IStreamingLocalLlmClient, IDisposable
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
+                _gate.SetCancellationState(LocalAiCancellationState.CancellingTransport);
+                _gate.MarkPostCancelDrain(TimeSpan.FromMilliseconds(250));
                 return new LocalLlmCallResult(false, null, LocalLlmFailureCategory.Cancelled,
-                    "Request cancelled by caller.", null, sw.Elapsed.TotalMilliseconds, model, profile);
+                    "Request cancelled by caller; post-cancel drain gate engaged.", null, sw.Elapsed.TotalMilliseconds, model, profile);
             }
             catch (OperationCanceledException)
             {
@@ -488,8 +545,9 @@ public sealed class LocalAiRuntimeClient : IStreamingLocalLlmClient, IDisposable
         }
 
         if (profile != LocalLlmApiProfile.OllamaNative || !endpoint.IsLoopback)
-            return new LocalModelUnloadResult(model, false, false, "Skipped (non-Ollama or non-loopback endpoint).");
+            return new LocalModelUnloadResult(model, false, false, "Skipped (non-Ollama or non-loopback endpoint).", "SKIPPED");
 
+        _gate.SetCancellationState(LocalAiCancellationState.UnloadRequested);
         Uri chatUri = ResolveOllamaChatUri(endpoint);
         Uri psUri = new UriBuilder(endpoint) { Path = "/api/ps", Query = string.Empty }.Uri;
         using CancellationTokenSource cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
@@ -506,9 +564,12 @@ public sealed class LocalAiRuntimeClient : IStreamingLocalLlmClient, IDisposable
         {
             using HttpResponseMessage resp = await http.PostAsJsonAsync(chatUri, payload, cts.Token).ConfigureAwait(false);
             if (!resp.IsSuccessStatusCode)
-                return new LocalModelUnloadResult(model, false, false, $"Unload request returned HTTP {(int)resp.StatusCode}.");
+            {
+                _gate.SetCancellationState(LocalAiCancellationState.UnloadStatusUnknown);
+                return new LocalModelUnloadResult(model, false, false, $"Unload request returned HTTP {(int)resp.StatusCode}.", "REQUEST_FAILED");
+            }
 
-            // Verify residency via /api/ps so we do not falsely claim unload merely because a request was sent.
+            // Verify residency via /api/ps so we NEVER falsely claim verified unload if /api/ps fails.
             try
             {
                 using HttpResponseMessage psResp = await http.GetAsync(psUri, cts.Token).ConfigureAwait(false);
@@ -532,22 +593,29 @@ public sealed class LocalAiRuntimeClient : IStreamingLocalLlmClient, IDisposable
                             }
                         }
 
-                        return stillLoaded
-                            ? new LocalModelUnloadResult(model, true, false, "Unload requested, but /api/ps still reports model resident.")
-                            : new LocalModelUnloadResult(model, true, true, "Unloaded and verified absent from /api/ps.");
+                        if (stillLoaded)
+                        {
+                            _gate.SetCancellationState(LocalAiCancellationState.UnloadStatusUnknown);
+                            return new LocalModelUnloadResult(model, true, false, "Unload requested, but /api/ps still reports model resident.", "STILL_RESIDENT");
+                        }
+
+                        _gate.SetCancellationState(LocalAiCancellationState.UnloadedVerified);
+                        return new LocalModelUnloadResult(model, true, true, "Unloaded and verified absent from /api/ps.", "VERIFIED_UNLOADED");
                     }
                 }
             }
             catch
             {
-                // /api/ps may be unavailable on mock servers; report request accepted without claiming /api/ps verification.
+                // /api/ps probe failed; residency status is strictly UNKNOWN (never claim VerifiedUnloaded = true).
             }
 
-            return new LocalModelUnloadResult(model, true, true, "Unload request accepted (keep_alive=0).");
+            _gate.SetCancellationState(LocalAiCancellationState.UnloadStatusUnknown);
+            return new LocalModelUnloadResult(model, true, false, "Unload request accepted (keep_alive=0), but /api/ps verification failed; residency status UNKNOWN.", "UNKNOWN");
         }
         catch (Exception ex)
         {
-            return new LocalModelUnloadResult(model, false, false, $"Unload failed: {ex.Message}");
+            _gate.SetCancellationState(LocalAiCancellationState.UnloadStatusUnknown);
+            return new LocalModelUnloadResult(model, false, false, $"Unload failed: {ex.Message}", "REQUEST_FAILED");
         }
     }
 
@@ -760,7 +828,10 @@ public sealed class LocalAiRuntimeClient : IStreamingLocalLlmClient, IDisposable
         }
     }
 
-    public async Task<IReadOnlyList<OllamaLoadedModelInfo>> GetLoadedOllamaModelsAsync(CancellationToken cancellationToken = default)
+    public LocalAiCancellationState CurrentCancellationState => _gate.CurrentCancellationState;
+    public bool IsDrainingPostCancel => _gate.IsDrainingPostCancel;
+
+    public async Task<(bool ProbeSucceeded, IReadOnlyList<OllamaLoadedModelInfo> Models, string Status)> TryGetLoadedOllamaModelsAsync(CancellationToken cancellationToken = default)
     {
         Uri endpoint;
         LocalLlmApiProfile profile;
@@ -768,14 +839,14 @@ public sealed class LocalAiRuntimeClient : IStreamingLocalLlmClient, IDisposable
         lock (_configSync)
         {
             if (_disposed)
-                return Array.Empty<OllamaLoadedModelInfo>();
+                return (false, Array.Empty<OllamaLoadedModelInfo>(), "UNKNOWN:ClientDisposed");
             endpoint = _endpoint;
             profile = ResolveEffectiveProfile(_endpoint, _apiProfile);
             http = _http;
         }
 
         if (profile != LocalLlmApiProfile.OllamaNative || !endpoint.IsLoopback)
-            return Array.Empty<OllamaLoadedModelInfo>();
+            return (false, Array.Empty<OllamaLoadedModelInfo>(), "SKIPPED:NonOllamaOrNonLoopback");
 
         try
         {
@@ -784,11 +855,11 @@ public sealed class LocalAiRuntimeClient : IStreamingLocalLlmClient, IDisposable
             cts.CancelAfter(TimeSpan.FromSeconds(4));
             using HttpResponseMessage resp = await http.GetAsync(psUri, cts.Token).ConfigureAwait(false);
             if (!resp.IsSuccessStatusCode)
-                return Array.Empty<OllamaLoadedModelInfo>();
+                return (false, Array.Empty<OllamaLoadedModelInfo>(), $"UNKNOWN:Http{(int)resp.StatusCode}");
             string raw = await resp.Content.ReadAsStringAsync(cts.Token).ConfigureAwait(false);
             using JsonDocument doc = JsonDocument.Parse(raw);
             if (!doc.RootElement.TryGetProperty("models", out JsonElement models) || models.ValueKind != JsonValueKind.Array)
-                return Array.Empty<OllamaLoadedModelInfo>();
+                return (false, Array.Empty<OllamaLoadedModelInfo>(), "UNKNOWN:MalformedPsPayload");
 
             var list = new List<OllamaLoadedModelInfo>();
             foreach (JsonElement item in models.EnumerateArray())
@@ -799,12 +870,18 @@ public sealed class LocalAiRuntimeClient : IStreamingLocalLlmClient, IDisposable
                 if (!string.IsNullOrWhiteSpace(name))
                     list.Add(new OllamaLoadedModelInfo(name, size, vram));
             }
-            return list;
+            return (true, list, list.Count == 0 ? "OBSERVED_EMPTY" : $"OBSERVED_{list.Count}_RESIDENT");
         }
-        catch
+        catch (Exception ex)
         {
-            return Array.Empty<OllamaLoadedModelInfo>();
+            return (false, Array.Empty<OllamaLoadedModelInfo>(), $"UNKNOWN:{ex.GetType().Name}");
         }
+    }
+
+    public async Task<IReadOnlyList<OllamaLoadedModelInfo>> GetLoadedOllamaModelsAsync(CancellationToken cancellationToken = default)
+    {
+        var (_, models, _) = await TryGetLoadedOllamaModelsAsync(cancellationToken).ConfigureAwait(false);
+        return models;
     }
 
     private async Task<LocalLlmCallResult> ExecuteOpenAiCompatibleAsync(
