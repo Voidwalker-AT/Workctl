@@ -716,6 +716,10 @@ public partial class MainWindow : Window
             case "terminal.zoom_in": ActiveTerminalCanvas?.AdjustFontSize(1.0); e.Handled = true; return;
             case "terminal.zoom_out": ActiveTerminalCanvas?.AdjustFontSize(-1.0); e.Handled = true; return;
             case "terminal.zoom_reset": ActiveTerminalCanvas?.ResetFontSize(); e.Handled = true; return;
+            case "terminal.prev_command": NavigateObservedCommand(previous: true, failuresOnly: false); e.Handled = true; return;
+            case "terminal.next_command": NavigateObservedCommand(previous: false, failuresOnly: false); e.Handled = true; return;
+            case "terminal.prev_failure": NavigateObservedCommand(previous: true, failuresOnly: true); e.Handled = true; return;
+            case "terminal.next_failure": NavigateObservedCommand(previous: false, failuresOnly: true); e.Handled = true; return;
             case "workspace.split_right": SplitActivePane(SplitOrientation.Vertical); e.Handled = true; return;
             case "workspace.split_down": SplitActivePane(SplitOrientation.Horizontal); e.Handled = true; return;
             case "workspace.new_internal_tab":
@@ -1833,6 +1837,10 @@ public partial class MainWindow : Window
             new("TERMINAL", "Zoom In Terminal Font", Chord("terminal.zoom_in"), "larger text font", () => ActiveTerminalCanvas?.AdjustFontSize(1.0)),
             new("TERMINAL", "Zoom Out Terminal Font", Chord("terminal.zoom_out"), "smaller text font", () => ActiveTerminalCanvas?.AdjustFontSize(-1.0)),
             new("TERMINAL", "Reset Terminal Font Size", Chord("terminal.zoom_reset"), "default font zoom", () => ActiveTerminalCanvas?.ResetFontSize()),
+            new("TERMINAL", "Previous Command Block", Chord("terminal.prev_command"), "osc 133 previous command navigation", () => NavigateObservedCommand(previous: true, failuresOnly: false)),
+            new("TERMINAL", "Next Command Block", Chord("terminal.next_command"), "osc 133 next command navigation", () => NavigateObservedCommand(previous: false, failuresOnly: false)),
+            new("TERMINAL", "Previous Failed Command", Chord("terminal.prev_failure"), "osc 133 previous failure navigation", () => NavigateObservedCommand(previous: true, failuresOnly: true)),
+            new("TERMINAL", "Next Failed Command", Chord("terminal.next_failure"), "osc 133 next failure navigation", () => NavigateObservedCommand(previous: false, failuresOnly: true)),
 
             // WORKSPACE
             new("WORKSPACE", "Split Pane Right", Chord("workspace.split_right"), "vertical split pane", () => SplitActivePane(SplitOrientation.Vertical)),
@@ -2516,18 +2524,32 @@ public partial class MainWindow : Window
 
         if (_activeModule == "guide" && item.Payload is GuideEntry guide)
         {
-            OverlayDetailText.Text = $"{guide.Command}\n{guide.Summary}\nExample: {guide.Example}";
+            bool hasLiveShellDestination = ActiveTerminalCanvas is not null;
+            string destNote = hasLiveShellDestination
+                ? $"Provider: {guide.Provider} | Category: {guide.Category}"
+                : $"Provider: {guide.Provider} | Category: {guide.Category} | Insert disabled (no live shell destination)";
+            OverlayDetailText.Text = $"{guide.Command}\n{guide.Summary}\nExample: {guide.Example}\n{destNote}";
             OverlayDetailPanel.Visibility = Visibility.Visible;
             OverlayActionButtons.Children.Add(MakeDrawerButton("Copy Command", (_, _) => SafeCopyToClipboard(guide.Example)));
-            OverlayActionButtons.Children.Add(MakeDrawerButton("Insert into Shell (No Run)", (_, _) =>
+            Button insertBtn = MakeDrawerButton("Insert into Shell (No Run)", (_, _) =>
             {
                 if (TrySafeInsertIntoActiveShell(guide.Example, contextKind: "guide"))
                     CloseOverlay();
-            }, 0xE6E6E6, 0x0A0A0A));
+            }, 0xE6E6E6, 0x0A0A0A);
+            insertBtn.IsEnabled = hasLiveShellDestination;
+            OverlayActionButtons.Children.Add(insertBtn);
             return;
         }
 
         OverlayDetailPanel.Visibility = Visibility.Collapsed;
+    }
+
+    private void NavigateObservedCommand(bool previous, bool failuresOnly)
+    {
+        if (ActiveTerminalCanvas is null)
+            return;
+
+        _ = ActiveTerminalCanvas.TryNavigateCommandBlock(previous, failuresOnly);
     }
 
     [DllImport("dwmapi.dll", PreserveSig = true)]

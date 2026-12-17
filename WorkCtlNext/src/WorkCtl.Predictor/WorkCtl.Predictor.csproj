@@ -1,0 +1,20 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <AssemblyName>WorkCtl.Predictor</AssemblyName>
+    <RootNamespace>WorkCtl.Predictor</RootNamespace>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <CopyLocalLockFileAssemblies>false</CopyLocalLockFileAssemblies>
+    <PowerShellSmaPath Condition="'$(PowerShellSmaPath)' == '' and Exists('$(USERPROFILE)\scoop\apps\pwsh\current\System.Management.Automation.dll')">$(USERPROFILE)\scoop\apps\pwsh\current\System.Management.Automation.dll</PowerShellSmaPath>
+    <PowerShellSmaPath Condition="'$(PowerShellSmaPath)' == '' and Exists('C:\Program Files\PowerShell\7\System.Management.Automation.dll')">C:\Program Files\PowerShell\7\System.Management.Automation.dll</PowerShellSmaPath>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Reference Include="System.Management.Automation">
+      <HintPath>$(PowerShellSmaPath)</HintPath>
+      <Private>false</Private>
+    </Reference>
+  </ItemGroup>
+</Project>

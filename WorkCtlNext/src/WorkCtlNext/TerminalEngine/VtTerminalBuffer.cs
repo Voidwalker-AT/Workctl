@@ -52,6 +52,31 @@ public sealed record VtCommandLifecycleSignal(
     bool ObservedInterruption = false);
 
 /// <summary>
+/// Observed OSC 133 command block tracked in VtTerminalBuffer for command/failure navigation (R8.1F).
+/// Only created from real observed shell integration markers; never fabricated from heuristics.
+/// </summary>
+public sealed record ObservedCommandBlock(
+    long BlockId,
+    long PromptLineSeqId,
+    long CommandStartLineSeqId,
+    long? CommandEndLineSeqId,
+    string? SafeCommandHint,
+    int? ExitCode,
+    bool? Succeeded,
+    bool IsFailure,
+    bool IsCompleted,
+    bool IsEvicted,
+    long BufferGeneration);
+
+public sealed record CommandNavigationResult(
+    bool Found,
+    bool SuppressedInAlternateScreen,
+    bool TargetEvicted,
+    int TargetScrollOffsetFromBottom,
+    ObservedCommandBlock? Block,
+    string StatusMessage);
+
+/// <summary>
 /// Thread-safe VT100/ANSI screen buffer with scrollback ring, SGR 16/256/TrueColor support,
 /// cursor movement, erase sequences, OSC title/CWD/133 shell-integration parsing, and clean resize.
 /// </summary>
@@ -69,8 +94,15 @@ public sealed class VtTerminalBuffer
     ];
 
     private readonly object _lock = new();
-    private readonly List<TerminalCell[]> _scrollback = [];
-    private readonly List<bool> _scrollbackSoftWrapped = [];
+    private readonly TerminalCell[]?[] _scrollbackRing;
+    private readonly bool[] _scrollbackSoftWrappedRing;
+    private int _scrollbackHead;
+    private int _scrollbackCount;
+    private const int MaxObservedCommandBlocks = 256;
+    private readonly List<ObservedCommandBlock> _observedCommandBlocks = [];
+    private long _nextCommandBlockId = 1;
+    private long? _pendingPromptLineSeqId;
+    private int _activeCommandBlockIndex = -1;
     private TerminalCell[,] _grid;
     private bool[] _gridSoftWrapped;
     private TerminalCell[,]? _savedMainGrid;
@@ -117,6 +149,8 @@ public sealed class VtTerminalBuffer
         _cols = Math.Max(1, cols);
         _rows = Math.Max(1, rows);
         _maxScrollbackLines = Math.Clamp(maxScrollbackLines, 200, 20000);
+        _scrollbackRing = new TerminalCell[]?[_maxScrollbackLines];
+        _scrollbackSoftWrappedRing = new bool[_maxScrollbackLines];
         _scrollTop = 0;
         _scrollBottom = _rows - 1;
         _grid = new TerminalCell[_rows, _cols];
@@ -124,12 +158,26 @@ public sealed class VtTerminalBuffer
         ClearGrid();
     }
 
+    private TerminalCell[] GetScrollbackRowUnlocked(int logicalIndex)
+        => _scrollbackRing[(_scrollbackHead + logicalIndex) % _maxScrollbackLines]!;
+
+    private bool GetScrollbackSoftWrappedUnlocked(int logicalIndex)
+        => _scrollbackSoftWrappedRing[(_scrollbackHead + logicalIndex) % _maxScrollbackLines];
+
+    private void ClearScrollbackUnlocked()
+    {
+        Array.Clear(_scrollbackRing);
+        Array.Clear(_scrollbackSoftWrappedRing);
+        _scrollbackHead = 0;
+        _scrollbackCount = 0;
+    }
+
     public int Columns { get { lock (_lock) return _cols; } }
     public int Rows { get { lock (_lock) return _rows; } }
     public int MaxScrollbackLines => _maxScrollbackLines;
-    public int ScrollbackCount { get { lock (_lock) return _isAlternateScreen ? 0 : _scrollback.Count; } }
+    public int ScrollbackCount { get { lock (_lock) return _isAlternateScreen ? 0 : _scrollbackCount; } }
     public long OldestRetainedLineSeqId { get { lock (_lock) return _isAlternateScreen ? 0 : _baseSeqId; } }
-    public long NewestLineSeqId { get { lock (_lock) return _isAlternateScreen ? Math.Max(0, _rows - 1) : _baseSeqId + _scrollback.Count + _rows - 1; } }
+    public long NewestLineSeqId { get { lock (_lock) return _isAlternateScreen ? Math.Max(0, _rows - 1) : _baseSeqId + _scrollbackCount + _rows - 1; } }
     public long BufferGeneration { get { lock (_lock) return _bufferGeneration; } }
     public string WindowTitle { get { lock (_lock) return _windowTitle; } }
     public string? CurrentWorkingDirectory { get { lock (_lock) return _currentWorkingDirectory; } }
@@ -320,11 +368,164 @@ public sealed class VtTerminalBuffer
         }
     }
 
+    /// <summary>
+    /// Returns all observed OSC 133 command blocks with honest scrollback-eviction status (R8.1F).
+    /// Suppressed (returns empty) while in alternate screen mode so full-screen TUI apps remain untouched.
+    /// </summary>
+    public IReadOnlyList<ObservedCommandBlock> GetObservedCommandBlocks()
+    {
+        lock (_lock)
+        {
+            if (_isAlternateScreen || _observedCommandBlocks.Count == 0)
+                return [];
+
+            var list = new List<ObservedCommandBlock>(_observedCommandBlocks.Count);
+            for (int i = 0; i < _observedCommandBlocks.Count; i++)
+            {
+                ObservedCommandBlock b = _observedCommandBlocks[i];
+                bool evicted = b.BufferGeneration != _bufferGeneration || b.CommandStartLineSeqId < _baseSeqId;
+                list.Add(evicted != b.IsEvicted ? b with { IsEvicted = evicted } : b);
+            }
+            return list;
+        }
+    }
+
+    /// <summary>
+    /// Navigates to the previous or next observed OSC 133 command (or failed command) relative to the current
+    /// viewport top line. Suppressed in alternate screen; honestly reports evicted scrollback targets.
+    /// </summary>
+    public CommandNavigationResult TryNavigateCommandBlock(
+        int currentScrollOffsetFromBottom,
+        bool previous,
+        bool failuresOnly = false)
+    {
+        lock (_lock)
+        {
+            if (_isAlternateScreen)
+            {
+                return new CommandNavigationResult(
+                    Found: false,
+                    SuppressedInAlternateScreen: true,
+                    TargetEvicted: false,
+                    TargetScrollOffsetFromBottom: currentScrollOffsetFromBottom,
+                    Block: null,
+                    StatusMessage: "Command navigation suppressed in alternate-screen TUI mode.");
+            }
+
+            if (_observedCommandBlocks.Count == 0)
+            {
+                return new CommandNavigationResult(
+                    Found: false,
+                    SuppressedInAlternateScreen: false,
+                    TargetEvicted: false,
+                    TargetScrollOffsetFromBottom: currentScrollOffsetFromBottom,
+                    Block: null,
+                    StatusMessage: failuresOnly ? "No observed failed commands yet." : "No observed command blocks yet.");
+            }
+
+            int offset = Math.Clamp(currentScrollOffsetFromBottom, 0, _scrollbackCount);
+            int totalLines = _scrollbackCount + _rows;
+            int viewportTopIdx = Math.Max(0, totalLines - _rows - offset);
+            long viewportTopSeq = _baseSeqId + viewportTopIdx;
+
+            ObservedCommandBlock? bestLive = null;
+            ObservedCommandBlock? bestEvicted = null;
+
+            if (previous)
+            {
+                for (int i = _observedCommandBlocks.Count - 1; i >= 0; i--)
+                {
+                    ObservedCommandBlock raw = _observedCommandBlocks[i];
+                    if (failuresOnly && !raw.IsFailure)
+                        continue;
+
+                    bool evicted = raw.BufferGeneration != _bufferGeneration || raw.CommandStartLineSeqId < _baseSeqId;
+                    ObservedCommandBlock b = evicted != raw.IsEvicted ? raw with { IsEvicted = evicted } : raw;
+
+                    if (evicted)
+                    {
+                        bestEvicted ??= b;
+                        continue;
+                    }
+
+                    long targetSeq = Math.Max(_baseSeqId, b.PromptLineSeqId);
+                    if (targetSeq < viewportTopSeq)
+                    {
+                        bestLive = b;
+                        break;
+                    }
+                }
+            }
+            else
+            {
+                for (int i = 0; i < _observedCommandBlocks.Count; i++)
+                {
+                    ObservedCommandBlock raw = _observedCommandBlocks[i];
+                    if (failuresOnly && !raw.IsFailure)
+                        continue;
+
+                    bool evicted = raw.BufferGeneration != _bufferGeneration || raw.CommandStartLineSeqId < _baseSeqId;
+                    ObservedCommandBlock b = evicted != raw.IsEvicted ? raw with { IsEvicted = evicted } : raw;
+                    if (evicted)
+                        continue;
+
+                    long targetSeq = Math.Max(_baseSeqId, b.PromptLineSeqId);
+                    if (targetSeq > viewportTopSeq)
+                    {
+                        bestLive = b;
+                        break;
+                    }
+                }
+            }
+
+            if (bestLive is not null)
+            {
+                long targetSeq = Math.Max(_baseSeqId, bestLive.PromptLineSeqId);
+                int targetLineIdx = (int)(targetSeq - _baseSeqId);
+                int desiredOffset = Math.Clamp(totalLines - _rows - targetLineIdx, 0, _scrollbackCount);
+                string label = !string.IsNullOrWhiteSpace(bestLive.SafeCommandHint) ? bestLive.SafeCommandHint : $"Command #{bestLive.BlockId}";
+                string status = bestLive.IsFailure
+                    ? $"Jumped to failed command: {label} (exit {bestLive.ExitCode?.ToString() ?? "error"})."
+                    : $"Jumped to command: {label}.";
+                return new CommandNavigationResult(
+                    Found: true,
+                    SuppressedInAlternateScreen: false,
+                    TargetEvicted: false,
+                    TargetScrollOffsetFromBottom: desiredOffset,
+                    Block: bestLive,
+                    StatusMessage: status);
+            }
+
+            if (bestEvicted is not null)
+            {
+                return new CommandNavigationResult(
+                    Found: false,
+                    SuppressedInAlternateScreen: false,
+                    TargetEvicted: true,
+                    TargetScrollOffsetFromBottom: currentScrollOffsetFromBottom,
+                    Block: bestEvicted,
+                    StatusMessage: failuresOnly
+                        ? "Earlier failed command was evicted from scrollback."
+                        : "Earlier command block was evicted from scrollback.");
+            }
+
+            return new CommandNavigationResult(
+                Found: false,
+                SuppressedInAlternateScreen: false,
+                TargetEvicted: false,
+                TargetScrollOffsetFromBottom: currentScrollOffsetFromBottom,
+                Block: null,
+                StatusMessage: previous
+                    ? (failuresOnly ? "No earlier observed failed command." : "No earlier observed command block.")
+                    : (failuresOnly ? "No later observed failed command." : "No later observed command block."));
+        }
+    }
+
     public (TerminalCell[,] Visible, int CursorX, int CursorY, bool CursorVisible, int ScrollbackCount) Snapshot(int scrollOffsetFromBottom = 0)
     {
         lock (_lock)
         {
-            int effectiveScrollback = _isAlternateScreen ? 0 : _scrollback.Count;
+            int effectiveScrollback = _isAlternateScreen ? 0 : _scrollbackCount;
             int offset = Math.Clamp(scrollOffsetFromBottom, 0, effectiveScrollback);
             var outGrid = new TerminalCell[_rows, _cols];
             var blank = new TerminalCell(' ', DefaultFg, DefaultBg, false);
@@ -335,9 +536,9 @@ public sealed class VtTerminalBuffer
             for (int r = 0; r < _rows; r++)
             {
                 int lineIdx = startLine + r;
-                if (!_isAlternateScreen && lineIdx < _scrollback.Count)
+                if (!_isAlternateScreen && lineIdx < _scrollbackCount)
                 {
-                    TerminalCell[] sbLine = _scrollback[lineIdx];
+                    TerminalCell[] sbLine = GetScrollbackRowUnlocked(lineIdx);
                     for (int c = 0; c < _cols; c++)
                         outGrid[r, c] = c < sbLine.Length ? sbLine[c] : blank;
                 }
@@ -369,7 +570,7 @@ public sealed class VtTerminalBuffer
                 return null;
 
             long baseSeq = _isAlternateScreen ? 0 : _baseSeqId;
-            int totalLines = (_isAlternateScreen ? 0 : _scrollback.Count) + _rows;
+            int totalLines = (_isAlternateScreen ? 0 : _scrollbackCount) + _rows;
             if (totalLines <= 0)
                 return null;
 
@@ -410,7 +611,7 @@ public sealed class VtTerminalBuffer
             if (_rows <= 0 || _cols <= 0)
                 return null;
 
-            int effectiveScrollback = _isAlternateScreen ? 0 : _scrollback.Count;
+            int effectiveScrollback = _isAlternateScreen ? 0 : _scrollbackCount;
             int offset = Math.Clamp(scrollOffsetFromBottom, 0, effectiveScrollback);
             int totalLines = effectiveScrollback + _rows;
             int viewportTopIdx = Math.Max(0, totalLines - _rows - offset);
@@ -439,7 +640,7 @@ public sealed class VtTerminalBuffer
             if (anchor.IsAlternateScreen != _isAlternateScreen || anchor.BufferGeneration != _bufferGeneration)
                 return null;
 
-            int effectiveScrollback = _isAlternateScreen ? 0 : _scrollback.Count;
+            int effectiveScrollback = _isAlternateScreen ? 0 : _scrollbackCount;
             long oldest = _isAlternateScreen ? 0 : _baseSeqId;
             long newest = oldest + effectiveScrollback + _rows - 1;
             if (anchor.Point.LineSeqId < oldest || anchor.Point.LineSeqId > newest)
@@ -483,7 +684,7 @@ public sealed class VtTerminalBuffer
             if (_rows <= 0 || _cols <= 0)
                 return null;
 
-            int effectiveScrollback = _isAlternateScreen ? 0 : _scrollback.Count;
+            int effectiveScrollback = _isAlternateScreen ? 0 : _scrollbackCount;
             int offset = Math.Clamp(scrollOffsetFromBottom, 0, effectiveScrollback);
             int totalLines = effectiveScrollback + _rows;
             int viewportTopIdx = Math.Max(0, totalLines - _rows - offset);
@@ -534,7 +735,7 @@ public sealed class VtTerminalBuffer
             return false;
 
         long oldest = _isAlternateScreen ? 0 : _baseSeqId;
-        long newest = oldest + (_isAlternateScreen ? 0 : _scrollback.Count) + _rows - 1;
+        long newest = oldest + (_isAlternateScreen ? 0 : _scrollbackCount) + _rows - 1;
         return selection.Start.LineSeqId >= oldest && selection.End.LineSeqId <= newest;
     }
 
@@ -603,7 +804,7 @@ public sealed class VtTerminalBuffer
             if (!IsSelectionValidUnlocked(selection) || selection is null || _rows <= 0 || _cols <= 0)
                 return false;
 
-            int effectiveScrollback = _isAlternateScreen ? 0 : _scrollback.Count;
+            int effectiveScrollback = _isAlternateScreen ? 0 : _scrollbackCount;
             int offset = Math.Clamp(scrollOffsetFromBottom, 0, effectiveScrollback);
             int totalLines = effectiveScrollback + _rows;
             int viewportTopIdx = Math.Max(0, totalLines - _rows - offset);
@@ -654,17 +855,17 @@ public sealed class VtTerminalBuffer
 
     private void GetLineUnlocked(int lineIdx, out char[] chars, out bool softWrapped)
     {
-        if (!_isAlternateScreen && lineIdx >= 0 && lineIdx < _scrollback.Count)
+        if (!_isAlternateScreen && lineIdx >= 0 && lineIdx < _scrollbackCount)
         {
-            TerminalCell[] sbLine = _scrollback[lineIdx];
+            TerminalCell[] sbLine = GetScrollbackRowUnlocked(lineIdx);
             chars = new char[sbLine.Length];
             for (int c = 0; c < sbLine.Length; c++)
                 chars[c] = sbLine[c].Char;
-            softWrapped = lineIdx < _scrollbackSoftWrapped.Count && _scrollbackSoftWrapped[lineIdx];
+            softWrapped = GetScrollbackSoftWrappedUnlocked(lineIdx);
             return;
         }
 
-        int gridRow = lineIdx - (_isAlternateScreen ? 0 : _scrollback.Count);
+        int gridRow = lineIdx - (_isAlternateScreen ? 0 : _scrollbackCount);
         if (gridRow >= 0 && gridRow < _rows)
         {
             chars = new char[_cols];
@@ -693,16 +894,16 @@ public sealed class VtTerminalBuffer
         if (string.IsNullOrEmpty(query)) return -1;
         lock (_lock)
         {
-            int effectiveScrollback = _isAlternateScreen ? 0 : _scrollback.Count;
+            int effectiveScrollback = _isAlternateScreen ? 0 : _scrollbackCount;
             int totalLines = effectiveScrollback + _rows;
             int found = 0;
 
             for (int lineIdx = totalLines - 1; lineIdx >= 0; lineIdx--)
             {
                 string lineText;
-                if (!_isAlternateScreen && lineIdx < _scrollback.Count)
+                if (!_isAlternateScreen && lineIdx < _scrollbackCount)
                 {
-                    TerminalCell[] row = _scrollback[lineIdx];
+                    TerminalCell[] row = GetScrollbackRowUnlocked(lineIdx);
                     var arr = new char[row.Length];
                     for (int i = 0; i < row.Length; i++) arr[i] = row[i].Char;
                     lineText = new string(arr);
@@ -752,8 +953,9 @@ public sealed class VtTerminalBuffer
             var sb = new StringBuilder();
             if (!_isAlternateScreen)
             {
-                foreach (TerminalCell[] line in _scrollback)
+                for (int idx = 0; idx < _scrollbackCount; idx++)
                 {
+                    TerminalCell[] line = GetScrollbackRowUnlocked(idx);
                     var arr = new char[line.Length];
                     for (int i = 0; i < line.Length; i++) arr[i] = line[i].Char;
                     sb.AppendLine(new string(arr).TrimEnd());
@@ -909,34 +1111,44 @@ public sealed class VtTerminalBuffer
         count = Math.Clamp(count, 1, bottom - top + 1);
 
         bool pushScrollback = !_isAlternateScreen && top == 0 && bottom == _rows - 1;
+        var blank = new TerminalCell(' ', DefaultFg, DefaultBg, false);
         for (int n = 0; n < count; n++)
         {
             if (pushScrollback)
             {
-                var topRow = new TerminalCell[_cols];
-                for (int c = 0; c < _cols; c++)
-                    topRow[c] = _grid[0, c];
-                _scrollback.Add(topRow);
-                _scrollbackSoftWrapped.Add(_gridSoftWrapped.Length > 0 && _gridSoftWrapped[0]);
-                if (_scrollback.Count > _maxScrollbackLines)
+                TerminalCell[] topRow;
+                if (_scrollbackCount >= _maxScrollbackLines)
                 {
-                    _scrollback.RemoveAt(0);
-                    if (_scrollbackSoftWrapped.Count > 0)
-                        _scrollbackSoftWrapped.RemoveAt(0);
+                    // O(1) circular ring eviction + row-array reuse to eliminate O(N) List.RemoveAt(0) shifts and GC churn.
+                    TerminalCell[]? evicted = _scrollbackRing[_scrollbackHead];
+                    topRow = evicted is not null && evicted.Length == _cols ? evicted : new TerminalCell[_cols];
+                    for (int c = 0; c < _cols; c++)
+                        topRow[c] = _grid[0, c];
+                    _scrollbackRing[_scrollbackHead] = topRow;
+                    _scrollbackSoftWrappedRing[_scrollbackHead] = _gridSoftWrapped.Length > 0 && _gridSoftWrapped[0];
+                    _scrollbackHead = (_scrollbackHead + 1) % _maxScrollbackLines;
                     _baseSeqId++;
+                }
+                else
+                {
+                    topRow = new TerminalCell[_cols];
+                    for (int c = 0; c < _cols; c++)
+                        topRow[c] = _grid[0, c];
+                    int tail = (_scrollbackHead + _scrollbackCount) % _maxScrollbackLines;
+                    _scrollbackRing[tail] = topRow;
+                    _scrollbackSoftWrappedRing[tail] = _gridSoftWrapped.Length > 0 && _gridSoftWrapped[0];
+                    _scrollbackCount++;
                 }
                 if (_hasCommandInputStart)
                     _commandInputStartRow = Math.Max(-1, _commandInputStartRow - 1);
             }
 
-            for (int r = top + 1; r <= bottom; r++)
+            if (bottom > top)
             {
-                for (int c = 0; c < _cols; c++)
-                    _grid[r - 1, c] = _grid[r, c];
-                _gridSoftWrapped[r - 1] = _gridSoftWrapped[r];
+                Array.Copy(_grid, (top + 1) * _cols, _grid, top * _cols, (bottom - top) * _cols);
+                Array.Copy(_gridSoftWrapped, top + 1, _gridSoftWrapped, top, bottom - top);
             }
 
-            var blank = new TerminalCell(' ', DefaultFg, DefaultBg, false);
             for (int c = 0; c < _cols; c++)
                 _grid[bottom, c] = blank;
             _gridSoftWrapped[bottom] = false;
@@ -1086,6 +1298,8 @@ public sealed class VtTerminalBuffer
                         _commandOutputBuffer.Clear();
                         _capturedCommandOutputLines = 0;
                         _promptSequenceCount++;
+                        if (!_isAlternateScreen)
+                            _pendingPromptLineSeqId = _baseSeqId + _scrollbackCount + _cursorY;
                         break;
                     case 'B':
                         _promptState = ShellPromptState.CommandEditing;
@@ -1111,6 +1325,27 @@ public sealed class VtTerminalBuffer
                             {
                                 safeCmdHint = SanitizeSafeCommandHint(tok[4..]);
                             }
+                        }
+                        if (!_isAlternateScreen)
+                        {
+                            long cmdStartSeq = _baseSeqId + _scrollbackCount + _cursorY;
+                            long promptSeq = _pendingPromptLineSeqId ?? cmdStartSeq;
+                            var block = new ObservedCommandBlock(
+                                BlockId: _nextCommandBlockId++,
+                                PromptLineSeqId: promptSeq,
+                                CommandStartLineSeqId: cmdStartSeq,
+                                CommandEndLineSeqId: null,
+                                SafeCommandHint: safeCmdHint,
+                                ExitCode: null,
+                                Succeeded: null,
+                                IsFailure: false,
+                                IsCompleted: false,
+                                IsEvicted: false,
+                                BufferGeneration: _bufferGeneration);
+                            _observedCommandBlocks.Add(block);
+                            if (_observedCommandBlocks.Count > MaxObservedCommandBlocks)
+                                _observedCommandBlocks.RemoveAt(0);
+                            _activeCommandBlockIndex = _observedCommandBlocks.Count - 1;
                         }
                         _pendingOrderedEvents.Add((false, null, new VtCommandLifecycleSignal('C', null, null, 0, null, false, safeCmdHint)));
                         break;
@@ -1167,6 +1402,26 @@ public sealed class VtTerminalBuffer
                                 observedInt = v == "1" || v.Equals("true", StringComparison.OrdinalIgnoreCase);
                             }
                         }
+                        if (!_isAlternateScreen && !isEmpty && _activeCommandBlockIndex >= 0 && _activeCommandBlockIndex < _observedCommandBlocks.Count)
+                        {
+                            ObservedCommandBlock activeBlock = _observedCommandBlocks[_activeCommandBlockIndex];
+                            bool failed = (parsedEc.HasValue && parsedEc.Value != 0)
+                                || (parsedOk.HasValue && !parsedOk.Value)
+                                || parsedErrDelta > 0;
+                            bool succeeded = !failed && ((parsedEc.HasValue && parsedEc.Value == 0) || (parsedOk.HasValue && parsedOk.Value));
+                            long endSeq = _baseSeqId + _scrollbackCount + _cursorY;
+                            _observedCommandBlocks[_activeCommandBlockIndex] = activeBlock with
+                            {
+                                CommandEndLineSeqId = endSeq,
+                                ExitCode = parsedEc,
+                                Succeeded = succeeded,
+                                IsFailure = failed,
+                                IsCompleted = true
+                            };
+                        }
+                        _activeCommandBlockIndex = -1;
+                        _pendingPromptLineSeqId = null;
+
                         _pendingOrderedEvents.Add((false, null, new VtCommandLifecycleSignal(
                             'D',
                             parsedEc,
@@ -1275,8 +1530,7 @@ public sealed class VtTerminalBuffer
                     ClearGrid();
                     if (!_isAlternateScreen)
                     {
-                        _scrollback.Clear();
-                        _scrollbackSoftWrapped.Clear();
+                        ClearScrollbackUnlocked();
                         _bufferGeneration++;
                     }
                 }

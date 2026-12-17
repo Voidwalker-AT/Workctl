@@ -212,14 +212,32 @@ public sealed class StructuredCompletionService
             CollectArgumentPositionCandidates(precedingTokens, existingFlags, prefix, replaceStart, replaceLen, request, rawCandidates);
         }
 
-        List<StructuredCompletionCandidate> deduped = rawCandidates
-            .GroupBy(c => (c.Category, c.InsertText), new CategoryInsertKeyComparer())
-            .Select(g => g.OrderByDescending(x => x.Score).First())
-            .OrderByDescending(c => c.Score)
-            .ThenBy(c => c.IsDestructive)
-            .ThenBy(c => c.Label, StringComparer.OrdinalIgnoreCase)
-            .Take(Math.Clamp(request.MaxItems, 1, 30))
-            .ToList();
+        int maxItems = Math.Clamp(request.MaxItems, 1, 30);
+        var bestByKey = new Dictionary<(CompletionCategory, string), StructuredCompletionCandidate>(
+            rawCandidates.Count, new CategoryInsertKeyComparer());
+        for (int i = 0; i < rawCandidates.Count; i++)
+        {
+            StructuredCompletionCandidate cand = rawCandidates[i];
+            var key = (cand.Category, cand.InsertText);
+            if (!bestByKey.TryGetValue(key, out StructuredCompletionCandidate? existing) || cand.Score > existing.Score)
+                bestByKey[key] = cand;
+        }
+
+        var deduped = new List<StructuredCompletionCandidate>(bestByKey.Count);
+        foreach (StructuredCompletionCandidate cand in bestByKey.Values)
+            deduped.Add(cand);
+
+        deduped.Sort(static (a, b) =>
+        {
+            int cmp = b.Score.CompareTo(a.Score);
+            if (cmp != 0) return cmp;
+            cmp = a.IsDestructive.CompareTo(b.IsDestructive);
+            if (cmp != 0) return cmp;
+            return StringComparer.OrdinalIgnoreCase.Compare(a.Label, b.Label);
+        });
+
+        if (deduped.Count > maxItems)
+            deduped.RemoveRange(maxItems, deduped.Count - maxItems);
 
         string? inlineGhost = ComputeInlineGhost(buffer, cursor, replaceStart, replaceLen, prefix, isQuotedPrefix, deduped);
 

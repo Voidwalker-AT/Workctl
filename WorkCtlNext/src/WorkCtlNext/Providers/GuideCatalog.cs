@@ -89,6 +89,95 @@ public static class GuideCatalog
 
     public static IReadOnlyList<GuideEntry> All => Entries;
 
+    public enum GuideToolStatus
+    {
+        Unknown = 0,
+        InstalledVerified = 1,
+        InstalledUnverified = 2,
+        Unavailable = 3,
+        VersionMismatch = 4,
+        Stale = 5
+    }
+
+    public sealed record ContextualGuideHit(
+        GuideEntry Entry,
+        double Score,
+        bool IsExactMatch,
+        GuideToolStatus ToolStatus,
+        string MatchReason);
+
+    private sealed class IndexedGuideEntry
+    {
+        public required GuideEntry Entry { get; init; }
+        public required HashSet<string> CommandTokens { get; init; }
+        public required HashSet<string> SummaryTokens { get; init; }
+        public required HashSet<string> TagTokens { get; init; }
+        public required HashSet<string> FlagTokens { get; init; }
+        public required int DocLength { get; init; }
+    }
+
+    private static readonly IndexedGuideEntry[] IndexedEntries;
+    private static readonly Dictionary<string, double> IdfByToken;
+    private static readonly double AvgDocLength;
+
+    static GuideCatalog()
+    {
+        var list = new IndexedGuideEntry[Entries.Length];
+        var df = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        long totalLen = 0;
+
+        for (int i = 0; i < Entries.Length; i++)
+        {
+            GuideEntry e = Entries[i];
+            var cmdToks = Tokenize(e.Command).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            var sumToks = Tokenize(e.Summary).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            var tagToks = e.Tags.ToHashSet(StringComparer.OrdinalIgnoreCase);
+            var flagToks = ExtractFlags(e.Command, e.Example);
+            int docLen = cmdToks.Count + sumToks.Count + tagToks.Count;
+            totalLen += docLen;
+
+            var union = new HashSet<string>(cmdToks, StringComparer.OrdinalIgnoreCase);
+            union.UnionWith(sumToks);
+            union.UnionWith(tagToks);
+            foreach (string t in union)
+                df[t] = df.TryGetValue(t, out int c) ? c + 1 : 1;
+
+            list[i] = new IndexedGuideEntry
+            {
+                Entry = e,
+                CommandTokens = cmdToks,
+                SummaryTokens = sumToks,
+                TagTokens = tagToks,
+                FlagTokens = flagToks,
+                DocLength = Math.Max(1, docLen)
+            };
+        }
+
+        IndexedEntries = list;
+        AvgDocLength = Entries.Length > 0 ? Math.Max(1.0, (double)totalLen / Entries.Length) : 1.0;
+        IdfByToken = new Dictionary<string, double>(df.Count, StringComparer.OrdinalIgnoreCase);
+        double n = Math.Max(1, Entries.Length);
+        foreach (KeyValuePair<string, int> kv in df)
+        {
+            IdfByToken[kv.Key] = Math.Log(1.0 + (n - kv.Value + 0.5) / (kv.Value + 0.5));
+        }
+    }
+
+    private static HashSet<string> ExtractFlags(string command, string example)
+    {
+        var set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (string src in new[] { command, example })
+        {
+            if (string.IsNullOrWhiteSpace(src)) continue;
+            foreach (string part in src.Split([' ', '\t'], StringSplitOptions.RemoveEmptyEntries))
+            {
+                if (part.StartsWith('-') && part.Length >= 2)
+                    set.Add(part.TrimEnd(',', ';', ')', ']'));
+            }
+        }
+        return set;
+    }
+
     public static IReadOnlyList<string> Categories { get; } =
         Entries.Select(e => e.Category).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
 
@@ -119,8 +208,167 @@ public static class GuideCatalog
     }
 
     /// <summary>
+    /// Contextual Guide search (R8.1F): pre-tokenized exact-match > BM25-style IDF ranking,
+    /// flag &amp; diagnostic error-code matching, runtime-family filtering (preserving mixed-runtime projects),
+    /// and explicit tool availability/freshness classification.
+    /// </summary>
+    public static IReadOnlyList<ContextualGuideHit> SearchContextual(
+        string? query,
+        IReadOnlyCollection<string>? runtimeFamilies = null,
+        IReadOnlyDictionary<string, GuideToolStatus>? toolStatuses = null,
+        int limit = 12)
+    {
+        int capped = Math.Clamp(limit, 1, 50);
+        string trimmed = query?.Trim() ?? string.Empty;
+        var results = new List<ContextualGuideHit>();
+
+        // Direct authoritative diagnostic error code lookup (e.g. CS0103, E0382, AssertionError)
+        if (!string.IsNullOrEmpty(trimmed) && TryGetAuthoritativeDiagnosticExplanation(trimmed, out string diagExpl))
+        {
+            var diagEntry = new GuideEntry(
+                Id: $"diag.{trimmed.ToLowerInvariant()}",
+                Provider: "Diagnostics",
+                Category: "Error Codes",
+                Topic: "Diagnostic Reference",
+                Command: trimmed,
+                Summary: diagExpl,
+                Example: trimmed,
+                Tags: [trimmed, "error", "diagnostic"]);
+            results.Add(new ContextualGuideHit(diagEntry, 200.0, true, GuideToolStatus.InstalledVerified, "Exact diagnostic code match"));
+        }
+
+        if (string.IsNullOrEmpty(trimmed))
+        {
+            for (int i = 0; i < IndexedEntries.Length && results.Count < capped; i++)
+            {
+                GuideEntry e = IndexedEntries[i].Entry;
+                if (!MatchesRuntimeFamilies(e, runtimeFamilies))
+                    continue;
+                GuideToolStatus status = ResolveToolStatus(e.Provider, toolStatuses);
+                results.Add(new ContextualGuideHit(e, 10.0, false, status, "Catalog entry"));
+            }
+            return results;
+        }
+
+        string[] tokens = Tokenize(trimmed)
+            .Where(t => !StopWords.Contains(t))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToArray();
+        HashSet<string> queryFlags = ExtractFlags(trimmed, string.Empty);
+
+        const double k1 = 1.2;
+        const double b = 0.75;
+
+        for (int i = 0; i < IndexedEntries.Length; i++)
+        {
+            IndexedGuideEntry idx = IndexedEntries[i];
+            GuideEntry entry = idx.Entry;
+
+            if (!MatchesRuntimeFamilies(entry, runtimeFamilies))
+                continue;
+
+            if (string.Equals(entry.Topic, "Architecture", StringComparison.OrdinalIgnoreCase) &&
+                !tokens.Any(t => string.Equals(t, entry.Provider, StringComparison.OrdinalIgnoreCase) ||
+                                 string.Equals(t, entry.Category, StringComparison.OrdinalIgnoreCase)))
+            {
+                continue;
+            }
+
+            double score = 0.0;
+            bool isExact = false;
+            string reason = "BM25 term match";
+
+            if (string.Equals(entry.Command, trimmed, StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(entry.Id, trimmed, StringComparison.OrdinalIgnoreCase))
+            {
+                score += 140.0;
+                isExact = true;
+                reason = "Exact command match";
+            }
+            else if (entry.Command.StartsWith(trimmed, StringComparison.OrdinalIgnoreCase))
+            {
+                score += 75.0;
+                reason = "Command prefix match";
+            }
+
+            foreach (string qf in queryFlags)
+            {
+                if (idx.FlagTokens.Contains(qf))
+                {
+                    score += 90.0;
+                    isExact = true;
+                    reason = $"Exact flag match ({qf})";
+                }
+            }
+
+            double norm = 1.0 - b + b * (idx.DocLength / AvgDocLength);
+            foreach (string tok in tokens)
+            {
+                double idf = IdfByToken.TryGetValue(tok, out double w) ? w : 1.0;
+                double tf = 0.0;
+                if (string.Equals(entry.Provider, tok, StringComparison.OrdinalIgnoreCase)) tf += 3.0;
+                if (string.Equals(entry.Category, tok, StringComparison.OrdinalIgnoreCase)) tf += 1.8;
+                if (idx.TagTokens.Contains(tok)) tf += 2.4;
+                else if (tok.Length >= 4 && entry.Tags.Any(t => t.StartsWith(tok, StringComparison.OrdinalIgnoreCase))) tf += 1.1;
+                if (idx.CommandTokens.Contains(tok)) tf += 2.2;
+                if (idx.SummaryTokens.Contains(tok)) tf += 1.0;
+                if (entry.Id.Equals(tok, StringComparison.OrdinalIgnoreCase)) tf += 2.5;
+
+                if (tf > 0.0)
+                    score += idf * ((tf * (k1 + 1.0)) / (tf + k1 * norm)) * 12.0;
+            }
+
+            if (score > 0.0)
+            {
+                GuideToolStatus status = ResolveToolStatus(entry.Provider, toolStatuses);
+                results.Add(new ContextualGuideHit(entry, Math.Round(score, 2), isExact, status, reason));
+            }
+        }
+
+        results.Sort(static (a, bHit) =>
+        {
+            int cmp = bHit.IsExactMatch.CompareTo(a.IsExactMatch);
+            if (cmp != 0) return cmp;
+            cmp = bHit.Score.CompareTo(a.Score);
+            if (cmp != 0) return cmp;
+            return StringComparer.OrdinalIgnoreCase.Compare(a.Entry.Id, bHit.Entry.Id);
+        });
+
+        if (results.Count > capped)
+            results.RemoveRange(capped, results.Count - capped);
+
+        return results;
+    }
+
+    private static bool MatchesRuntimeFamilies(GuideEntry entry, IReadOnlyCollection<string>? runtimeFamilies)
+    {
+        if (runtimeFamilies is null || runtimeFamilies.Count == 0)
+            return true;
+
+        foreach (string fam in runtimeFamilies)
+        {
+            if (string.IsNullOrWhiteSpace(fam)) continue;
+            string f = fam.Trim();
+            if (string.Equals(entry.Provider, f, StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(entry.Category, f, StringComparison.OrdinalIgnoreCase) ||
+                entry.Tags.Any(t => string.Equals(t, f, StringComparison.OrdinalIgnoreCase)))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static GuideToolStatus ResolveToolStatus(string provider, IReadOnlyDictionary<string, GuideToolStatus>? toolStatuses)
+    {
+        if (toolStatuses is not null && toolStatuses.TryGetValue(provider, out GuideToolStatus status))
+            return status;
+        return GuideToolStatus.Unknown;
+    }
+
+    /// <summary>
     /// Word-boundary-aware deterministic retrieval for natural-language assistant queries.
-    /// Prevents short greetings/tokens (e.g. "hi") from matching substrings inside unrelated words ("hidden").
+    /// Uses the pre-tokenized static index (R8.1F) for zero per-query HashSet allocations.
     /// </summary>
     public static IReadOnlyList<RankedGuideHit> SearchRankedWithScores(string? query, int limit = 6, int minScore = 1)
     {
@@ -137,10 +385,11 @@ public static class GuideCatalog
             return [];
 
         var scored = new List<RankedGuideHit>();
-        foreach (GuideEntry entry in Entries)
+        for (int i = 0; i < IndexedEntries.Length; i++)
         {
-            // Architecture entries require explicit product/provider topic mention in the user's query
-            // so generic words ("architecture", "overview", "system", "runtime") never falsely match ULVO/UTAVO.
+            IndexedGuideEntry idx = IndexedEntries[i];
+            GuideEntry entry = idx.Entry;
+
             if (string.Equals(entry.Topic, "Architecture", StringComparison.OrdinalIgnoreCase) &&
                 !tokens.Any(t => string.Equals(t, entry.Provider, StringComparison.OrdinalIgnoreCase) ||
                                  string.Equals(t, entry.Category, StringComparison.OrdinalIgnoreCase)))
@@ -148,29 +397,32 @@ public static class GuideCatalog
                 continue;
             }
 
-            HashSet<string> summaryWords = Tokenize(entry.Summary).ToHashSet(StringComparer.OrdinalIgnoreCase);
-            HashSet<string> cmdWords = Tokenize(entry.Command).ToHashSet(StringComparer.OrdinalIgnoreCase);
-
             int score = 0;
-            foreach (string tok in tokens)
+            for (int tIdx = 0; tIdx < tokens.Length; tIdx++)
             {
+                string tok = tokens[tIdx];
                 if (string.Equals(entry.Provider, tok, StringComparison.OrdinalIgnoreCase)) score += 36;
                 if (string.Equals(entry.Category, tok, StringComparison.OrdinalIgnoreCase)) score += 20;
-                if (entry.Tags.Any(t => string.Equals(t, tok, StringComparison.OrdinalIgnoreCase))) score += 28;
+                if (idx.TagTokens.Contains(tok)) score += 28;
                 else if (tok.Length >= 4 && entry.Tags.Any(t => t.StartsWith(tok, StringComparison.OrdinalIgnoreCase))) score += 14;
-                if (cmdWords.Contains(tok)) score += 22;
-                if (summaryWords.Contains(tok)) score += 12;
+                if (idx.CommandTokens.Contains(tok)) score += 22;
+                if (idx.SummaryTokens.Contains(tok)) score += 12;
                 if (entry.Id.Equals(tok, StringComparison.OrdinalIgnoreCase)) score += 30;
             }
             if (score >= minScore)
                 scored.Add(new RankedGuideHit(entry, score));
         }
 
-        return scored
-            .OrderByDescending(x => x.Score)
-            .ThenBy(x => x.Entry.Id, StringComparer.OrdinalIgnoreCase)
-            .Take(capped)
-            .ToList();
+        scored.Sort(static (a, bHit) =>
+        {
+            int cmp = bHit.Score.CompareTo(a.Score);
+            return cmp != 0 ? cmp : StringComparer.OrdinalIgnoreCase.Compare(a.Entry.Id, bHit.Entry.Id);
+        });
+
+        if (scored.Count > capped)
+            scored.RemoveRange(capped, scored.Count - capped);
+
+        return scored;
     }
 
     public static IReadOnlyList<GuideEntry> SearchRanked(string? query, int limit = 6)

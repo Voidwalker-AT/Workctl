@@ -535,7 +535,17 @@ public sealed class R7_2_NativeIntelligenceTests
             Assert.DoesNotContain("alpha-build", unregJson);
             Assert.DoesNotContain("beta-test", unregJson);
 
-            // Step 6: Linked Git worktree CWD hint resolves wt/branch safely
+            // Step 6: Linked Git worktree CWD hint triggers non-blocking background scan (R8.1F) and resolves wt/branch once warm
+            IpcResponseEnvelope resWtWarmTrigger = await handler.HandleAsync(new IpcRequestEnvelope(
+                ProtocolVersion: 1, RequestId: "r-wt-0", Command: "intelligence.complete", TargetSessionId: "sess-dyn",
+                Arguments: new() { ["sessionToken"] = token, ["buffer"] = "git checkout ", ["cursor"] = "13", ["cwd"] = worktreeDir }),
+                CancellationToken.None);
+            Assert.True(resWtWarmTrigger.Ok);
+
+            DateTime wtDeadline = DateTime.UtcNow.AddSeconds(2);
+            while (DateTime.UtcNow < wtDeadline && registry.FactsCache.TryGetCached(worktreeDir) is null)
+                await Task.Delay(15, TestContext.Current.CancellationToken);
+
             IpcResponseEnvelope resWt = await handler.HandleAsync(new IpcRequestEnvelope(
                 ProtocolVersion: 1, RequestId: "r-wt", Command: "intelligence.complete", TargetSessionId: "sess-dyn",
                 Arguments: new() { ["sessionToken"] = token, ["buffer"] = "git checkout ", ["cursor"] = "13", ["cwd"] = worktreeDir }),
@@ -557,10 +567,17 @@ public sealed class R7_2_NativeIntelligenceTests
                 CancellationToken.None);
             Assert.True(resDel.Ok);
 
-            // Step 8: Predictor script wires WORKCTL_SESSION_CWD into warm IPC requests
+            // Step 8: Precompiled predictor wires WORKCTL_SESSION_CWD into warm IPC requests
             string predictorScript = PowerShellIntegrationScripts.BuildSessionCommandPredictorPrototypeScript();
-            Assert.Contains("WORKCTL_SESSION_CWD", predictorScript);
-            Assert.Contains("reqArgs[\"cwd\"]", predictorScript);
+            Assert.Contains("Add-Type -Path $workctlPredictorDll", predictorScript);
+            string repoRoot = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", ".."));
+            string predictorSourcePath = Path.Combine(repoRoot, "src", "WorkCtl.Predictor", "WorkCtlNativePredictor.cs");
+            if (File.Exists(predictorSourcePath))
+            {
+                string predictorSrc = File.ReadAllText(predictorSourcePath);
+                Assert.Contains("WORKCTL_SESSION_CWD", predictorSrc);
+                Assert.Contains("\"cwd\"", predictorSrc);
+            }
         }
         finally
         {

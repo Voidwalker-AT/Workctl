@@ -1,5 +1,6 @@
 <Solution>
   <Folder Name="/src/">
+    <Project Path="src/WorkCtl.Predictor/WorkCtl.Predictor.csproj" />
     <Project Path="src/WorkCtlNext/WorkCtlNext.csproj" />
     <Project Path="src/WorkCtlTerminal/WorkCtlTerminal.csproj" />
   </Folder>

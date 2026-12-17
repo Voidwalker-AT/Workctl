@@ -89,7 +89,67 @@ public sealed record VerifiedDiagnosticRecord(
     string? NamedTestId = null)
 {
     public bool HasExactLocation => !string.IsNullOrWhiteSpace(FilePath) && Line is > 0;
+    public bool HasExactColumn => HasExactLocation && Column is > 0;
     public bool HasFileOnly => !string.IsNullOrWhiteSpace(FilePath) && !HasExactLocation;
+}
+
+public sealed record MultiL4EvidenceDisambiguationResult(
+    bool RequiresDisambiguation,
+    IReadOnlyList<string> AvailableL4RunIds,
+    string? SelectedL4RunId,
+    IReadOnlyList<VerifiedDiagnosticRecord> ScopedRecords,
+    string StatusMessage);
+
+/// <summary>
+/// Deterministic multi-L4 evidence selector (R8.1F): when a consolidated UTAVO run spans
+/// multiple distinct L4 runs, never silently pick an arbitrary L4 run; require explicit selection.
+/// </summary>
+public static class MultiL4EvidenceDisambiguator
+{
+    public static MultiL4EvidenceDisambiguationResult Resolve(
+        IReadOnlyList<VerifiedDiagnosticRecord> records,
+        string? selectedL4RunId = null)
+    {
+        if (records is null || records.Count == 0)
+            return new MultiL4EvidenceDisambiguationResult(false, [], null, [], "No diagnostic records available.");
+
+        var distinctL4 = records
+            .Where(r => !string.IsNullOrWhiteSpace(r.L4RunId))
+            .Select(r => r.L4RunId!.Trim())
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .OrderBy(id => id, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+        if (distinctL4.Count <= 1)
+        {
+            string? onlyId = distinctL4.Count == 1 ? distinctL4[0] : null;
+            return new MultiL4EvidenceDisambiguationResult(false, distinctL4, onlyId, records, "Single or unscoped L4 run.");
+        }
+
+        if (!string.IsNullOrWhiteSpace(selectedL4RunId))
+        {
+            string target = selectedL4RunId.Trim();
+            if (distinctL4.Any(id => string.Equals(id, target, StringComparison.OrdinalIgnoreCase)))
+            {
+                var scoped = records
+                    .Where(r => string.Equals(r.L4RunId?.Trim(), target, StringComparison.OrdinalIgnoreCase))
+                    .ToList();
+                return new MultiL4EvidenceDisambiguationResult(
+                    RequiresDisambiguation: false,
+                    AvailableL4RunIds: distinctL4,
+                    SelectedL4RunId: target,
+                    ScopedRecords: scoped,
+                    StatusMessage: $"Scoped to selected L4 run '{target}' ({scoped.Count} record(s)).");
+            }
+        }
+
+        return new MultiL4EvidenceDisambiguationResult(
+            RequiresDisambiguation: true,
+            AvailableL4RunIds: distinctL4,
+            SelectedL4RunId: null,
+            ScopedRecords: [],
+            StatusMessage: $"Multiple L4 runs present ({distinctL4.Count}); explicit selection required before opening evidence.");
+    }
 }
 
 public static partial class DeterministicDiagnosticParser

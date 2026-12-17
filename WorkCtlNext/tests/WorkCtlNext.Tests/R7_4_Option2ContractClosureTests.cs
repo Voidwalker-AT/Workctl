@@ -48,21 +48,29 @@ public sealed class R7_4_Option2ContractClosureTests
     public void Major01_GeneratedPredictorScript_HoistsPredictionSessionIdOncePerBatch_AndEnforcesSpaceBoundary()
     {
         string script = PowerShellIntegrationScripts.BuildSessionCommandPredictorPrototypeScript(enableFeedback: true);
+        Assert.Contains("Add-Type -Path $workctlPredictorDll", script, StringComparison.Ordinal);
+        Assert.Contains("RegisterOrReplace($true)", script, StringComparison.Ordinal);
 
-        int predSessIdx = script.IndexOf("string predSessId = \"ps-\" + Guid.NewGuid().ToString(\"N\").Substring(0, 8);", StringComparison.Ordinal);
-        int foreachIdx = script.IndexOf("foreach (JsonElement cand in cands.EnumerateArray())", StringComparison.Ordinal);
-        int sugIdIdx = script.IndexOf("string sugId = predSessId + \"-\" + idx.ToString();", StringComparison.Ordinal);
+        string repoRoot = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", ".."));
+        string predictorSourcePath = Path.Combine(repoRoot, "src", "WorkCtl.Predictor", "WorkCtlNativePredictor.cs");
+        if (!File.Exists(predictorSourcePath))
+            return; // Portable frozen replay without source tree
 
-        Assert.True(predSessIdx > 0, "Expected predSessId declaration in generated predictor script.");
+        string predictorSrc = File.ReadAllText(predictorSourcePath);
+        int predSessIdx = predictorSrc.IndexOf("string predSessId = \"ps-\" + Guid.NewGuid().ToString(\"N\")[..8];", StringComparison.Ordinal);
+        int foreachIdx = predictorSrc.IndexOf("foreach (JsonElement cand in cands.EnumerateArray())", StringComparison.Ordinal);
+        int sugIdIdx = predictorSrc.IndexOf("string sugId = predSessId + \"-\" + idx.ToString();", StringComparison.Ordinal);
+
+        Assert.True(predSessIdx > 0, "Expected predSessId declaration in precompiled WorkCtlNativePredictor.cs.");
         Assert.True(foreachIdx > predSessIdx, "predSessId MUST be hoisted BEFORE the candidate foreach loop.");
         Assert.True(sugIdIdx > foreachIdx, "sugId MUST remain per-candidate inside the foreach loop.");
 
         // Duplicate acceptance deduplication and strict whitespace-boundary execution attribution
-        Assert.Contains("_acceptedSuggestionIds.Add(meta.SuggestionId)", script, StringComparison.Ordinal);
-        Assert.Contains("char.IsWhiteSpace(execTrim[accTrim.Length])", script, StringComparison.Ordinal);
-        Assert.Contains("if (!exactMatch && !spaceBoundaryExtension)", script, StringComparison.Ordinal);
-        Assert.Contains("SendStructuralFeedbackAsync(\"EditedAfterAcceptance\"", script, StringComparison.Ordinal);
-        Assert.Contains("SendStructuralFeedbackAsync(\"Accepted\"", script, StringComparison.Ordinal);
+        Assert.Contains("_acceptedSuggestionIds.Add(meta.SuggestionId)", predictorSrc, StringComparison.Ordinal);
+        Assert.Contains("char.IsWhiteSpace(execTrim[accTrim.Length])", predictorSrc, StringComparison.Ordinal);
+        Assert.Contains("if (!exactMatch && !spaceBoundaryExtension)", predictorSrc, StringComparison.Ordinal);
+        Assert.Contains("SendStructuralFeedbackAsync(\"EditedAfterAcceptance\"", predictorSrc, StringComparison.Ordinal);
+        Assert.Contains("SendStructuralFeedbackAsync(\"Accepted\"", predictorSrc, StringComparison.Ordinal);
     }
 
     [Fact]

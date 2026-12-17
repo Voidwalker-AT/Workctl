@@ -115,7 +115,12 @@ public sealed class WorkspaceFactsCache
     private sealed record CacheItem(SessionWorkspaceFacts Facts, DateTimeOffset ExpiresAtUtc);
 
     private readonly ConcurrentDictionary<string, CacheItem> _cache = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, byte> _inFlightBackgroundScans = new(StringComparer.OrdinalIgnoreCase);
     private readonly TimeSpan _ttl;
+    private long _backgroundScansCompleted;
+
+    public int InFlightBackgroundScanCount => _inFlightBackgroundScans.Count;
+    public long BackgroundScansCompleted => Interlocked.Read(ref _backgroundScansCompleted);
 
     public WorkspaceFactsCache(TimeSpan? ttl = null)
     {
@@ -157,6 +162,48 @@ public sealed class WorkspaceFactsCache
             return existing.Facts;
 
         return null;
+    }
+
+    /// <summary>
+    /// Non-blocking, coalesced background refresh for keystroke/IPC hot paths (R8.1F).
+    /// Returns true if a new background scan was queued, false if invalid, UNC, already fresh, or already in-flight.
+    /// </summary>
+    public bool RequestBackgroundRefresh(
+        string? directory,
+        bool force = false,
+        Action<string, SessionWorkspaceFacts>? onCompleted = null)
+    {
+        if (string.IsNullOrWhiteSpace(directory) || IsNetworkOrUncPath(directory))
+            return false;
+
+        string key = NormalizeKey(directory);
+        if (!force && _cache.TryGetValue(key, out CacheItem? existing) && DateTimeOffset.UtcNow < existing.ExpiresAtUtc)
+            return false;
+
+        if (!_inFlightBackgroundScans.TryAdd(key, 0))
+            return false;
+
+        _ = Task.Run(() =>
+        {
+            try
+            {
+                using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(500));
+                SessionWorkspaceFacts scanned = ScanDirectoryBounded(key, cts.Token);
+                _cache[key] = new CacheItem(scanned, DateTimeOffset.UtcNow.Add(_ttl));
+                Interlocked.Increment(ref _backgroundScansCompleted);
+                onCompleted?.Invoke(key, scanned);
+            }
+            catch
+            {
+                // Best-effort background refresh; never crash thread pool.
+            }
+            finally
+            {
+                _inFlightBackgroundScans.TryRemove(key, out _);
+            }
+        });
+
+        return true;
     }
 
     public static bool IsNetworkOrUncPath(string? path)

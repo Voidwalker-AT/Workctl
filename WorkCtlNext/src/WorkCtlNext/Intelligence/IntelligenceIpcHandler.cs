@@ -191,7 +191,18 @@ public sealed class IntelligenceIpcHandler : IWorkCtlLiveCommandHost
                     !string.Equals(trimmedCwd, snapshot.TerminalCwd, StringComparison.OrdinalIgnoreCase))
                 {
                     effectiveCwd = trimmedCwd;
-                    effectiveFacts = _registry.FactsCache.GetOrScan(effectiveCwd, deadlineCts.Token);
+                    // R8.1F: Never block the warm IPC keystroke hot path with synchronous filesystem scans.
+                    // Return warm cached facts immediately when available, or Empty while coalescing a background refresh.
+                    SessionWorkspaceFacts? cachedFacts = _registry.FactsCache.TryGetCached(effectiveCwd);
+                    if (cachedFacts is not null)
+                    {
+                        effectiveFacts = cachedFacts;
+                    }
+                    else
+                    {
+                        effectiveFacts = SessionWorkspaceFacts.Empty;
+                        _registry.FactsCache.RequestBackgroundRefresh(effectiveCwd);
+                    }
                 }
             }
 

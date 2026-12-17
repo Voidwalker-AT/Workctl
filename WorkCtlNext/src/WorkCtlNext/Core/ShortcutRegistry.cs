@@ -145,6 +145,10 @@ public static class ShortcutRegistry
         new("terminal.zoom_in", "Zoom In Font", "Terminal", ShortcutScope.Terminal, "Ctrl+=", "Increase terminal font size."),
         new("terminal.zoom_out", "Zoom Out Font", "Terminal", ShortcutScope.Terminal, "Ctrl+-", "Decrease terminal font size."),
         new("terminal.zoom_reset", "Reset Font Size", "Terminal", ShortcutScope.Terminal, "Ctrl+0", "Reset terminal font size to configured default."),
+        new("terminal.prev_command", "Previous Command Block", "Terminal", ShortcutScope.Terminal, "Ctrl+Shift+Up", "Jump to the previous observed OSC 133 command block (suppressed in alternate screen)."),
+        new("terminal.next_command", "Next Command Block", "Terminal", ShortcutScope.Terminal, "Ctrl+Shift+Down", "Jump to the next observed OSC 133 command block (suppressed in alternate screen)."),
+        new("terminal.prev_failure", "Previous Failed Command", "Terminal", ShortcutScope.Terminal, "Ctrl+Shift+PageUp", "Jump to the previous observed failed command block (suppressed in alternate screen)."),
+        new("terminal.next_failure", "Next Failed Command", "Terminal", ShortcutScope.Terminal, "Ctrl+Shift+PageDown", "Jump to the next observed failed command block (suppressed in alternate screen)."),
 
         // Dynamic Workspace & Diagnostics (Global, shell-safe Alt+Shift / Ctrl+Shift chords)
         new("workspace.split_right", "Split Pane Right", "Workspace", ShortcutScope.Global, "Alt+Shift+V", "Split the active workspace pane group vertically (side-by-side)."),

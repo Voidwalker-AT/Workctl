@@ -853,8 +853,28 @@ public sealed class TerminalCanvasControl : FrameworkElement
         }
     }
 
+    public CommandNavigationResult TryNavigateCommandBlock(bool previous, bool failuresOnly = false)
+    {
+        if (_buffer is null)
+        {
+            return new CommandNavigationResult(false, false, false, _scrollOffset, null, "No active terminal buffer.");
+        }
+
+        CommandNavigationResult res = _buffer.TryNavigateCommandBlock(_scrollOffset, previous, failuresOnly);
+        if (res.Found)
+        {
+            _scrollOffset = Math.Clamp(res.TargetScrollOffsetFromBottom, 0, Math.Max(0, _buffer.ScrollbackCount));
+            InvalidateVisual();
+        }
+        return res;
+    }
+
     protected override void OnRender(DrawingContext dc)
     {
+        // R8.1F: Hidden or zero-sized panes skip all layout/glyph rendering while continuing to drain ConPTY output.
+        if (!IsVisible || ActualWidth <= 0.0 || ActualHeight <= 0.0)
+            return;
+
         var sw = Stopwatch.StartNew();
         dc.DrawRectangle(GetBrush(_canvasBgRgb), null, new Rect(0, 0, ActualWidth, ActualHeight));
         if (_buffer is null) return;

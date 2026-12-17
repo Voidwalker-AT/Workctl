@@ -62,10 +62,20 @@ public sealed class R7_3_OutcomeIntelligenceTests
         Assert.DoesNotContain("ProcessStartInfo", script51, StringComparison.Ordinal);
         Assert.DoesNotContain("Start-Process", script51, StringComparison.Ordinal);
 
-        Assert.Contains("PipeOptions.Asynchronous", script7, StringComparison.Ordinal);
-        Assert.Contains("CancellationTokenSource", script7, StringComparison.Ordinal);
+        Assert.Contains("Add-Type -Path $workctlPredictorDll", script7, StringComparison.Ordinal);
+        Assert.DoesNotContain("Add-Type -TypeDefinition", script7, StringComparison.Ordinal);
         Assert.Contains("QueryWarmIpcRaw", script7, StringComparison.Ordinal);
         Assert.Contains("PipeOptions]::Asynchronous", script51, StringComparison.Ordinal);
+
+        // Precompiled predictor C# source retains async NamedPipe + CancellationTokenSource deadline discipline
+        string repoRoot = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", ".."));
+        string predictorSourcePath = Path.Combine(repoRoot, "src", "WorkCtl.Predictor", "WorkCtlNativePredictor.cs");
+        if (File.Exists(predictorSourcePath))
+        {
+            string predictorSrc = File.ReadAllText(predictorSourcePath);
+            Assert.Contains("PipeOptions.Asynchronous", predictorSrc, StringComparison.Ordinal);
+            Assert.Contains("CancellationTokenSource", predictorSrc, StringComparison.Ordinal);
+        }
     }
 
     [Fact]

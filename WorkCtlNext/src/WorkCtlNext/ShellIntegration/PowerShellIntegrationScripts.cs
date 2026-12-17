@@ -270,378 +270,60 @@ foreach ($cmdName in @('workctl', 'wctl', 'workctl-next', 'ulvo', 'utavo', 'wsct
     }
 
     /// <summary>
+    /// Resolves the precompiled WorkCtl.Predictor.dll path alongside the active WorkCtl executable.
+    /// </summary>
+    public static string ResolvePredictorAssemblyPath(string? overridePath = null)
+    {
+        if (!string.IsNullOrWhiteSpace(overridePath))
+            return Path.GetFullPath(overridePath);
+
+        string candidate = Path.Combine(AppContext.BaseDirectory, "WorkCtl.Predictor.dll");
+        return Path.GetFullPath(candidate);
+    }
+
+    /// <summary>
     /// Generates an opt-in, session-scoped PowerShell 7 dynamic ICommandPredictor registered via SubsystemManager.
-    /// Queries WorkCtl's warm Named Pipe IPC bridge ('intelligence.complete') with strict 35ms timeout,
-    /// returns ONLY safe prefix extensions of the user's current input (never destructive on broad prefixes,
-    /// never auto-executes), and leaves PSReadLine 100% authoritative over the editable buffer.
+    /// Loads the precompiled WorkCtl.Predictor.dll via Add-Type -Path (zero per-pane Roslyn Add-Type compilation,
+    /// zero bundled System.Management.Automation copy, zero silent fallback to inline C# compilation).
+    /// Queries WorkCtl's warm Named Pipe IPC bridge ('intelligence.complete') with strict 45ms timeout,
+    /// returns ONLY safe prefix extensions of the user's current input, and leaves PSReadLine 100% authoritative.
     /// On Windows PowerShell 5.1, exits cleanly without error and sets $global:WorkCtlPredictorStatus.
     /// </summary>
-    public static string BuildSessionCommandPredictorPrototypeScript(bool enableFeedback = false)
+    public static string BuildSessionCommandPredictorPrototypeScript(bool enableFeedback = false, string? predictorAssemblyPath = null)
     {
         string feedbackBool = enableFeedback ? "true" : "false";
+        string resolvedPath = ResolvePredictorAssemblyPath(predictorAssemblyPath).Replace("'", "''");
 
         return $$"""
-# WorkCtl R7.2 Session-Scoped Dynamic ICommandPredictor (PowerShell 7+ only; Opt-In; Warm IPC; zero $PROFILE writes)
+# WorkCtl R8.1F Precompiled Session-Scoped Dynamic ICommandPredictor (SubsystemManager; PowerShell 7+ only; Opt-In; Warm IPC; zero $PROFILE writes)
 if ($PSVersionTable.PSVersion.Major -lt 7) {
     $global:WorkCtlPredictorStatus = 'DisabledUnsupportedShell'
     return
 }
 
+$workctlPredictorDll = '{{resolvedPath}}'
 if (-not ('WorkCtlNativePredictor' -as [type])) {
-$predictorCode = @'
-using System;
-using System.Collections.Generic;
-using System.IO.Pipes;
-using System.Management.Automation.Subsystem;
-using System.Management.Automation.Subsystem.Prediction;
-using System.Text;
-using System.Text.Json;
-using System.Threading;
-using System.Threading.Tasks;
-
-public sealed class WorkCtlNativePredictor : ICommandPredictor
-{
-    private static readonly Guid PredictorId = new Guid("{{PredictorGuid}}");
-    private const int DefaultEndToEndDeadlineMs = {{DefaultWarmIpcTimeoutMs}};
-    private const int MaxResponseBytes = 65536;
-    private readonly bool _feedbackEnabled;
-    private readonly object _corrLock = new object();
-    private readonly Dictionary<string, (string PredictionSessionId, string SuggestionId, string ToolId, string Category)> _returnedSuggestions = new Dictionary<string, (string, string, string, string)>(StringComparer.OrdinalIgnoreCase);
-    private readonly Queue<string> _returnedOrder = new Queue<string>();
-    private readonly HashSet<string> _acceptedSuggestionIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-    private readonly Queue<string> _acceptedOrder = new Queue<string>();
-    private (string CommandLine, string PredictionSessionId, string SuggestionId, string ToolId, string Category)? _lastAccepted;
-
-    public WorkCtlNativePredictor() : this(false) { }
-    public WorkCtlNativePredictor(bool feedbackEnabled)
-    {
-        _feedbackEnabled = feedbackEnabled;
+    if (-not (Test-Path -LiteralPath $workctlPredictorDll -PathType Leaf)) {
+        $global:WorkCtlPredictorStatus = 'UnavailableMissingAssembly'
+        return
     }
-
-    public Guid Id => PredictorId;
-    public string Name => "{{PredictorName}}";
-    public string Description => "WorkCtl R7.3A dynamic opt-in inline command predictor (warm local IPC; single knowledge authority)";
-
-    public SuggestionPackage GetSuggestion(PredictionClient client, PredictionContext context, CancellationToken cancellationToken)
-    {
-        if (cancellationToken.IsCancellationRequested)
-            return default;
-
-        string input = context.InputAst?.Extent?.Text ?? string.Empty;
-        if (string.IsNullOrWhiteSpace(input) || input.Length < 2 || input.Length > 512)
-            return default;
-
-        if (input.IndexOf('\n') >= 0 || input.IndexOf('\r') >= 0)
-            return default;
-
-        // R7.3A: Single command knowledge authority via warm IPC ONLY.
-        // Never use a duplicate static fallback list; valid empty result remains empty.
-        List<PredictiveSuggestion> results = QueryWarmIpc(input, cancellationToken);
-        return results.Count > 0 ? new SuggestionPackage(results) : default;
-    }
-
-    /// <summary>
-    /// Shared compiled async Named Pipe client with ONE strict end-to-end deadline covering
-    /// connect, serialize, write, server processing, response header read, and response body read.
-    /// Reused by both WorkCtlNativePredictor and PowerShell 7 Register-ArgumentCompleter.
-    /// </summary>
-    public static string QueryWarmIpcRaw(
-        string input,
-        int cursor,
-        string shellName,
-        string cwd,
-        int maxItems,
-        int deadlineMs,
-        CancellationToken ct = default)
-    {
-        string pipeName = Environment.GetEnvironmentVariable("WORKCTL_IPC_PIPE");
-        string sessionId = Environment.GetEnvironmentVariable("WORKCTL_SESSION_ID");
-        string token = Environment.GetEnvironmentVariable("WORKCTL_INTELLIGENCE_TOKEN");
-        if (string.IsNullOrWhiteSpace(pipeName) || string.IsNullOrWhiteSpace(sessionId) || string.IsNullOrWhiteSpace(token))
-            return null;
-
-        int boundedDeadline = Math.Clamp(deadlineMs, 10, 500);
-        using var deadlineCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        deadlineCts.CancelAfter(boundedDeadline);
-        CancellationToken dTok = deadlineCts.Token;
-
-        try
-        {
-            return QueryWarmIpcRawAsync(pipeName, sessionId, token, input, cursor, shellName, cwd, maxItems, dTok)
-                .GetAwaiter()
-                .GetResult();
-        }
-        catch
-        {
-            return null;
-        }
-    }
-
-    private static async Task<string> QueryWarmIpcRawAsync(
-        string pipeName,
-        string sessionId,
-        string token,
-        string input,
-        int cursor,
-        string shellName,
-        string cwd,
-        int maxItems,
-        CancellationToken dTok)
-    {
-        using var pipe = new NamedPipeClientStream(".", pipeName, PipeDirection.InOut, PipeOptions.Asynchronous);
-        await pipe.ConnectAsync(dTok).ConfigureAwait(false);
-        if (dTok.IsCancellationRequested) return null;
-
-        var reqArgs = new Dictionary<string, string>
-        {
-            ["sessionToken"] = token,
-            ["buffer"] = input ?? string.Empty,
-            ["cursor"] = cursor.ToString(),
-            ["shell"] = string.IsNullOrWhiteSpace(shellName) ? "pwsh7" : shellName,
-            ["maxItems"] = Math.Clamp(maxItems, 1, 24).ToString()
-        };
-        string effectiveCwd = !string.IsNullOrWhiteSpace(cwd) ? cwd : Environment.GetEnvironmentVariable("WORKCTL_SESSION_CWD");
-        if (!string.IsNullOrWhiteSpace(effectiveCwd))
-        {
-            reqArgs["cwd"] = effectiveCwd;
-        }
-
-        string reqJson = JsonSerializer.Serialize(new
-        {
-            protocolVersion = 1,
-            requestId = "pred-" + Guid.NewGuid().ToString("N").Substring(0, 10),
-            command = "intelligence.complete",
-            targetSessionId = sessionId,
-            arguments = reqArgs
-        });
-
-        byte[] reqBytes = Encoding.UTF8.GetBytes(reqJson);
-        byte[] frame = new byte[4 + reqBytes.Length];
-        Buffer.BlockCopy(BitConverter.GetBytes(reqBytes.Length), 0, frame, 0, 4);
-        Buffer.BlockCopy(reqBytes, 0, frame, 4, reqBytes.Length);
-        await pipe.WriteAsync(frame, 0, frame.Length, dTok).ConfigureAwait(false);
-
-        byte[] respHdr = new byte[4];
-        if (!await ReadExactAsync(pipe, respHdr, 4, dTok).ConfigureAwait(false)) return null;
-        int respLen = BitConverter.ToInt32(respHdr, 0);
-        if (respLen <= 0 || respLen > MaxResponseBytes) return null;
-
-        byte[] respBuf = new byte[respLen];
-        if (!await ReadExactAsync(pipe, respBuf, respLen, dTok).ConfigureAwait(false)) return null;
-        return Encoding.UTF8.GetString(respBuf);
-    }
-
-    private List<PredictiveSuggestion> QueryWarmIpc(string input, CancellationToken ct)
-    {
-        var list = new List<PredictiveSuggestion>(4);
-        string sessionCwd = Environment.GetEnvironmentVariable("WORKCTL_SESSION_CWD");
-        string respJson = QueryWarmIpcRaw(input, input.Length, "pwsh7", sessionCwd, 6, DefaultEndToEndDeadlineMs, ct);
-        if (string.IsNullOrWhiteSpace(respJson))
-            return list;
-
-        try
-        {
-            using JsonDocument doc = JsonDocument.Parse(respJson);
-            JsonElement root = doc.RootElement;
-            if (!root.TryGetProperty("ok", out JsonElement okEl) || !okEl.GetBoolean())
-                return list;
-            if (!root.TryGetProperty("data", out JsonElement dataEl) || dataEl.ValueKind != JsonValueKind.Object)
-                return list;
-
-            int replaceStart = dataEl.TryGetProperty("replaceStart", out JsonElement rsEl) ? rsEl.GetInt32() : input.Length;
-            int replaceLen = dataEl.TryGetProperty("replaceLength", out JsonElement rlEl) ? rlEl.GetInt32() : 0;
-            if (replaceStart < 0 || replaceStart > input.Length)
-                return list;
-
-            if (dataEl.TryGetProperty("candidates", out JsonElement cands) && cands.ValueKind == JsonValueKind.Array)
-            {
-                // Hoist predictionSessionId ONCE per GetSuggestion call so all candidates in this batch
-                // share one predictionSessionId while keeping distinct per-candidate suggestionIds.
-                string predSessId = "ps-" + Guid.NewGuid().ToString("N").Substring(0, 8);
-                int idx = 0;
-                foreach (JsonElement cand in cands.EnumerateArray())
-                {
-                    if (ct.IsCancellationRequested || list.Count >= 4) break;
-                    if (cand.TryGetProperty("isDestructive", out JsonElement destEl) && destEl.GetBoolean())
-                        continue;
-
-                    string insertText = cand.TryGetProperty("insertText", out JsonElement itEl) ? itEl.GetString() : null;
-                    if (string.IsNullOrEmpty(insertText)) continue;
-
-                    int end = Math.Min(input.Length, replaceStart + Math.Max(0, replaceLen));
-                    string candidateLine = input.Substring(0, replaceStart) + insertText + input.Substring(end);
-
-                    if (candidateLine.StartsWith(input, StringComparison.OrdinalIgnoreCase) &&
-                        candidateLine.Length > input.Length &&
-                        candidateLine.IndexOf('\n') < 0 &&
-                        candidateLine.IndexOf('\r') < 0)
-                    {
-                        string tip = cand.TryGetProperty("description", out JsonElement descEl) && descEl.ValueKind == JsonValueKind.String
-                            ? descEl.GetString()
-                            : (cand.TryGetProperty("reason", out JsonElement rEl) && rEl.ValueKind == JsonValueKind.String ? rEl.GetString() : "WorkCtl");
-                        string toolId = cand.TryGetProperty("toolId", out JsonElement tEl) && tEl.ValueKind == JsonValueKind.String ? tEl.GetString() : "";
-                        string category = cand.TryGetProperty("category", out JsonElement catEl) && catEl.ValueKind == JsonValueKind.String ? catEl.GetString() : "Command";
-                        string sugId = predSessId + "-" + idx.ToString();
-                        idx++;
-
-                        lock (_corrLock)
-                        {
-                            if (!_returnedSuggestions.ContainsKey(candidateLine))
-                            {
-                                _returnedOrder.Enqueue(candidateLine);
-                            }
-                            _returnedSuggestions[candidateLine] = (predSessId, sugId, toolId, category);
-                            while (_returnedOrder.Count > 32)
-                            {
-                                string oldest = _returnedOrder.Dequeue();
-                                if (!string.Equals(oldest, candidateLine, StringComparison.OrdinalIgnoreCase))
-                                    _returnedSuggestions.Remove(oldest);
-                            }
-                        }
-                        list.Add(new PredictiveSuggestion(candidateLine, tip));
-                    }
-                }
-            }
-        }
-        catch
-        {
-            // Never throw from ICommandPredictor; fail silent so PSReadLine stays responsive.
-        }
-        return list;
-    }
-
-    private static async Task<bool> ReadExactAsync(System.IO.Stream stream, byte[] buffer, int count, CancellationToken ct)
-    {
-        int offset = 0;
-        while (offset < count)
-        {
-            int n = await stream.ReadAsync(buffer, offset, count - offset, ct).ConfigureAwait(false);
-            if (n <= 0) return false;
-            offset += n;
-        }
-        return true;
-    }
-
-    private void SendStructuralFeedbackAsync(string eventKind, string catalogCommandId, string suggestionId, string category, string predictionSessionId)
-    {
-        if (!_feedbackEnabled || string.IsNullOrWhiteSpace(catalogCommandId)) return;
-
-        string pipeName = Environment.GetEnvironmentVariable("WORKCTL_IPC_PIPE");
-        string sessionId = Environment.GetEnvironmentVariable("WORKCTL_SESSION_ID");
-        string token = Environment.GetEnvironmentVariable("WORKCTL_INTELLIGENCE_TOKEN");
-        if (string.IsNullOrWhiteSpace(pipeName) || string.IsNullOrWhiteSpace(sessionId) || string.IsNullOrWhiteSpace(token))
-            return;
-
-        _ = Task.Run(async () =>
-        {
-            using var cts = new CancellationTokenSource(35);
-            try
-            {
-                using var pipe = new NamedPipeClientStream(".", pipeName, PipeDirection.InOut, PipeOptions.Asynchronous);
-                await pipe.ConnectAsync(cts.Token).ConfigureAwait(false);
-                string reqJson = JsonSerializer.Serialize(new
-                {
-                    protocolVersion = 1,
-                    requestId = "fb-" + Guid.NewGuid().ToString("N").Substring(0, 10),
-                    command = "intelligence.feedback",
-                    targetSessionId = sessionId,
-                    arguments = new Dictionary<string, string>
-                    {
-                        ["sessionToken"] = token,
-                        ["eventKind"] = eventKind,
-                        ["catalogCommandId"] = catalogCommandId,
-                        ["suggestionId"] = suggestionId ?? string.Empty,
-                        ["suggestionCategory"] = category ?? string.Empty,
-                        ["predictionSessionId"] = predictionSessionId ?? string.Empty
-                    }
-                });
-                byte[] reqBytes = Encoding.UTF8.GetBytes(reqJson);
-                byte[] frame = new byte[4 + reqBytes.Length];
-                Buffer.BlockCopy(BitConverter.GetBytes(reqBytes.Length), 0, frame, 0, 4);
-                Buffer.BlockCopy(reqBytes, 0, frame, 4, reqBytes.Length);
-                await pipe.WriteAsync(frame, 0, frame.Length, cts.Token).ConfigureAwait(false);
-            }
-            catch { }
-        });
-    }
-
-    public bool CanAcceptFeedback(PredictionClient client, PredictorFeedbackKind feedback) => _feedbackEnabled;
-    public void OnSuggestionDisplayed(PredictionClient client, uint session, int countOrIndex) { }
-    public void OnSuggestionAccepted(PredictionClient client, uint session, string acceptedSuggestion)
-    {
-        if (!_feedbackEnabled || string.IsNullOrWhiteSpace(acceptedSuggestion)) return;
-        (string PredictionSessionId, string SuggestionId, string ToolId, string Category) meta;
-        lock (_corrLock)
-        {
-            if (!_returnedSuggestions.TryGetValue(acceptedSuggestion, out meta))
-                return; // Only attribute suggestions actually returned by WorkCtlNativePredictor.
-            if (!_acceptedSuggestionIds.Add(meta.SuggestionId))
-                return; // Deduplicate duplicate acceptance callbacks for the same suggestionId.
-            _acceptedOrder.Enqueue(meta.SuggestionId);
-            while (_acceptedOrder.Count > 64)
-            {
-                string oldSug = _acceptedOrder.Dequeue();
-                _acceptedSuggestionIds.Remove(oldSug);
-            }
-            _lastAccepted = (acceptedSuggestion, meta.PredictionSessionId, meta.SuggestionId, meta.ToolId, meta.Category);
-        }
-        SendStructuralFeedbackAsync("Accepted", meta.ToolId, meta.SuggestionId, meta.Category, meta.PredictionSessionId);
-    }
-    public void OnCommandLineAccepted(PredictionClient client, IReadOnlyList<string> history) { }
-    public void OnCommandLineExecuted(PredictionClient client, string commandLine, bool success)
-    {
-        if (!_feedbackEnabled || string.IsNullOrWhiteSpace(commandLine)) return;
-        (string CommandLine, string PredictionSessionId, string SuggestionId, string ToolId, string Category)? corr;
-        lock (_corrLock)
-        {
-            corr = _lastAccepted;
-            _lastAccepted = null;
-        }
-        if (!corr.HasValue) return;
-
-        // Require exact match or whitespace-delimited argument extension; abstain on bare prefix overlap
-        // (e.g. "workctl do" must NOT attribute execution of "workctl doctor").
-        string execTrim = commandLine.Trim();
-        string accTrim = corr.Value.CommandLine.Trim();
-        if (string.IsNullOrEmpty(accTrim)) return;
-
-        bool exactMatch = string.Equals(execTrim, accTrim, StringComparison.OrdinalIgnoreCase);
-        bool spaceBoundaryExtension = !exactMatch &&
-            execTrim.Length > accTrim.Length &&
-            execTrim.StartsWith(accTrim, StringComparison.OrdinalIgnoreCase) &&
-            char.IsWhiteSpace(execTrim[accTrim.Length]);
-
-        if (!exactMatch && !spaceBoundaryExtension)
-            return;
-
-        if (spaceBoundaryExtension)
-        {
-            SendStructuralFeedbackAsync("EditedAfterAcceptance", corr.Value.ToolId, corr.Value.SuggestionId, corr.Value.Category, corr.Value.PredictionSessionId);
-        }
-        SendStructuralFeedbackAsync(success ? "Succeeded" : "Failed", corr.Value.ToolId, corr.Value.SuggestionId, corr.Value.Category, corr.Value.PredictionSessionId);
+    try {
+        Add-Type -Path $workctlPredictorDll -ErrorAction Stop
+    } catch {
+        $global:WorkCtlPredictorStatus = 'UnavailableLoadFailed'
+        return
     }
 }
-'@
-Add-Type -TypeDefinition $predictorCode -Language CSharp
-}
-
-$predictorInstance = [WorkCtlNativePredictor]::new(${{feedbackBool}})
-try {
-    [System.Management.Automation.Subsystem.SubsystemManager]::UnregisterSubsystem(
-        [System.Management.Automation.Subsystem.SubsystemKind]::CommandPredictor,
-        $predictorInstance.Id)
-} catch {}
-
-[System.Management.Automation.Subsystem.SubsystemManager]::RegisterSubsystem(
-    [System.Management.Automation.Subsystem.SubsystemKind]::CommandPredictor,
-    $predictorInstance)
 
 try {
+    $null = [WorkCtlNativePredictor]::RegisterOrReplace(${{feedbackBool}})
     if (Get-Module -Name PSReadLine -ErrorAction SilentlyContinue) {
         Set-PSReadLineOption -PredictionSource HistoryAndPlugin -ErrorAction SilentlyContinue
     }
-} catch {}
-$global:WorkCtlPredictorStatus = 'Registered'
+    $global:WorkCtlPredictorStatus = 'Registered'
+} catch {
+    $global:WorkCtlPredictorStatus = 'UnavailableRegistrationFailed'
+}
 """;
     }
 
