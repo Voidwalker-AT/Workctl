@@ -44,7 +44,8 @@ public sealed record AssistantContextPacket(
     string? TruncationSummary,
     string? WindowId = null,
     string? WorkspaceId = null,
-    string? SessionId = null);
+    string? SessionId = null,
+    string RetrievalRoute = "Adaptive");
 
 /// <summary>
 /// Deterministic lightweight token estimator for local small-context models (2K–4K num_ctx).
@@ -153,12 +154,20 @@ public static class LightweightBm25Retriever
         "how", "do", "i", "my", "me", "what", "why", "can", "with", "this", "that", "it", "and", "or"
     };
 
+    private static readonly Regex ErrorCodeOrFlagRegex = new(@"^(?:--?[a-z0-9\-]+|[a-z]{1,4}\d{3,5})$", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+    private static readonly HashSet<string> KnownProviders = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "ulvo", "utavo", "workctl", "wsctl", "git", "dotnet", "python", "node", "npm", "cargo", "rust", "pwsh", "winget", "scoop", "rg", "fd"
+    };
+
     public static IReadOnlyList<RagSnippet> Retrieve(
         string query,
         string? activeProjectScope = null,
         IEnumerable<RagDocumentChunk>? extraProjectChunks = null,
         int topK = 4,
-        double minScore = 0.25)
+        double minScore = 0.25,
+        string? activeRuntimeHint = null,
+        bool suppressDuplicateTools = true)
     {
         if (string.IsNullOrWhiteSpace(query) || topK <= 0)
             return [];
@@ -166,6 +175,9 @@ public static class LightweightBm25Retriever
         List<string> queryTerms = Tokenize(query);
         if (queryTerms.Count == 0)
             return [];
+
+        var distinctQueryTerms = queryTerms.Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+        var queryProviders = distinctQueryTerms.Where(t => KnownProviders.Contains(t)).ToHashSet(StringComparer.OrdinalIgnoreCase);
 
         var corpus = new List<RagDocumentChunk>(GuideCatalog.All.Count + 64);
 
@@ -248,29 +260,88 @@ public static class LightweightBm25Retriever
             foreach (string t in toks)
                 tf[t] = tf.TryGetValue(t, out int c) ? c + 1 : 1;
 
+            RagDocumentChunk doc = corpus[i];
             double score = 0.0;
-            foreach (string qt in queryTerms.Distinct(StringComparer.OrdinalIgnoreCase))
+            foreach (string qt in distinctQueryTerms)
             {
                 if (!tf.TryGetValue(qt, out int freq))
                     continue;
                 int docFreq = df.TryGetValue(qt, out int d) ? d : 0;
                 double idf = Math.Log(1.0 + (n - docFreq + 0.5) / (docFreq + 0.5));
                 double denom = freq + k1 * (1.0 - b + b * (toks.Count / avgdl));
-                score += idf * ((freq * (k1 + 1.0)) / denom);
+                double termScore = idf * ((freq * (k1 + 1.0)) / denom);
+
+                // Boost exact error-code or flag matches
+                if (ErrorCodeOrFlagRegex.IsMatch(qt))
+                    termScore *= 1.45;
+                score += termScore;
+            }
+
+            // Exact provider-name match boost & runtime-mismatch penalty
+            string docFamily = ExtractToolFamily(doc.SourceId);
+            if (queryProviders.Count > 0)
+            {
+                if (queryProviders.Contains(docFamily))
+                    score += 1.5;
+                else if (KnownProviders.Contains(docFamily) && string.IsNullOrWhiteSpace(doc.ProjectScope))
+                    score *= 0.35; // Suppress unrelated provider docs when query names a specific provider
+            }
+            else if (!string.IsNullOrWhiteSpace(activeRuntimeHint) && KnownProviders.Contains(docFamily))
+            {
+                bool matchesRuntime = string.Equals(docFamily, activeRuntimeHint, StringComparison.OrdinalIgnoreCase) ||
+                                      (activeRuntimeHint == "node" && docFamily == "npm") ||
+                                      (activeRuntimeHint == "rust" && docFamily == "cargo");
+                if (matchesRuntime)
+                    score += 0.6;
+                else if (docFamily is "dotnet" or "python" or "npm" or "node" or "cargo")
+                    score *= 0.3;
+            }
+
+            // Boost project-scoped chunks belonging to the active project
+            if (!string.IsNullOrWhiteSpace(doc.ProjectScope) &&
+                !string.IsNullOrWhiteSpace(activeProjectScope) &&
+                string.Equals(doc.ProjectScope.Trim(), activeProjectScope.Trim(), StringComparison.OrdinalIgnoreCase))
+            {
+                score += 1.25;
             }
 
             if (score >= minScore)
             {
-                RagDocumentChunk doc = corpus[i];
                 scored.Add(new RagSnippet(doc.SourceId, doc.SourceKind, doc.Title, doc.Content, Math.Round(score, 3), doc.ProjectScope));
             }
         }
 
-        return scored
+        IEnumerable<RagSnippet> ordered = scored
             .OrderByDescending(s => s.Bm25Score)
-            .ThenBy(s => s.SourceId, StringComparer.OrdinalIgnoreCase)
-            .Take(topK)
-            .ToList();
+            .ThenBy(s => s.SourceId, StringComparer.OrdinalIgnoreCase);
+
+        if (!suppressDuplicateTools)
+            return ordered.Take(topK).ToList();
+
+        var deduped = new List<RagSnippet>(topK);
+        var familyCounts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        foreach (RagSnippet item in ordered)
+        {
+            string family = ExtractToolFamily(item.SourceId);
+            int cur = familyCounts.TryGetValue(family, out int cnt) ? cnt : 0;
+            if (cur >= 2 && string.IsNullOrWhiteSpace(item.ProjectScope))
+                continue;
+            deduped.Add(item);
+            familyCounts[family] = cur + 1;
+            if (deduped.Count >= topK)
+                break;
+        }
+        return deduped;
+    }
+
+    private static string ExtractToolFamily(string sourceId)
+    {
+        if (string.IsNullOrWhiteSpace(sourceId))
+            return string.Empty;
+        int colon = sourceId.IndexOf(':');
+        string rest = colon >= 0 ? sourceId[(colon + 1)..] : sourceId;
+        int dot = rest.IndexOf('.');
+        return dot >= 0 ? rest[..dot] : rest;
     }
 
     internal static List<string> Tokenize(string text)
@@ -312,7 +383,9 @@ public static class AssistantContextPacketBuilder
         bool enableLightweightRag = true,
         int budgetChars = 2000,
         string? rawFileExcerpt = null,
-        IEnumerable<RagDocumentChunk>? extraProjectChunks = null)
+        IEnumerable<RagDocumentChunk>? extraProjectChunks = null,
+        AssistantIntent? intentOverride = null,
+        bool useLegacyR81BRetrieval = false)
     {
         int clampedBudget = Math.Clamp(budgetChars, 500, 8000);
         int totalRedactions = 0;
@@ -320,6 +393,8 @@ public static class AssistantContextPacketBuilder
 
         string safeQuery = AssistantPromptSanitizer.RedactAndSanitizeUntrustedText(query, out int qRed);
         totalRedactions += qRed;
+        AssistantIntent effectiveIntent = intentOverride ?? AssistantIntentClassifier.Classify(safeQuery, context);
+        string? runtimeHint = InferRuntimeHint(context);
 
         var facts = new List<string>
         {
@@ -371,16 +446,74 @@ public static class AssistantContextPacketBuilder
         int excerptBudget = Math.Max(0, clampedBudget - usedChars - ragBudget);
 
         var snippets = new List<RagSnippet>();
+        string retrievalRoute = "Disabled";
         if (enableLightweightRag)
         {
             IEnumerable<RagDocumentChunk>? safeExtraChunks = extraProjectChunks?
                 .Where(c => !AssistantPromptSanitizer.IsSecretFilePath(c.SourceId));
 
-            IReadOnlyList<RagSnippet> rawHits = LightweightBm25Retriever.Retrieve(
-                safeQuery,
-                activeProjectScope: projectId,
-                extraProjectChunks: safeExtraChunks,
-                topK: 4);
+            IReadOnlyList<RagSnippet> rawHits = Array.Empty<RagSnippet>();
+            if (useLegacyR81BRetrieval)
+            {
+                retrievalRoute = "LegacyR81BBm25";
+                rawHits = LightweightBm25Retriever.Retrieve(
+                    safeQuery,
+                    activeProjectScope: projectId,
+                    extraProjectChunks: safeExtraChunks,
+                    topK: 4,
+                    minScore: 0.25,
+                    activeRuntimeHint: null,
+                    suppressDuplicateTools: false);
+            }
+            else if (effectiveIntent is AssistantIntent.Greeting or AssistantIntent.Conversation or AssistantIntent.Unsupported or AssistantIntent.Ambiguous)
+            {
+                retrievalRoute = "SkippedNoRetrieval";
+            }
+            else if (effectiveIntent == AssistantIntent.CodeExplanation && !string.IsNullOrWhiteSpace(rawFileExcerpt))
+            {
+                retrievalRoute = "ExcerptFocused";
+                if (safeExtraChunks is not null)
+                {
+                    var extraList = safeExtraChunks.ToList();
+                    if (extraList.Count > 0)
+                    {
+                        rawHits = LightweightBm25Retriever.Retrieve(
+                            safeQuery,
+                            activeProjectScope: projectId,
+                            extraProjectChunks: extraList,
+                            topK: 2,
+                            minScore: 1.25,
+                            activeRuntimeHint: runtimeHint,
+                            suppressDuplicateTools: true)
+                            .Where(s => !string.IsNullOrWhiteSpace(s.ProjectScope))
+                            .ToList();
+                    }
+                }
+            }
+            else if (effectiveIntent is AssistantIntent.Troubleshooting or AssistantIntent.RuntimeDiagnosis or AssistantIntent.VerificationInterpretation)
+            {
+                retrievalRoute = "HighPrecisionDiagnosis";
+                rawHits = LightweightBm25Retriever.Retrieve(
+                    safeQuery,
+                    activeProjectScope: projectId,
+                    extraProjectChunks: safeExtraChunks,
+                    topK: 2,
+                    minScore: 1.15,
+                    activeRuntimeHint: runtimeHint,
+                    suppressDuplicateTools: true);
+            }
+            else
+            {
+                retrievalRoute = "AdaptiveBm25";
+                rawHits = LightweightBm25Retriever.Retrieve(
+                    safeQuery,
+                    activeProjectScope: projectId,
+                    extraProjectChunks: safeExtraChunks,
+                    topK: 3,
+                    minScore: 1.15,
+                    activeRuntimeHint: runtimeHint,
+                    suppressDuplicateTools: true);
+            }
 
             int ragUsed = 0;
             foreach (RagSnippet hit in rawHits)
@@ -450,7 +583,25 @@ public static class AssistantContextPacketBuilder
             TruncationSummary: truncations.Count == 0 ? null : string.Join(", ", truncations),
             WindowId: requestContext?.WindowId,
             WorkspaceId: requestContext?.WorkspaceId,
-            SessionId: requestContext?.SessionId);
+            SessionId: requestContext?.SessionId,
+            RetrievalRoute: retrievalRoute);
+    }
+
+    private static string? InferRuntimeHint(WorkstationContextSnapshot context)
+    {
+        string cat = context.DetectedProjectCategory ?? string.Empty;
+        string ext = context.SelectedFileExtension ?? string.Empty;
+        if (cat.Contains("rust", StringComparison.OrdinalIgnoreCase) || ext.Equals(".rs", StringComparison.OrdinalIgnoreCase))
+            return "cargo";
+        if (cat.Contains("python", StringComparison.OrdinalIgnoreCase) || ext.Equals(".py", StringComparison.OrdinalIgnoreCase))
+            return "python";
+        if (cat.Contains("node", StringComparison.OrdinalIgnoreCase) || cat.Contains("typescript", StringComparison.OrdinalIgnoreCase) ||
+            ext.Equals(".ts", StringComparison.OrdinalIgnoreCase) || ext.Equals(".js", StringComparison.OrdinalIgnoreCase))
+            return "npm";
+        if (cat.Contains("dotnet", StringComparison.OrdinalIgnoreCase) || cat.Contains(".net", StringComparison.OrdinalIgnoreCase) ||
+            ext.Equals(".cs", StringComparison.OrdinalIgnoreCase) || ext.Equals(".csproj", StringComparison.OrdinalIgnoreCase))
+            return "dotnet";
+        return null;
     }
 
     public static bool IsStale(

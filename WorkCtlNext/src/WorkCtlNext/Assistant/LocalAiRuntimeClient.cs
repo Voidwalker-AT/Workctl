@@ -50,7 +50,15 @@ public sealed record LocalLlmCallResult(
     double TotalMs,
     string ModelUsed,
     LocalLlmApiProfile ProfileUsed,
-    int ChunksReceived = 0);
+    int ChunksReceived = 0,
+    int? PromptTokens = null,
+    int? CompletionTokens = null,
+    double? TokensPerSecond = null);
+
+public sealed record OllamaLoadedModelInfo(
+    string Name,
+    long SizeBytes,
+    long SizeVramBytes);
 
 /// <summary>
 /// Process-wide single-flight concurrency gate with bounded waiting queue (default max 2 waiters)
@@ -433,7 +441,8 @@ public sealed class LocalAiRuntimeClient : IStreamingLocalLlmClient, IDisposable
                         firstTokenTimeout, stallTimeout, onTokenDelta, sw, cancellationToken, overallCts.Token).ConfigureAwait(false)
                     : await ExecuteOpenAiCompatibleAsync(
                         endpoint, model, systemPrompt, userPrompt, maxTokens,
-                        stream, firstTokenTimeout, stallTimeout, onTokenDelta, sw, cancellationToken, overallCts.Token).ConfigureAwait(false);
+                        stream, options?.JsonSchemaFormat ?? AssistantJsonSchema,
+                        firstTokenTimeout, stallTimeout, onTokenDelta, sw, cancellationToken, overallCts.Token).ConfigureAwait(false);
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
@@ -643,13 +652,14 @@ public sealed class LocalAiRuntimeClient : IStreamingLocalLlmClient, IDisposable
                                   msg.TryGetProperty("content", out JsonElement c)
                     ? c.GetString()
                     : null;
+                ExtractOllamaUsage(doc.RootElement, out int? promptTok, out int? compTok, out double? tokPerSec);
                 if (string.IsNullOrWhiteSpace(content))
                 {
                     return new LocalLlmCallResult(false, null, LocalLlmFailureCategory.InvalidResponse,
-                        "Empty content from Ollama non-streaming response.", ttft, sw.Elapsed.TotalMilliseconds, model, LocalLlmApiProfile.OllamaNative);
+                        "Empty content from Ollama non-streaming response.", ttft, sw.Elapsed.TotalMilliseconds, model, LocalLlmApiProfile.OllamaNative, 0, promptTok, compTok, tokPerSec);
                 }
                 onTokenDelta?.Invoke(content);
-                return new LocalLlmCallResult(true, content, LocalLlmFailureCategory.None, null, ttft, sw.Elapsed.TotalMilliseconds, model, LocalLlmApiProfile.OllamaNative, 1);
+                return new LocalLlmCallResult(true, content, LocalLlmFailureCategory.None, null, ttft, sw.Elapsed.TotalMilliseconds, model, LocalLlmApiProfile.OllamaNative, 1, promptTok, compTok, tokPerSec);
             }
 
             await using Stream bodyStream = await resp.Content.ReadAsStreamAsync(overallCt).ConfigureAwait(false);
@@ -657,6 +667,9 @@ public sealed class LocalAiRuntimeClient : IStreamingLocalLlmClient, IDisposable
             var sb = new StringBuilder();
             double? ttftMs = null;
             int chunks = 0;
+            int? streamPromptTokens = null;
+            int? streamCompletionTokens = null;
+            double? streamTokensPerSec = null;
 
             while (true)
             {
@@ -714,6 +727,7 @@ public sealed class LocalAiRuntimeClient : IStreamingLocalLlmClient, IDisposable
                 if (doc.RootElement.TryGetProperty("done", out JsonElement doneEl) &&
                     doneEl.ValueKind == JsonValueKind.True)
                 {
+                    ExtractOllamaUsage(doc.RootElement, out streamPromptTokens, out streamCompletionTokens, out streamTokensPerSec);
                     break;
                 }
             }
@@ -722,11 +736,74 @@ public sealed class LocalAiRuntimeClient : IStreamingLocalLlmClient, IDisposable
             if (string.IsNullOrWhiteSpace(finalContent))
             {
                 return new LocalLlmCallResult(false, null, LocalLlmFailureCategory.InvalidResponse,
-                    "Ollama stream completed with empty content.", ttftMs, sw.Elapsed.TotalMilliseconds, model, LocalLlmApiProfile.OllamaNative, chunks);
+                    "Ollama stream completed with empty content.", ttftMs, sw.Elapsed.TotalMilliseconds, model, LocalLlmApiProfile.OllamaNative, chunks,
+                    streamPromptTokens, streamCompletionTokens, streamTokensPerSec);
             }
 
             return new LocalLlmCallResult(true, finalContent, LocalLlmFailureCategory.None, null,
-                ttftMs, sw.Elapsed.TotalMilliseconds, model, LocalLlmApiProfile.OllamaNative, chunks);
+                ttftMs, sw.Elapsed.TotalMilliseconds, model, LocalLlmApiProfile.OllamaNative, chunks,
+                streamPromptTokens, streamCompletionTokens, streamTokensPerSec);
+        }
+    }
+
+    private static void ExtractOllamaUsage(JsonElement root, out int? promptTokens, out int? completionTokens, out double? tokensPerSecond)
+    {
+        promptTokens = root.TryGetProperty("prompt_eval_count", out JsonElement p) && p.TryGetInt32(out int pv) ? pv : null;
+        completionTokens = root.TryGetProperty("eval_count", out JsonElement c) && c.TryGetInt32(out int cv) ? cv : null;
+        tokensPerSecond = null;
+        if (completionTokens.HasValue &&
+            root.TryGetProperty("eval_duration", out JsonElement d) &&
+            d.TryGetInt64(out long ns) &&
+            ns > 0)
+        {
+            tokensPerSecond = Math.Round(completionTokens.Value / (ns / 1_000_000_000.0), 2);
+        }
+    }
+
+    public async Task<IReadOnlyList<OllamaLoadedModelInfo>> GetLoadedOllamaModelsAsync(CancellationToken cancellationToken = default)
+    {
+        Uri endpoint;
+        LocalLlmApiProfile profile;
+        HttpClient http;
+        lock (_configSync)
+        {
+            if (_disposed)
+                return Array.Empty<OllamaLoadedModelInfo>();
+            endpoint = _endpoint;
+            profile = ResolveEffectiveProfile(_endpoint, _apiProfile);
+            http = _http;
+        }
+
+        if (profile != LocalLlmApiProfile.OllamaNative || !endpoint.IsLoopback)
+            return Array.Empty<OllamaLoadedModelInfo>();
+
+        try
+        {
+            Uri psUri = new UriBuilder(endpoint) { Path = "/api/ps", Query = string.Empty }.Uri;
+            using CancellationTokenSource cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            cts.CancelAfter(TimeSpan.FromSeconds(4));
+            using HttpResponseMessage resp = await http.GetAsync(psUri, cts.Token).ConfigureAwait(false);
+            if (!resp.IsSuccessStatusCode)
+                return Array.Empty<OllamaLoadedModelInfo>();
+            string raw = await resp.Content.ReadAsStringAsync(cts.Token).ConfigureAwait(false);
+            using JsonDocument doc = JsonDocument.Parse(raw);
+            if (!doc.RootElement.TryGetProperty("models", out JsonElement models) || models.ValueKind != JsonValueKind.Array)
+                return Array.Empty<OllamaLoadedModelInfo>();
+
+            var list = new List<OllamaLoadedModelInfo>();
+            foreach (JsonElement item in models.EnumerateArray())
+            {
+                string name = item.TryGetProperty("name", out JsonElement n) ? (n.GetString() ?? string.Empty) : string.Empty;
+                long size = item.TryGetProperty("size", out JsonElement s) && s.TryGetInt64(out long sv) ? sv : 0;
+                long vram = item.TryGetProperty("size_vram", out JsonElement v) && v.TryGetInt64(out long vv) ? vv : 0;
+                if (!string.IsNullOrWhiteSpace(name))
+                    list.Add(new OllamaLoadedModelInfo(name, size, vram));
+            }
+            return list;
+        }
+        catch
+        {
+            return Array.Empty<OllamaLoadedModelInfo>();
         }
     }
 
@@ -737,6 +814,7 @@ public sealed class LocalAiRuntimeClient : IStreamingLocalLlmClient, IDisposable
         string userPrompt,
         int maxTokens,
         bool stream,
+        object? jsonSchemaFormat,
         TimeSpan firstTokenTimeout,
         TimeSpan stallTimeout,
         Action<string>? onTokenDelta,
@@ -745,19 +823,33 @@ public sealed class LocalAiRuntimeClient : IStreamingLocalLlmClient, IDisposable
         CancellationToken overallCt)
     {
         bool isQwen3 = IsQwen3Model(model);
-        var payload = new
+        var payload = new Dictionary<string, object?>
         {
-            model,
-            temperature = isQwen3 ? 0.7 : 0.0,
-            top_p = isQwen3 ? 0.8 : 1.0,
-            max_tokens = maxTokens,
-            stream,
-            messages = new object[]
+            ["model"] = model,
+            ["temperature"] = isQwen3 ? 0.7 : 0.2,
+            ["top_p"] = isQwen3 ? 0.8 : 0.9,
+            ["max_tokens"] = maxTokens,
+            ["stream"] = stream,
+            ["messages"] = new object[]
             {
                 new { role = "system", content = systemPrompt },
                 new { role = "user", content = userPrompt }
             }
         };
+
+        if (jsonSchemaFormat is not null)
+        {
+            payload["response_format"] = new
+            {
+                type = "json_schema",
+                json_schema = new
+                {
+                    name = "workctl_assistant_response",
+                    strict = true,
+                    schema = jsonSchemaFormat
+                }
+            };
+        }
 
         using var req = new HttpRequestMessage(HttpMethod.Post, endpoint)
         {
@@ -802,10 +894,11 @@ public sealed class LocalAiRuntimeClient : IStreamingLocalLlmClient, IDisposable
                     msg.TryGetProperty("content", out JsonElement contentEl))
                 {
                     string? text = contentEl.GetString();
+                    ExtractOpenAiUsage(doc.RootElement, out int? oaiPrompt, out int? oaiComp, out double? oaiTps);
                     if (!string.IsNullOrWhiteSpace(text))
                     {
                         onTokenDelta?.Invoke(text);
-                        return new LocalLlmCallResult(true, text, LocalLlmFailureCategory.None, null, ttft, sw.Elapsed.TotalMilliseconds, model, LocalLlmApiProfile.OpenAiCompatible, 1);
+                        return new LocalLlmCallResult(true, text, LocalLlmFailureCategory.None, null, ttft, sw.Elapsed.TotalMilliseconds, model, LocalLlmApiProfile.OpenAiCompatible, 1, oaiPrompt, oaiComp, oaiTps);
                     }
                 }
                 return new LocalLlmCallResult(false, null, LocalLlmFailureCategory.InvalidResponse,
@@ -817,6 +910,9 @@ public sealed class LocalAiRuntimeClient : IStreamingLocalLlmClient, IDisposable
             var sb = new StringBuilder();
             double? ttftMs = null;
             int chunks = 0;
+            int? oaiPromptTokens = null;
+            int? oaiCompTokens = null;
+            double? oaiTokPerSec = null;
 
             while (true)
             {
@@ -861,6 +957,11 @@ public sealed class LocalAiRuntimeClient : IStreamingLocalLlmClient, IDisposable
                     break;
 
                 using JsonDocument doc = JsonDocument.Parse(data);
+                ExtractOpenAiUsage(doc.RootElement, out int? pTok, out int? cTok, out double? tps);
+                if (pTok.HasValue) oaiPromptTokens = pTok;
+                if (cTok.HasValue) oaiCompTokens = cTok;
+                if (tps.HasValue) oaiTokPerSec = tps;
+
                 if (doc.RootElement.TryGetProperty("choices", out JsonElement choices) &&
                     choices.ValueKind == JsonValueKind.Array &&
                     choices.GetArrayLength() > 0 &&
@@ -882,11 +983,36 @@ public sealed class LocalAiRuntimeClient : IStreamingLocalLlmClient, IDisposable
             if (string.IsNullOrWhiteSpace(finalContent))
             {
                 return new LocalLlmCallResult(false, null, LocalLlmFailureCategory.InvalidResponse,
-                    "OpenAI-compatible SSE stream returned empty content.", ttftMs, sw.Elapsed.TotalMilliseconds, model, LocalLlmApiProfile.OpenAiCompatible, chunks);
+                    "OpenAI-compatible SSE stream returned empty content.", ttftMs, sw.Elapsed.TotalMilliseconds, model, LocalLlmApiProfile.OpenAiCompatible, chunks,
+                    oaiPromptTokens, oaiCompTokens, oaiTokPerSec);
             }
 
             return new LocalLlmCallResult(true, finalContent, LocalLlmFailureCategory.None, null,
-                ttftMs, sw.Elapsed.TotalMilliseconds, model, LocalLlmApiProfile.OpenAiCompatible, chunks);
+                ttftMs, sw.Elapsed.TotalMilliseconds, model, LocalLlmApiProfile.OpenAiCompatible, chunks,
+                oaiPromptTokens, oaiCompTokens, oaiTokPerSec);
+        }
+    }
+
+    private static void ExtractOpenAiUsage(JsonElement root, out int? promptTokens, out int? completionTokens, out double? tokensPerSecond)
+    {
+        promptTokens = null;
+        completionTokens = null;
+        tokensPerSecond = null;
+        if (root.TryGetProperty("usage", out JsonElement usage) && usage.ValueKind == JsonValueKind.Object)
+        {
+            if (usage.TryGetProperty("prompt_tokens", out JsonElement pt) && pt.TryGetInt32(out int ptv))
+                promptTokens = ptv;
+            if (usage.TryGetProperty("completion_tokens", out JsonElement ct) && ct.TryGetInt32(out int ctv))
+                completionTokens = ctv;
+        }
+        if (root.TryGetProperty("timings", out JsonElement timings) && timings.ValueKind == JsonValueKind.Object)
+        {
+            if (timings.TryGetProperty("predicted_per_second", out JsonElement pps) && pps.TryGetDouble(out double ppsVal) && ppsVal > 0)
+                tokensPerSecond = Math.Round(ppsVal, 2);
+            if (!promptTokens.HasValue && timings.TryGetProperty("prompt_n", out JsonElement pn) && pn.TryGetInt32(out int pnv))
+                promptTokens = pnv;
+            if (!completionTokens.HasValue && timings.TryGetProperty("predicted_n", out JsonElement cn) && cn.TryGetInt32(out int cnv))
+                completionTokens = cnv;
         }
     }
 }

@@ -6,8 +6,24 @@ using WorkCtlNext.Intelligence;
 namespace WorkCtlNext.Assistant;
 
 /// <summary>
-/// Read-only host memory probe using Win32 GlobalMemoryStatusEx.
-/// Returns null if the OS measurement is unavailable (never fabricates a RAM figure).
+/// Read-only host memory and GPU VRAM telemetry snapshot.
+/// Never fabricates unavailable metrics; TelemetryReliable is false if GPU VRAM could not be observed.
+/// </summary>
+public sealed record HostResourceSnapshot(
+    long? AvailablePhysicalRamMb,
+    long? TotalPhysicalRamMb,
+    long? AvailableCommitMb,
+    long? GpuBudgetMb,
+    long? GpuCurrentUsageMb,
+    long? GpuAvailableVramMb,
+    string? GpuAdapterName,
+    string TelemetrySource,
+    bool TelemetryReliable);
+
+/// <summary>
+/// Read-only host memory (Win32 GlobalMemoryStatusEx) and GPU VRAM (native DXGI IDXGIAdapter3::QueryVideoMemoryInfo)
+/// probe with zero external runtime dependencies.
+/// Returns null for unavailable OS measurements (never fabricates a RAM or VRAM figure).
 /// </summary>
 public static class SystemResourceProbe
 {
@@ -25,9 +41,93 @@ public static class SystemResourceProbe
         public ulong ullAvailExtendedVirtual;
     }
 
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct DxgiAdapterDesc1
+    {
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)]
+        public string Description;
+        public uint VendorId;
+        public uint DeviceId;
+        public uint SubSysId;
+        public uint Revision;
+        public nuint DedicatedVideoMemory;
+        public nuint DedicatedSystemMemory;
+        public nuint SharedSystemMemory;
+        public long AdapterLuid;
+        public uint Flags;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct DxgiQueryVideoMemoryInfo
+    {
+        public ulong Budget;
+        public ulong CurrentUsage;
+        public ulong AvailableForReservation;
+        public ulong CurrentReservation;
+    }
+
+    [ComImport]
+    [Guid("770aae78-f26f-4dba-a829-253c83d1b387")]
+    [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface IDXGIFactory1
+    {
+        int SetPrivateData(ref Guid name, uint dataSize, IntPtr data);
+        int SetPrivateDataInterface(ref Guid name, IntPtr unknown);
+        int GetPrivateData(ref Guid name, ref uint dataSize, IntPtr data);
+        int GetParent(ref Guid riid, out IntPtr parent);
+        int EnumAdapters(uint adapter, out IntPtr ppAdapter);
+        int MakeWindowAssociation(IntPtr windowHandle, uint flags);
+        int GetWindowAssociation(out IntPtr windowHandle);
+        int CreateSwapChain(IntPtr device, IntPtr desc, out IntPtr swapChain);
+        int CreateSoftwareAdapter(IntPtr module, out IntPtr adapter);
+        [PreserveSig]
+        int EnumAdapters1(uint adapter, out IntPtr ppAdapter);
+        [PreserveSig]
+        int IsCurrent();
+    }
+
+    [ComImport]
+    [Guid("29038f61-3839-4626-91fd-086879011a05")]
+    [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface IDXGIAdapter1
+    {
+        int SetPrivateData(ref Guid name, uint dataSize, IntPtr data);
+        int SetPrivateDataInterface(ref Guid name, IntPtr unknown);
+        int GetPrivateData(ref Guid name, ref uint dataSize, IntPtr data);
+        int GetParent(ref Guid riid, out IntPtr parent);
+        int EnumOutputs(uint output, out IntPtr ppOutput);
+        int GetDesc(IntPtr pDesc);
+        int CheckInterfaceSupport(ref Guid interfaceName, out long umdVersion);
+        [PreserveSig]
+        int GetDesc1(out DxgiAdapterDesc1 pDesc);
+    }
+
+    [ComImport]
+    [Guid("645967A4-1392-4310-A798-8053CE3E93FD")]
+    [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface IDXGIAdapter3
+    {
+        int SetPrivateData(ref Guid name, uint dataSize, IntPtr data);
+        int SetPrivateDataInterface(ref Guid name, IntPtr unknown);
+        int GetPrivateData(ref Guid name, ref uint dataSize, IntPtr data);
+        int GetParent(ref Guid riid, out IntPtr parent);
+        int EnumOutputs(uint output, out IntPtr ppOutput);
+        int GetDesc(IntPtr pDesc);
+        int CheckInterfaceSupport(ref Guid interfaceName, out long umdVersion);
+        int GetDesc1(out DxgiAdapterDesc1 pDesc);
+        int GetDesc2(IntPtr pDesc);
+        int RegisterHardwareContentProtectionTeardownStatusEvent(IntPtr hEvent, out uint cookie);
+        void UnregisterHardwareContentProtectionTeardownStatus(uint cookie);
+        [PreserveSig]
+        int QueryVideoMemoryInfo(uint nodeIndex, uint memorySegmentGroup, out DxgiQueryVideoMemoryInfo pVideoMemoryInfo);
+    }
+
     [DllImport("kernel32.dll", CharSet = CharSet.Auto, SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool GlobalMemoryStatusEx(ref MemoryStatusEx lpBuffer);
+
+    [DllImport("dxgi.dll", ExactSpelling = true)]
+    private static extern int CreateDXGIFactory1(ref Guid riid, out IntPtr ppFactory);
 
     public static long? TryGetAvailablePhysicalMemoryMb()
     {
@@ -41,6 +141,127 @@ public static class SystemResourceProbe
         {
         }
         return null;
+    }
+
+    public static HostResourceSnapshot TryCaptureSnapshot()
+    {
+        long? availPhysMb = null;
+        long? totalPhysMb = null;
+        long? availCommitMb = null;
+        try
+        {
+            var status = new MemoryStatusEx { dwLength = (uint)Marshal.SizeOf<MemoryStatusEx>() };
+            if (GlobalMemoryStatusEx(ref status))
+            {
+                if (status.ullAvailPhys > 0)
+                    availPhysMb = (long)(status.ullAvailPhys / (1024UL * 1024UL));
+                if (status.ullTotalPhys > 0)
+                    totalPhysMb = (long)(status.ullTotalPhys / (1024UL * 1024UL));
+                if (status.ullAvailPageFile > 0)
+                    availCommitMb = (long)(status.ullAvailPageFile / (1024UL * 1024UL));
+            }
+        }
+        catch
+        {
+        }
+
+        (long? budgetMb, long? usageMb, long? availVramMb, string? adapterName) = TryQueryDxgiPrimaryGpuVram();
+        bool gpuReliable = budgetMb.HasValue && usageMb.HasValue && availVramMb.HasValue && budgetMb.Value > 0;
+        string source = gpuReliable ? "Win32GlobalMemoryStatusEx+DXGIAdapter3" : "Win32GlobalMemoryStatusExOnly";
+
+        return new HostResourceSnapshot(
+            AvailablePhysicalRamMb: availPhysMb,
+            TotalPhysicalRamMb: totalPhysMb,
+            AvailableCommitMb: availCommitMb,
+            GpuBudgetMb: budgetMb,
+            GpuCurrentUsageMb: usageMb,
+            GpuAvailableVramMb: availVramMb,
+            GpuAdapterName: adapterName,
+            TelemetrySource: source,
+            TelemetryReliable: gpuReliable && availPhysMb.HasValue);
+    }
+
+    private static (long? BudgetMb, long? UsageMb, long? AvailMb, string? AdapterName) TryQueryDxgiPrimaryGpuVram()
+    {
+        if (!OperatingSystem.IsWindows())
+            return (null, null, null, null);
+
+        IntPtr factoryPtr = IntPtr.Zero;
+        try
+        {
+            Guid factoryGuid = typeof(IDXGIFactory1).GUID;
+            int hr = CreateDXGIFactory1(ref factoryGuid, out factoryPtr);
+            if (hr != 0 || factoryPtr == IntPtr.Zero)
+                return (null, null, null, null);
+
+            var factory = (IDXGIFactory1)Marshal.GetObjectForIUnknown(factoryPtr);
+            ulong bestDedicated = 0;
+            long? bestBudgetMb = null;
+            long? bestUsageMb = null;
+            long? bestAvailMb = null;
+            string? bestName = null;
+
+            for (uint i = 0; i < 8; i++)
+            {
+                IntPtr adapterPtr = IntPtr.Zero;
+                int enumHr = factory.EnumAdapters1(i, out adapterPtr);
+                if (enumHr != 0 || adapterPtr == IntPtr.Zero)
+                    break;
+
+                try
+                {
+                    var adapter1 = (IDXGIAdapter1)Marshal.GetObjectForIUnknown(adapterPtr);
+                    if (adapter1.GetDesc1(out DxgiAdapterDesc1 desc) != 0)
+                        continue;
+
+                    // Skip software/WARP adapters (DXGI_ADAPTER_FLAG_SOFTWARE = 2).
+                    if ((desc.Flags & 2U) != 0)
+                        continue;
+
+                    ulong dedicated = desc.DedicatedVideoMemory;
+                    if (dedicated == 0 || dedicated < bestDedicated)
+                        continue;
+
+                    Guid adapter3Guid = typeof(IDXGIAdapter3).GUID;
+                    if (Marshal.QueryInterface(adapterPtr, in adapter3Guid, out IntPtr adapter3Ptr) == 0 && adapter3Ptr != IntPtr.Zero)
+                    {
+                        try
+                        {
+                            var adapter3 = (IDXGIAdapter3)Marshal.GetObjectForIUnknown(adapter3Ptr);
+                            // Segment group 0 = DXGI_MEMORY_SEGMENT_GROUP_LOCAL (dedicated VRAM)
+                            if (adapter3.QueryVideoMemoryInfo(0, 0, out DxgiQueryVideoMemoryInfo memInfo) == 0 && memInfo.Budget > 0)
+                            {
+                                bestDedicated = dedicated;
+                                bestBudgetMb = (long)(memInfo.Budget / (1024UL * 1024UL));
+                                bestUsageMb = (long)(memInfo.CurrentUsage / (1024UL * 1024UL));
+                                ulong avail = memInfo.Budget > memInfo.CurrentUsage ? memInfo.Budget - memInfo.CurrentUsage : 0UL;
+                                bestAvailMb = (long)(avail / (1024UL * 1024UL));
+                                bestName = desc.Description?.Trim();
+                            }
+                        }
+                        finally
+                        {
+                            Marshal.Release(adapter3Ptr);
+                        }
+                    }
+                }
+                finally
+                {
+                    Marshal.Release(adapterPtr);
+                }
+            }
+
+            return (bestBudgetMb, bestUsageMb, bestAvailMb, bestName);
+        }
+        catch
+        {
+            return (null, null, null, null);
+        }
+        finally
+        {
+            if (factoryPtr != IntPtr.Zero)
+                Marshal.Release(factoryPtr);
+        }
     }
 }
 
@@ -81,11 +302,14 @@ public sealed record AssistantActionProposal(
 
 /// <summary>
 /// Resource-aware routing across Deterministic, Lightweight (e.g. qwen3:1.7b / 1.5B),
-/// and DeeperReasoning (e.g. qwen3:4b) tiers based on settings, query intent, and available RAM.
+/// and DeeperReasoning (e.g. qwen3:4b) tiers based on settings, query intent, host RAM, commit headroom, and GPU VRAM.
+/// Fails safe to Lightweight when VRAM telemetry is unavailable or headroom is insufficient.
 /// </summary>
 public static class AssistantModelRouter
 {
     public const long MinimumFreeRamMbForDeeperTier = 2400;
+    public const long MinimumFreeVramMbForDeeperTier = 3800;
+    public const long MinimumFreeCommitMbForDeeperTier = 3000;
 
     private static readonly string[] DeeperReasoningSignals =
     [
@@ -99,7 +323,8 @@ public static class AssistantModelRouter
         AssistantResponse deterministicBaseline,
         AssistantSettings settings,
         bool useLocalLlm,
-        long? availableSystemRamMb = null)
+        long? availableSystemRamMb = null,
+        HostResourceSnapshot? resourceSnapshot = null)
     {
         ArgumentNullException.ThrowIfNull(settings);
 
@@ -150,7 +375,11 @@ public static class AssistantModelRouter
 
         if (wantsDeeper && !string.Equals(lightModel, deeperModel, StringComparison.OrdinalIgnoreCase))
         {
-            if (availableSystemRamMb.HasValue && availableSystemRamMb.Value < MinimumFreeRamMbForDeeperTier)
+            long? effectiveRamMb = resourceSnapshot?.AvailablePhysicalRamMb ?? availableSystemRamMb;
+            long? effectiveVramMb = resourceSnapshot?.GpuAvailableVramMb;
+            long? effectiveCommitMb = resourceSnapshot?.AvailableCommitMb;
+
+            if (effectiveRamMb.HasValue && effectiveRamMb.Value < MinimumFreeRamMbForDeeperTier)
             {
                 return new AssistantRoutingDecision(
                     AssistantRoutingTier.Lightweight,
@@ -158,7 +387,54 @@ public static class AssistantModelRouter
                     Math.Min(baseCtx, 2048),
                     false,
                     "DowngradedToLightweightUnderRamPressure",
-                    $"Free RAM ({availableSystemRamMb.Value} MB) below {MinimumFreeRamMbForDeeperTier} MB threshold for deeper model '{deeperModel}'.");
+                    $"Free RAM ({effectiveRamMb.Value} MB) below {MinimumFreeRamMbForDeeperTier} MB threshold for deeper model '{deeperModel}'.");
+            }
+
+            if (effectiveCommitMb.HasValue && effectiveCommitMb.Value < MinimumFreeCommitMbForDeeperTier)
+            {
+                return new AssistantRoutingDecision(
+                    AssistantRoutingTier.Lightweight,
+                    lightModel,
+                    Math.Min(baseCtx, 2048),
+                    false,
+                    "DowngradedToLightweightUnderCommitPressure",
+                    $"Available commit ({effectiveCommitMb.Value} MB) below {MinimumFreeCommitMbForDeeperTier} MB threshold for deeper model '{deeperModel}'.");
+            }
+
+            // Fail-safe VRAM gate: if a snapshot is provided (or no telemetry at all), require verified GPU VRAM headroom.
+            if (resourceSnapshot is not null)
+            {
+                if (!resourceSnapshot.TelemetryReliable || !effectiveVramMb.HasValue)
+                {
+                    return new AssistantRoutingDecision(
+                        AssistantRoutingTier.Lightweight,
+                        lightModel,
+                        Math.Min(baseCtx, 2048),
+                        false,
+                        "DowngradedToLightweightVramUnknown",
+                        $"GPU VRAM telemetry unavailable ({resourceSnapshot.TelemetrySource}); refusing unsafe escalation to '{deeperModel}'.");
+                }
+
+                if (effectiveVramMb.Value < MinimumFreeVramMbForDeeperTier)
+                {
+                    return new AssistantRoutingDecision(
+                        AssistantRoutingTier.Lightweight,
+                        lightModel,
+                        Math.Min(baseCtx, 2048),
+                        false,
+                        "DowngradedToLightweightUnderVramPressure",
+                        $"Free GPU VRAM ({effectiveVramMb.Value} MB on {resourceSnapshot.GpuAdapterName ?? "GPU"}) below {MinimumFreeVramMbForDeeperTier} MB threshold for deeper model '{deeperModel}'.");
+                }
+            }
+            else if (!availableSystemRamMb.HasValue)
+            {
+                return new AssistantRoutingDecision(
+                    AssistantRoutingTier.Lightweight,
+                    lightModel,
+                    Math.Min(baseCtx, 2048),
+                    false,
+                    "DowngradedToLightweightTelemetryUnavailable",
+                    $"Host RAM and GPU VRAM telemetry unavailable; refusing unsafe escalation to '{deeperModel}'.");
             }
 
             return new AssistantRoutingDecision(
