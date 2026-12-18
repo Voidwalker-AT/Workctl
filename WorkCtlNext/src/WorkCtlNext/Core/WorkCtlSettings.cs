@@ -117,6 +117,11 @@ public sealed class TerminalSettings
     /// Opt-in session-scoped 'wc' shorthand alias inside WorkCtl shells. Disabled by default to avoid shadowing POSIX wc.
     /// </summary>
     public bool EnableShortWcAlias { get; set; }
+    /// <summary>
+    /// Allows Ctrl+W to close the focused tab when WorkCtl owns terminal input (never intercepts Neovim,
+    /// alternate-screen apps, foreground apps, or Unknown states). Disable to preserve PSReadLine Emacs Ctrl+W.
+    /// </summary>
+    public bool EnableCtrlWCloseTab { get; set; } = true;
 
     [JsonExtensionData]
     public Dictionary<string, JsonElement>? UnknownFields { get; set; }

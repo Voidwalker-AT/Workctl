@@ -212,6 +212,20 @@ public sealed class StructuredCompletionService
             CollectArgumentPositionCandidates(precedingTokens, existingFlags, prefix, replaceStart, replaceLen, request, rawCandidates);
         }
 
+        // In NativeShell mode, avoid noisy mid-word substring or fuzzy subsequence matches
+        // for short command prefixes (<= 3 chars) or whenever exact/exact-prefix matches exist.
+        // Fuzzy Guide/Terminal search remains unaffected.
+        if (request.Mode == CompletionSurfaceMode.NativeShell && !string.IsNullOrEmpty(prefix) && rawCandidates.Count > 0)
+        {
+            bool hasStrictMatch = rawCandidates.Any(c =>
+                c.InsertText.StartsWith(prefix, StringComparison.OrdinalIgnoreCase));
+            if (hasStrictMatch || prefix.Length <= 3)
+            {
+                rawCandidates.RemoveAll(c =>
+                    !c.InsertText.StartsWith(prefix, StringComparison.OrdinalIgnoreCase));
+            }
+        }
+
         int maxItems = Math.Clamp(request.MaxItems, 1, 30);
         var bestByKey = new Dictionary<(CompletionCategory, string), StructuredCompletionCandidate>(
             rawCandidates.Count, new CategoryInsertKeyComparer());
@@ -368,11 +382,11 @@ public sealed class StructuredCompletionService
                     ? ov
                     : baseTool;
 
-                // Never recommend explicitly unavailable tools unless user typed a matching prefix (and even then heavily penalize).
+                // Abstain from suggesting unavailable or unsupported tools even when the user typed a matching prefix.
+                if (tool.Availability is CommandAvailabilityState.Unavailable or CommandAvailabilityState.Unsupported)
+                    continue;
                 double match = ScoreTextMatch(tool.ToolId, prefix);
                 if (!string.IsNullOrEmpty(prefix) && match <= 0)
-                    continue;
-                if (string.IsNullOrEmpty(prefix) && tool.Availability is CommandAvailabilityState.Unavailable or CommandAvailabilityState.Unsupported)
                     continue;
 
                 double wsBoost = ComputeToolWorkspaceBoost(tool.ToolId, request);

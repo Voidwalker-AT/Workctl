@@ -340,14 +340,26 @@ public static class GuideCatalog
         return results;
     }
 
+    private static bool IsUnassignedRuntimeSentinel(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value)) return true;
+        string trimmed = value.Trim();
+        return trimmed.Equals("none", StringComparison.OrdinalIgnoreCase) ||
+               trimmed.Equals("unknown", StringComparison.OrdinalIgnoreCase) ||
+               trimmed.Equals("n/a", StringComparison.OrdinalIgnoreCase) ||
+               trimmed.Equals("null", StringComparison.OrdinalIgnoreCase);
+    }
+
     private static bool MatchesRuntimeFamilies(GuideEntry entry, IReadOnlyCollection<string>? runtimeFamilies)
     {
         if (runtimeFamilies is null || runtimeFamilies.Count == 0)
             return true;
 
+        bool hasEffectiveRuntime = false;
         foreach (string fam in runtimeFamilies)
         {
-            if (string.IsNullOrWhiteSpace(fam)) continue;
+            if (IsUnassignedRuntimeSentinel(fam)) continue;
+            hasEffectiveRuntime = true;
             string f = fam.Trim();
             if (string.Equals(entry.Provider, f, StringComparison.OrdinalIgnoreCase) ||
                 string.Equals(entry.Category, f, StringComparison.OrdinalIgnoreCase) ||
@@ -356,7 +368,9 @@ public static class GuideCatalog
                 return true;
             }
         }
-        return false;
+
+        // If all supplied runtime values were sentinels (e.g. "none"), do not filter out the catalog.
+        return !hasEffectiveRuntime;
     }
 
     private static GuideToolStatus ResolveToolStatus(string provider, IReadOnlyDictionary<string, GuideToolStatus>? toolStatuses)

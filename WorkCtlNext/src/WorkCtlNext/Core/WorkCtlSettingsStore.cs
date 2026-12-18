@@ -38,10 +38,175 @@ public sealed class WorkCtlSettingsStore
     {
         WriteIndented = true,
         PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+        PropertyNameCaseInsensitive = true,
         DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
         ReadCommentHandling = JsonCommentHandling.Skip,
         AllowTrailingCommas = true
     };
+
+    private static readonly HashSet<string> SecurityOptInFalseSafeKeys = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "allowMutations",
+        "enableSuggestionFeedbackCapture",
+        "enableReviewedTrainingExport",
+        "enableDiagnosticIntelligenceTelemetry",
+        "enableShortWcAlias"
+    };
+
+    private static readonly HashSet<string> SecurityConfirmTrueSafeKeys = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "confirmCloseRunningTab",
+        "confirmCloseActiveEditor",
+        "confirmMultilinePaste"
+    };
+
+    private static readonly HashSet<string> PreserveRawDictionaryKeys = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "shortcuts"
+    };
+
+    /// <summary>
+    /// Deterministically resolves duplicate JSON object keys differing only in case before deserialization,
+    /// while preserving unknown fields and ensuring security-sensitive boolean settings fail safe on conflict.
+    /// </summary>
+    private static string NormalizeJsonForCaseInsensitiveLoad(string rawJson, List<string> warnings)
+    {
+        using JsonDocument doc = JsonDocument.Parse(rawJson, new JsonDocumentOptions
+        {
+            CommentHandling = JsonCommentHandling.Skip,
+            AllowTrailingCommas = true
+        });
+        if (doc.RootElement.ValueKind != JsonValueKind.Object)
+            return rawJson;
+
+        bool anyConflict = false;
+        using var ms = new MemoryStream();
+        using (var writer = new Utf8JsonWriter(ms))
+        {
+            WriteNormalizedElement(doc.RootElement, writer, parentKey: null, warnings, ref anyConflict);
+        }
+
+        return anyConflict ? Encoding.UTF8.GetString(ms.ToArray()) : rawJson;
+    }
+
+    private static void WriteNormalizedElement(
+        JsonElement element,
+        Utf8JsonWriter writer,
+        string? parentKey,
+        List<string> warnings,
+        ref bool anyConflict)
+    {
+        switch (element.ValueKind)
+        {
+            case JsonValueKind.Object:
+            {
+                writer.WriteStartObject();
+                bool preserveExact = parentKey is not null && PreserveRawDictionaryKeys.Contains(parentKey);
+                if (preserveExact)
+                {
+                    foreach (JsonProperty prop in element.EnumerateObject())
+                    {
+                        writer.WritePropertyName(prop.Name);
+                        prop.Value.WriteTo(writer);
+                    }
+                    writer.WriteEndObject();
+                    return;
+                }
+
+                // Group properties by case-insensitive key while preserving first-seen order
+                var groups = new List<(string LowerKey, List<JsonProperty> Props)>();
+                var indexByLower = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+                foreach (JsonProperty prop in element.EnumerateObject())
+                {
+                    if (!indexByLower.TryGetValue(prop.Name, out int idx))
+                    {
+                        idx = groups.Count;
+                        indexByLower[prop.Name] = idx;
+                        groups.Add((prop.Name, [prop]));
+                    }
+                    else
+                    {
+                        groups[idx].Props.Add(prop);
+                    }
+                }
+
+                foreach ((string _, List<JsonProperty> props) in groups)
+                {
+                    if (props.Count == 1)
+                    {
+                        JsonProperty single = props[0];
+                        writer.WritePropertyName(single.Name);
+                        WriteNormalizedElement(single.Value, writer, single.Name, warnings, ref anyConflict);
+                        continue;
+                    }
+
+                    anyConflict = true;
+                    JsonProperty chosen = ResolveDuplicateCaseVariant(props, warnings);
+                    writer.WritePropertyName(chosen.Name);
+                    WriteNormalizedElement(chosen.Value, writer, chosen.Name, warnings, ref anyConflict);
+                }
+
+                writer.WriteEndObject();
+                break;
+            }
+            case JsonValueKind.Array:
+                writer.WriteStartArray();
+                foreach (JsonElement item in element.EnumerateArray())
+                    WriteNormalizedElement(item, writer, parentKey: null, warnings, ref anyConflict);
+                writer.WriteEndArray();
+                break;
+            default:
+                element.WriteTo(writer);
+                break;
+        }
+    }
+
+    private static JsonProperty ResolveDuplicateCaseVariant(List<JsonProperty> variants, List<string> warnings)
+    {
+        string keyName = variants[0].Name;
+        string canonicalCamel = keyName.Length > 0
+            ? char.ToLowerInvariant(keyName[0]) + keyName[1..]
+            : keyName;
+
+        // Security-sensitive opt-in permissions fail closed (false wins over true on conflict)
+        if (SecurityOptInFalseSafeKeys.Contains(keyName))
+        {
+            foreach (JsonProperty p in variants)
+            {
+                if (p.Value.ValueKind == JsonValueKind.False)
+                {
+                    warnings.Add($"Duplicate case-variant key '{keyName}' detected; applied fail-safe value false.");
+                    return p;
+                }
+            }
+        }
+
+        // Security-sensitive safety confirmations fail safe (true wins over false on conflict)
+        if (SecurityConfirmTrueSafeKeys.Contains(keyName))
+        {
+            foreach (JsonProperty p in variants)
+            {
+                if (p.Value.ValueKind == JsonValueKind.True)
+                {
+                    warnings.Add($"Duplicate case-variant key '{keyName}' detected; applied fail-safe value true.");
+                    return p;
+                }
+            }
+        }
+
+        // For non-security keys, prefer canonical camelCase if present; otherwise last occurrence deterministically
+        for (int i = variants.Count - 1; i >= 0; i--)
+        {
+            if (string.Equals(variants[i].Name, canonicalCamel, StringComparison.Ordinal))
+            {
+                warnings.Add($"Duplicate case-variant key '{keyName}' detected; used canonical camelCase '{canonicalCamel}'.");
+                return variants[i];
+            }
+        }
+
+        warnings.Add($"Duplicate case-variant key '{keyName}' detected; used last occurrence deterministically.");
+        return variants[^1];
+    }
 
     public string SettingsFilePath { get; }
     public string SettingsDirectory { get; }
@@ -241,7 +406,8 @@ public sealed class WorkCtlSettingsStore
                 return QuarantineAndFallback("Settings file was empty; preserved for recovery and loaded defaults.");
 
             bool rawHasShortcutDefaultsVersion = HasRawShortcutDefaultsVersion(raw);
-            WorkCtlSettings? parsed = JsonSerializer.Deserialize<WorkCtlSettings>(raw, SerializerOptions);
+            string normalizedRaw = NormalizeJsonForCaseInsensitiveLoad(raw, warnings);
+            WorkCtlSettings? parsed = JsonSerializer.Deserialize<WorkCtlSettings>(normalizedRaw, SerializerOptions);
             if (parsed is null)
                 return QuarantineAndFallback("Settings JSON deserialized to null; preserved for recovery and loaded defaults.");
 
@@ -397,7 +563,8 @@ public sealed class WorkCtlSettingsStore
         {
             string raw = File.ReadAllText(sourcePath, Encoding.UTF8);
             bool rawHasShortcutDefaultsVersion = HasRawShortcutDefaultsVersion(raw);
-            WorkCtlSettings? parsed = JsonSerializer.Deserialize<WorkCtlSettings>(raw, SerializerOptions);
+            string normalizedRaw = NormalizeJsonForCaseInsensitiveLoad(raw, warnings);
+            WorkCtlSettings? parsed = JsonSerializer.Deserialize<WorkCtlSettings>(normalizedRaw, SerializerOptions);
             if (parsed is null)
                 return (null, [new SettingsValidationError("Import", "Import file did not contain a valid settings object.")], warnings);
 
@@ -450,8 +617,14 @@ public sealed class WorkCtlSettingsStore
         {
             string raw = File.ReadAllText(SettingsFilePath, Encoding.UTF8);
             using JsonDocument doc = JsonDocument.Parse(raw);
-            if (doc.RootElement.TryGetProperty("revision", out JsonElement rev) && rev.TryGetInt64(out long r))
-                return r;
+            if (doc.RootElement.ValueKind == JsonValueKind.Object)
+            {
+                foreach (JsonProperty prop in doc.RootElement.EnumerateObject())
+                {
+                    if (prop.Name.Equals("revision", StringComparison.OrdinalIgnoreCase) && prop.Value.TryGetInt64(out long r))
+                        return r;
+                }
+            }
         }
         catch
         {

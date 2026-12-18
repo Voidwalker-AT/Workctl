@@ -236,7 +236,13 @@ public sealed class IntelligenceIpcHandler : IWorkCtlLiveCommandHost
 
             IntelligenceSettings settings = _getSettings();
 
-            IReadOnlyDictionary<string, CommandToolSpec>? runtimeOverrides = _discovery?.GetCachedRuntimeCatalogOverlay();
+            // Fail closed on session PATH: when EffectivePath is explicitly set (including empty string ""),
+            // compute the session-scoped overlay strictly against that PATH rather than falling back globally.
+            IReadOnlyDictionary<string, CommandToolSpec>? runtimeOverrides = _discovery is not null
+                ? (snapshot.EffectivePath is not null
+                    ? _registry.GetOrComputeSessionToolOverlay(snapshot.SessionId, _discovery)
+                    : _discovery.GetCachedRuntimeCatalogOverlay())
+                : null;
 
             var compReq = new StructuredCompletionRequest(
                 CommandBuffer: buffer,

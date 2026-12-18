@@ -226,12 +226,13 @@ public sealed class SharedWorkspaceContextService : IWorkspaceContextProvider, I
                     _lastWsctlStatus = ProviderStatus.Available;
                 }
 
+                // Never fall back to cards.FirstOrDefault() when no project is assigned;
+                // unassigned sessions must remain null rather than inheriting an unrelated registered project.
                 ProjectCardModel? active = _currentContext.ActiveProject is null
-                    ? cards.FirstOrDefault()
+                    ? null
                     : cards.FirstOrDefault(p =>
                         string.Equals(p.ProjectId, _currentContext.ActiveProject.ProjectId, StringComparison.OrdinalIgnoreCase) ||
-                        string.Equals(p.RootPath, _currentContext.ActiveProject.RootPath, StringComparison.OrdinalIgnoreCase))
-                      ?? cards.FirstOrDefault();
+                        string.Equals(p.RootPath, _currentContext.ActiveProject.RootPath, StringComparison.OrdinalIgnoreCase));
 
                 next = new SharedProjectContext(
                     ActiveProject: active,
@@ -330,14 +331,22 @@ public sealed class SharedWorkspaceContextService : IWorkspaceContextProvider, I
         string norm = PathNormalizer.NormalizeForCompare(path);
         lock (_gate)
         {
-            return _currentContext.Projects
+            List<(ProjectCardModel Project, string Root)> matches = _currentContext.Projects
                 .Where(p => !string.IsNullOrWhiteSpace(p.RootPath))
                 .Select(p => (Project: p, Root: PathNormalizer.NormalizeForCompare(p.RootPath)))
                 .Where(x => norm.Equals(x.Root, StringComparison.OrdinalIgnoreCase) ||
                             norm.StartsWith(x.Root + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
                 .OrderByDescending(x => x.Root.Length)
-                .Select(x => x.Project)
-                .FirstOrDefault();
+                .ToList();
+
+            if (matches.Count == 0)
+                return null;
+
+            // Fail closed on ambiguous equal-length root matches instead of guessing FirstOrDefault().
+            if (matches.Count > 1 && matches[0].Root.Length == matches[1].Root.Length)
+                return null;
+
+            return matches[0].Project;
         }
     }
 

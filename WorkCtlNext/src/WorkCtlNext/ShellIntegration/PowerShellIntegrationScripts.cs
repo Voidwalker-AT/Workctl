@@ -22,7 +22,7 @@ public static class PowerShellIntegrationScripts
 {
     public const string PredictorGuid = "7d6e2c41-9b0f-4f5b-9e6c-3a7f5d9c7101";
     public const string PredictorName = "WorkCtlPredictor";
-    public const int DefaultWarmIpcTimeoutMs = 45;
+    public const int DefaultWarmIpcTimeoutMs = 150;
 
     public static IReadOnlyList<ShellCapabilityRow> ShellCompatibilityMatrix { get; } =
     [
@@ -131,15 +131,15 @@ public static class PowerShellIntegrationScripts
 
         return $$"""
 # WorkCtl R7.3A Session-Scoped Native Argument Completer (Opt-In; Warm IPC Only; Single End-to-End Deadline; zero subprocess fallback; never modifies $PROFILE)
-$script:WorkCtlWarmIpcDeadlineMs = {{boundedDeadline}}
-$script:WorkCtlMaxCompletionOutputChars = {{MaxCompletionOutputChars}}
+$global:WorkCtlWarmIpcDeadlineMs = {{boundedDeadline}}
+$global:WorkCtlMaxCompletionOutputChars = {{MaxCompletionOutputChars}}
 
-function script:Invoke-WorkCtlWarmComplete([string]$buffer, [int]$cursor, [string]$shellName, [string]$cwd) {
+function global:Invoke-WorkCtlWarmComplete([string]$buffer, [int]$cursor, [string]$shellName, [string]$cwd) {
     # In PowerShell 7+ when WorkCtlNativePredictor is loaded, reuse its compiled async end-to-end IPC helper
     # (eliminates PowerShell script-layer marshaling overhead while enforcing one strict end-to-end deadline).
     if ($PSVersionTable.PSVersion.Major -ge 7 -and ('WorkCtlNativePredictor' -as [type])) {
         try {
-            $json = [WorkCtlNativePredictor]::QueryWarmIpcRaw($buffer, $cursor, $shellName, $cwd, 12, $script:WorkCtlWarmIpcDeadlineMs)
+            $json = [WorkCtlNativePredictor]::QueryWarmIpcRaw($buffer, $cursor, $shellName, $cwd, 12, $global:WorkCtlWarmIpcDeadlineMs)
             if ([string]::IsNullOrWhiteSpace($json)) { return $null }
             return ($json | ConvertFrom-Json -ErrorAction Stop)
         } catch {
@@ -158,11 +158,11 @@ function script:Invoke-WorkCtlWarmComplete([string]$buffer, [int]$cursor, [strin
     $cts = $null
     try {
         $sw = [System.Diagnostics.Stopwatch]::StartNew()
-        $cts = [System.Threading.CancellationTokenSource]::new($script:WorkCtlWarmIpcDeadlineMs)
+        $cts = [System.Threading.CancellationTokenSource]::new($global:WorkCtlWarmIpcDeadlineMs)
         $pipe = [System.IO.Pipes.NamedPipeClientStream]::new('.', $pipeName, [System.IO.Pipes.PipeDirection]::InOut, [System.IO.Pipes.PipeOptions]::Asynchronous)
 
         $connTask = $pipe.ConnectAsync($cts.Token)
-        $rem = $script:WorkCtlWarmIpcDeadlineMs - [int]$sw.ElapsedMilliseconds
+        $rem = $global:WorkCtlWarmIpcDeadlineMs - [int]$sw.ElapsedMilliseconds
         if ($rem -le 0 -or -not $connTask.Wait($rem)) { return $null }
 
         $reqObj = @{
@@ -186,13 +186,13 @@ function script:Invoke-WorkCtlWarmComplete([string]$buffer, [int]$cursor, [strin
         [System.Buffer]::BlockCopy($reqBytes, 0, $frame, 4, $reqBytes.Length)
 
         $writeTask = $pipe.WriteAsync($frame, 0, $frame.Length, $cts.Token)
-        $rem = $script:WorkCtlWarmIpcDeadlineMs - [int]$sw.ElapsedMilliseconds
+        $rem = $global:WorkCtlWarmIpcDeadlineMs - [int]$sw.ElapsedMilliseconds
         if ($rem -le 0 -or -not $writeTask.Wait($rem)) { return $null }
 
         $respHdr = New-Object byte[] 4
         $hdrRead = 0
         while ($hdrRead -lt 4) {
-            $rem = $script:WorkCtlWarmIpcDeadlineMs - [int]$sw.ElapsedMilliseconds
+            $rem = $global:WorkCtlWarmIpcDeadlineMs - [int]$sw.ElapsedMilliseconds
             if ($rem -le 0) { return $null }
             $rt = $pipe.ReadAsync($respHdr, $hdrRead, 4 - $hdrRead, $cts.Token)
             if (-not $rt.Wait($rem)) { return $null }
@@ -201,12 +201,12 @@ function script:Invoke-WorkCtlWarmComplete([string]$buffer, [int]$cursor, [strin
             $hdrRead += $n
         }
         $respLen = [System.BitConverter]::ToInt32($respHdr, 0)
-        if ($respLen -le 0 -or $respLen -gt $script:WorkCtlMaxCompletionOutputChars) { return $null }
+        if ($respLen -le 0 -or $respLen -gt $global:WorkCtlMaxCompletionOutputChars) { return $null }
 
         $respBuf = New-Object byte[] $respLen
         $bodyRead = 0
         while ($bodyRead -lt $respLen) {
-            $rem = $script:WorkCtlWarmIpcDeadlineMs - [int]$sw.ElapsedMilliseconds
+            $rem = $global:WorkCtlWarmIpcDeadlineMs - [int]$sw.ElapsedMilliseconds
             if ($rem -le 0) { return $null }
             $rt = $pipe.ReadAsync($respBuf, $bodyRead, $respLen - $bodyRead, $cts.Token)
             if (-not $rt.Wait($rem)) { return $null }
@@ -241,7 +241,7 @@ $script:WorkCtlCompleterBlock = {
         $cwd = (Get-Location).ProviderPath
 
         # R7.3A: Warm IPC ONLY. Never spawn workctl-next.exe with unsubmitted command buffer in process args.
-        $envObj = Invoke-WorkCtlWarmComplete -buffer $buffer -cursor $relCursor -shellName $shellName -cwd $cwd
+        $envObj = global:Invoke-WorkCtlWarmComplete -buffer $buffer -cursor $relCursor -shellName $shellName -cwd $cwd
         if ($null -eq $envObj -or -not $envObj.ok -or $null -eq $envObj.data -or $null -eq $envObj.data.candidates) { return }
 
         foreach ($cand in $envObj.data.candidates) {
@@ -266,7 +266,81 @@ $script:WorkCtlCompleterBlock = {
 foreach ($cmdName in @('workctl', 'wctl', 'workctl-next', 'ulvo', 'utavo', 'wsctl')) {
     Register-ArgumentCompleter -Native -CommandName $cmdName -ScriptBlock $script:WorkCtlCompleterBlock
 }
+$global:WorkCtlCompleterStatus = 'Registered'
 """;
+    }
+
+    public enum NativeIntelligenceActivationState
+    {
+        Unavailable,
+        HistoryOnly,
+        Configured,
+        Registered,
+        Operational
+    }
+
+    public sealed record NativeIntelligenceActivationReport(
+        NativeIntelligenceActivationState State,
+        string Label,
+        string Detail);
+
+    /// <summary>
+    /// Classifies native PowerShell intelligence activation without adding any permanent UI panel.
+    /// States: configured, registered, operational, unavailable, history-only.
+    /// </summary>
+    public static NativeIntelligenceActivationReport EvaluateActivationStatus(
+        IntelligenceSettings settings,
+        bool isPowerShell7,
+        bool ipcPipeReady,
+        bool predictorAssemblyPresent,
+        bool scriptInjected = false,
+        bool liveQueryVerified = false)
+    {
+        ArgumentNullException.ThrowIfNull(settings);
+
+        if (!settings.EnableCommandKnowledge && !settings.EnableWorkspaceContextIntelligence)
+            return new(NativeIntelligenceActivationState.Unavailable, "unavailable", "Command knowledge and workspace context intelligence are disabled.");
+
+        bool wantCompleter = settings.EnableNativePowerShellCompletion;
+        bool wantPredictor = settings.EnableNativePowerShellPredictor;
+        if (!wantCompleter && !wantPredictor)
+            return new(NativeIntelligenceActivationState.HistoryOnly, "history-only", "Native PowerShell completion and predictor are disabled; PSReadLine history-only mode.");
+
+        if (!ipcPipeReady)
+            return new(NativeIntelligenceActivationState.Unavailable, "unavailable", "Warm local IPC pipe is not running.");
+
+        if (wantPredictor && isPowerShell7 && !predictorAssemblyPresent)
+            return new(NativeIntelligenceActivationState.Unavailable, "unavailable", "WorkCtl.Predictor.dll is missing alongside the active executable.");
+
+        if (!isPowerShell7 && wantPredictor && !wantCompleter)
+            return new(NativeIntelligenceActivationState.HistoryOnly, "history-only", "ICommandPredictor requires PowerShell 7+; session remains in history-only mode.");
+
+        if (liveQueryVerified && scriptInjected)
+            return new(NativeIntelligenceActivationState.Operational, "operational", "Session completer/predictor registered and warm IPC verified.");
+
+        if (scriptInjected)
+            return new(NativeIntelligenceActivationState.Registered, "registered", "Session-scoped workctl-intelligence.ps1 injected for this PowerShell session.");
+
+        return new(NativeIntelligenceActivationState.Configured, "configured", "Enabled in settings; activates on new PowerShell tabs.");
+    }
+
+    /// <summary>
+    /// Maps an activation report to the concise R8.2A.1 diagnostic label:
+    /// DISABLED, INITIALIZING, ACTIVE, DEGRADED, or UNAVAILABLE.
+    /// Never reports ACTIVE unless live IPC/registration is verified.
+    /// </summary>
+    public static string ToDiagnosticsLabel(NativeIntelligenceActivationReport report)
+    {
+        ArgumentNullException.ThrowIfNull(report);
+        return report.State switch
+        {
+            NativeIntelligenceActivationState.HistoryOnly => "DISABLED",
+            NativeIntelligenceActivationState.Configured => "INITIALIZING",
+            NativeIntelligenceActivationState.Registered => "DEGRADED",
+            NativeIntelligenceActivationState.Operational => "ACTIVE",
+            NativeIntelligenceActivationState.Unavailable => "UNAVAILABLE",
+            _ => "UNAVAILABLE"
+        };
     }
 
     /// <summary>

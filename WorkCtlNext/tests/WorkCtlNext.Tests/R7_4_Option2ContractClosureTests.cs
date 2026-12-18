@@ -385,7 +385,7 @@ public sealed class R7_4_Option2ContractClosureTests
             StructuredCompletionResult rejectedRes = svc.Complete(MakeReq("workctl ", projectId: "proj-alpha"));
             Assert.Equal(0.0, Assert.Single(rejectedRes.Candidates, c => c.InsertText == "context").Breakdown.LearningBoost);
 
-            // 6. Unavailable tool MUST NOT receive approved boost
+            // 6. Unavailable tool MUST be abstained from actionable completion candidates (R8.2A.1) and never receive boost
             ReviewedLearningCandidate? unavailCand = store.ProposeCandidateForReview("ulvo", CompletionSurfaceMode.NativeShell.ToString(), projectScope: "proj-alpha");
             Assert.NotNull(unavailCand);
             Assert.True(store.SetCandidateReviewState(unavailCand!.CandidateId, LearningReviewState.Approved));
@@ -395,8 +395,7 @@ public sealed class R7_4_Option2ContractClosureTests
                 ["ulvo"] = ulvoSpec with { Availability = CommandAvailabilityState.Unavailable }
             };
             StructuredCompletionResult unavailRes = svc.Complete(MakeReq("ul", projectId: "proj-alpha", overrides: unavailOverrides));
-            StructuredCompletionCandidate ulvoCandidate = Assert.Single(unavailRes.Candidates, c => c.ToolId == "ulvo");
-            Assert.Equal(0.0, ulvoCandidate.Breakdown.LearningBoost);
+            Assert.DoesNotContain(unavailRes.Candidates, c => c.ToolId == "ulvo");
         }
         finally
         {

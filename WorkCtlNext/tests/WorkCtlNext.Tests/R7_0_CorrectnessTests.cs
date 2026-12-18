@@ -150,14 +150,17 @@ public sealed class R7_0_CorrectnessTests
     [Fact]
     public void F02_MainWindowWorkspaces_ClearsTargetFilePathOnProjectSwitchAndPassesFullOwnershipToPreloadedPreview()
     {
-        string path = Path.Combine(RepoRoot, "src", "WorkCtlTerminal", "MainWindow.Workspaces.cs");
-        string src = File.ReadAllText(path);
+        string mainWindowPath = Path.Combine(RepoRoot, "src", "WorkCtlTerminal", "MainWindow.Workspaces.cs");
+        string mainWindowSrc = File.ReadAllText(mainWindowPath);
+        string enginePath = Path.Combine(RepoRoot, "src", "WorkCtlNext", "Workspaces", "DynamicWorkspaceEngine.cs");
+        string engineSrc = File.ReadAllText(enginePath);
 
-        Assert.Contains("clearTargetFilePath: true", src);
-        Assert.Contains("pane.PreviewRunId", src);
-        Assert.Contains("pane.PreviewL4RunId", src);
-        Assert.Contains("pane.PreviewProjectRoot", src);
-        Assert.Contains("pane.PreviewContextGeneration", src);
+        Assert.Contains("_workspaceEngine.ApplyWorkspaceProjectContext", mainWindowSrc);
+        Assert.Contains("clearTargetFilePath: true", engineSrc);
+        Assert.Contains("pane.PreviewRunId", mainWindowSrc);
+        Assert.Contains("pane.PreviewL4RunId", mainWindowSrc);
+        Assert.Contains("pane.PreviewProjectRoot", mainWindowSrc);
+        Assert.Contains("pane.PreviewContextGeneration", mainWindowSrc);
     }
 
     [Fact]

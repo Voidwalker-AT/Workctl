@@ -43,9 +43,14 @@ public sealed class TerminalCanvasControl : FrameworkElement
     private bool _isSelecting;
     private TerminalSelectionRange? _selection;
     private TerminalSelectionAnchor? _dragAnchor;
+    private TerminalSelectionAnchor? _keyboardSelectionAnchor;
+    private Point _lastDragPoint;
     private long _selectionGeneration;
     private long _clipboardCopyGeneration;
     private CancellationTokenSource? _clipboardCopyCts;
+
+    private readonly System.Windows.Threading.DispatcherTimer _autoScrollTimer;
+    private Window? _hostWindow;
 
     public bool HasSelection => _buffer is not null && _selection is { } sel && _buffer.IsSelectionValid(sel);
     public bool IsAlternateScreenActive => _buffer?.IsAlternateScreen ?? false;
@@ -92,7 +97,7 @@ public sealed class TerminalCanvasControl : FrameworkElement
         Focusable = true;
         FocusVisualStyle = null;
 
-        _selectionBrush = new SolidColorBrush(Color.FromArgb(0x66, 0x30, 0x33, 0x38));
+        _selectionBrush = new SolidColorBrush(Color.FromArgb(0x78, 0x6E, 0x9B, 0xD8));
         _selectionBrush.Freeze();
         _searchMatchBrush = new SolidColorBrush(Color.FromArgb(0x70, 0xB8, 0x9C, 0x48));
         _searchMatchBrush.Freeze();
@@ -120,8 +125,127 @@ public sealed class TerminalCanvasControl : FrameworkElement
             InvalidateVisual();
         };
 
+        _autoScrollTimer = new System.Windows.Threading.DispatcherTimer(System.Windows.Threading.DispatcherPriority.Input)
+        {
+            Interval = TimeSpan.FromMilliseconds(45)
+        };
+        _autoScrollTimer.Tick += OnAutoScrollTimerTick;
+
         MeasureCellMetrics();
-        Unloaded += (_, _) => CancelPendingClipboardCopy();
+        Loaded += OnControlLoaded;
+        Unloaded += OnControlUnloaded;
+    }
+
+    private void OnControlLoaded(object sender, RoutedEventArgs e)
+    {
+        Window? win = Window.GetWindow(this);
+        if (!ReferenceEquals(win, _hostWindow))
+        {
+            if (_hostWindow is not null)
+                _hostWindow.Deactivated -= OnHostWindowDeactivated;
+            _hostWindow = win;
+            if (_hostWindow is not null)
+                _hostWindow.Deactivated += OnHostWindowDeactivated;
+        }
+    }
+
+    private void OnControlUnloaded(object sender, RoutedEventArgs e)
+    {
+        StopAutoScrollTimer();
+        if (_hostWindow is not null)
+        {
+            _hostWindow.Deactivated -= OnHostWindowDeactivated;
+            _hostWindow = null;
+        }
+        _isSelecting = false;
+        _dragAnchor = null;
+        CancelPendingClipboardCopy();
+    }
+
+    private void OnHostWindowDeactivated(object? sender, EventArgs e)
+    {
+        StopAutoScrollTimer();
+        if (_isSelecting)
+        {
+            _isSelecting = false;
+            _dragAnchor = null;
+            if (IsMouseCaptured)
+                ReleaseMouseCapture();
+        }
+    }
+
+    private void StopAutoScrollTimer()
+    {
+        if (_autoScrollTimer.IsEnabled)
+            _autoScrollTimer.Stop();
+    }
+
+    private void OnAutoScrollTimerTick(object? sender, EventArgs e)
+    {
+        if (!_isSelecting || _buffer is null || _session is null || _session.HasExited || _dragAnchor is not { } anchor || !IsMouseCaptured)
+        {
+            StopAutoScrollTimer();
+            if (_session is null || _session.HasExited)
+            {
+                _isSelecting = false;
+                _dragAnchor = null;
+                if (IsMouseCaptured)
+                    ReleaseMouseCapture();
+            }
+            return;
+        }
+
+        if (_buffer.IsAlternateScreen || ShouldForwardMouseToApp())
+        {
+            StopAutoScrollTimer();
+            return;
+        }
+
+        int step = TerminalInputOwnership.ComputeEdgeAutoScrollStep(_lastDragPoint.Y, ActualHeight, _cellHeight);
+        if (step == 0)
+        {
+            StopAutoScrollTimer();
+            return;
+        }
+
+        int prevScroll = _scrollOffset;
+        int nextScroll = Math.Clamp(_scrollOffset + step, 0, _buffer.ScrollbackCount);
+        int edgeRow = step > 0 ? 0 : Math.Max(0, _buffer.Rows - 1);
+        (_, int col) = HitTestCell(_lastDragPoint);
+
+        TerminalSelectionRange? updated = _buffer.CreateSelectionFromAnchor(anchor, edgeRow, col, nextScroll);
+        if (updated is null)
+        {
+            // Anchor evicted from scrollback or buffer generation changed: fail safely without copying unrelated text.
+            StopAutoScrollTimer();
+            _isSelecting = false;
+            _dragAnchor = null;
+            _keyboardSelectionAnchor = null;
+            _selection = null;
+            if (IsMouseCaptured)
+                ReleaseMouseCapture();
+            InvalidateVisual();
+            return;
+        }
+
+        TerminalSelectionRange? prevSelection = _selection;
+        _scrollOffset = nextScroll;
+        if (updated.Start.LineSeqId == updated.End.LineSeqId && updated.Start.Column == updated.End.Column)
+        {
+            _selection = null;
+        }
+        else
+        {
+            if (updated != prevSelection)
+                Interlocked.Increment(ref _selectionGeneration);
+            _selection = updated;
+        }
+
+        // Avoid redundant redraws when already at scrollback boundary and selection is unchanged.
+        if (_scrollOffset != prevScroll || _selection != prevSelection)
+        {
+            InvalidateVisual();
+        }
     }
 
     public void CancelPendingClipboardCopy()
@@ -134,6 +258,7 @@ public sealed class TerminalCanvasControl : FrameworkElement
 
     public void Detach()
     {
+        StopAutoScrollTimer();
         CancelPendingClipboardCopy();
         _resizeDebounceTimer.Stop();
         _resizePending = false;
@@ -213,8 +338,8 @@ public sealed class TerminalCanvasControl : FrameworkElement
         _canvasBgRgb = highContrast ? 0x000000u : VtTerminalBuffer.DefaultBg;
 
         _selectionBrush = highContrast
-            ? new SolidColorBrush(Color.FromArgb(0x88, 0xFF, 0xFF, 0xFF))
-            : new SolidColorBrush(Color.FromArgb(0x55, 0xD4, 0xD4, 0xD4));
+            ? new SolidColorBrush(Color.FromArgb(0x99, 0xFF, 0xFF, 0xFF))
+            : new SolidColorBrush(Color.FromArgb(0x78, 0x6E, 0x9B, 0xD8));
         _selectionBrush.Freeze();
 
         MeasureCellMetrics();
@@ -233,15 +358,20 @@ public sealed class TerminalCanvasControl : FrameworkElement
 
     public void ClearSelection()
     {
+        StopAutoScrollTimer();
         Interlocked.Increment(ref _selectionGeneration);
         _isSelecting = false;
         _dragAnchor = null;
+        _keyboardSelectionAnchor = null;
         _selection = null;
+        if (IsMouseCaptured)
+            ReleaseMouseCapture();
     }
 
     public bool SelectAll()
     {
         if (_buffer is null) return false;
+        StopAutoScrollTimer();
         TerminalSelectionRange? all = _buffer.CreateSelectAllSelection();
         if (all is null)
         {
@@ -253,7 +383,11 @@ public sealed class TerminalCanvasControl : FrameworkElement
 
         Interlocked.Increment(ref _selectionGeneration);
         _isSelecting = false;
+        _dragAnchor = null;
         _selection = all;
+        _keyboardSelectionAnchor = new TerminalSelectionAnchor(all.Start, all.IsAlternateScreen, all.BufferGeneration);
+        if (IsMouseCaptured)
+            ReleaseMouseCapture();
         InvalidateVisual();
         StatusNotification?.Invoke(_buffer.IsAlternateScreen
             ? "Selected active alternate-screen terminal buffer."
@@ -495,8 +629,12 @@ public sealed class TerminalCanvasControl : FrameworkElement
             if (e.ClickCount >= 3)
             {
                 // Triple-click selects the entire visible row
+                StopAutoScrollTimer();
                 _isSelecting = false;
                 _selection = _buffer.CreateSelectionFromViewport(r, 0, r, Math.Max(0, _buffer.Columns - 1), _scrollOffset);
+                _keyboardSelectionAnchor = _selection is { } tripleSel
+                    ? new TerminalSelectionAnchor(tripleSel.Start, tripleSel.IsAlternateScreen, tripleSel.BufferGeneration)
+                    : null;
                 if (CopyOnSelect && HasSelection) CopySelectionToClipboard();
                 else InvalidateVisual();
                 e.Handled = true;
@@ -505,7 +643,11 @@ public sealed class TerminalCanvasControl : FrameworkElement
             if (e.ClickCount == 2)
             {
                 // Double-click selects word boundaries around clicked cell
+                StopAutoScrollTimer();
                 SelectWordAt(r, c);
+                _keyboardSelectionAnchor = _selection is { } wordSel
+                    ? new TerminalSelectionAnchor(wordSel.Start, wordSel.IsAlternateScreen, wordSel.BufferGeneration)
+                    : null;
                 if (CopyOnSelect && HasSelection) CopySelectionToClipboard();
                 else InvalidateVisual();
                 e.Handled = true;
@@ -514,7 +656,9 @@ public sealed class TerminalCanvasControl : FrameworkElement
 
             _isSelecting = true;
             _selection = null;
+            _lastDragPoint = e.GetPosition(this);
             _dragAnchor = _buffer.CreateSelectionAnchorFromViewport(r, c, _scrollOffset);
+            _keyboardSelectionAnchor = _dragAnchor;
             CaptureMouse();
             InvalidateVisual();
             e.Handled = true;
@@ -551,33 +695,60 @@ public sealed class TerminalCanvasControl : FrameworkElement
         {
             if (_dragAnchor is not { } anchor)
             {
+                StopAutoScrollTimer();
                 _isSelecting = false;
+                _keyboardSelectionAnchor = null;
                 _selection = null;
                 if (IsMouseCaptured) ReleaseMouseCapture();
                 InvalidateVisual();
                 return;
             }
 
-            (int r, int c) = HitTestCell(e.GetPosition(this));
+            Point pt = e.GetPosition(this);
+            _lastDragPoint = pt;
+
+            int edgeStep = (!_buffer.IsAlternateScreen && _session is not null && !_session.HasExited && !ShouldForwardMouseToApp())
+                ? TerminalInputOwnership.ComputeEdgeAutoScrollStep(pt.Y, ActualHeight, _cellHeight)
+                : 0;
+            if (edgeStep != 0)
+            {
+                if (!_autoScrollTimer.IsEnabled)
+                    _autoScrollTimer.Start();
+            }
+            else
+            {
+                StopAutoScrollTimer();
+            }
+
+            (int r, int c) = HitTestCell(pt);
+            TerminalSelectionRange? prevSelection = _selection;
             TerminalSelectionRange? updated = _buffer.CreateSelectionFromAnchor(anchor, r, c, _scrollOffset);
             if (updated is null)
             {
                 // Anchor invalidated by scrollback eviction, resize, alt-screen switch, or CSI 3 J.
+                StopAutoScrollTimer();
                 _isSelecting = false;
                 _dragAnchor = null;
+                _keyboardSelectionAnchor = null;
                 _selection = null;
                 if (IsMouseCaptured) ReleaseMouseCapture();
+                InvalidateVisual();
+                return;
             }
-            else if (updated.Start.LineSeqId == updated.End.LineSeqId && updated.Start.Column == updated.End.Column)
+
+            if (updated.Start.LineSeqId == updated.End.LineSeqId && updated.Start.Column == updated.End.Column)
             {
                 _selection = null;
             }
             else
             {
-                Interlocked.Increment(ref _selectionGeneration);
+                if (updated != prevSelection)
+                    Interlocked.Increment(ref _selectionGeneration);
                 _selection = updated;
             }
-            InvalidateVisual();
+
+            if (_selection != prevSelection)
+                InvalidateVisual();
             return;
         }
 
@@ -620,6 +791,7 @@ public sealed class TerminalCanvasControl : FrameworkElement
     protected override void OnLostMouseCapture(MouseEventArgs e)
     {
         base.OnLostMouseCapture(e);
+        StopAutoScrollTimer();
         _isSelecting = false;
         _dragAnchor = null;
         _forwardedMouseButton = null;
@@ -658,8 +830,11 @@ public sealed class TerminalCanvasControl : FrameworkElement
 
         if (_isSelecting && e.ChangedButton == MouseButton.Left)
         {
+            StopAutoScrollTimer();
             _isSelecting = false;
             _dragAnchor = null;
+            if (!HasSelection)
+                _keyboardSelectionAnchor = null;
             ReleaseMouseCapture();
             if (CopyOnSelect && HasSelection)
                 CopySelectionToClipboard();
@@ -785,23 +960,17 @@ public sealed class TerminalCanvasControl : FrameworkElement
         bool alt = (Keyboard.Modifiers & ModifierKeys.Alt) != 0;
         TerminalKeyModifiers mods = GetCurrentTerminalModifiers();
 
-        // Scrollback navigation via Shift+PageUp / Shift+PageDown (when not in alternate screen)
-        if (shift && !ctrl && !alt && _buffer is not null && !_buffer.IsAlternateScreen)
+        // Cancel an active mouse drag cleanly on Escape without stealing Escape from the shell otherwise.
+        if (effectiveKey == Key.Escape && _isSelecting)
         {
-            if (effectiveKey == Key.PageUp)
-            {
-                _scrollOffset = Math.Clamp(_scrollOffset + Math.Max(1, _buffer.Rows - 2), 0, _buffer.ScrollbackCount);
-                InvalidateVisual();
-                e.Handled = true;
-                return;
-            }
-            if (effectiveKey == Key.PageDown)
-            {
-                _scrollOffset = Math.Clamp(_scrollOffset - Math.Max(1, _buffer.Rows - 2), 0, _buffer.ScrollbackCount);
-                InvalidateVisual();
-                e.Handled = true;
-                return;
-            }
+            StopAutoScrollTimer();
+            _isSelecting = false;
+            _dragAnchor = null;
+            if (IsMouseCaptured)
+                ReleaseMouseCapture();
+            InvalidateVisual();
+            e.Handled = true;
+            return;
         }
 
         // Ctrl+Letter or Alt+Letter chords
@@ -851,6 +1020,25 @@ public sealed class TerminalCanvasControl : FrameworkElement
             _ => TerminalKeyCode.None
         };
 
+        // Route Shift-modified navigation through explicit input-ownership rules so PSReadLine
+        // remains authoritative on active command lines, while output selection extension and
+        // scrollback navigation behave predictably without destroying selections or jumping to prompt.
+        if (code != TerminalKeyCode.None && shift && !ctrl && !alt && _buffer is not null)
+        {
+            TerminalInputStateSnapshot ownershipSnapshot = CaptureInputOwnershipSnapshot();
+            TerminalInputOwner owner = TerminalInputOwnership.ClassifyOwner(ownershipSnapshot);
+            TerminalShiftKeyAction shiftAction = TerminalInputOwnership.ResolveShiftNavigation(owner, code, ctrl, shift, alt);
+
+            if (shiftAction != TerminalShiftKeyAction.ForwardToShell)
+            {
+                if (HandleTerminalShiftNavigation(shiftAction))
+                {
+                    e.Handled = true;
+                    return;
+                }
+            }
+        }
+
         if (code != TerminalKeyCode.None)
         {
             bool appCursor = _buffer?.ApplicationCursorKeys ?? false;
@@ -863,6 +1051,119 @@ public sealed class TerminalCanvasControl : FrameworkElement
                 e.Handled = true;
             }
         }
+    }
+
+    public TerminalInputStateSnapshot CaptureInputOwnershipSnapshot()
+    {
+        if (_buffer is null || _session is null)
+        {
+            return new TerminalInputStateSnapshot(
+                IsAlternateScreen: false,
+                IsApplicationCursorKeys: false,
+                IsMouseTrackingActive: false,
+                PromptState: ShellPromptState.Unknown,
+                HasActiveChildProcess: false,
+                HasSelection: false,
+                ScrollOffsetFromBottom: 0,
+                IsSelectingWithMouse: false);
+        }
+
+        return new TerminalInputStateSnapshot(
+            IsAlternateScreen: _buffer.IsAlternateScreen,
+            IsApplicationCursorKeys: _buffer.ApplicationCursorKeys,
+            IsMouseTrackingActive: IsMouseTrackingActive,
+            PromptState: _buffer.PromptState,
+            HasActiveChildProcess: _session.CachedHasActiveChildProcess,
+            HasSelection: HasSelection,
+            ScrollOffsetFromBottom: _scrollOffset,
+            IsSelectingWithMouse: _isSelecting);
+    }
+
+    private bool HandleTerminalShiftNavigation(TerminalShiftKeyAction action)
+    {
+        if (_buffer is null)
+            return false;
+
+        int pageStep = Math.Max(1, _buffer.Rows - 2);
+        switch (action)
+        {
+            case TerminalShiftKeyAction.ScrollPageUp:
+                _scrollOffset = Math.Clamp(_scrollOffset + pageStep, 0, _buffer.ScrollbackCount);
+                InvalidateVisual();
+                return true;
+
+            case TerminalShiftKeyAction.ScrollPageDown:
+                _scrollOffset = Math.Clamp(_scrollOffset - pageStep, 0, _buffer.ScrollbackCount);
+                InvalidateVisual();
+                return true;
+
+            case TerminalShiftKeyAction.ScrollLinesUp:
+                _scrollOffset = Math.Clamp(_scrollOffset + 1, 0, _buffer.ScrollbackCount);
+                InvalidateVisual();
+                return true;
+
+            case TerminalShiftKeyAction.ScrollLinesDown:
+                _scrollOffset = Math.Clamp(_scrollOffset - 1, 0, _buffer.ScrollbackCount);
+                InvalidateVisual();
+                return true;
+
+            case TerminalShiftKeyAction.ExtendSelectionUp:
+                return TryExtendSelectionByKeyboard(rowDelta: -1, colDelta: 0, toLineStart: false, toLineEnd: false);
+
+            case TerminalShiftKeyAction.ExtendSelectionDown:
+                return TryExtendSelectionByKeyboard(rowDelta: 1, colDelta: 0, toLineStart: false, toLineEnd: false);
+
+            case TerminalShiftKeyAction.ExtendSelectionLeft:
+                return TryExtendSelectionByKeyboard(rowDelta: 0, colDelta: -1, toLineStart: false, toLineEnd: false);
+
+            case TerminalShiftKeyAction.ExtendSelectionRight:
+                return TryExtendSelectionByKeyboard(rowDelta: 0, colDelta: 1, toLineStart: false, toLineEnd: false);
+
+            case TerminalShiftKeyAction.ExtendSelectionHome:
+                return TryExtendSelectionByKeyboard(rowDelta: 0, colDelta: 0, toLineStart: true, toLineEnd: false);
+
+            case TerminalShiftKeyAction.ExtendSelectionEnd:
+                return TryExtendSelectionByKeyboard(rowDelta: 0, colDelta: 0, toLineStart: false, toLineEnd: true);
+
+            default:
+                return false;
+        }
+    }
+
+    private bool TryExtendSelectionByKeyboard(int rowDelta, int colDelta, bool toLineStart, bool toLineEnd)
+    {
+        if (_buffer is null)
+            return false;
+
+        if (_selection is not { } current)
+            return _isSelecting;
+
+        TerminalSelectionAnchor anchor = _keyboardSelectionAnchor
+            ?? new TerminalSelectionAnchor(current.Start, current.IsAlternateScreen, current.BufferGeneration);
+
+        TerminalSelectionRange? extended = _buffer.ExtendSelectionByDelta(
+            current,
+            anchor,
+            rowDelta,
+            colDelta,
+            toLineStart,
+            toLineEnd,
+            out long activeLineSeqId);
+
+        if (extended is null)
+        {
+            // Evicted anchor or generation mismatch: clear safely instead of copying unrelated text.
+            ClearSelection();
+            InvalidateVisual();
+            return true;
+        }
+
+        _keyboardSelectionAnchor = anchor;
+        _selection = extended;
+        Interlocked.Increment(ref _selectionGeneration);
+        _scrollOffset = _buffer.ComputeScrollOffsetToRevealLine(activeLineSeqId, _scrollOffset);
+        InvalidateVisual();
+        return true;
     }
 
     public CommandNavigationResult TryNavigateCommandBlock(bool previous, bool failuresOnly = false)

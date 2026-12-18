@@ -26,6 +26,7 @@ public partial class MainWindow
     private TerminalPaneRuntime? _activeTerminalRuntime;
     private ContextMenu? _activeWorkspaceMenu;
     private bool _bypassWindowCloseConfirm;
+    private bool _isCommittingTabMove;
 
     private TerminalCanvasControl? ActiveTerminalCanvas => _activeTerminalRuntime?.Canvas;
     private TerminalPaneRuntime? ActiveTerminal => _activeTerminalRuntime;
@@ -42,6 +43,263 @@ public partial class MainWindow
         WorkspaceViewport.ToggleMaximizeRequested += groupId => ToggleMaximizePane(groupId);
         WorkspaceViewport.SplitRatioChanged += OnViewportSplitRatioChanged;
         WorkspaceViewport.SplitEqualizeRequested += OnViewportSplitEqualizeRequested;
+        WorkspaceViewport.TabMoveRequested += OnWorkspaceTabMoveRequested;
+        WorkspaceViewport.TabMoveRelativeRequested += OnWorkspaceTabMoveRelativeRequested;
+        WorkspaceViewport.TabRenameRequested += OnWorkspaceTabRenameRequested;
+        WorkspaceViewport.TabDuplicateTerminalRequested += DuplicateTerminalTab;
+        WorkspaceViewport.TabCopyCwdRequested += CopyTabWorkingDirectory;
+        WorkspaceViewport.TabPinToggleRequested += OnWorkspaceTabPinToggleRequested;
+        WorkspaceViewport.TabBulkCloseRequested += RequestBulkCloseTabs;
+    }
+
+    private void OnWorkspaceTabRenameRequested(string paneId, string newTitle)
+    {
+        WorkspaceTabState? ws = _workspaceEngine.ActiveWorkspace;
+        if (ws is null) return;
+        if (_workspaceEngine.RenamePane(ws, paneId, newTitle))
+        {
+            SyncActiveWorkspaceView(focusActivePane: false);
+            StatusText.Text = $"Renamed tab to '{newTitle}'.";
+        }
+    }
+
+    private void OnWorkspaceTabPinToggleRequested(string paneId, bool pinned)
+    {
+        WorkspaceTabState? ws = _workspaceEngine.ActiveWorkspace;
+        if (ws is null) return;
+        if (_workspaceEngine.SetPanePinned(ws, paneId, pinned))
+        {
+            SyncActiveWorkspaceView(focusActivePane: false);
+            StatusText.Text = pinned ? "Pinned tab (protected from bulk close)." : "Unpinned tab.";
+        }
+    }
+
+    private void DuplicateTerminalTab(string paneId)
+    {
+        WorkspaceTabState? ws = _workspaceEngine.ActiveWorkspace;
+        if (ws is null) return;
+        (PaneTabGroup? grp, WorkspacePaneDescriptor? tab) = _workspaceEngine.FindPaneById(ws, paneId);
+        if (grp is null || tab is null || tab.PaneType != WorkspacePaneType.Terminal)
+            return;
+
+        string? cwd = _paneRegistry.GetTerminal(paneId)?.CurrentWorkingDirectory ?? tab.WorkingDirectory ?? ResolveDefaultStartingDirectory();
+        WorkspaceOperationResult res = _workspaceEngine.AddInternalTab(ws, grp.GroupId, WorkspacePaneType.Terminal, workingDirectory: cwd);
+        if (res.Succeeded)
+        {
+            SyncActiveWorkspaceView(focusActivePane: true);
+            StatusText.Text = $"Opened fresh terminal in '{cwd}'.";
+        }
+        else
+        {
+            StatusText.Text = res.Message ?? "Cannot duplicate terminal tab.";
+        }
+    }
+
+    private void CopyTabWorkingDirectory(string paneId)
+    {
+        WorkspaceTabState? ws = _workspaceEngine.ActiveWorkspace;
+        if (ws is null) return;
+        string? cwd = _paneRegistry.GetTerminal(paneId)?.CurrentWorkingDirectory
+            ?? _workspaceEngine.FindPaneById(ws, paneId).Pane?.WorkingDirectory;
+        if (string.IsNullOrWhiteSpace(cwd))
+        {
+            StatusText.Text = "Working directory is not established for this tab.";
+            return;
+        }
+        try
+        {
+            Clipboard.SetText(cwd);
+            StatusText.Text = $"Copied working directory: {cwd}";
+        }
+        catch
+        {
+            StatusText.Text = "Could not copy working directory to clipboard.";
+        }
+    }
+
+    private void RequestBulkCloseWorkspaces(string targetWorkspaceId, BulkCloseScope scope, bool bypassConfirm = false)
+    {
+        IReadOnlyList<WorkspaceTabState> targets = _workspaceEngine.GetWorkspaceBulkCloseTargets(targetWorkspaceId, scope);
+        if (targets.Count == 0)
+        {
+            StatusText.Text = "No unpinned workspaces match this close action.";
+            return;
+        }
+
+        if (!bypassConfirm && (_effectiveSettings.Startup.ConfirmCloseActiveEditor || _effectiveSettings.Startup.ConfirmCloseRunningTab))
+        {
+            var protectedNames = new List<string>();
+            int editorCount = 0;
+            foreach (WorkspaceTabState ws in targets)
+            {
+                List<TerminalPaneRuntime> liveTerms = _paneRegistry.GetTerminalsInWorkspace(ws.WorkspaceId)
+                    .Where(t => !t.Session.HasExited)
+                    .ToList();
+                List<ExistingEditorPaneState> liveEditors = liveTerms
+                    .Where(t => t.IsEditor)
+                    .Select(t => new ExistingEditorPaneState(t.PaneId, t.Session.EditorTargetFilePath, ws.ProjectRootPath, HasUnsavedChanges: false, BufferState: EditorBufferState.Unknown))
+                    .ToList();
+                EditorCloseDecision edDec = EditorCloseSafeguard.EvaluateClose(
+                    liveEditors,
+                    confirmCloseActiveEditor: _effectiveSettings.Startup.ConfirmCloseActiveEditor,
+                    confirmCloseRunningTab: _effectiveSettings.Startup.ConfirmCloseRunningTab);
+                if (edDec.RequiresConfirmation)
+                    editorCount += liveEditors.Count;
+
+                bool hasBusy = liveTerms.Any(t =>
+                    (t.IsEditor && edDec.RequiresConfirmation) ||
+                    (!t.IsEditor && _effectiveSettings.Startup.ConfirmCloseRunningTab && EvaluateTerminalRuntime(t).ShouldConfirmTabClose));
+                if (hasBusy)
+                    protectedNames.Add(ws.DisplayName);
+            }
+
+            if (protectedNames.Count > 0)
+            {
+                string detail = editorCount > 0
+                    ? $"Closing {targets.Count} workspace(s) includes {editorCount} active Neovim editor pane(s) (unsaved state unverified without RPC) and active sessions in: {string.Join(", ", protectedNames)}.\n\nNo workspaces have been closed yet. Close all {targets.Count} unpinned workspace(s)?"
+                    : $"Closing {targets.Count} workspace(s) includes active terminal sessions in: {string.Join(", ", protectedNames)}.\n\nNo workspaces have been closed yet. Close all {targets.Count} unpinned workspace(s)?";
+                ShowDarkConfirmation(
+                    "Confirm Close Multiple Workspaces",
+                    detail,
+                    $"Close {targets.Count} Workspaces",
+                    () => ExecuteBulkCloseWorkspacesSnapshot(targets.Select(w => w.WorkspaceId).ToList()));
+                return;
+            }
+        }
+
+        ExecuteBulkCloseWorkspacesSnapshot(targets.Select(w => w.WorkspaceId).ToList());
+    }
+
+    private void ExecuteBulkCloseWorkspacesSnapshot(IReadOnlyList<string> workspaceIds)
+    {
+        foreach (string wsId in workspaceIds)
+        {
+            RequestCloseWorkspace(wsId, bypassRunningConfirm: true);
+        }
+    }
+
+    private void RequestBulkCloseTabs(string groupId, string targetPaneId, BulkCloseScope scope)
+    {
+        WorkspaceTabState? ws = _workspaceEngine.ActiveWorkspace;
+        if (ws is null) return;
+
+        IReadOnlyList<WorkspacePaneDescriptor> targets = DynamicWorkspaceEngine.GetTabBulkCloseTargets(ws, groupId, targetPaneId, scope);
+        if (targets.Count == 0)
+        {
+            StatusText.Text = "No unpinned tabs match this close action.";
+            return;
+        }
+
+        if (_effectiveSettings.Startup.ConfirmCloseActiveEditor || _effectiveSettings.Startup.ConfirmCloseRunningTab)
+        {
+            var protectedNames = new List<string>();
+            int editorCount = 0;
+            foreach (WorkspacePaneDescriptor tab in targets)
+            {
+                if (_paneRegistry.GetTerminal(tab.PaneId) is not { } termRt || termRt.Session.HasExited)
+                    continue;
+                if (termRt.IsEditor)
+                {
+                    EditorCloseDecision edDec = EditorCloseSafeguard.EvaluateClose(
+                        [new ExistingEditorPaneState(termRt.PaneId, termRt.Session.EditorTargetFilePath, ws.ProjectRootPath, HasUnsavedChanges: false, BufferState: EditorBufferState.Unknown)],
+                        confirmCloseActiveEditor: _effectiveSettings.Startup.ConfirmCloseActiveEditor,
+                        confirmCloseRunningTab: _effectiveSettings.Startup.ConfirmCloseRunningTab);
+                    if (edDec.RequiresConfirmation)
+                    {
+                        editorCount++;
+                        protectedNames.Add(tab.DisplayTitle);
+                    }
+                }
+                else if (_effectiveSettings.Startup.ConfirmCloseRunningTab && EvaluateTerminalRuntime(termRt).ShouldConfirmTabClose)
+                {
+                    protectedNames.Add(tab.DisplayTitle);
+                }
+            }
+
+            if (protectedNames.Count > 0)
+            {
+                string detail = editorCount > 0
+                    ? $"Closing {targets.Count} tab(s) includes {editorCount} active Neovim editor pane(s) (unsaved state unverified without RPC) and active tabs: {string.Join(", ", protectedNames)}.\n\nNo tabs have been closed yet. Close all {targets.Count} unpinned tab(s)?"
+                    : $"Closing {targets.Count} tab(s) includes active terminal sessions: {string.Join(", ", protectedNames)}.\n\nNo tabs have been closed yet. Close all {targets.Count} unpinned tab(s)?";
+                List<string> snapshotIds = targets.Select(t => t.PaneId).ToList();
+                ShowDarkConfirmation(
+                    "Confirm Close Multiple Tabs",
+                    detail,
+                    $"Close {snapshotIds.Count} Tabs",
+                    () => ExecuteBulkCloseTabsSnapshot(snapshotIds));
+                return;
+            }
+        }
+
+        ExecuteBulkCloseTabsSnapshot(targets.Select(t => t.PaneId).ToList());
+    }
+
+    private void ExecuteBulkCloseTabsSnapshot(IReadOnlyList<string> paneIds)
+    {
+        foreach (string pId in paneIds)
+        {
+            RequestClosePane(pId, bypassRunningConfirm: true);
+        }
+    }
+
+    private void OnWorkspaceTabMoveRequested(string paneId, string targetGroupId, TabDropZone dropZone, int? insertIndex)
+    {
+        if (_isCommittingTabMove || _windowClosed)
+            return;
+
+        WorkspaceTabState? ws = _workspaceEngine.ActiveWorkspace;
+        if (ws is null)
+            return;
+
+        _isCommittingTabMove = true;
+        try
+        {
+            WorkspaceOperationResult res = _workspaceEngine.MoveTab(ws, paneId, targetGroupId, dropZone, insertIndex);
+            if (res.Succeeded)
+            {
+                WorkspaceViewport.ForceResetStructureCache();
+                SyncActiveWorkspaceView(focusActivePane: true);
+                StatusText.Text = res.Message ?? "Moved tab.";
+            }
+            else if (!string.IsNullOrWhiteSpace(res.Message))
+            {
+                StatusText.Text = res.Message;
+            }
+        }
+        finally
+        {
+            _isCommittingTabMove = false;
+        }
+    }
+
+    private void OnWorkspaceTabMoveRelativeRequested(string paneId, int delta)
+    {
+        if (_isCommittingTabMove || _windowClosed)
+            return;
+
+        WorkspaceTabState? ws = _workspaceEngine.ActiveWorkspace;
+        if (ws is null)
+            return;
+
+        _isCommittingTabMove = true;
+        try
+        {
+            WorkspaceOperationResult res = _workspaceEngine.MoveTabToRelativeGroup(ws, paneId, delta);
+            if (res.Succeeded)
+            {
+                WorkspaceViewport.ForceResetStructureCache();
+                SyncActiveWorkspaceView(focusActivePane: true);
+                StatusText.Text = res.Message ?? "Moved tab to adjacent pane.";
+            }
+            else if (!string.IsNullOrWhiteSpace(res.Message))
+            {
+                StatusText.Text = res.Message;
+            }
+        }
+        finally
+        {
+            _isCommittingTabMove = false;
+        }
     }
 
     private void OnViewportSplitRatioChanged(string splitNodeId, double newRatio)
@@ -415,6 +673,9 @@ public partial class MainWindow
             extraEnvironmentVariables: sessionEnvHints,
             nativeIntelligenceScript: nativeIntelScript);
 
+        _services.SessionIntelligence.UpdateSessionEffectivePath(sessionId, session.EffectiveSessionPath);
+        _services.SessionIntelligence.WarmSessionToolOverlayAsync(sessionId, _services.ProviderDiscovery);
+
         var canvas = new TerminalCanvasControl
         {
             CopyOnSelect = _effectiveSettings.Terminal.CopyOnSelect,
@@ -704,47 +965,29 @@ public partial class MainWindow
         WorkspaceTabState? targetWs = _workspaceEngine.Workspaces.FirstOrDefault(w => string.Equals(w.WorkspaceId, workspaceId, StringComparison.OrdinalIgnoreCase));
         if (targetWs is null) return;
 
-        long generation = _workspaceEngine.SetWorkspaceProjectContext(targetWs, projectId, projectRootPath);
-        if (!string.IsNullOrWhiteSpace(sourcePaneId))
-            _workspaceEngine.UpdatePaneMetadata(targetWs, sourcePaneId, projectId: projectId, workingDirectory: projectRootPath);
-
-        foreach (PaneTabGroup grp in DynamicWorkspaceEngine.EnumerateGroups(targetWs.Root))
-        {
-            foreach (WorkspacePaneDescriptor p in grp.Tabs)
+        _workspaceEngine.ApplyWorkspaceProjectContext(
+            targetWs,
+            projectId,
+            projectRootPath,
+            sourcePaneId,
+            note =>
             {
-                if (p.ContextSyncMode != PaneContextSyncMode.FollowWorkspace)
-                    continue;
-
-                if (p.PaneType == WorkspacePaneType.Verification)
+                if (note.PaneType == WorkspacePaneType.Verification)
                 {
-                    _workspaceEngine.UpdatePaneMetadata(targetWs, p.PaneId, projectId: projectId, workingDirectory: projectRootPath);
-                    _paneRegistry.GetSurface(p.PaneId)?.VerificationControl?.ApplyWorkspaceProjectContext(projectId, projectRootPath, generation);
+                    _paneRegistry.GetSurface(note.PaneId)?.VerificationControl?.ApplyWorkspaceProjectContext(note.ProjectId, note.ProjectRootPath, note.Generation);
                 }
-                else if (p.PaneType == WorkspacePaneType.Files)
+                else if (note.PaneType == WorkspacePaneType.Files)
                 {
-                    _workspaceEngine.UpdatePaneMetadata(targetWs, p.PaneId, projectId: projectId, workingDirectory: projectRootPath);
-                    if (!string.IsNullOrWhiteSpace(projectRootPath) && Directory.Exists(projectRootPath))
-                        _paneRegistry.GetSurface(p.PaneId)?.FilesControl?.NavigateTo(projectRootPath, pushHistory: true);
+                    if (!string.IsNullOrWhiteSpace(note.ProjectRootPath) && Directory.Exists(note.ProjectRootPath))
+                        _paneRegistry.GetSurface(note.PaneId)?.FilesControl?.NavigateTo(note.ProjectRootPath, pushHistory: true);
                     else
-                        _paneRegistry.GetSurface(p.PaneId)?.FilesControl?.ShowMissingProjectRoot(projectId, projectRootPath);
+                        _paneRegistry.GetSurface(note.PaneId)?.FilesControl?.ShowMissingProjectRoot(note.ProjectId, note.ProjectRootPath);
                 }
-                else if (p.PaneType == WorkspacePaneType.VisualPreview)
+                else if (note.PaneType == WorkspacePaneType.VisualPreview)
                 {
-                    _workspaceEngine.UpdatePaneMetadata(
-                        targetWs,
-                        p.PaneId,
-                        projectId: projectId,
-                        workingDirectory: projectRootPath,
-                        clearProjectId: string.IsNullOrWhiteSpace(projectId),
-                        clearTargetFilePath: true,
-                        clearPreviewRunId: true,
-                        clearPreviewProjectRoot: true,
-                        clearPreviewL4RunId: true,
-                        previewContextGeneration: generation);
-                    _paneRegistry.GetSurface(p.PaneId)?.PreviewControl?.ClearForProjectContextChange(projectId, projectRootPath, generation);
+                    _paneRegistry.GetSurface(note.PaneId)?.PreviewControl?.ClearForProjectContextChange(note.ProjectId, note.ProjectRootPath, note.Generation);
                 }
-            }
-        }
+            });
 
         _services.NotifyLiveStateChanged();
     }
@@ -1441,25 +1684,34 @@ public partial class MainWindow
         StatusText.Text = "Equalized workspace split ratios.";
     }
 
-    private void RequestCloseActivePane()
+    private void RequestCloseActivePane(bool preventWindowClose = false)
     {
         WorkspaceTabState? ws = _workspaceEngine.ActiveWorkspace;
         if (ws is null) return;
         PaneTabGroup? activeGroup = DynamicWorkspaceEngine.EnumerateGroups(ws.Root)
             .FirstOrDefault(g => string.Equals(g.GroupId, ws.ActiveGroupId, StringComparison.OrdinalIgnoreCase));
         if (activeGroup?.ActivePane is { } pane)
-            RequestClosePane(pane.PaneId);
+            RequestClosePane(pane.PaneId, preventWindowClose: preventWindowClose);
     }
 
-    private void RequestClosePane(string paneId, bool bypassRunningConfirm = false)
+    private void RequestClosePane(string paneId, bool bypassRunningConfirm = false, bool preventWindowClose = false)
     {
         WorkspaceTabState? ws = null;
         if (_paneRegistry.TryGet(paneId, out IPaneRuntime? paneRt) && paneRt is not null)
             ws = _workspaceEngine.Workspaces.FirstOrDefault(w => string.Equals(w.WorkspaceId, paneRt.WorkspaceId, StringComparison.OrdinalIgnoreCase));
         ws ??= _workspaceEngine.Workspaces.FirstOrDefault(w => _workspaceEngine.FindPaneById(w, paneId).Pane is not null);
-        ws ??= _workspaceEngine.ActiveWorkspace;
+        // Never fall back to _workspaceEngine.ActiveWorkspace: a stale callback after pane/workspace close,
+        // docking, bulk close, or confirmation cancellation must return safely without touching another workspace.
         if (ws is null) return;
         bool isActiveWorkspace = string.Equals(ws.WorkspaceId, _workspaceEngine.ActiveWorkspaceId, StringComparison.OrdinalIgnoreCase);
+
+        if (preventWindowClose &&
+            _workspaceEngine.Workspaces.Count == 1 &&
+            DynamicWorkspaceEngine.CountPanes(ws.Root) <= 1)
+        {
+            StatusText.Text = "Last remaining tab in window — use Alt+F4 or the window close button to exit WorkCtl.";
+            return;
+        }
 
         if (!bypassRunningConfirm &&
             _paneRegistry.GetTerminal(paneId) is { } termRuntime && !termRuntime.Session.HasExited)
@@ -1478,7 +1730,7 @@ public partial class MainWindow
                         "Confirm Close Neovim Editor",
                         $"{termRuntime.Label} is active ({editorCloseDecision.Reason ?? "unsaved buffer state cannot be verified without RPC"}).\n\nUse :w or :wq inside Neovim to save first, or discard and close this editor pane?",
                         "Close Editor Pane",
-                        () => RequestClosePane(capturedPaneId, bypassRunningConfirm: true));
+                        () => RequestClosePane(capturedPaneId, bypassRunningConfirm: true, preventWindowClose: preventWindowClose));
                     return;
                 }
             }
@@ -1490,7 +1742,7 @@ public partial class MainWindow
                     "Confirm Close Running Pane",
                     $"{termRuntime.Label} appears to have a running command or active child process.\n\nClose this pane anyway?",
                     "Close Pane",
-                    () => RequestClosePane(capturedPaneId, bypassRunningConfirm: true));
+                    () => RequestClosePane(capturedPaneId, bypassRunningConfirm: true, preventWindowClose: preventWindowClose));
                 return;
             }
         }
@@ -1611,6 +1863,8 @@ public partial class MainWindow
         RebuildTabStrip();
         if (_activeTerminalRuntime is not null) UpdateProfileFooter(_activeTerminalRuntime);
         else TxtProfileInfo.Text = ws is not null ? $"{ws.Name} · Surface" : "No Workspace";
+        UpdateWindowTitle();
+        RefreshGuideOverlayIfOpen();
         RevalidateAssistantInsertUi();
         _services.NotifyLiveStateChanged();
         if (focusActivePane)
@@ -1623,7 +1877,7 @@ public partial class MainWindow
         ClearActiveFailureStatusHintIfNeeded(_failureHintTracker.HandleActivePaneChanged(runtime.SessionId, runtime.PaneId));
         _lastActiveTerminalByWorkspace[workspaceId] = runtime.PaneId;
         runtime.Dirty = true;
-        Title = $"{runtime.Buffer.WindowTitle} \u00B7 {runtime.Label}";
+        UpdateWindowTitle();
     }
 
     private void SyncLivePaneMetadataBeforeSave()
@@ -1642,21 +1896,27 @@ public partial class MainWindow
                     targetFilePath: term.Session.EditorTargetFilePath);
             }
 
+            var previewUpdates = new List<(string PaneId, string FilePath, string? RunId)>();
             foreach (PaneTabGroup group in DynamicWorkspaceEngine.EnumerateGroups(ws.Root))
             {
-                foreach (WorkspacePaneDescriptor p in group.Tabs)
+                foreach (WorkspacePaneDescriptor pane in group.Tabs)
                 {
-                    if (_paneRegistry.GetSurface(p.PaneId)?.PreviewControl is { } prev &&
+                    if (_paneRegistry.GetSurface(pane.PaneId)?.PreviewControl is { } prev &&
                         !string.IsNullOrWhiteSpace(prev.CurrentFilePath))
                     {
-                        _workspaceEngine.UpdatePaneMetadata(
-                            ws,
-                            p.PaneId,
-                            targetFilePath: prev.CurrentFilePath,
-                            previewRunId: prev.PreviewRunId,
-                            clearPreviewRunId: string.IsNullOrWhiteSpace(prev.PreviewRunId));
+                        previewUpdates.Add((pane.PaneId, prev.CurrentFilePath, prev.PreviewRunId));
                     }
                 }
+            }
+
+            foreach ((string paneId, string filePath, string? runId) in previewUpdates)
+            {
+                _workspaceEngine.UpdatePaneMetadata(
+                    ws,
+                    paneId,
+                    targetFilePath: filePath,
+                    previewRunId: runId,
+                    clearPreviewRunId: string.IsNullOrWhiteSpace(runId));
             }
         }
     }

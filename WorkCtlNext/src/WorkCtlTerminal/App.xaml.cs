@@ -1,5 +1,8 @@
 using System.IO;
 using System.Windows;
+using System.Windows.Threading;
+using WorkCtlNext.Core;
+using WorkCtlNext.Observability;
 using WorkCtlNext.TerminalEngine;
 
 namespace WorkCtlTerminal;
@@ -7,6 +10,56 @@ namespace WorkCtlTerminal;
 public partial class App : Application
 {
     public AppServices Services { get; private set; } = null!;
+
+    private void AttachCrashDiagnostics()
+    {
+        DispatcherUnhandledException += (_, args) =>
+        {
+            LogSanitizedUnhandledException("dispatcher", args.Exception, isTerminating: true);
+        };
+
+        AppDomain.CurrentDomain.UnhandledException += (_, args) =>
+        {
+            if (args.ExceptionObject is Exception ex)
+                LogSanitizedUnhandledException("appdomain", ex, isTerminating: args.IsTerminating);
+        };
+
+        TaskScheduler.UnobservedTaskException += (_, args) =>
+        {
+            LogSanitizedUnhandledException("task_scheduler", args.Exception, isTerminating: false);
+        };
+    }
+
+    private void LogSanitizedUnhandledException(string source, Exception ex, bool isTerminating)
+    {
+        try
+        {
+            string exType = ex.GetType().FullName ?? ex.GetType().Name;
+            string redactedMessage = DiagnosticsRedactor.Redact(ex.Message);
+            string topFrame = DiagnosticsRedactor.Redact(
+                (ex.StackTrace ?? string.Empty)
+                    .Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries)
+                    .FirstOrDefault() ?? "(no stack frame)");
+
+            Services?.TelemetryLogger.Emit(
+                "WorkCtlTerminal",
+                TelemetryCategory.EssentialDiagnostics,
+                DiagnosticSeverity.Error,
+                "app.unhandled_exception",
+                isTerminating ? "terminating" : "observed",
+                metadata: new Dictionary<string, string>
+                {
+                    ["source"] = source,
+                    ["exception_type"] = exType,
+                    ["message"] = redactedMessage.Length > 320 ? redactedMessage[..320] : redactedMessage,
+                    ["top_frame"] = topFrame.Length > 260 ? topFrame[..260] : topFrame
+                });
+        }
+        catch
+        {
+            // Never throw from crash diagnostic reporting.
+        }
+    }
 
     public MainWindow OpenNewWindow(TerminalShellProfile profile = TerminalShellProfile.PowerShell, string? initialCwd = null, bool restoreSavedLayout = false)
     {
@@ -81,11 +134,15 @@ public partial class App : Application
         }
 
         Services = new AppServices(validatedSettingsPath);
+        AttachCrashDiagnostics();
         WorkCtlNext.Core.SettingsLoadResult initialSettings = Services.SettingsStore.Load();
+        bool needReadOnlyIpc = initialSettings.Settings.LiveControl.Enabled
+            || initialSettings.Settings.Intelligence.EnableNativePowerShellCompletion
+            || initialSettings.Settings.Intelligence.EnableNativePowerShellPredictor;
         Services.ConfigureLiveControlHost(
             OpenNewWindow,
-            enabled: initialSettings.Settings.LiveControl.Enabled,
-            allowMutations: initialSettings.Settings.LiveControl.AllowMutations);
+            enabled: needReadOnlyIpc,
+            allowMutations: initialSettings.Settings.LiveControl.Enabled && initialSettings.Settings.LiveControl.AllowMutations);
         var win = new MainWindow(Services, profile, initialCwd, restoreSavedLayout: true);
         MainWindow = win;
         win.Show();

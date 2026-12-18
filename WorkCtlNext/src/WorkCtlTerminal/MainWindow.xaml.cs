@@ -72,6 +72,15 @@ public partial class MainWindow : Window
     private string? _lastAssistantQuery;
     private string? _assistantContextFile;
 
+    // Upper workspace tab strip drag-and-drop state (reuses TabDockAdorner).
+    private const string WorkspaceTabDragFormat = "WorkCtl.WorkspaceTabDrag";
+    private WorkspaceTabDragPayload? _wsTabDragCandidate;
+    private Point _wsTabDragStartPos;
+    private bool _isDraggingWorkspaceTab;
+    private bool _wsTabDropHandlersAttached;
+    private System.Windows.Documents.AdornerLayer? _wsTabAdornerLayer;
+    private WorkCtlTerminal.Workspaces.TabDockAdorner? _wsTabAdorner;
+
     public MainWindow(AppServices services, TerminalShellProfile initialProfile, string? initialCwd = null, bool restoreSavedLayout = true)
     {
         InitializeComponent();
@@ -182,7 +191,7 @@ public partial class MainWindow : Window
                     term.Canvas.RefreshDisplay();
                     if (ReferenceEquals(term, _activeTerminalRuntime))
                     {
-                        Title = $"{term.Buffer.WindowTitle} \u00B7 {term.Label}";
+                        UpdateWindowTitle();
                         UpdateProfileFooter(term);
                     }
                 }
@@ -219,7 +228,12 @@ public partial class MainWindow : Window
             }
         };
         SystemParameters.StaticPropertyChanged += OnSystemParametersChanged;
-        SourceInitialized += (_, _) => EnableNativeDarkTitleBar();
+        SourceInitialized += (_, _) =>
+        {
+            EnableNativeDarkTitleBar();
+            AttachHorizontalWheelHook();
+        };
+        PreviewMouseWheel += OnWindowPreviewMouseWheel;
         Deactivated += (_, _) => CancelShortcutCaptureIfActive();
         Closing += OnMainWindowClosing;
 
@@ -295,8 +309,22 @@ public partial class MainWindow : Window
         action?.Invoke();
     }
 
+    private void EnsureWorkspaceTabDropHandlers()
+    {
+        if (_wsTabDropHandlersAttached)
+            return;
+        _wsTabDropHandlersAttached = true;
+        TabStripPanel.AllowDrop = true;
+        TabStripPanel.Background ??= Brushes.Transparent;
+        TabStripPanel.DragOver += OnWorkspaceTabStripDragOver;
+        TabStripPanel.DragLeave += OnWorkspaceTabStripDragLeave;
+        TabStripPanel.Drop += OnWorkspaceTabStripDrop;
+        TabStripPanel.QueryContinueDrag += OnWorkspaceTabStripQueryContinueDrag;
+    }
+
     private void RebuildTabStrip()
     {
+        EnsureWorkspaceTabDropHandlers();
         TabStripPanel.Children.Clear();
         IReadOnlyList<WorkspaceTabState> workspaces = _workspaceEngine.Workspaces;
         string? activeWsId = _workspaceEngine.ActiveWorkspaceId;
@@ -318,9 +346,25 @@ public partial class MainWindow : Window
             border.SetResourceReference(Border.BorderBrushProperty, isActive ? "BorderFocusBrush" : "BorderSubtleBrush");
 
             var row = new StackPanel { Orientation = Orientation.Horizontal };
+            if (ws.IsPinned)
+            {
+                var pinGlyph = new TextBlock
+                {
+                    Text = "\uE718",
+                    FontFamily = new FontFamily("Segoe MDL2 Assets"),
+                    FontSize = 9,
+                    Margin = new Thickness(0, 0, 4, 0),
+                    VerticalAlignment = VerticalAlignment.Center,
+                    ToolTip = "Pinned workspace (protected from bulk close)"
+                };
+                pinGlyph.SetResourceReference(TextBlock.ForegroundProperty, "AccentTextBrush");
+                row.Children.Add(pinGlyph);
+            }
+
+            string wsDisplayName = ws.DisplayName;
             var wsLabelBlock = new TextBlock
             {
-                Text = ws.Name,
+                Text = wsDisplayName,
                 MaxWidth = 150,
                 TextTrimming = TextTrimming.CharacterEllipsis,
                 FontSize = 11,
@@ -329,6 +373,7 @@ public partial class MainWindow : Window
             };
             wsLabelBlock.SetResourceReference(TextBlock.ForegroundProperty, isActive ? "TextPrimaryBrush" : "TextSecondaryBrush");
 
+            string wsTooltip = BuildSafeWorkspaceTooltip(ws);
             var selectBtn = new Button
             {
                 Content = wsLabelBlock,
@@ -336,11 +381,29 @@ public partial class MainWindow : Window
                 BorderThickness = new Thickness(0),
                 Padding = new Thickness(2, 1, 6, 1),
                 Cursor = Cursors.Hand,
-                ToolTip = ws.Name
+                ToolTip = wsTooltip
             };
-            AutomationProperties.SetName(selectBtn, $"Workspace Tab {displayIndex}: {ws.Name}");
+            AutomationProperties.SetName(selectBtn, $"Workspace Tab {displayIndex}: {wsDisplayName}");
             string capturedWsId = ws.WorkspaceId;
+            string capturedWsName = wsDisplayName;
+            int capturedIndex = i;
+            int totalWorkspaces = workspaces.Count;
             selectBtn.Click += (_, _) => ActivateWorkspace(capturedWsId);
+            selectBtn.MouseDoubleClick += (_, e) =>
+            {
+                e.Handled = true;
+                BeginInlineWorkspaceRename(capturedWsId, capturedWsName, row, selectBtn);
+            };
+
+            // Middle-click closes the clicked workspace using existing safeguards.
+            border.MouseDown += (_, e) =>
+            {
+                if (e.ChangedButton == MouseButton.Middle)
+                {
+                    e.Handled = true;
+                    RequestCloseWorkspace(capturedWsId);
+                }
+            };
 
             var closeBtn = new Button
             {
@@ -350,16 +413,356 @@ public partial class MainWindow : Window
                 FontSize = 12,
                 Padding = new Thickness(3, 0, 3, 0),
                 Cursor = Cursors.Hand,
-                ToolTip = $"Close {ws.Name}"
+                ToolTip = $"Close {wsDisplayName}"
             };
             closeBtn.SetResourceReference(Control.ForegroundProperty, "TextMutedBrush");
             AutomationProperties.SetName(closeBtn, $"Close Workspace Tab {displayIndex}");
             closeBtn.Click += (_, _) => RequestCloseWorkspace(capturedWsId);
 
+            // Native Quiet Graphite right-click context menu (operates on clicked workspace without stealing focus).
+            border.ContextMenu = BuildWorkspaceTabContextMenu(
+                ws,
+                capturedIndex,
+                totalWorkspaces,
+                onRename: () => BeginInlineWorkspaceRename(capturedWsId, capturedWsName, row, selectBtn));
+
+            // Upper workspace tab drag-and-drop reorder (never interferes with click or closeBtn).
+            border.PreviewMouseLeftButtonDown += (_, e) =>
+            {
+                if (e.OriginalSource is DependencyObject src && IsDescendantOf(src, closeBtn))
+                {
+                    _wsTabDragCandidate = null;
+                    return;
+                }
+                _wsTabDragCandidate = new WorkspaceTabDragPayload(capturedWsId, capturedWsName);
+                _wsTabDragStartPos = e.GetPosition(TabStripPanel);
+            };
+            border.PreviewMouseMove += (_, e) =>
+            {
+                if (_isDraggingWorkspaceTab || _wsTabDragCandidate is null)
+                    return;
+                if (e.LeftButton != MouseButtonState.Pressed)
+                {
+                    _wsTabDragCandidate = null;
+                    return;
+                }
+                Point current = e.GetPosition(TabStripPanel);
+                double dx = Math.Abs(current.X - _wsTabDragStartPos.X);
+                double dy = Math.Abs(current.Y - _wsTabDragStartPos.Y);
+                if (dx >= SystemParameters.MinimumHorizontalDragDistance || dy >= SystemParameters.MinimumVerticalDragDistance)
+                {
+                    WorkspaceTabDragPayload payload = _wsTabDragCandidate;
+                    _wsTabDragCandidate = null;
+                    StartWorkspaceTabDrag(payload, current);
+                }
+            };
+            border.PreviewMouseLeftButtonUp += (_, _) => _wsTabDragCandidate = null;
+
             row.Children.Add(selectBtn);
             row.Children.Add(closeBtn);
             border.Child = row;
             TabStripPanel.Children.Add(border);
+        }
+    }
+
+    private static string BuildSafeWorkspaceTooltip(WorkspaceTabState ws)
+    {
+        int paneCount = DynamicWorkspaceEngine.CountPanes(ws.Root);
+        var lines = new List<string>(4)
+        {
+            ws.IsPinned ? $"{ws.DisplayName} (Pinned)" : ws.DisplayName,
+            $"Panes: {paneCount}"
+        };
+        if (!string.IsNullOrWhiteSpace(ws.ProjectId))
+            lines.Add($"Project: {ws.ProjectId}");
+        if (!string.IsNullOrWhiteSpace(ws.ProjectRootPath))
+            lines.Add($"Root: {ws.ProjectRootPath}");
+        return string.Join(Environment.NewLine, lines);
+    }
+
+    private void BeginInlineWorkspaceRename(string workspaceId, string currentName, StackPanel row, Button selectBtn)
+    {
+        int idx = row.Children.IndexOf(selectBtn);
+        if (idx < 0)
+            return;
+
+        var editor = new TextBox
+        {
+            Text = currentName,
+            MaxLength = WorkspaceLayoutLimits.MaxCustomTitleLength,
+            MinWidth = 80,
+            MaxWidth = 180,
+            FontSize = 11,
+            Padding = new Thickness(3, 0, 3, 0),
+            VerticalAlignment = VerticalAlignment.Center,
+            BorderThickness = new Thickness(1)
+        };
+        editor.SetResourceReference(Control.BackgroundProperty, "SurfaceControlBrush");
+        editor.SetResourceReference(Control.ForegroundProperty, "TextPrimaryBrush");
+        editor.SetResourceReference(Control.BorderBrushProperty, "BorderFocusBrush");
+        AutomationProperties.SetName(editor, "Rename workspace");
+
+        bool finished = false;
+        void Finish(bool commit)
+        {
+            if (finished)
+                return;
+            finished = true;
+            if (commit)
+            {
+                string? cleaned = DynamicWorkspaceEngine.SanitizeCustomTitle(editor.Text);
+                if (cleaned is not null && !string.Equals(cleaned, currentName, StringComparison.Ordinal))
+                {
+                    if (_workspaceEngine.RenameWorkspace(workspaceId, cleaned))
+                    {
+                        RebuildTabStrip();
+                        UpdateWindowTitle();
+                        _services.NotifyLiveStateChanged();
+                        StatusText.Text = $"Renamed workspace to '{cleaned}'.";
+                    }
+                    return;
+                }
+            }
+            if (row.Children.Contains(editor))
+            {
+                int editorIdx = row.Children.IndexOf(editor);
+                row.Children.RemoveAt(editorIdx);
+                row.Children.Insert(editorIdx, selectBtn);
+            }
+        }
+
+        editor.KeyDown += (_, e) =>
+        {
+            if (e.Key == Key.Enter)
+            {
+                e.Handled = true;
+                Finish(commit: true);
+            }
+            else if (e.Key == Key.Escape)
+            {
+                e.Handled = true;
+                Finish(commit: false);
+            }
+        };
+        editor.LostFocus += (_, _) => Finish(commit: false);
+
+        row.Children.RemoveAt(idx);
+        row.Children.Insert(idx, editor);
+        editor.Focus();
+        editor.SelectAll();
+    }
+
+    private ContextMenu BuildWorkspaceTabContextMenu(WorkspaceTabState ws, int index, int totalCount, Action onRename)
+    {
+        string capturedWsId = ws.WorkspaceId;
+        var menu = new ContextMenu();
+        menu.SetResourceReference(Control.BackgroundProperty, "SurfacePanelBrush");
+        menu.SetResourceReference(Control.ForegroundProperty, "TextPrimaryBrush");
+        menu.SetResourceReference(Control.BorderBrushProperty, "BorderSubtleBrush");
+
+        void AddItem(string header, Action action, bool isEnabled = true, string? tooltip = null)
+        {
+            var mi = new MenuItem { Header = header, IsEnabled = isEnabled };
+            if (!string.IsNullOrWhiteSpace(tooltip))
+                mi.ToolTip = tooltip;
+            AutomationProperties.SetName(mi, header);
+            mi.Click += (_, _) => action();
+            menu.Items.Add(mi);
+        }
+
+        AddItem("Rename Workspace", onRename);
+        AddItem("Duplicate Layout", () =>
+        {
+            WorkspaceTabState? copy = _workspaceEngine.DuplicateWorkspaceLayout(capturedWsId);
+            if (copy is not null)
+            {
+                RebuildTabStrip();
+                _services.NotifyLiveStateChanged();
+                StatusText.Text = $"Duplicated layout structure as '{copy.DisplayName}' (fresh sessions, no commands replayed).";
+            }
+        });
+
+        menu.Items.Add(new Separator());
+        AddItem("Move Left", () =>
+        {
+            if (_workspaceEngine.MoveWorkspace(capturedWsId, Math.Max(0, index - 1)))
+            {
+                RebuildTabStrip();
+                _services.NotifyLiveStateChanged();
+            }
+        }, isEnabled: index > 0);
+        AddItem("Move Right", () =>
+        {
+            if (_workspaceEngine.MoveWorkspace(capturedWsId, Math.Min(totalCount, index + 2)))
+            {
+                RebuildTabStrip();
+                _services.NotifyLiveStateChanged();
+            }
+        }, isEnabled: index < totalCount - 1);
+        AddItem(ws.IsPinned ? "Unpin Workspace" : "Pin Workspace", () =>
+        {
+            if (_workspaceEngine.SetWorkspacePinned(capturedWsId, !ws.IsPinned))
+            {
+                RebuildTabStrip();
+                _services.NotifyLiveStateChanged();
+                StatusText.Text = ws.IsPinned
+                    ? $"Pinned workspace '{ws.DisplayName}' (protected from bulk close)."
+                    : $"Unpinned workspace '{ws.DisplayName}'.";
+            }
+        });
+        AddItem("Save Workspace", () =>
+        {
+            SaveNamedWorkspaceLayout(ws.DisplayName);
+        });
+
+        menu.Items.Add(new Separator());
+        AddItem("Close Workspace", () => RequestCloseWorkspace(capturedWsId));
+        AddItem("Close Other Workspaces", () => RequestBulkCloseWorkspaces(capturedWsId, BulkCloseScope.Others), isEnabled: totalCount > 1);
+        AddItem("Close Workspaces to the Left", () => RequestBulkCloseWorkspaces(capturedWsId, BulkCloseScope.ToLeft), isEnabled: index > 0);
+        AddItem("Close Workspaces to the Right", () => RequestBulkCloseWorkspaces(capturedWsId, BulkCloseScope.ToRight), isEnabled: index < totalCount - 1);
+        return menu;
+    }
+
+    private static bool IsDescendantOf(DependencyObject node, DependencyObject ancestor)
+    {
+        DependencyObject? cur = node;
+        while (cur is not null)
+        {
+            if (ReferenceEquals(cur, ancestor))
+                return true;
+            cur = VisualTreeHelper.GetParent(cur);
+        }
+        return false;
+    }
+
+    private void StartWorkspaceTabDrag(WorkspaceTabDragPayload payload, Point startPos)
+    {
+        if (_isDraggingWorkspaceTab || _windowClosed)
+            return;
+
+        _isDraggingWorkspaceTab = true;
+        EventHandler deactivatedHandler = (_, _) => CancelWorkspaceTabDrag();
+        Deactivated += deactivatedHandler;
+        try
+        {
+            _wsTabAdornerLayer = System.Windows.Documents.AdornerLayer.GetAdornerLayer(TabStripPanel);
+            if (_wsTabAdornerLayer is not null)
+            {
+                _wsTabAdorner = new WorkCtlTerminal.Workspaces.TabDockAdorner(TabStripPanel, payload.Title, startPos);
+                _wsTabAdornerLayer.Add(_wsTabAdorner);
+            }
+
+            var data = new DataObject();
+            data.SetData(WorkspaceTabDragFormat, payload);
+            DragDrop.DoDragDrop(TabStripPanel, data, DragDropEffects.Move);
+        }
+        finally
+        {
+            Deactivated -= deactivatedHandler;
+            RemoveWorkspaceTabAdorner();
+            _isDraggingWorkspaceTab = false;
+        }
+    }
+
+    private void CancelWorkspaceTabDrag()
+    {
+        _wsTabDragCandidate = null;
+        RemoveWorkspaceTabAdorner();
+    }
+
+    private void RemoveWorkspaceTabAdorner()
+    {
+        if (_wsTabAdornerLayer is not null && _wsTabAdorner is not null)
+        {
+            try { _wsTabAdornerLayer.Remove(_wsTabAdorner); } catch { }
+        }
+        _wsTabAdorner = null;
+        _wsTabAdornerLayer = null;
+    }
+
+    private (int InsertSlot, Rect BarRect) ResolveWorkspaceTabDropSlot(Point stripPos)
+    {
+        int insertSlot = TabStripPanel.Children.Count;
+        double barX = 4;
+        double barH = Math.Max(14, TabStripPanel.ActualHeight - 8);
+        for (int i = 0; i < TabStripPanel.Children.Count; i++)
+        {
+            if (TabStripPanel.Children[i] is FrameworkElement tabEl && tabEl.ActualWidth > 0)
+            {
+                Point tabPos;
+                try { tabPos = tabEl.TranslatePoint(new Point(0, 0), TabStripPanel); }
+                catch { continue; }
+                double midX = tabPos.X + (tabEl.ActualWidth / 2.0);
+                if (stripPos.X < midX)
+                {
+                    insertSlot = i;
+                    barX = Math.Max(2, tabPos.X - 2.0);
+                    break;
+                }
+                barX = tabPos.X + tabEl.ActualWidth + 1.5;
+            }
+        }
+        return (insertSlot, new Rect(barX, 4, 2.5, barH));
+    }
+
+    private void OnWorkspaceTabStripDragOver(object sender, DragEventArgs e)
+    {
+        if (!e.Data.GetDataPresent(WorkspaceTabDragFormat) || e.Data.GetData(WorkspaceTabDragFormat) is not WorkspaceTabDragPayload)
+        {
+            e.Effects = DragDropEffects.None;
+            e.Handled = true;
+            return;
+        }
+
+        Point pos = e.GetPosition(TabStripPanel);
+        (_, Rect barRect) = ResolveWorkspaceTabDropSlot(pos);
+        e.Effects = DragDropEffects.Move;
+        _wsTabAdorner?.UpdateVisual(pos, barRect, isInsertionBar: true);
+        e.Handled = true;
+    }
+
+    private void OnWorkspaceTabStripDragLeave(object sender, DragEventArgs e)
+    {
+        Point pos = e.GetPosition(TabStripPanel);
+        if (pos.X < 0 || pos.Y < 0 || pos.X > TabStripPanel.ActualWidth || pos.Y > TabStripPanel.ActualHeight)
+            _wsTabAdorner?.UpdateVisual(pos, null, isInsertionBar: true);
+    }
+
+    private void OnWorkspaceTabStripQueryContinueDrag(object sender, QueryContinueDragEventArgs e)
+    {
+        if (e.EscapePressed)
+        {
+            e.Action = DragAction.Cancel;
+            e.Handled = true;
+            CancelWorkspaceTabDrag();
+        }
+    }
+
+    private void OnWorkspaceTabStripDrop(object sender, DragEventArgs e)
+    {
+        try
+        {
+            if (!e.Data.GetDataPresent(WorkspaceTabDragFormat) ||
+                e.Data.GetData(WorkspaceTabDragFormat) is not WorkspaceTabDragPayload payload)
+            {
+                e.Effects = DragDropEffects.None;
+                return;
+            }
+
+            Point pos = e.GetPosition(TabStripPanel);
+            (int insertSlot, _) = ResolveWorkspaceTabDropSlot(pos);
+            bool moved = _workspaceEngine.MoveWorkspace(payload.WorkspaceId, insertSlot);
+            if (moved)
+            {
+                RebuildTabStrip();
+                StatusText.Text = $"Reordered workspace '{payload.Title}'.";
+            }
+            e.Effects = moved ? DragDropEffects.Move : DragDropEffects.None;
+            e.Handled = true;
+        }
+        finally
+        {
+            RemoveWorkspaceTabAdorner();
         }
     }
 
@@ -377,6 +780,11 @@ public partial class MainWindow : Window
                     ? "Running"
                     : "Ready";
         TxtProfileInfo.Text = $"{term.Label}{cwdPart} \u00B7 {stateTag}";
+        TxtProfileInfo.ToolTip = WorkstationIdentityFormatter.FormatShellDetailsTooltip(
+            term.Label,
+            term.Session.ShellExecutable,
+            rawCwd,
+            ResolveActiveGuideContext().Project?.DisplayName);
         IReadOnlyDictionary<string, string> sc = _effectiveSettings.Shortcuts;
         var shortcutParts = new List<string>(5);
         string splitV = ShortcutRegistry.GetChord(sc, "workspace.split_right");
@@ -389,8 +797,18 @@ public partial class MainWindow : Window
         if (!string.IsNullOrEmpty(palChord)) shortcutParts.Add($"{palChord} Palette");
         string setChord = ShortcutRegistry.GetChord(sc, "open.settings");
         if (!string.IsNullOrEmpty(setChord)) shortcutParts.Add($"{setChord} Settings");
+        bool isPs7 = term.Profile == TerminalShellProfile.PowerShell;
+        bool predictorDllPresent = System.IO.File.Exists(WorkCtlNext.ShellIntegration.PowerShellIntegrationScripts.ResolvePredictorAssemblyPath());
+        var intelReport = WorkCtlNext.ShellIntegration.PowerShellIntegrationScripts.EvaluateActivationStatus(
+            _effectiveSettings.Intelligence,
+            isPowerShell7: isPs7,
+            ipcPipeReady: _services.IsLiveControlRunning,
+            predictorAssemblyPresent: predictorDllPresent,
+            scriptInjected: _services.SessionIntelligence.ActiveSessionCount > 0,
+            liveQueryVerified: false);
+        string intelLabel = WorkCtlNext.ShellIntegration.PowerShellIntegrationScripts.ToDiagnosticsLabel(intelReport);
         string shortcutLine = shortcutParts.Count > 0 ? $"\nShortcuts: {string.Join(" \u00B7 ", shortcutParts)}" : string.Empty;
-        TxtProfileInfo.ToolTip = $"{term.Label} \u00B7 PID {term.Session.ProcessId}\nExecutable: {term.Session.ShellExecutable}{shortcutLine}";
+        TxtProfileInfo.ToolTip = $"{term.Label} \u00B7 PID {term.Session.ProcessId}\nExecutable: {term.Session.ShellExecutable}\nIntelligence: {intelLabel} ({intelReport.Detail}){shortcutLine}";
     }
 
     private ShellSessionEvaluation EvaluateTerminalRuntime(TerminalPaneRuntime term)
@@ -658,6 +1076,61 @@ public partial class MainWindow : Window
         bool isTextFocused = Keyboard.FocusedElement is System.Windows.Controls.Primitives.TextBoxBase
             or PasswordBox
             or ComboBox { IsEditable: true };
+
+        // Ctrl+W: Fail-closed window-level guard for Close Focused Tab.
+        // Always enforces EnableCtrlWCloseTab up front and requires verified TerminalInputOwnership approval
+        // for Terminal/Editor panes regardless of whether focus is on workspace chrome, canvas is detached,
+        // an overlay/modal is open, or a context menu is open.
+        if (ctrl && !alt && !shift && key == Key.W)
+        {
+            bool isModalOrOverlayOpen =
+                activeScope == ShortcutScope.Modal ||
+                SettingsOverlay.Visibility == Visibility.Visible ||
+                CommandPaletteOverlay.Visibility == Visibility.Visible ||
+                ShortcutRefOverlay.Visibility == Visibility.Visible ||
+                AssistantOverlay.Visibility == Visibility.Visible ||
+                ModuleOverlay.Visibility == Visibility.Visible;
+
+            bool isContextMenuOpen =
+                Keyboard.FocusedElement is System.Windows.Controls.ContextMenu or System.Windows.Controls.MenuItem ||
+                Mouse.Captured is System.Windows.Controls.ContextMenu or System.Windows.Controls.MenuItem;
+
+            WorkspacePaneDescriptor? activePaneDesc = null;
+            if (_workspaceEngine.ActiveWorkspace is { } ctrlWWs)
+            {
+                PaneTabGroup? activeGroup = DynamicWorkspaceEngine.EnumerateGroups(ctrlWWs.Root)
+                    .FirstOrDefault(g => string.Equals(g.GroupId, ctrlWWs.ActiveGroupId, StringComparison.OrdinalIgnoreCase));
+                activePaneDesc = activeGroup?.ActivePane;
+            }
+
+            bool hasActivePane = activePaneDesc is not null || _activeTerminalRuntime is not null;
+            bool isActivePaneTerminalOrEditor = activePaneDesc is not null
+                ? activePaneDesc.PaneType is WorkspacePaneType.Terminal or WorkspacePaneType.Editor
+                : _activeTerminalRuntime is not null;
+            bool isActivePaneEditor = activePaneDesc is not null
+                ? activePaneDesc.PaneType == WorkspacePaneType.Editor
+                : _activeTerminalRuntime?.IsEditor == true;
+
+            TerminalInputStateSnapshot? ownershipSnap = ActiveTerminalCanvas?.CaptureInputOwnershipSnapshot();
+
+            if (!TerminalInputOwnership.ShouldWindowHandleCtrlWCloseTab(
+                    enableCtrlWCloseTab: _effectiveSettings.Terminal.EnableCtrlWCloseTab,
+                    isModalOrOverlayOpen: isModalOrOverlayOpen,
+                    isTextInputFocused: isTextFocused,
+                    isContextMenuOpen: isContextMenuOpen,
+                    isActivePaneTerminalOrEditor: isActivePaneTerminalOrEditor,
+                    isActivePaneEditor: isActivePaneEditor,
+                    activeTerminalSnapshot: ownershipSnap,
+                    hasActivePane: hasActivePane))
+            {
+                return;
+            }
+
+            RequestCloseActivePane(preventWindowClose: true);
+            e.Handled = true;
+            return;
+        }
+
         string? actionId = _shortcutLookup.ResolveActionForChord(chord, activeScope, isTextFocused);
         if (actionId is null)
             return;
@@ -1506,7 +1979,21 @@ public partial class MainWindow : Window
 
         foreach (DrawerItem item in _allDrawerItems)
         {
-            if (string.IsNullOrEmpty(filter) || item.Display.Contains(filter, StringComparison.OrdinalIgnoreCase))
+            bool matches = string.IsNullOrEmpty(filter) ||
+                item.Display.Contains(filter, StringComparison.OrdinalIgnoreCase);
+
+            if (!matches && _activeModule == "guide" && item.Payload is GuideEntry ge)
+            {
+                matches = ge.Command.Contains(filter, StringComparison.OrdinalIgnoreCase) ||
+                          ge.Summary.Contains(filter, StringComparison.OrdinalIgnoreCase) ||
+                          ge.Provider.Contains(filter, StringComparison.OrdinalIgnoreCase) ||
+                          ge.Category.Contains(filter, StringComparison.OrdinalIgnoreCase) ||
+                          ge.Topic.Contains(filter, StringComparison.OrdinalIgnoreCase) ||
+                          ge.Example.Contains(filter, StringComparison.OrdinalIgnoreCase) ||
+                          ge.Tags.Any(t => t.Contains(filter, StringComparison.OrdinalIgnoreCase));
+            }
+
+            if (matches)
             {
                 _filteredDrawerItems.Add(item);
                 OverlayList.Items.Add(item.Display);
@@ -1757,34 +2244,83 @@ public partial class MainWindow : Window
     }
 
     // --- 5. Unified Command Guide Drawer ---
+    private GuideContextResolution ResolveActiveGuideContext()
+    {
+        WorkspaceTabState? ws = _workspaceEngine.ActiveWorkspace;
+        string? activeCwd = _activeTerminalRuntime?.CurrentWorkingDirectory;
+        IReadOnlyList<ProjectCardModel> knownProjects = _sharedWorkspaceContext.CurrentContext.Projects;
+        return GuideContextResolver.Resolve(
+            activeWorkspaceProjectId: ws?.ProjectId,
+            activeWorkspaceProjectRoot: ws?.ProjectRootPath,
+            activeTerminalCwd: activeCwd,
+            knownProjects: knownProjects);
+    }
+
+    private IReadOnlyDictionary<string, GuideCatalog.GuideToolStatus> BuildGuideToolStatuses()
+    {
+        var statuses = new Dictionary<string, GuideCatalog.GuideToolStatus>(StringComparer.OrdinalIgnoreCase);
+        ProviderAvailabilitySummary prov = _sharedWorkspaceContext.CurrentContext.Providers;
+        statuses["wsctl"] = prov.WsctlStatus == ProviderStatus.Available ? GuideCatalog.GuideToolStatus.InstalledVerified : GuideCatalog.GuideToolStatus.Unavailable;
+        statuses["ulvo"] = prov.UlvoStatus == ProviderStatus.Available ? GuideCatalog.GuideToolStatus.InstalledVerified : GuideCatalog.GuideToolStatus.Unavailable;
+        statuses["utavo"] = prov.UtavoStatus == ProviderStatus.Available ? GuideCatalog.GuideToolStatus.InstalledVerified : GuideCatalog.GuideToolStatus.Unavailable;
+        statuses["wctl"] = GuideCatalog.GuideToolStatus.InstalledVerified;
+        statuses["workctl"] = GuideCatalog.GuideToolStatus.InstalledVerified;
+
+        IReadOnlyDictionary<string, CommandToolSpec>? discovered = _services.ProviderDiscovery.GetCachedToolOverrides();
+        if (discovered is not null)
+        {
+            foreach ((string key, CommandToolSpec spec) in discovered)
+            {
+                statuses[key] = spec.Availability == CommandAvailabilityState.Installed
+                    ? GuideCatalog.GuideToolStatus.InstalledVerified
+                    : GuideCatalog.GuideToolStatus.Unavailable;
+            }
+        }
+        return statuses;
+    }
+
+    private void RefreshGuideOverlayIfOpen()
+    {
+        if (ModuleOverlay.Visibility == Visibility.Visible && _activeModule == "guide")
+            PopulateGuideOverlayContent();
+    }
+
     private void ToggleGuideOverlay()
     {
-        ProjectCardModel? activeProj = _sharedWorkspaceContext.CurrentContext.ActiveProject;
-        string subtitle = activeProj is not null
-            ? $"Verified local commands · Active project: {activeProj.DisplayName} ({activeProj.RuntimeProvider}) — select to copy or safely insert (no Enter)."
-            : "Verified local commands — select to copy or safely insert (no Enter).";
-        if (!BeginModule("guide", "Unified Command Guide", subtitle))
+        GuideContextResolution guideCtx = ResolveActiveGuideContext();
+        if (!BeginModule("guide", "Unified Command Guide", guideCtx.SubtitleText))
             return;
 
-        ApplyModuleCategoryHeader("REFERENCE", "AccentNeutralBrush", activeProj?.DisplayName ?? "Command Guide");
-        IReadOnlyCollection<string>? activeRuntimes = activeProj is not null && !string.IsNullOrWhiteSpace(activeProj.RuntimeProvider)
-            ? [activeProj.RuntimeProvider]
+        PopulateGuideOverlayContent();
+    }
+
+    private void PopulateGuideOverlayContent()
+    {
+        GuideContextResolution guideCtx = ResolveActiveGuideContext();
+        OverlaySubtitle.Text = guideCtx.SubtitleText;
+        ApplyModuleCategoryHeader("REFERENCE", "AccentNeutralBrush", guideCtx.HeaderContextText);
+
+        IReadOnlyCollection<string>? activeRuntimes = !string.IsNullOrWhiteSpace(guideCtx.ActiveRuntimeFamily)
+            ? [guideCtx.ActiveRuntimeFamily]
             : null;
+        IReadOnlyDictionary<string, GuideCatalog.GuideToolStatus> toolStatuses = BuildGuideToolStatuses();
+
         var contextualHits = GuideCatalog.SearchContextual(
             query: string.Empty,
             runtimeFamilies: activeRuntimes,
-            toolStatuses: null,
-            limit: GuideCatalog.All.Count);
-        IEnumerable<GuideEntry> ordered = _learningStore.Enabled
-            ? contextualHits.Select(h => h.Entry).OrderByDescending(g => _learningStore.GetHeuristicFrequencyBoost(g.Example, "guide"))
-            : contextualHits.Select(h => h.Entry);
+            toolStatuses: toolStatuses,
+            limit: Math.Max(50, GuideCatalog.All.Count));
+
+        IEnumerable<GuideCatalog.ContextualGuideHit> ordered = _learningStore.Enabled
+            ? contextualHits.OrderByDescending(h => _learningStore.GetHeuristicFrequencyBoost(h.Entry.Example, "guide"))
+            : contextualHits;
 
         var items = new List<DrawerItem>();
-        if (activeProj is not null)
+        if (guideCtx.Kind == GuideContextKind.AssignedProject && guideCtx.Project is { } activeProj)
         {
             static string QuoteArg(string arg) =>
                 arg.Contains(' ') || arg.Contains('\t') ? $"\"{arg.Replace("\"", "\\\"")}\"" : arg;
-            foreach (string act in activeProj.DeclaredActions.Take(4))
+            foreach (string act in activeProj.DeclaredActions.Take(6))
             {
                 string cmdText = $"wsctl run {QuoteArg(activeProj.ProjectId)} {QuoteArg(act)}";
                 var projGuide = new GuideEntry(
@@ -1800,7 +2336,12 @@ public partial class MainWindow : Window
             }
         }
 
-        items.AddRange(ordered.Select(g => new DrawerItem($"[{g.Provider,-10}] {g.Command,-34} {g.Summary}", g)));
+        foreach (GuideCatalog.ContextualGuideHit hit in ordered)
+        {
+            GuideEntry g = hit.Entry;
+            string availTag = hit.ToolStatus == GuideCatalog.GuideToolStatus.Unavailable ? " [Unavailable]" : string.Empty;
+            items.Add(new DrawerItem($"[{g.Provider,-10}] {g.Command,-34} {g.Summary}{availTag}", g));
+        }
         PopulateDrawerItems(items);
     }
 
@@ -2562,7 +3103,18 @@ public partial class MainWindow : Window
                 ? "Safe to insert (no Enter; revalidated on click)."
                 : $"Insert disabled ({precheck?.Reason ?? "No live shell destination."}) — use Copy Command instead.";
 
-            OverlayDetailText.Text = $"{guide.Command}\n{guide.Summary}\nExample: {guide.Example}\nProvider: {guide.Provider} | Category: {guide.Category}\n{destLabel}\n{safetyNote}";
+            IReadOnlyDictionary<string, GuideCatalog.GuideToolStatus> toolStatuses = BuildGuideToolStatuses();
+            GuideCatalog.GuideToolStatus providerStatus = toolStatuses.TryGetValue(guide.Provider, out GuideCatalog.GuideToolStatus st)
+                ? st
+                : GuideCatalog.GuideToolStatus.Unknown;
+            string availLabel = providerStatus switch
+            {
+                GuideCatalog.GuideToolStatus.InstalledVerified => "Available in session",
+                GuideCatalog.GuideToolStatus.Unavailable => "Unavailable in current session (documentation still shown)",
+                _ => "Availability not verified"
+            };
+
+            OverlayDetailText.Text = $"{guide.Command}\n{guide.Summary}\nExample: {guide.Example}\nProvider: {guide.Provider} ({availLabel}) | Category: {guide.Category}\n{destLabel}\n{safetyNote}";
             OverlayDetailPanel.Visibility = Visibility.Visible;
             OverlayActionButtons.Children.Add(MakeDrawerButton("Copy Command", (_, _) => SafeCopyToClipboard(guide.Example)));
             Button insertBtn = MakeDrawerButton("Insert into Shell (No Run)", (_, _) =>
@@ -2599,6 +3151,88 @@ public partial class MainWindow : Window
             StatusText.Text = res.StatusMessage;
 
         return true;
+    }
+
+    private void UpdateWindowTitle()
+    {
+        WorkspaceTabState? activeWs = _workspaceEngine.ActiveWorkspace;
+        GuideContextResolution ctx = ResolveActiveGuideContext();
+        string? projectName = ctx.Kind == GuideContextKind.AssignedProject ? ctx.Project?.DisplayName : null;
+        string? customWsName = activeWs is not null && !string.IsNullOrWhiteSpace(activeWs.CustomName)
+            ? activeWs.CustomName
+            : null;
+        Title = WorkstationIdentityFormatter.FormatWindowTitle(
+            assignedProjectDisplayName: projectName,
+            workspaceDisplayName: customWsName,
+            isCustomOrAssignedWorkspace: customWsName is not null);
+    }
+
+    private const int WmMouseHWheel = 0x020E;
+
+    private void AttachHorizontalWheelHook()
+    {
+        try
+        {
+            if (PresentationSource.FromVisual(this) is HwndSource source)
+                source.AddHook(HandleHorizontalWheelWndProc);
+        }
+        catch
+        {
+            // Non-fatal fallback if HwndSource is unavailable.
+        }
+    }
+
+    private IntPtr HandleHorizontalWheelWndProc(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
+    {
+        if (msg == WmMouseHWheel)
+        {
+            int tilt = (short)((wParam.ToInt64() >> 16) & 0xFFFF);
+            if (tilt != 0 && TryScrollNonTerminalHorizontalViewer(tilt))
+                handled = true;
+        }
+        return IntPtr.Zero;
+    }
+
+    private void OnWindowPreviewMouseWheel(object sender, MouseWheelEventArgs e)
+    {
+        if ((Keyboard.Modifiers & ModifierKeys.Shift) == 0)
+            return;
+
+        // Shift+MouseWheel scrolls horizontal ScrollViewers on non-terminal overlays/chrome only;
+        // never intercept wheel events over TerminalCanvasControl.
+        if (TryScrollNonTerminalHorizontalViewer(-e.Delta))
+            e.Handled = true;
+    }
+
+    private bool TryScrollNonTerminalHorizontalViewer(int delta)
+    {
+        if (Mouse.DirectlyOver is not DependencyObject hovered)
+            return false;
+
+        DependencyObject? match = HorizontalScrollHitTestPolicy.ResolveScrollTarget(
+            startNode: hovered,
+            classifyNode: static node => node switch
+            {
+                Visual => HitTestNodeKind.Visual,
+                System.Windows.Media.Media3D.Visual3D => HitTestNodeKind.Visual3D,
+                ContentElement => HitTestNodeKind.ContentElement,
+                _ => HitTestNodeKind.Other
+            },
+            isExcludedTerminalCanvas: static node => node is TerminalCanvasControl,
+            isScrollableHorizontalViewer: static node => node is ScrollViewer sv && sv.ScrollableWidth > 0,
+            getVisualParent: static node => VisualTreeHelper.GetParent(node),
+            getLogicalOrContentParent: static node => node is ContentElement ce
+                ? ContentOperations.GetParent(ce) ?? LogicalTreeHelper.GetParent(ce)
+                : LogicalTreeHelper.GetParent(node));
+
+        if (match is ScrollViewer targetSv)
+        {
+            double step = (delta / 120.0) * 48.0;
+            double next = Math.Clamp(targetSv.HorizontalOffset + step, 0.0, targetSv.ScrollableWidth);
+            targetSv.ScrollToHorizontalOffset(next);
+            return true;
+        }
+        return false;
     }
 
     [DllImport("dwmapi.dll", PreserveSig = true)]

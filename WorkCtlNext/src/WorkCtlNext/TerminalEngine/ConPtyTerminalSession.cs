@@ -102,6 +102,8 @@ public sealed class ConPtyTerminalSession : IDisposable
     public bool HasExited => _exited;
     public int ExitCode => _exitCode;
     public bool NativeIntelligenceInjected { get; private set; }
+    public string EffectiveSessionPath { get; private set; } = string.Empty;
+    public SessionPathRecoveryResult? PathRecovery { get; private set; }
 
     /// <summary>
     /// Non-blocking cached indicator of whether a non-infrastructure foreground child process
@@ -1005,8 +1007,12 @@ public sealed class ConPtyTerminalSession : IDisposable
             out string? initScriptPath,
             out SessionShimPlan shimPlan,
             out string pathInjectionMode,
-            out bool intelInjected);
+            out bool intelInjected,
+            out string effectiveSessionPath,
+            out SessionPathRecoveryResult? pathRecovery);
         NativeIntelligenceInjected = intelInjected;
+        EffectiveSessionPath = effectiveSessionPath;
+        PathRecovery = pathRecovery;
 
         string effectiveWorkctl = shimPlan.CreateWorkctlShim && !string.IsNullOrWhiteSpace(_sessionShimDir)
             ? $"Session shim ({Path.Combine(_sessionShimDir, "workctl.cmd")})"
@@ -1437,13 +1443,17 @@ public sealed class ConPtyTerminalSession : IDisposable
         out string? initScriptPath,
         out SessionShimPlan shimPlan,
         out string pathInjectionMode,
-        out bool nativeIntelligenceInjected)
+        out bool nativeIntelligenceInjected,
+        out string effectiveSessionPath,
+        out SessionPathRecoveryResult? pathRecovery)
     {
         shimDir = null;
         initScriptPath = null;
         shimPlan = new SessionShimPlan(false, false, false, "CLI executable unavailable", "CLI executable unavailable", "CLI executable unavailable");
         pathInjectionMode = "Unmodified";
         nativeIntelligenceInjected = false;
+        effectiveSessionPath = Environment.GetEnvironmentVariable("PATH") ?? string.Empty;
+        pathRecovery = null;
 
         try
         {
@@ -1454,8 +1464,33 @@ public sealed class ConPtyTerminalSession : IDisposable
                     env[k] = v;
             }
 
-            string existingPath = env.TryGetValue("PATH", out string? p) ? p : string.Empty;
+            // Merge non-PATH/non-COMSPEC session overrides BEFORE PATH recovery so per-session
+            // WORKCTL_ISOLATED_PATH=1, VIRTUAL_ENV, CONDA_PREFIX, ULVO_ACTIVE_ENV, and USERPROFILE are honored.
+            if (extraEnvironmentVariables is not null)
+            {
+                foreach (var kv in extraEnvironmentVariables)
+                {
+                    if (string.IsNullOrWhiteSpace(kv.Key) ||
+                        kv.Key.Equals("PATH", StringComparison.OrdinalIgnoreCase) ||
+                        kv.Key.Equals("COMSPEC", StringComparison.OrdinalIgnoreCase))
+                    {
+                        continue;
+                    }
+                    env[kv.Key] = kv.Value ?? string.Empty;
+                }
+            }
+
+            string inheritedPath = env.TryGetValue("PATH", out string? p) ? p : string.Empty;
             string? existingPathExt = env.TryGetValue("PATHEXT", out string? pe) ? pe : null;
+
+            // Minimal, session-local PATH recovery (appends validated missing user tool dirs without altering precedence or global PATH).
+            pathRecovery = SessionPathRecovery.BuildEffectivePath(inheritedPath, env);
+            string existingPath = pathRecovery.EffectivePath;
+            if (!string.Equals(existingPath, inheritedPath, StringComparison.Ordinal))
+            {
+                env["PATH"] = existingPath;
+            }
+
             shimPlan = PlanSessionShims(cliExe, existingPath, enableShortWcAlias, existingPathExt);
 
             bool anyShimCreated = !string.IsNullOrWhiteSpace(cliExe)
@@ -1590,6 +1625,8 @@ public sealed class ConPtyTerminalSession : IDisposable
                 env["PATH"] = string.IsNullOrEmpty(existingPath) ? shimDir : $"{existingPath};{shimDir}";
                 pathInjectionMode = "Appended";
             }
+
+            effectiveSessionPath = env.TryGetValue("PATH", out string? finalPath) ? finalPath : existingPath;
 
             env["WORKCTL_TERMINAL"] = "1";
             env["TERM"] = "xterm-256color";

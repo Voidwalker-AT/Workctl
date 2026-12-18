@@ -3,6 +3,7 @@ using System.Windows;
 using System.Windows.Automation;
 using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
+using System.Windows.Documents;
 using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Shapes;
@@ -33,6 +34,8 @@ public sealed class WorkspaceViewportControl : Grid
         public string? MountedPaneId { get; set; }
     }
 
+    private const string InternalTabDragFormat = "WorkCtl.InternalTabDrag.v1";
+
     private double _laptopSplitRatio = 0.54;
     public double LaptopSplitRatio => _laptopSplitRatio;
     private readonly Dictionary<string, GroupChromeHost> _groupHosts = new(StringComparer.OrdinalIgnoreCase);
@@ -42,9 +45,18 @@ public sealed class WorkspaceViewportControl : Grid
     private ContextMenu? _activeAddTabMenu;
     private string? _lastStructureKey;
     private string? _bareMountedPaneId;
+    private string? _currentWorkspaceId;
+
+    // Native WPF internal tab drag-and-drop state (UI thread only)
+    private Point? _tabDragStartPoint;
+    private TabDragPayload? _tabDragCandidate;
+    private bool _isDraggingTab;
+    private TabDockAdorner? _activeDragAdorner;
+    private AdornerLayer? _activeDragAdornerLayer;
 
     public int StructuralRebuildCount { get; private set; }
     public bool IsAddTabMenuOpen => _activeAddTabMenu?.IsOpen == true;
+    public bool IsDraggingTab => _isDraggingTab;
     public Func<WorkspaceTabState, WorkspacePaneDescriptor, IPaneRuntime>? ResolvePaneRuntime { get; set; }
     public Func<string, IPaneRuntime?>? LookupPaneRuntime { get; set; }
 
@@ -56,21 +68,37 @@ public sealed class WorkspaceViewportControl : Grid
     public event Action<string>? ToggleMaximizeRequested;
     public event Action<string, double>? SplitRatioChanged;
     public event Action<string>? SplitEqualizeRequested;
+    public event Action<string, string, TabDropZone, int?>? TabMoveRequested;
+    public event Action<string, int>? TabMoveRelativeRequested;
+    public event Action<string, string>? TabRenameRequested;
+    public event Action<string>? TabDuplicateTerminalRequested;
+    public event Action<string>? TabCopyCwdRequested;
+    public event Action<string, bool>? TabPinToggleRequested;
+    public event Action<string, string, BulkCloseScope>? TabBulkCloseRequested;
 
     public WorkspaceViewportControl()
     {
         SnapsToDevicePixels = true;
         UseLayoutRounding = true;
+        AllowDrop = true;
         SetResourceReference(BackgroundProperty, "SurfaceTerminalBrush");
+        PreviewDragOver += OnViewportDragOver;
+        DragLeave += OnViewportDragLeave;
+        Drop += OnViewportDrop;
+        QueryContinueDrag += OnViewportQueryContinueDrag;
+        LostMouseCapture += (_, _) => ClearDragCandidate();
     }
 
     public void SyncFromWorkspace(WorkspaceTabState? ws, bool focusActivePane = false)
     {
         if (ws is null)
         {
+            _currentWorkspaceId = null;
+            CancelActiveTabDrag();
             ClearVisualTree();
             return;
         }
+        _currentWorkspaceId = ws.WorkspaceId;
 
         bool isBareSingleTerminal = !ws.Root.IsSplit
             && string.IsNullOrWhiteSpace(ws.MaximizedPaneId)
@@ -886,9 +914,25 @@ public sealed class WorkspaceViewportControl : Grid
 
                 var tabRow = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
 
+                if (tab.IsPinned)
+                {
+                    var pinGlyph = new TextBlock
+                    {
+                        Text = "\uE718",
+                        FontFamily = new FontFamily("Segoe MDL2 Assets"),
+                        FontSize = 9,
+                        Margin = new Thickness(0, 0, 3, 0),
+                        VerticalAlignment = VerticalAlignment.Center,
+                        ToolTip = "Pinned tab (protected from bulk close)"
+                    };
+                    pinGlyph.SetResourceReference(TextBlock.ForegroundProperty, "AccentTextBrush");
+                    tabRow.Children.Add(pinGlyph);
+                }
+
+                string tabDisplayTitle = tab.DisplayTitle;
                 var titleBlock = new TextBlock
                 {
-                    Text = tab.Title,
+                    Text = tabDisplayTitle,
                     MaxWidth = 140,
                     TextTrimming = TextTrimming.CharacterEllipsis,
                     FontSize = 11,
@@ -897,6 +941,7 @@ public sealed class WorkspaceViewportControl : Grid
                 };
                 titleBlock.SetResourceReference(TextBlock.ForegroundProperty, isTabActive ? "TextPrimaryBrush" : "TextSecondaryBrush");
 
+                string tabTooltip = BuildSafeTabTooltip(tab);
                 var selectBtn = new Button
                 {
                     Content = titleBlock,
@@ -905,11 +950,63 @@ public sealed class WorkspaceViewportControl : Grid
                     Padding = new Thickness(2, 1, 4, 1),
                     Cursor = Cursors.Hand,
                     Focusable = false,
-                    ToolTip = string.IsNullOrWhiteSpace(tab.WorkingDirectory) ? tab.Title : $"{tab.Title}\n{tab.WorkingDirectory}"
+                    ToolTip = tabTooltip
                 };
-                AutomationProperties.SetName(selectBtn, $"Pane {paneIdx} Tab {t + 1}: {tab.Title}");
+                AutomationProperties.SetName(selectBtn, $"Pane {paneIdx} Tab {t + 1}: {tabDisplayTitle}");
                 selectBtn.Click += (_, _) => InternalTabSelected?.Invoke(capturedGroupId, capturedPaneId);
+                selectBtn.MouseDoubleClick += (_, e) =>
+                {
+                    e.Handled = true;
+                    BeginInlineTabRename(capturedPaneId, tabDisplayTitle, tabRow, selectBtn);
+                };
                 tabRow.Children.Add(selectBtn);
+
+                // Middle-click closes the clicked tab using the exact same safeguards as Close Tab.
+                tabBorder.MouseDown += (_, e) =>
+                {
+                    if (e.ChangedButton == MouseButton.Middle)
+                    {
+                        e.Handled = true;
+                        ClosePaneRequested?.Invoke(capturedPaneId);
+                    }
+                };
+
+                // Native WPF tab drag initiation (respects system drag threshold so normal clicks stay crisp)
+                var dragPayload = new TabDragPayload(ws.WorkspaceId, capturedGroupId, capturedPaneId, tabDisplayTitle, tab.PaneType);
+                int capturedTabIndex = t;
+                int capturedTabCount = group.Tabs.Count;
+                selectBtn.PreviewMouseLeftButtonDown += (_, e) =>
+                {
+                    if (_isDraggingTab) return;
+                    _tabDragStartPoint = e.GetPosition(this);
+                    _tabDragCandidate = dragPayload;
+                };
+                selectBtn.PreviewMouseMove += (_, e) =>
+                {
+                    if (_isDraggingTab || _tabDragStartPoint is null || _tabDragCandidate is null) return;
+                    if (e.LeftButton != MouseButtonState.Pressed)
+                    {
+                        ClearDragCandidate();
+                        return;
+                    }
+                    Point pos = e.GetPosition(this);
+                    if (Math.Abs(pos.X - _tabDragStartPoint.Value.X) >= SystemParameters.MinimumHorizontalDragDistance ||
+                        Math.Abs(pos.Y - _tabDragStartPoint.Value.Y) >= SystemParameters.MinimumVerticalDragDistance)
+                    {
+                        StartTabDrag(_tabDragCandidate, pos);
+                    }
+                };
+                selectBtn.PreviewMouseLeftButtonUp += (_, _) => ClearDragCandidate();
+
+                // Native Quiet Graphite right-click context menu (operates on clicked tab without stealing focus)
+                tabBorder.ContextMenu = BuildTabMoveContextMenu(
+                    capturedGroupId,
+                    tab,
+                    capturedTabIndex,
+                    capturedTabCount,
+                    groups.Count,
+                    isMaximized,
+                    onRename: () => BeginInlineTabRename(capturedPaneId, tabDisplayTitle, tabRow, selectBtn));
 
                 if (group.Tabs.Count > 1)
                 {
@@ -1042,5 +1139,366 @@ public sealed class WorkspaceViewportControl : Grid
         {
             sb.Append("L(").Append(node.TabGroup?.GroupId ?? string.Empty).Append(");");
         }
+    }
+
+    public void CancelActiveTabDrag()
+    {
+        ClearDragCandidate();
+        RemoveDragAdorner();
+        _isDraggingTab = false;
+    }
+
+    private void ClearDragCandidate()
+    {
+        _tabDragStartPoint = null;
+        _tabDragCandidate = null;
+    }
+
+    private void RemoveDragAdorner()
+    {
+        if (_activeDragAdorner is not null && _activeDragAdornerLayer is not null)
+        {
+            try { _activeDragAdornerLayer.Remove(_activeDragAdorner); } catch { }
+        }
+        _activeDragAdorner = null;
+        _activeDragAdornerLayer = null;
+    }
+
+    private void StartTabDrag(TabDragPayload payload, Point startViewportPos)
+    {
+        if (_isDraggingTab || string.IsNullOrWhiteSpace(_currentWorkspaceId))
+            return;
+        if (!string.Equals(payload.WorkspaceId, _currentWorkspaceId, StringComparison.OrdinalIgnoreCase))
+            return;
+
+        _isDraggingTab = true;
+        ClearDragCandidate();
+
+        Window? ownerWindow = Window.GetWindow(this);
+        EventHandler? deactivatedHandler = null;
+        if (ownerWindow is not null)
+        {
+            deactivatedHandler = (_, _) => CancelActiveTabDrag();
+            ownerWindow.Deactivated += deactivatedHandler;
+        }
+
+        try
+        {
+            _activeDragAdornerLayer = AdornerLayer.GetAdornerLayer(this);
+            if (_activeDragAdornerLayer is not null)
+            {
+                _activeDragAdorner = new TabDockAdorner(this, payload.Title, startViewportPos);
+                _activeDragAdornerLayer.Add(_activeDragAdorner);
+            }
+
+            var data = new DataObject();
+            data.SetData(InternalTabDragFormat, payload);
+            DragDrop.DoDragDrop(this, data, DragDropEffects.Move);
+        }
+        finally
+        {
+            if (ownerWindow is not null && deactivatedHandler is not null)
+                ownerWindow.Deactivated -= deactivatedHandler;
+            RemoveDragAdorner();
+            _isDraggingTab = false;
+        }
+    }
+
+    private bool TryExtractValidPayload(IDataObject? data, out TabDragPayload? payload)
+    {
+        payload = null;
+        if (data is null || !data.GetDataPresent(InternalTabDragFormat))
+            return false;
+        if (data.GetData(InternalTabDragFormat) is not TabDragPayload p)
+            return false;
+        if (string.IsNullOrWhiteSpace(_currentWorkspaceId) ||
+            !string.Equals(p.WorkspaceId, _currentWorkspaceId, StringComparison.OrdinalIgnoreCase) ||
+            string.IsNullOrWhiteSpace(p.PaneId))
+            return false;
+        payload = p;
+        return true;
+    }
+
+    private sealed record DropHitResult(
+        string TargetGroupId,
+        TabDropZone DropZone,
+        int? InsertIndex,
+        Rect HighlightRect,
+        bool IsInsertionBar);
+
+    private DropHitResult? ResolveDropTarget(Point viewportPos)
+    {
+        foreach (GroupChromeHost host in _groupHosts.Values)
+        {
+            if (host.OuterBorder.ActualWidth <= 0 || host.OuterBorder.ActualHeight <= 0)
+                continue;
+
+            Point outerOrigin;
+            try { outerOrigin = host.OuterBorder.TranslatePoint(new Point(0, 0), this); }
+            catch { continue; }
+
+            var outerRect = new Rect(outerOrigin, new Size(host.OuterBorder.ActualWidth, host.OuterBorder.ActualHeight));
+            if (!outerRect.Contains(viewportPos))
+                continue;
+
+            // Check tab strip header first for exact tab-strip insertion
+            Point headerOrigin = host.HeaderBorder.TranslatePoint(new Point(0, 0), this);
+            var headerRect = new Rect(headerOrigin, new Size(host.HeaderBorder.ActualWidth, host.HeaderBorder.ActualHeight));
+            if (headerRect.Contains(viewportPos))
+            {
+                int insertIdx = host.TabsPanel.Children.Count;
+                double barX = headerOrigin.X + 6;
+                for (int i = 0; i < host.TabsPanel.Children.Count; i++)
+                {
+                    if (host.TabsPanel.Children[i] is FrameworkElement tabEl && tabEl.ActualWidth > 0)
+                    {
+                        Point tabPos = tabEl.TranslatePoint(new Point(0, 0), this);
+                        double midX = tabPos.X + (tabEl.ActualWidth / 2.0);
+                        if (viewportPos.X < midX)
+                        {
+                            insertIdx = i;
+                            barX = Math.Max(headerOrigin.X + 2, tabPos.X - 1.5);
+                            break;
+                        }
+                        barX = tabPos.X + tabEl.ActualWidth + 1.5;
+                    }
+                }
+                var barRect = new Rect(barX, headerOrigin.Y + 4, 2.5, Math.Max(14, host.HeaderBorder.ActualHeight - 8));
+                return new DropHitResult(host.GroupId, TabDropZone.TabStripInsert, insertIdx, barRect, IsInsertionBar: true);
+            }
+
+            // Otherwise resolve pane body directional edge vs center drop zone
+            Point bodyOrigin = host.BodyHost.TranslatePoint(new Point(0, 0), this);
+            double bw = Math.Max(1, host.BodyHost.ActualWidth);
+            double bh = Math.Max(1, host.BodyHost.ActualHeight);
+            var bodyRect = new Rect(bodyOrigin, new Size(bw, bh));
+            if (!bodyRect.Contains(viewportPos))
+                return new DropHitResult(host.GroupId, TabDropZone.Center, null, bodyRect, IsInsertionBar: false);
+
+            double nx = (viewportPos.X - bodyOrigin.X) / bw;
+            double ny = (viewportPos.Y - bodyOrigin.Y) / bh;
+            const double edgeThreshold = 0.25;
+
+            if (nx < edgeThreshold)
+                return new DropHitResult(host.GroupId, TabDropZone.Left, null, new Rect(bodyOrigin.X, bodyOrigin.Y, bw * 0.5, bh), IsInsertionBar: false);
+            if (nx > 1.0 - edgeThreshold)
+                return new DropHitResult(host.GroupId, TabDropZone.Right, null, new Rect(bodyOrigin.X + bw * 0.5, bodyOrigin.Y, bw * 0.5, bh), IsInsertionBar: false);
+            if (ny < edgeThreshold)
+                return new DropHitResult(host.GroupId, TabDropZone.Top, null, new Rect(bodyOrigin.X, bodyOrigin.Y, bw, bh * 0.5), IsInsertionBar: false);
+            if (ny > 1.0 - edgeThreshold)
+                return new DropHitResult(host.GroupId, TabDropZone.Bottom, null, new Rect(bodyOrigin.X, bodyOrigin.Y + bh * 0.5, bw, bh * 0.5), IsInsertionBar: false);
+
+            return new DropHitResult(host.GroupId, TabDropZone.Center, null, bodyRect, IsInsertionBar: false);
+        }
+
+        return null;
+    }
+
+    private void OnViewportDragOver(object sender, DragEventArgs e)
+    {
+        if (!TryExtractValidPayload(e.Data, out _))
+        {
+            e.Effects = DragDropEffects.None;
+            e.Handled = true;
+            return;
+        }
+
+        Point pos = e.GetPosition(this);
+        DropHitResult? hit = ResolveDropTarget(pos);
+        if (hit is null)
+        {
+            e.Effects = DragDropEffects.None;
+            _activeDragAdorner?.UpdateVisual(pos, null, false);
+        }
+        else
+        {
+            e.Effects = DragDropEffects.Move;
+            _activeDragAdorner?.UpdateVisual(pos, hit.HighlightRect, hit.IsInsertionBar);
+        }
+        e.Handled = true;
+    }
+
+    private void OnViewportDragLeave(object sender, DragEventArgs e)
+    {
+        Point pos = e.GetPosition(this);
+        if (pos.X < 0 || pos.Y < 0 || pos.X > ActualWidth || pos.Y > ActualHeight)
+            _activeDragAdorner?.UpdateVisual(pos, null, false);
+    }
+
+    private void OnViewportQueryContinueDrag(object sender, QueryContinueDragEventArgs e)
+    {
+        if (e.EscapePressed)
+        {
+            e.Action = DragAction.Cancel;
+            e.Handled = true;
+            RemoveDragAdorner();
+        }
+    }
+
+    private void OnViewportDrop(object sender, DragEventArgs e)
+    {
+        if (!TryExtractValidPayload(e.Data, out TabDragPayload? payload) || payload is null)
+        {
+            e.Effects = DragDropEffects.None;
+            e.Handled = true;
+            return;
+        }
+
+        Point pos = e.GetPosition(this);
+        DropHitResult? hit = ResolveDropTarget(pos);
+        RemoveDragAdorner();
+        if (hit is not null)
+        {
+            e.Effects = DragDropEffects.Move;
+            TabMoveRequested?.Invoke(payload.PaneId, hit.TargetGroupId, hit.DropZone, hit.InsertIndex);
+        }
+        else
+        {
+            e.Effects = DragDropEffects.None;
+        }
+        e.Handled = true;
+    }
+
+    private static string BuildSafeTabTooltip(WorkspacePaneDescriptor tab)
+    {
+        var lines = new List<string>(5)
+        {
+            tab.IsPinned ? $"{tab.DisplayTitle} (Pinned)" : tab.DisplayTitle,
+            $"Type: {tab.PaneType}"
+        };
+        if (!string.IsNullOrWhiteSpace(tab.WorkingDirectory))
+            lines.Add($"CWD: {tab.WorkingDirectory}");
+        if (!string.IsNullOrWhiteSpace(tab.ProjectId))
+            lines.Add($"Project: {tab.ProjectId}");
+        return string.Join(Environment.NewLine, lines);
+    }
+
+    private void BeginInlineTabRename(string paneId, string currentTitle, StackPanel tabRow, Button selectBtn)
+    {
+        int idx = tabRow.Children.IndexOf(selectBtn);
+        if (idx < 0)
+            return;
+
+        var editor = new TextBox
+        {
+            Text = currentTitle,
+            MaxLength = WorkspaceLayoutLimits.MaxCustomTitleLength,
+            MinWidth = 72,
+            MaxWidth = 160,
+            FontSize = 11,
+            Padding = new Thickness(3, 0, 3, 0),
+            VerticalAlignment = VerticalAlignment.Center,
+            BorderThickness = new Thickness(1)
+        };
+        editor.SetResourceReference(Control.BackgroundProperty, "SurfaceControlBrush");
+        editor.SetResourceReference(Control.ForegroundProperty, "TextPrimaryBrush");
+        editor.SetResourceReference(Control.BorderBrushProperty, "BorderFocusBrush");
+        AutomationProperties.SetName(editor, "Rename tab");
+
+        bool finished = false;
+        void Finish(bool commit)
+        {
+            if (finished)
+                return;
+            finished = true;
+            if (commit)
+            {
+                string? cleaned = DynamicWorkspaceEngine.SanitizeCustomTitle(editor.Text);
+                if (cleaned is not null && !string.Equals(cleaned, currentTitle, StringComparison.Ordinal))
+                {
+                    TabRenameRequested?.Invoke(paneId, cleaned);
+                    return;
+                }
+            }
+            if (tabRow.Children.Contains(editor))
+            {
+                int editorIdx = tabRow.Children.IndexOf(editor);
+                tabRow.Children.RemoveAt(editorIdx);
+                tabRow.Children.Insert(editorIdx, selectBtn);
+            }
+        }
+
+        editor.KeyDown += (_, e) =>
+        {
+            if (e.Key == Key.Enter)
+            {
+                e.Handled = true;
+                Finish(commit: true);
+            }
+            else if (e.Key == Key.Escape)
+            {
+                e.Handled = true;
+                Finish(commit: false);
+            }
+        };
+        editor.LostFocus += (_, _) => Finish(commit: false);
+
+        tabRow.Children.RemoveAt(idx);
+        tabRow.Children.Insert(idx, editor);
+        editor.Focus();
+        editor.SelectAll();
+    }
+
+    private ContextMenu BuildTabMoveContextMenu(
+        string groupId,
+        WorkspacePaneDescriptor tab,
+        int tabIndex,
+        int tabCount,
+        int groupCount,
+        bool isMaximized,
+        Action onRename)
+    {
+        string paneId = tab.PaneId;
+        bool isTerminal = tab.PaneType == WorkspacePaneType.Terminal;
+        bool hasCwd = !string.IsNullOrWhiteSpace(tab.WorkingDirectory);
+
+        var menu = new ContextMenu();
+        menu.SetResourceReference(Control.BackgroundProperty, "SurfacePanelBrush");
+        menu.SetResourceReference(Control.ForegroundProperty, "TextPrimaryBrush");
+        menu.SetResourceReference(Control.BorderBrushProperty, "BorderSubtleBrush");
+
+        void AddItem(string header, Action action, bool isEnabled = true, string? tooltip = null)
+        {
+            var mi = new MenuItem { Header = header, IsEnabled = isEnabled };
+            if (!string.IsNullOrWhiteSpace(tooltip))
+                mi.ToolTip = tooltip;
+            AutomationProperties.SetName(mi, header);
+            mi.Click += (_, _) => action();
+            menu.Items.Add(mi);
+        }
+
+        AddItem("Rename Tab", onRename);
+        AddItem(
+            "Duplicate Terminal",
+            () => TabDuplicateTerminalRequested?.Invoke(paneId),
+            isEnabled: isTerminal,
+            tooltip: isTerminal ? "Open a fresh shell in the same working directory" : "Only available for terminal panes");
+        AddItem(
+            "Copy Working Directory",
+            () => TabCopyCwdRequested?.Invoke(paneId),
+            isEnabled: hasCwd,
+            tooltip: hasCwd ? tab.WorkingDirectory : "Working directory is not established yet");
+
+        menu.Items.Add(new Separator());
+        AddItem("Move Tab Left", () => TabMoveRequested?.Invoke(paneId, groupId, TabDropZone.TabStripInsert, Math.Max(0, tabIndex - 1)), tabIndex > 0);
+        AddItem("Move Tab Right", () => TabMoveRequested?.Invoke(paneId, groupId, TabDropZone.TabStripInsert, Math.Min(tabCount, tabIndex + 2)), tabIndex < tabCount - 1);
+        AddItem("Move to Pane", () => TabMoveRelativeRequested?.Invoke(paneId, +1), groupCount >= 2, groupCount >= 2 ? "Move tab to next pane group" : "Create a split pane first");
+
+        menu.Items.Add(new Separator());
+        AddItem("Split Left", () => TabMoveRequested?.Invoke(paneId, groupId, TabDropZone.Left, null), tabCount > 1);
+        AddItem("Split Right", () => TabMoveRequested?.Invoke(paneId, groupId, TabDropZone.Right, null), tabCount > 1);
+        AddItem("Split Above", () => TabMoveRequested?.Invoke(paneId, groupId, TabDropZone.Top, null), tabCount > 1);
+        AddItem("Split Below", () => TabMoveRequested?.Invoke(paneId, groupId, TabDropZone.Bottom, null), tabCount > 1);
+
+        menu.Items.Add(new Separator());
+        AddItem(isMaximized ? "Restore Pane" : "Maximize Pane", () => ToggleMaximizeRequested?.Invoke(paneId));
+        AddItem(tab.IsPinned ? "Unpin Tab" : "Pin Tab", () => TabPinToggleRequested?.Invoke(paneId, !tab.IsPinned));
+
+        menu.Items.Add(new Separator());
+        AddItem("Close Tab", () => ClosePaneRequested?.Invoke(paneId));
+        AddItem("Close Other Tabs", () => TabBulkCloseRequested?.Invoke(groupId, paneId, BulkCloseScope.Others), tabCount > 1);
+        AddItem("Close Tabs to the Left", () => TabBulkCloseRequested?.Invoke(groupId, paneId, BulkCloseScope.ToLeft), tabIndex > 0);
+        AddItem("Close Tabs to the Right", () => TabBulkCloseRequested?.Invoke(groupId, paneId, BulkCloseScope.ToRight), tabIndex < tabCount - 1);
+        return menu;
     }
 }

@@ -364,37 +364,284 @@ public partial class MainWindow
         StatusText.Text = $"Focus released to WorkCtl chrome (active shell unchanged). {returnHint}";
     }
 
+    private sealed record ShortcutRefRowData(
+        string ActionId,
+        string Label,
+        string Category,
+        string ScopeText,
+        string ChordDisplay,
+        string StateLabel,
+        string OwnershipNote,
+        string Description,
+        string SearchHaystack);
+
+    private void OnShortcutRefSelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (ShortcutRefList.SelectedItem is ListBoxItem { Tag: ShortcutRefRowData row })
+        {
+            TxtShortcutRefDetail.Text =
+                $"{row.Label}  ({row.ChordDisplay})\n" +
+                $"Category: {row.Category} · Context: {row.ScopeText} · State: {row.StateLabel}\n" +
+                $"Ownership: {row.OwnershipNote}\n" +
+                $"{row.Description}";
+            ShortcutRefDetailPanel.Visibility = Visibility.Visible;
+        }
+        else
+        {
+            ShortcutRefDetailPanel.Visibility = Visibility.Collapsed;
+        }
+    }
+
     private void PopulateShortcutReference(string? filter)
     {
         ShortcutRefList.Items.Clear();
+        ShortcutRefDetailPanel.Visibility = Visibility.Collapsed;
+
         ShortcutScope activeScope = GetActiveShortcutScope();
         ForegroundInputRoutingMode routingMode = _effectiveSettings.Terminal.ResolveForegroundInputRoutingMode();
         string escChord = ShortcutRegistry.GetChord(_effectiveSettings.Shortcuts, "terminal.release_focus_to_workctl");
         string escDisplay = string.IsNullOrEmpty(escChord) ? "(Unbound)" : escChord;
-        TxtShortcutRefSubtitle.Text = $"Active Context: {activeScope} · Foreground Routing: {routingMode} · Escape Hatch: {escDisplay} (Esc to close).";
+        string ctrlWState = _effectiveSettings.Terminal.EnableCtrlWCloseTab
+            ? "Enabled (WorkCtl-owned panes only; never Neovim/foreground/alt-screen)"
+            : "Disabled in Settings";
+        TxtShortcutRefSubtitle.Text =
+            $"Active Context: {activeScope} · Foreground Routing: {routingMode} · Escape Hatch: {escDisplay} · Ctrl+W Close Tab: {ctrlWState}";
 
         string q = (filter ?? string.Empty).Trim();
-        foreach (ShortcutActionDescriptor act in ShortcutRegistry.Actions)
+        var rows = new List<ShortcutRefRowData>(ShortcutRegistry.Actions.Count + ShortcutRegistry.ShellOwnedShortcuts.Count + 2);
+
+        // Detect active shortcut conflicts across overlapping scopes
+        var conflictIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var boundList = ShortcutRegistry.Actions
+            .Select(a => (Action: a, Chord: ShortcutRegistry.GetChord(_effectiveSettings.Shortcuts, a.ActionId)))
+            .Where(x => !string.IsNullOrEmpty(x.Chord))
+            .ToList();
+        for (int i = 0; i < boundList.Count; i++)
         {
-            string chord = ShortcutRegistry.GetChord(_effectiveSettings.Shortcuts, act.ActionId);
-            string chordDisplay = string.IsNullOrEmpty(chord) ? "(Unbound)" : chord;
-            bool isOverride = ShortcutRegistry.IsCustomized(_effectiveSettings.Shortcuts, act.ActionId);
-            string badge = isOverride ? "Override" : "Default";
-            string line = $"[{act.Category,-12} · {act.Scope,-11} · {badge,-8}]  {chordDisplay,-16}  {act.Label,-28}  {act.Description}";
-            if (string.IsNullOrEmpty(q) ||
-                line.Contains(q, StringComparison.OrdinalIgnoreCase) ||
-                act.ActionId.Contains(q, StringComparison.OrdinalIgnoreCase))
+            for (int j = i + 1; j < boundList.Count; j++)
             {
-                ShortcutRefList.Items.Add(line);
+                if (string.Equals(boundList[i].Chord, boundList[j].Chord, StringComparison.OrdinalIgnoreCase) &&
+                    ShortcutRegistry.ScopesOverlap(boundList[i].Action.Scope, boundList[j].Action.Scope))
+                {
+                    conflictIds.Add(boundList[i].Action.ActionId);
+                    conflictIds.Add(boundList[j].Action.ActionId);
+                }
             }
         }
 
-        if (string.IsNullOrEmpty(q) || "shell ctrl+c ctrl+a tab psreadline".Contains(q, StringComparison.OrdinalIgnoreCase))
+        // Explicit Ctrl+W policy entry (reflects live EnableCtrlWCloseTab setting & ownership guardrails)
+        bool ctrlWEnabled = _effectiveSettings.Terminal.EnableCtrlWCloseTab;
+        rows.Add(new ShortcutRefRowData(
+            ActionId: "workspace.close_focused_tab.ctrl_w",
+            Label: "Close Focused Tab",
+            Category: "Workspace",
+            ScopeText: "Terminal / Surface",
+            ChordDisplay: "Ctrl+W",
+            StateLabel: ctrlWEnabled ? "Active" : "Disabled",
+            OwnershipNote: ctrlWEnabled
+                ? "WorkCtl closes the focused pane/tab only when WorkCtl owns input; never intercepts Neovim, foreground apps, alternate-screen apps, modals, overlays, or Unknown states."
+                : "Disabled via Settings (Terminal > Enable Ctrl+W Close Tab). Passed through to shell/apps; use Alt+Shift+W or tab context menu to close panes.",
+            Description: "Closes the active pane/session tab with running-process and last-tab safeguards.",
+            SearchHaystack: "workspace.close_focused_tab.ctrl_w close focused tab workspace terminal ctrl+w neovim ownership"));
+
+        foreach (ShortcutActionDescriptor act in ShortcutRegistry.Actions)
         {
-            ShortcutRefList.Items.Add("─── Protected Native Shell Shortcuts (Never Intercepted) ───");
-            foreach ((string chord, string owner, string reason) in ShortcutRegistry.ShellOwnedShortcuts)
-                ShortcutRefList.Items.Add($"[Shell Owned]                       {chord,-16}  {owner,-28}  {reason}");
+            string chord = ShortcutRegistry.GetChord(_effectiveSettings.Shortcuts, act.ActionId);
+            bool isUnbound = string.IsNullOrEmpty(chord);
+            string chordDisplay = isUnbound ? "(Unbound)" : chord;
+            bool isOverride = ShortcutRegistry.IsCustomized(_effectiveSettings.Shortcuts, act.ActionId);
+            bool isConflict = conflictIds.Contains(act.ActionId);
+
+            string stateLabel = isConflict
+                ? "Conflict"
+                : isUnbound
+                    ? "Disabled"
+                    : isOverride
+                        ? "Custom"
+                        : "Default";
+
+            string ownershipNote = act.Scope == ShortcutScope.Terminal
+                ? $"WorkCtl terminal action (routing mode: {routingMode}; yields to foreground/alternate-screen apps)."
+                : $"WorkCtl {act.Scope} shortcut.";
+
+            rows.Add(new ShortcutRefRowData(
+                ActionId: act.ActionId,
+                Label: act.Label,
+                Category: act.Category,
+                ScopeText: act.Scope.ToString(),
+                ChordDisplay: chordDisplay,
+                StateLabel: stateLabel,
+                OwnershipNote: ownershipNote,
+                Description: act.Description,
+                SearchHaystack: $"{act.ActionId} {act.Label} {act.Category} {act.Scope} {chordDisplay} {stateLabel} {act.Description}"));
         }
+
+        foreach ((string chord, string owner, string reason) in ShortcutRegistry.ShellOwnedShortcuts)
+        {
+            rows.Add(new ShortcutRefRowData(
+                ActionId: $"shell.{chord.ToLowerInvariant()}",
+                Label: owner,
+                Category: "Shell Owned",
+                ScopeText: "Native Shell",
+                ChordDisplay: chord,
+                StateLabel: "Shell Owned",
+                OwnershipNote: "Protected native shell shortcut — never intercepted by WorkCtl.",
+                Description: reason,
+                SearchHaystack: $"shell owned native psreadline {chord} {owner} {reason}"));
+        }
+
+        string? lastCategory = null;
+        foreach (ShortcutRefRowData row in rows)
+        {
+            if (!string.IsNullOrEmpty(q) && !row.SearchHaystack.Contains(q, StringComparison.OrdinalIgnoreCase))
+                continue;
+
+            if (!string.Equals(lastCategory, row.Category, StringComparison.OrdinalIgnoreCase))
+            {
+                lastCategory = row.Category;
+                var headerItem = new ListBoxItem
+                {
+                    IsEnabled = false,
+                    Focusable = false,
+                    Padding = new Thickness(6, 8, 6, 3),
+                    Content = new TextBlock
+                    {
+                        Text = row.Category.ToUpperInvariant(),
+                        FontSize = 10,
+                        FontWeight = FontWeights.SemiBold,
+                        FontFamily = new FontFamily("Cascadia Mono, Consolas"),
+                        Foreground = TryFindResource("TextMutedBrush") as Brush ?? Brushes.Gray
+                    }
+                };
+                ShortcutRefList.Items.Add(headerItem);
+            }
+
+            ShortcutRefList.Items.Add(BuildShortcutReferenceRowItem(row));
+        }
+
+        if (ShortcutRefList.Items.Count == 0)
+        {
+            ShortcutRefList.Items.Add(new ListBoxItem
+            {
+                IsEnabled = false,
+                Padding = new Thickness(10, 12, 10, 12),
+                Content = new TextBlock
+                {
+                    Text = $"No keyboard shortcuts match \"{q}\". Try searching by action, chord (e.g. Ctrl+W), category, or context.",
+                    TextWrapping = TextWrapping.Wrap,
+                    Foreground = TryFindResource("TextSecondaryBrush") as Brush ?? Brushes.Gray
+                }
+            });
+        }
+    }
+
+    private ListBoxItem BuildShortcutReferenceRowItem(ShortcutRefRowData row)
+    {
+        var grid = new Grid { Margin = new Thickness(2, 3, 2, 3) };
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+        var leftStack = new StackPanel { Margin = new Thickness(0, 0, 12, 0) };
+        leftStack.Children.Add(new TextBlock
+        {
+            Text = row.Label,
+            FontWeight = FontWeights.SemiBold,
+            FontSize = 12.5,
+            TextWrapping = TextWrapping.Wrap,
+            Foreground = TryFindResource("TextPrimaryBrush") as Brush ?? Brushes.White
+        });
+        leftStack.Children.Add(new TextBlock
+        {
+            Text = row.Description,
+            FontSize = 11,
+            TextWrapping = TextWrapping.Wrap,
+            Margin = new Thickness(0, 1, 0, 0),
+            Foreground = TryFindResource("TextSecondaryBrush") as Brush ?? Brushes.LightGray
+        });
+        Grid.SetColumn(leftStack, 0);
+        grid.Children.Add(leftStack);
+
+        var rightPanel = new WrapPanel
+        {
+            Orientation = Orientation.Horizontal,
+            VerticalAlignment = VerticalAlignment.Center,
+            HorizontalAlignment = HorizontalAlignment.Right
+        };
+
+        // Context pill
+        rightPanel.Children.Add(new Border
+        {
+            Background = TryFindResource("SurfaceSecondaryBrush") as Brush ?? Brushes.DimGray,
+            BorderBrush = TryFindResource("BorderSubtleBrush") as Brush ?? Brushes.Gray,
+            BorderThickness = new Thickness(1),
+            CornerRadius = new CornerRadius(3),
+            Padding = new Thickness(6, 2, 6, 2),
+            Margin = new Thickness(0, 0, 6, 0),
+            Child = new TextBlock
+            {
+                Text = row.ScopeText,
+                FontSize = 10,
+                Foreground = TryFindResource("TextSecondaryBrush") as Brush ?? Brushes.LightGray
+            }
+        });
+
+        // State / ownership pill
+        Brush stateFg = row.StateLabel switch
+        {
+            "Conflict" => TryFindResource("AccentErrorBrush") as Brush ?? Brushes.IndianRed,
+            "Custom" => TryFindResource("AccentAiBrush") as Brush ?? Brushes.CornflowerBlue,
+            "Disabled" => TryFindResource("AccentWarningBrush") as Brush ?? Brushes.Goldenrod,
+            "Shell Owned" => TryFindResource("TextMutedBrush") as Brush ?? Brushes.Gray,
+            _ => TryFindResource("TextSecondaryBrush") as Brush ?? Brushes.Silver
+        };
+        rightPanel.Children.Add(new Border
+        {
+            Background = TryFindResource("SurfaceElevatedBrush") as Brush ?? Brushes.DimGray,
+            BorderBrush = TryFindResource("BorderSubtleBrush") as Brush ?? Brushes.Gray,
+            BorderThickness = new Thickness(1),
+            CornerRadius = new CornerRadius(3),
+            Padding = new Thickness(6, 2, 6, 2),
+            Margin = new Thickness(0, 0, 8, 0),
+            Child = new TextBlock
+            {
+                Text = row.StateLabel,
+                FontSize = 10,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = stateFg
+            }
+        });
+
+        // Keycap chord badge
+        rightPanel.Children.Add(new Border
+        {
+            Background = TryFindResource("SurfaceSelectionBrush") as Brush ?? Brushes.DarkSlateGray,
+            BorderBrush = TryFindResource("BorderSubtleBrush") as Brush ?? Brushes.Gray,
+            BorderThickness = new Thickness(1),
+            CornerRadius = new CornerRadius(3),
+            Padding = new Thickness(8, 2, 8, 2),
+            MinWidth = 72,
+            Child = new TextBlock
+            {
+                Text = row.ChordDisplay,
+                FontFamily = new FontFamily("Cascadia Mono, Consolas"),
+                FontSize = 11,
+                FontWeight = FontWeights.SemiBold,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                Foreground = TryFindResource("TextPrimaryBrush") as Brush ?? Brushes.White
+            }
+        });
+
+        Grid.SetColumn(rightPanel, 1);
+        grid.Children.Add(rightPanel);
+
+        return new ListBoxItem
+        {
+            Content = grid,
+            Tag = row,
+            ToolTip = $"{row.Label} ({row.ChordDisplay}) — {row.OwnershipNote}",
+            Padding = new Thickness(8, 5, 8, 5),
+            HorizontalContentAlignment = HorizontalAlignment.Stretch
+        };
     }
 
     private void OnToggleSettings(object sender, RoutedEventArgs e) => ToggleSettingsOverlay();
@@ -1333,6 +1580,15 @@ public partial class MainWindow
 
         string ipcStatus = _services.IsLiveControlRunning ? $"Warm IPC Active ({_services.ActivePipeName})" : "Warm IPC Standby (starts when LiveControl or Native Shell is enabled)";
         int liveSessions = _services.SessionIntelligence.ActiveSessionCount;
+        bool predictorDllPresent = System.IO.File.Exists(WorkCtlNext.ShellIntegration.PowerShellIntegrationScripts.ResolvePredictorAssemblyPath());
+        var activationReport = WorkCtlNext.ShellIntegration.PowerShellIntegrationScripts.EvaluateActivationStatus(
+            d.Intelligence,
+            isPowerShell7: true,
+            ipcPipeReady: _services.IsLiveControlRunning,
+            predictorAssemblyPresent: predictorDllPresent,
+            scriptInjected: liveSessions > 0,
+            liveQueryVerified: false);
+        string activationLabel = WorkCtlNext.ShellIntegration.PowerShellIntegrationScripts.ToDiagnosticsLabel(activationReport);
         IReadOnlyList<ReviewedLearningCandidate> reviewCands = _learningStore.GetReviewCandidates();
         int pendingReviews = reviewCands.Count(c => c.State == LearningReviewState.PendingReview);
         int approvedReviews = reviewCands.Count(c => c.State == LearningReviewState.Approved);
@@ -1340,6 +1596,7 @@ public partial class MainWindow
         KnowledgeFreshnessState utavoFresh = _services.ProviderDiscovery.GetFreshnessState("utavo");
 
         SettingsContentHost.Children.Add(MakeHelpText("DETAILS & REVIEWED LEARNING", "TextPrimaryBrush"));
+        SettingsContentHost.Children.Add(MakeHelpText($"• Intelligence Status: {activationLabel} — {activationReport.Detail}", "TextPrimaryBrush"));
         SettingsContentHost.Children.Add(MakeHelpText($"• Runtime Status: {ipcStatus}  |  Registered Sessions: {liveSessions}", "TextPrimaryBrush"));
         SettingsContentHost.Children.Add(MakeHelpText($"• Knowledge Freshness: ULVO={ulvoFresh} · UTAVO={utavoFresh}  |  Reviewed Learning: {approvedReviews} approved, {pendingReviews} pending review (zero auto-promotion/training)."));
         SettingsContentHost.Children.Add(MakeHelpText("• Privacy & Safety Invariants: Zero subprocess fallback · Zero $PROFILE edits · Zero global PATH changes · Zero auto-execution · Zero raw buffer/stderr persistence · CMD/Neovim ownership preserved."));

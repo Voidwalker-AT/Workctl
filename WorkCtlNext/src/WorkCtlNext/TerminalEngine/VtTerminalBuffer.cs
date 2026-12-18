@@ -877,6 +877,139 @@ public sealed class VtTerminalBuffer
         }
     }
 
+    /// <summary>
+    /// Extends or adjusts an existing terminal output selection by a keyboard row/column delta
+    /// while preserving the fixed anchor endpoint. Returns null if the anchor or selection was
+    /// evicted from scrollback, resized, or invalidated by an alternate-screen switch (never
+    /// extending onto unrelated text).
+    /// </summary>
+    public TerminalSelectionRange? ExtendSelectionByDelta(
+        TerminalSelectionRange current,
+        TerminalSelectionAnchor anchor,
+        int rowDelta,
+        int colDelta,
+        bool toLineStart,
+        bool toLineEnd,
+        out long activeLineSeqId)
+    {
+        activeLineSeqId = anchor.Point.LineSeqId;
+        lock (_lock)
+        {
+            if (_rows <= 0 || _cols <= 0)
+                return null;
+            if (!IsSelectionValidUnlocked(current))
+                return null;
+            if (anchor.IsAlternateScreen != _isAlternateScreen || anchor.BufferGeneration != _bufferGeneration)
+                return null;
+
+            int effectiveScrollback = _isAlternateScreen ? 0 : _scrollbackCount;
+            long oldest = _isAlternateScreen ? 0 : _baseSeqId;
+            long newest = oldest + effectiveScrollback + _rows - 1;
+            if (anchor.Point.LineSeqId < oldest || anchor.Point.LineSeqId > newest)
+                return null;
+
+            // Identify which endpoint of the normalized range is the movable active endpoint.
+            TerminalBufferPoint active = current.Start == anchor.Point
+                ? current.End
+                : (current.End == anchor.Point ? current.Start : current.End);
+
+            long nextSeq = Math.Clamp(active.LineSeqId + rowDelta, oldest, newest);
+            int nextCol;
+            if (toLineStart)
+            {
+                nextCol = 0;
+            }
+            else if (toLineEnd)
+            {
+                nextCol = Math.Max(0, _cols - 1);
+            }
+            else
+            {
+                nextCol = active.Column + colDelta;
+                if (nextCol < 0)
+                {
+                    if (nextSeq > oldest)
+                    {
+                        nextSeq--;
+                        nextCol = Math.Max(0, _cols - 1);
+                    }
+                    else
+                    {
+                        nextCol = 0;
+                    }
+                }
+                else if (nextCol >= _cols)
+                {
+                    if (nextSeq < newest)
+                    {
+                        nextSeq++;
+                        nextCol = 0;
+                    }
+                    else
+                    {
+                        nextCol = Math.Max(0, _cols - 1);
+                    }
+                }
+            }
+
+            activeLineSeqId = nextSeq;
+            long startSeq = anchor.Point.LineSeqId;
+            int sc = Math.Clamp(anchor.Point.Column, 0, _cols - 1);
+            long endSeq = nextSeq;
+            int ec = Math.Clamp(nextCol, 0, _cols - 1);
+
+            if (startSeq > endSeq || (startSeq == endSeq && sc > ec))
+            {
+                (startSeq, endSeq) = (endSeq, startSeq);
+                (sc, ec) = (ec, sc);
+            }
+
+            return new TerminalSelectionRange(
+                Start: new TerminalBufferPoint(startSeq, sc),
+                End: new TerminalBufferPoint(endSeq, ec),
+                IsAlternateScreen: _isAlternateScreen,
+                BufferGeneration: _bufferGeneration,
+                IsSelectAll: false);
+        }
+    }
+
+    /// <summary>
+    /// Computes the minimum scroll offset adjustment needed to keep <paramref name="lineSeqId"/>
+    /// visible inside the current viewport. Returns the unchanged offset if already visible or invalid.
+    /// </summary>
+    public int ComputeScrollOffsetToRevealLine(long lineSeqId, int currentScrollOffset)
+    {
+        lock (_lock)
+        {
+            if (_isAlternateScreen || _rows <= 0)
+                return 0;
+
+            int effectiveScrollback = _scrollbackCount;
+            long oldest = _baseSeqId;
+            long newest = oldest + effectiveScrollback + _rows - 1;
+            if (lineSeqId < oldest || lineSeqId > newest)
+                return Math.Clamp(currentScrollOffset, 0, effectiveScrollback);
+
+            int offset = Math.Clamp(currentScrollOffset, 0, effectiveScrollback);
+            int totalLines = effectiveScrollback + _rows;
+            long viewportTopSeq = oldest + Math.Max(0, totalLines - _rows - offset);
+            long viewportBottomSeq = viewportTopSeq + _rows - 1;
+
+            if (lineSeqId < viewportTopSeq)
+            {
+                long delta = viewportTopSeq - lineSeqId;
+                return (int)Math.Clamp(offset + delta, 0, effectiveScrollback);
+            }
+            if (lineSeqId > viewportBottomSeq)
+            {
+                long delta = lineSeqId - viewportBottomSeq;
+                return (int)Math.Clamp(offset - delta, 0, effectiveScrollback);
+            }
+
+            return offset;
+        }
+    }
+
     public bool IsSelectionValid(TerminalSelectionRange? selection)
     {
         lock (_lock)

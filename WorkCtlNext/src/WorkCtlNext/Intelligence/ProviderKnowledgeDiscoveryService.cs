@@ -13,6 +13,22 @@ public enum KnowledgeFreshnessState
     Ambiguous
 }
 
+/// <summary>
+/// Single authoritative provider availability model distinguishing catalog knowledge,
+/// disk-only discovery (e.g. Scoop shim on disk but NOT in session PATH), live session
+/// PATH resolvability, version verification, version mismatch, unavailable, and unknown.
+/// </summary>
+public enum ProviderAvailabilityState
+{
+    CatalogKnown,
+    DiscoveredOnDisk,
+    ResolvableInSession,
+    VersionVerified,
+    VersionMismatch,
+    Unavailable,
+    Unknown
+}
+
 public sealed record DiscoveredProviderSnapshot(
     string ToolId,
     CommandAvailabilityState Availability,
@@ -22,7 +38,8 @@ public sealed record DiscoveredProviderSnapshot(
     string ResolutionKind,
     CommandKnowledgeProvenance Provenance,
     DateTimeOffset CapturedAtUtc,
-    bool FromCache);
+    bool FromCache,
+    ProviderAvailabilityState SessionAvailability = ProviderAvailabilityState.Unknown);
 
 /// <summary>
 /// Bounded, read-only provider discovery and caching service.
@@ -365,10 +382,358 @@ public sealed class ProviderKnowledgeDiscoveryService
         return overlay;
     }
 
+    /// <summary>
+    /// Builds a zero-spawn, session-PATH-scoped catalog overlay so intelligence reflects what the
+    /// actual hosted shell session can resolve right now. A tool present only on disk (for example
+    /// in %USERPROFILE%\scoop\shims) but absent from <paramref name="sessionPath"/> is classified
+    /// as DiskOnlyNotOnSessionPath / Unavailable for actionable completions rather than runnable.
+    /// </summary>
+    public IReadOnlyDictionary<string, CommandToolSpec> BuildSessionScopedCatalogOverlay(
+        string? sessionPath,
+        string? pathExt = null,
+        string? userProfileOverride = null)
+    {
+        var overlay = new Dictionary<string, CommandToolSpec>(StringComparer.OrdinalIgnoreCase);
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+
+        // Pre-index only catalog tool IDs and aliases in a single pass over sessionPath directories
+        // (preserving exact PATH and PATHEXT precedence) instead of issuing thousands of File.Exists calls.
+        var wantedNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (CommandToolSpec baseSpec in CommandKnowledgeCatalog.All)
+        {
+            if (!string.IsNullOrWhiteSpace(baseSpec.ToolId))
+                wantedNames.Add(baseSpec.ToolId);
+            foreach (string alias in baseSpec.Aliases)
+            {
+                if (!string.IsNullOrWhiteSpace(alias))
+                    wantedNames.Add(alias);
+            }
+        }
+
+        Dictionary<string, string> sessionExeIndex = BuildSessionPathExecutableIndex(sessionPath, pathExt, wantedNames);
+        string userProfile = userProfileOverride ?? Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        Dictionary<string, string> diskScoopIndex = BuildScoopDiskShimIndex(userProfile, wantedNames);
+
+        foreach (CommandToolSpec baseSpec in CommandKnowledgeCatalog.All)
+        {
+            (string? exe, string? realPath, string resolutionKind, ProviderAvailabilityState sessionState) =
+                ResolveFromPrebuiltIndex(baseSpec.ToolId, sessionExeIndex, diskScoopIndex);
+
+            // Also check aliases (e.g. workctl-next, wctl, py, python3) if primary toolId was not on sessionPath.
+            if (sessionState is ProviderAvailabilityState.Unavailable or ProviderAvailabilityState.DiscoveredOnDisk)
+            {
+                foreach (string alias in baseSpec.Aliases)
+                {
+                    var aliasRes = ResolveFromPrebuiltIndex(alias, sessionExeIndex, diskScoopIndex);
+                    if (aliasRes.SessionState == ProviderAvailabilityState.ResolvableInSession)
+                    {
+                        (exe, realPath, resolutionKind, sessionState) = aliasRes;
+                        break;
+                    }
+                }
+            }
+
+            string? verifiedVersion = null;
+            CommandAvailabilityState effectiveAvailability;
+
+            if (sessionState == ProviderAvailabilityState.ResolvableInSession)
+            {
+                effectiveAvailability = CommandAvailabilityState.Installed;
+                if (_cache.TryGetValue(baseSpec.ToolId, out CacheEntry? cached) &&
+                    now < cached.ExpiresAtUtc &&
+                    !string.IsNullOrWhiteSpace(cached.Snapshot.DetectedVersion) &&
+                    PathsMatch(realPath ?? exe, cached.Snapshot.ResolvedRealPath ?? cached.Snapshot.ExecutablePath))
+                {
+                    verifiedVersion = cached.Snapshot.DetectedVersion;
+                    resolutionKind = $"{resolutionKind}:VersionVerified";
+                }
+            }
+            else if (sessionState == ProviderAvailabilityState.DiscoveredOnDisk)
+            {
+                // Disk-only Scoop shim is NOT runnable in this session; abstain from actionable completions.
+                effectiveAvailability = CommandAvailabilityState.Unavailable;
+            }
+            else if (string.Equals(baseSpec.ToolId, "workctl", StringComparison.OrdinalIgnoreCase) &&
+                     baseSpec.Availability == CommandAvailabilityState.Available)
+            {
+                effectiveAvailability = CommandAvailabilityState.Available;
+            }
+            else
+            {
+                effectiveAvailability = CommandAvailabilityState.Unavailable;
+            }
+
+            CommandToolSpec updated = baseSpec with
+            {
+                Availability = effectiveAvailability,
+                VerifiedVersion = verifiedVersion,
+                ExecutablePath = exe,
+                ResolvedRealPath = realPath,
+                ResolutionKind = resolutionKind,
+                Provenance = baseSpec.Provenance
+            };
+            overlay[updated.ToolId] = updated;
+            foreach (string alias in updated.Aliases)
+                overlay[alias] = updated;
+        }
+
+        return overlay;
+    }
+
+    private static Dictionary<string, string> BuildSessionPathExecutableIndex(
+        string? sessionPath,
+        string? pathExt,
+        HashSet<string> wantedNames)
+    {
+        var result = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        if (string.IsNullOrWhiteSpace(sessionPath) || wantedNames.Count == 0)
+            return result;
+
+        string effectivePathExt = string.IsNullOrWhiteSpace(pathExt)
+            ? (Environment.GetEnvironmentVariable("PATHEXT") ?? ".COM;.EXE;.BAT;.CMD;.VBS;.VBE;.JS;.JSE;.WSF;.WSH;.MSC;.PS1")
+            : pathExt;
+
+        var extRank = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        int rank = 0;
+        foreach (string rawExt in effectivePathExt.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            string norm = rawExt.StartsWith('.') ? rawExt : "." + rawExt;
+            extRank.TryAdd(norm, rank++);
+        }
+        foreach (string required in new[] { ".exe", ".cmd", ".bat", ".com", ".ps1" })
+        {
+            extRank.TryAdd(required, rank++);
+        }
+
+        foreach (string rawDir in sessionPath.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            string dir = rawDir.Trim('"');
+            if (string.IsNullOrWhiteSpace(dir))
+                continue;
+
+            IEnumerable<string> files;
+            try
+            {
+                if (!Directory.Exists(dir))
+                    continue;
+                files = Directory.EnumerateFiles(dir);
+            }
+            catch
+            {
+                continue;
+            }
+
+            // Collect best PATHEXT match within this single directory before merging into result
+            // so PATH directory order and PATHEXT extension priority are both strictly preserved.
+            Dictionary<string, (string FullPath, int Rank)>? dirMatches = null;
+            try
+            {
+                foreach (string fullPath in files)
+                {
+                    string fileName = Path.GetFileName(fullPath);
+                    int dot = fileName.LastIndexOf('.');
+                    if (dot <= 0)
+                        continue;
+
+                    string stem = fileName[..dot];
+                    if (!wantedNames.Contains(stem) || result.ContainsKey(stem))
+                        continue;
+
+                    string ext = fileName[dot..];
+                    if (!extRank.TryGetValue(ext, out int thisRank))
+                        continue;
+
+                    dirMatches ??= new Dictionary<string, (string, int)>(StringComparer.OrdinalIgnoreCase);
+                    if (!dirMatches.TryGetValue(stem, out var existing) || thisRank < existing.Rank)
+                    {
+                        dirMatches[stem] = (fullPath, thisRank);
+                    }
+                }
+            }
+            catch
+            {
+                // Ignore unreadable directory entries and continue with remaining PATH entries.
+            }
+
+            if (dirMatches is not null)
+            {
+                foreach (var kv in dirMatches)
+                    result.TryAdd(kv.Key, kv.Value.FullPath);
+
+                if (result.Count == wantedNames.Count)
+                    break;
+            }
+        }
+
+        return result;
+    }
+
+    private static Dictionary<string, string> BuildScoopDiskShimIndex(string? userProfile, HashSet<string> wantedNames)
+    {
+        var result = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        if (string.IsNullOrWhiteSpace(userProfile) || wantedNames.Count == 0)
+            return result;
+
+        string shimsDir = Path.Combine(userProfile, "scoop", "shims");
+        if (!Directory.Exists(shimsDir))
+            return result;
+
+        var extRank = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase)
+        {
+            [".exe"] = 0,
+            [".cmd"] = 1,
+            [".ps1"] = 2
+        };
+
+        var bestRanks = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        try
+        {
+            foreach (string fullPath in Directory.EnumerateFiles(shimsDir))
+            {
+                string fileName = Path.GetFileName(fullPath);
+                int dot = fileName.LastIndexOf('.');
+                if (dot <= 0)
+                    continue;
+                string stem = fileName[..dot];
+                if (!wantedNames.Contains(stem))
+                    continue;
+                string ext = fileName[dot..];
+                if (!extRank.TryGetValue(ext, out int r))
+                    continue;
+                if (!bestRanks.TryGetValue(stem, out int prev) || r < prev)
+                {
+                    bestRanks[stem] = r;
+                    result[stem] = fullPath;
+                }
+            }
+        }
+        catch
+        {
+            // Best-effort diagnostics only.
+        }
+
+        return result;
+    }
+
+    private static (string? ExePath, string? RealPath, string ResolutionKind, ProviderAvailabilityState SessionState)
+        ResolveFromPrebuiltIndex(
+            string toolId,
+            Dictionary<string, string> sessionExeIndex,
+            Dictionary<string, string> diskScoopIndex)
+    {
+        if (string.IsNullOrWhiteSpace(toolId))
+            return (null, null, "Unavailable", ProviderAvailabilityState.Unavailable);
+
+        if (sessionExeIndex.TryGetValue(toolId, out string? sessionExe))
+        {
+            string? shimTarget = TryResolveScoopShimTarget(sessionExe);
+            if (!string.IsNullOrWhiteSpace(shimTarget) && File.Exists(shimTarget))
+                return (Path.GetFullPath(sessionExe), Path.GetFullPath(shimTarget), "SessionPath:ScoopShim", ProviderAvailabilityState.ResolvableInSession);
+
+            try
+            {
+                FileSystemInfo? target = File.ResolveLinkTarget(sessionExe, returnFinalTarget: true);
+                if (target is not null && File.Exists(target.FullName))
+                    return (Path.GetFullPath(sessionExe), Path.GetFullPath(target.FullName), "SessionPath:Symlink", ProviderAvailabilityState.ResolvableInSession);
+            }
+            catch
+            {
+                // Fall back to direct path
+            }
+
+            return (Path.GetFullPath(sessionExe), Path.GetFullPath(sessionExe), "SessionPath", ProviderAvailabilityState.ResolvableInSession);
+        }
+
+        if (diskScoopIndex.TryGetValue(toolId, out string? diskShim))
+        {
+            string? shimTarget = TryResolveScoopShimTarget(diskShim);
+            string real = !string.IsNullOrWhiteSpace(shimTarget) && File.Exists(shimTarget)
+                ? Path.GetFullPath(shimTarget)
+                : Path.GetFullPath(diskShim);
+            return (Path.GetFullPath(diskShim), real, "DiskOnlyNotOnSessionPath", ProviderAvailabilityState.DiscoveredOnDisk);
+        }
+
+        return (null, null, "Unavailable", ProviderAvailabilityState.Unavailable);
+    }
+
+    /// <summary>
+    /// Resolves a tool strictly against the target session's effective PATH first.
+    /// If absent from session PATH, checks whether a Scoop shim exists on disk so callers can
+    /// distinguish DiscoveredOnDisk (not runnable in this session) from Unavailable.
+    /// </summary>
+    public static (string? ExePath, string? RealPath, string ResolutionKind, ProviderAvailabilityState SessionState)
+        ResolveExecutableForSessionPath(
+            string toolId,
+            string? sessionPath,
+            string? pathExt = null,
+            string? userProfileOverride = null)
+    {
+        if (string.IsNullOrWhiteSpace(toolId))
+            return (null, null, "Unavailable", ProviderAvailabilityState.Unavailable);
+
+        string? sessionExe = TerminalEngine.ConPtyTerminalSession.FindCommandOnPath(toolId, sessionPath, pathExt);
+        if (!string.IsNullOrWhiteSpace(sessionExe) && File.Exists(sessionExe))
+        {
+            string? shimTarget = TryResolveScoopShimTarget(sessionExe);
+            if (!string.IsNullOrWhiteSpace(shimTarget) && File.Exists(shimTarget))
+                return (Path.GetFullPath(sessionExe), Path.GetFullPath(shimTarget), "SessionPath:ScoopShim", ProviderAvailabilityState.ResolvableInSession);
+
+            try
+            {
+                FileSystemInfo? target = File.ResolveLinkTarget(sessionExe, returnFinalTarget: true);
+                if (target is not null && File.Exists(target.FullName))
+                    return (Path.GetFullPath(sessionExe), Path.GetFullPath(target.FullName), "SessionPath:Symlink", ProviderAvailabilityState.ResolvableInSession);
+            }
+            catch
+            {
+                // Fall back to direct path
+            }
+
+            return (Path.GetFullPath(sessionExe), Path.GetFullPath(sessionExe), "SessionPath", ProviderAvailabilityState.ResolvableInSession);
+        }
+
+        // Not resolvable in session PATH; check disk-only Scoop shim for truthful diagnostics only.
+        string userProfile = userProfileOverride ?? Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        if (!string.IsNullOrWhiteSpace(userProfile))
+        {
+            string[] shimCandidates =
+            [
+                Path.Combine(userProfile, "scoop", "shims", $"{toolId}.exe"),
+                Path.Combine(userProfile, "scoop", "shims", $"{toolId}.cmd"),
+                Path.Combine(userProfile, "scoop", "shims", $"{toolId}.ps1")
+            ];
+            string? diskShim = shimCandidates.FirstOrDefault(File.Exists);
+            if (!string.IsNullOrWhiteSpace(diskShim))
+            {
+                string? shimTarget = TryResolveScoopShimTarget(diskShim);
+                string real = !string.IsNullOrWhiteSpace(shimTarget) && File.Exists(shimTarget)
+                    ? Path.GetFullPath(shimTarget)
+                    : Path.GetFullPath(diskShim);
+                return (Path.GetFullPath(diskShim), real, "DiskOnlyNotOnSessionPath", ProviderAvailabilityState.DiscoveredOnDisk);
+            }
+        }
+
+        return (null, null, "Unavailable", ProviderAvailabilityState.Unavailable);
+    }
+
+    private static bool PathsMatch(string? a, string? b)
+    {
+        if (string.IsNullOrWhiteSpace(a) || string.IsNullOrWhiteSpace(b))
+            return false;
+        try
+        {
+            return string.Equals(Path.GetFullPath(a), Path.GetFullPath(b), StringComparison.OrdinalIgnoreCase);
+        }
+        catch
+        {
+            return string.Equals(a.Trim(), b.Trim(), StringComparison.OrdinalIgnoreCase);
+        }
+    }
+
     public static (string? ExePath, string? RealPath, string ResolutionKind) ResolveExecutableAndShim(string toolId)
     {
-        // Check Scoop shims first for priority tools if not on restricted PATH.
         string? exe = ProcessRunner.FindExecutableOnPath(toolId);
+        bool diskOnlyFallback = false;
         if (string.IsNullOrWhiteSpace(exe))
         {
             string userProfile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
@@ -381,6 +746,7 @@ public sealed class ProviderKnowledgeDiscoveryService
                     Path.Combine(userProfile, "scoop", "shims", $"{toolId}.ps1")
                 ];
                 exe = shimCandidates.FirstOrDefault(File.Exists);
+                diskOnlyFallback = !string.IsNullOrWhiteSpace(exe);
             }
         }
 
@@ -390,7 +756,7 @@ public sealed class ProviderKnowledgeDiscoveryService
         // Resolve Scoop .shim sidecar if present (read-only text file, never executes the binary).
         string? shimTarget = TryResolveScoopShimTarget(exe);
         if (!string.IsNullOrWhiteSpace(shimTarget) && File.Exists(shimTarget))
-            return (exe, Path.GetFullPath(shimTarget), "ScoopShim");
+            return (exe, Path.GetFullPath(shimTarget), diskOnlyFallback ? "ScoopShimDiskOnly" : "ScoopShim");
 
         // Resolve filesystem symlink/reparse target if present.
         try

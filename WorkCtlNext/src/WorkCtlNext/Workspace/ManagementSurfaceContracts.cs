@@ -174,3 +174,207 @@ public interface IWorkspaceContextProvider
     void SelectProject(string? projectId);
     ProjectCardModel? ResolveProjectForPath(string? path);
 }
+
+/// <summary>
+/// Canonical WorkCtl product identity and primary window title formatter.
+/// Prevents shell executable paths (e.g. pwsh.exe) from polluting the primary window title
+/// while preserving clean project/workspace context and keeping shell runtime details in tooltips.
+/// </summary>
+public static class WorkstationIdentityFormatter
+{
+    public const string ProductName = "WorkCtl";
+    public const string ProductDescription = "Intelligent Developer Workstation";
+
+    private static readonly HashSet<string> DefaultGenericWorkspaceNames = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "Terminal", "Workspace", "Workspace 1", "Default", "Shell"
+    };
+
+    public static string FormatWindowTitle(
+        string? assignedProjectDisplayName,
+        string? workspaceDisplayName,
+        bool isCustomOrAssignedWorkspace = false)
+    {
+        if (!string.IsNullOrWhiteSpace(assignedProjectDisplayName))
+            return $"{assignedProjectDisplayName.Trim()} \u2014 {ProductName}";
+
+        if (!string.IsNullOrWhiteSpace(workspaceDisplayName))
+        {
+            string wsTrimmed = workspaceDisplayName.Trim();
+            bool looksLikeExecutablePath =
+                wsTrimmed.Contains('\\') ||
+                wsTrimmed.Contains('/') ||
+                wsTrimmed.EndsWith(".exe", StringComparison.OrdinalIgnoreCase);
+
+            if (!looksLikeExecutablePath &&
+                (isCustomOrAssignedWorkspace || !DefaultGenericWorkspaceNames.Contains(wsTrimmed)))
+            {
+                return $"{wsTrimmed} \u2014 {ProductName}";
+            }
+        }
+
+        return ProductName;
+    }
+
+    public static string FormatShellDetailsTooltip(
+        string? shellLabel,
+        string? shellExecutable,
+        string? workingDirectory,
+        string? projectDisplayName = null)
+    {
+        var parts = new List<string>(4);
+        if (!string.IsNullOrWhiteSpace(shellLabel))
+            parts.Add($"Shell: {shellLabel.Trim()}");
+        if (!string.IsNullOrWhiteSpace(shellExecutable))
+            parts.Add($"Executable: {shellExecutable.Trim()}");
+        if (!string.IsNullOrWhiteSpace(workingDirectory))
+            parts.Add($"CWD: {workingDirectory.Trim()}");
+        if (!string.IsNullOrWhiteSpace(projectDisplayName))
+            parts.Add($"Project: {projectDisplayName.Trim()}");
+        return parts.Count > 0 ? string.Join(" Â· ", parts) : ProductName;
+    }
+}
+
+public enum GuideContextKind
+{
+    Unassigned,
+    AssignedProject,
+    Ambiguous
+}
+
+public sealed record GuideContextResolution(
+    GuideContextKind Kind,
+    ProjectCardModel? Project,
+    IReadOnlyList<ProjectCardModel> AmbiguousMatches,
+    string HeaderContextText,
+    string SubtitleText,
+    string? ActiveRuntimeFamily);
+
+/// <summary>
+/// Resolves authoritative Unified Command Guide context strictly from the active workspace
+/// and active terminal session CWD. Never falls back to the first registered project in WSCTL
+/// or unrelated global metadata.
+/// </summary>
+public static class GuideContextResolver
+{
+    public static GuideContextResolution Resolve(
+        string? activeWorkspaceProjectId,
+        string? activeWorkspaceProjectRoot,
+        string? activeTerminalCwd,
+        IReadOnlyList<ProjectCardModel>? knownProjects)
+    {
+        IReadOnlyList<ProjectCardModel> projects = knownProjects ?? [];
+
+        // 1. Explicit active workspace project assignment (by ProjectId or ProjectRootPath)
+        if (!string.IsNullOrWhiteSpace(activeWorkspaceProjectId))
+        {
+            ProjectCardModel? exact = projects.FirstOrDefault(p =>
+                string.Equals(p.ProjectId, activeWorkspaceProjectId.Trim(), StringComparison.OrdinalIgnoreCase));
+            if (exact is not null)
+                return BuildAssigned(exact);
+        }
+
+        if (!string.IsNullOrWhiteSpace(activeWorkspaceProjectRoot))
+        {
+            string normWsRoot = NormalizePath(activeWorkspaceProjectRoot);
+            List<ProjectCardModel> rootMatches = projects
+                .Where(p => !string.IsNullOrWhiteSpace(p.RootPath) &&
+                            string.Equals(NormalizePath(p.RootPath), normWsRoot, StringComparison.OrdinalIgnoreCase))
+                .ToList();
+            if (rootMatches.Count == 1)
+                return BuildAssigned(rootMatches[0]);
+            if (rootMatches.Count > 1)
+                return BuildAmbiguous(rootMatches);
+        }
+
+        // 2. Active terminal session CWD inside a verified project root (longest-prefix match; surface ambiguity if tied)
+        if (!string.IsNullOrWhiteSpace(activeTerminalCwd) && projects.Count > 0)
+        {
+            string normCwd = NormalizePath(activeTerminalCwd);
+            int bestLen = -1;
+            var bestMatches = new List<ProjectCardModel>();
+
+            foreach (ProjectCardModel p in projects)
+            {
+                if (string.IsNullOrWhiteSpace(p.RootPath))
+                    continue;
+                string normRoot = NormalizePath(p.RootPath);
+                if (normRoot.Length == 0)
+                    continue;
+
+                bool isMatch = string.Equals(normCwd, normRoot, StringComparison.OrdinalIgnoreCase) ||
+                               normCwd.StartsWith(normRoot + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase);
+                if (!isMatch)
+                    continue;
+
+                if (normRoot.Length > bestLen)
+                {
+                    bestLen = normRoot.Length;
+                    bestMatches.Clear();
+                    bestMatches.Add(p);
+                }
+                else if (normRoot.Length == bestLen &&
+                         !bestMatches.Any(m => string.Equals(m.ProjectId, p.ProjectId, StringComparison.OrdinalIgnoreCase)))
+                {
+                    bestMatches.Add(p);
+                }
+            }
+
+            if (bestMatches.Count == 1)
+                return BuildAssigned(bestMatches[0]);
+            if (bestMatches.Count > 1)
+                return BuildAmbiguous(bestMatches);
+        }
+
+        // 3. Unassigned: NEVER fall back to projects.FirstOrDefault()
+        return new GuideContextResolution(
+            Kind: GuideContextKind.Unassigned,
+            Project: null,
+            AmbiguousMatches: [],
+            HeaderContextText: "General command guide",
+            SubtitleText: "General command guide Â· No project assigned â€” verified local commands (select to copy or safely insert, no Enter).",
+            ActiveRuntimeFamily: null);
+    }
+
+    private static GuideContextResolution BuildAssigned(ProjectCardModel project)
+    {
+        string? runtime = string.IsNullOrWhiteSpace(project.RuntimeProvider) ||
+                          project.RuntimeProvider.Equals("none", StringComparison.OrdinalIgnoreCase) ||
+                          project.RuntimeProvider.Equals("unknown", StringComparison.OrdinalIgnoreCase)
+            ? null
+            : project.RuntimeProvider.Trim();
+
+        string runtimeSuffix = runtime is not null ? $" ({runtime})" : string.Empty;
+        return new GuideContextResolution(
+            Kind: GuideContextKind.AssignedProject,
+            Project: project,
+            AmbiguousMatches: [],
+            HeaderContextText: project.DisplayName,
+            SubtitleText: $"Verified local commands Â· Active project: {project.DisplayName}{runtimeSuffix} â€” select to copy or safely insert (no Enter).",
+            ActiveRuntimeFamily: runtime);
+    }
+
+    private static GuideContextResolution BuildAmbiguous(List<ProjectCardModel> matches)
+    {
+        string names = string.Join(", ", matches.Take(3).Select(m => m.DisplayName));
+        return new GuideContextResolution(
+            Kind: GuideContextKind.Ambiguous,
+            Project: null,
+            AmbiguousMatches: matches,
+            HeaderContextText: "Ambiguous project context",
+            SubtitleText: $"General command guide Â· Ambiguous project context ({names}) â€” assign a project explicitly to scope project actions.",
+            ActiveRuntimeFamily: null);
+    }
+
+    private static string NormalizePath(string path)
+    {
+        try
+        {
+            return Path.GetFullPath(path.Trim()).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        }
+        catch
+        {
+            return path.Trim().TrimEnd('\\', '/');
+        }
+    }
+}

@@ -99,7 +99,8 @@ public sealed record SessionIntelligenceContextSnapshot(
     IReadOnlyList<string> KnownUtavoProjectIds,
     long ContextGeneration,
     bool IsAlive,
-    DateTimeOffset UpdatedAtUtc);
+    DateTimeOffset UpdatedAtUtc,
+    string? EffectivePath = null);
 
 public enum WorkspaceFactsCacheState
 {
@@ -828,12 +829,117 @@ public sealed class SessionIntelligenceRegistry
         return true;
     }
 
+    private sealed record CachedSessionOverlay(
+        long ContextGeneration,
+        string EffectivePath,
+        DateTimeOffset CapturedAtUtc,
+        IReadOnlyDictionary<string, CommandToolSpec> Overlay);
+
+    private readonly ConcurrentDictionary<string, CachedSessionOverlay> _sessionOverlays = new(StringComparer.OrdinalIgnoreCase);
+
+    public bool UpdateSessionEffectivePath(string? sessionId, string? effectivePath)
+    {
+        if (string.IsNullOrWhiteSpace(sessionId))
+            return false;
+
+        string key = sessionId.Trim();
+        if (!_sessions.TryGetValue(key, out SessionEntry? entry))
+            return false;
+
+        lock (entry.OutcomeLock)
+        {
+            if (!entry.Snapshot.IsAlive)
+                return false;
+
+            // Preserve explicit empty string "" distinctly from null (uninitialized) so an
+            // intentionally empty isolated PATH fails closed instead of falling back globally.
+            string? normalized = effectivePath is null ? null : effectivePath.Trim();
+            if (string.Equals(entry.Snapshot.EffectivePath, normalized, StringComparison.Ordinal))
+                return true;
+
+            entry.Snapshot = entry.Snapshot with
+            {
+                EffectivePath = normalized,
+                ContextGeneration = entry.Snapshot.ContextGeneration + 1,
+                UpdatedAtUtc = DateTimeOffset.UtcNow
+            };
+        }
+
+        _sessionOverlays.TryRemove(key, out _);
+        return true;
+    }
+
+    public IReadOnlyDictionary<string, CommandToolSpec> GetOrComputeSessionToolOverlay(
+        string sessionId,
+        ProviderKnowledgeDiscoveryService discovery,
+        string? userProfileOverride = null)
+    {
+        ArgumentNullException.ThrowIfNull(discovery);
+        string key = sessionId.Trim();
+        if (!_sessions.TryGetValue(key, out SessionEntry? entry) || !entry.Snapshot.IsAlive)
+            return new Dictionary<string, CommandToolSpec>(StringComparer.OrdinalIgnoreCase);
+
+        SessionIntelligenceContextSnapshot snap = entry.Snapshot;
+        string effectivePath = snap.EffectivePath ?? string.Empty;
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+
+        if (_sessionOverlays.TryGetValue(key, out CachedSessionOverlay? cached) &&
+            cached.ContextGeneration == snap.ContextGeneration &&
+            string.Equals(cached.EffectivePath, effectivePath, StringComparison.Ordinal) &&
+            (now - cached.CapturedAtUtc) < TimeSpan.FromMinutes(2))
+        {
+            return cached.Overlay;
+        }
+
+        IReadOnlyDictionary<string, CommandToolSpec> computed = discovery.BuildSessionScopedCatalogOverlay(
+            effectivePath,
+            userProfileOverride: userProfileOverride);
+
+        // Guard cache insertion against concurrent UnregisterSession to prevent orphaned cache entries.
+        lock (entry.OutcomeLock)
+        {
+            if (entry.Snapshot.IsAlive &&
+                _sessions.TryGetValue(key, out SessionEntry? current) &&
+                ReferenceEquals(current, entry) &&
+                entry.Snapshot.ContextGeneration == snap.ContextGeneration)
+            {
+                _sessionOverlays[key] = new CachedSessionOverlay(snap.ContextGeneration, effectivePath, now, computed);
+            }
+        }
+        return computed;
+    }
+
+    /// <summary>
+    /// Pre-warms the session-PATH-scoped catalog overlay off the keystroke hot path so the
+    /// very first completion/predictor query returns within the strict IPC deadline.
+    /// </summary>
+    public void WarmSessionToolOverlayAsync(string? sessionId, ProviderKnowledgeDiscoveryService? discovery)
+    {
+        if (string.IsNullOrWhiteSpace(sessionId) || discovery is null)
+            return;
+
+        string key = sessionId.Trim();
+        _ = Task.Run(() =>
+        {
+            try
+            {
+                GetOrComputeSessionToolOverlay(key, discovery);
+            }
+            catch
+            {
+                // Best-effort pre-warm; hot path safely recomputes if needed.
+            }
+        });
+    }
+
     public void UnregisterSession(string? sessionId)
     {
         if (string.IsNullOrWhiteSpace(sessionId))
             return;
 
-        if (_sessions.TryRemove(sessionId.Trim(), out SessionEntry? entry))
+        string key = sessionId.Trim();
+        _sessionOverlays.TryRemove(key, out _);
+        if (_sessions.TryRemove(key, out SessionEntry? entry))
         {
             lock (entry.OutcomeLock)
             {

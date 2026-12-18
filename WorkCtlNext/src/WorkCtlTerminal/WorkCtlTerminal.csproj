@@ -5,11 +5,16 @@
     <UseWPF>true</UseWPF>
     <AssemblyName>workctl-terminal</AssemblyName>
     <RootNamespace>WorkCtlTerminal</RootNamespace>
+    <Product>WorkCtl</Product>
+    <AssemblyTitle>WorkCtl</AssemblyTitle>
+    <Description>Intelligent Developer Workstation</Description>
+    <ApplicationIcon>Assets\workctl.ico</ApplicationIcon>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
   </PropertyGroup>
   <ItemGroup>
+    <Resource Include="Assets\workctl.ico" />
     <ProjectReference Include="..\WorkCtlNext\WorkCtlNext.csproj" />
     <ProjectReference Include="..\WorkCtl.Predictor\WorkCtl.Predictor.csproj" ReferenceOutputAssembly="false" />
     <Content Include="..\..\editor\neovim\**\*">

@@ -8,6 +8,49 @@ public sealed record WorkspaceOperationResult(
     string? AffectedGroupId,
     string? Message = null);
 
+public sealed record ProjectContextPaneNotification(
+    string PaneId,
+    WorkspacePaneType PaneType,
+    string? ProjectId,
+    string? ProjectRootPath,
+    long Generation);
+
+public enum TabDropZone
+{
+    TabStripInsert = 0,
+    Center = 1,
+    Left = 2,
+    Right = 3,
+    Top = 4,
+    Bottom = 5
+}
+
+/// <summary>
+/// Safe, minimal in-process drag payload for moving live workspace tabs.
+/// Contains ONLY structural identity fields (never tokens, secrets, or command text).
+/// </summary>
+public sealed record TabDragPayload(
+    string WorkspaceId,
+    string SourceGroupId,
+    string PaneId,
+    string Title,
+    WorkspacePaneType PaneType);
+
+public enum BulkCloseScope
+{
+    Others = 0,
+    ToLeft = 1,
+    ToRight = 2
+}
+
+/// <summary>
+/// Safe, minimal in-process drag payload for reordering top-level workspace tabs.
+/// Contains ONLY structural identity fields (never tokens, secrets, or command text).
+/// </summary>
+public sealed record WorkspaceTabDragPayload(
+    string WorkspaceId,
+    string Title);
+
 /// <summary>
 /// Composable, bounded dynamic workspace layout engine supporting top-level workspace tabs,
 /// horizontal/vertical splits (max depth 4, max 12 panes), single-level internal tab groups
@@ -40,14 +83,171 @@ public sealed class DynamicWorkspaceEngine
         return true;
     }
 
+    public static string? SanitizeCustomTitle(string? raw, int maxLength = WorkspaceLayoutLimits.MaxCustomTitleLength)
+    {
+        if (string.IsNullOrWhiteSpace(raw))
+            return null;
+
+        Span<char> buffer = stackalloc char[Math.Min(raw.Length, Math.Max(1, maxLength))];
+        int written = 0;
+        foreach (char c in raw.Trim())
+        {
+            if (char.IsControl(c))
+                continue;
+            if (written >= buffer.Length)
+                break;
+            buffer[written++] = c;
+        }
+
+        string cleaned = new string(buffer[..written]).Trim();
+        return string.IsNullOrWhiteSpace(cleaned) ? null : cleaned;
+    }
+
     public bool RenameWorkspace(string workspaceId, string newName)
     {
-        if (string.IsNullOrWhiteSpace(newName))
+        string? cleaned = SanitizeCustomTitle(newName);
+        if (cleaned is null)
             return false;
         WorkspaceTabState? ws = _workspaces.FirstOrDefault(w => string.Equals(w.WorkspaceId, workspaceId, StringComparison.OrdinalIgnoreCase));
         if (ws is null)
             return false;
-        ws.Name = newName.Trim();
+        ws.CustomName = cleaned;
+        ws.Name = cleaned;
+        return true;
+    }
+
+    public bool SetWorkspacePinned(string workspaceId, bool pinned)
+    {
+        WorkspaceTabState? ws = _workspaces.FirstOrDefault(w => string.Equals(w.WorkspaceId, workspaceId, StringComparison.OrdinalIgnoreCase));
+        if (ws is null)
+            return false;
+        ws.IsPinned = pinned;
+        return true;
+    }
+
+    public bool RenamePane(WorkspaceTabState ws, string paneId, string newTitle)
+    {
+        ArgumentNullException.ThrowIfNull(ws);
+        string? cleaned = SanitizeCustomTitle(newTitle);
+        if (cleaned is null)
+            return false;
+
+        foreach (PaneTabGroup grp in EnumerateGroups(ws.Root))
+        {
+            int idx = grp.Tabs.FindIndex(t => string.Equals(t.PaneId, paneId, StringComparison.OrdinalIgnoreCase));
+            if (idx >= 0)
+            {
+                grp.Tabs[idx] = grp.Tabs[idx] with { CustomTitle = cleaned };
+                return true;
+            }
+        }
+        return false;
+    }
+
+    public bool SetPanePinned(WorkspaceTabState ws, string paneId, bool pinned)
+    {
+        ArgumentNullException.ThrowIfNull(ws);
+        foreach (PaneTabGroup grp in EnumerateGroups(ws.Root))
+        {
+            int idx = grp.Tabs.FindIndex(t => string.Equals(t.PaneId, paneId, StringComparison.OrdinalIgnoreCase));
+            if (idx >= 0)
+            {
+                grp.Tabs[idx] = grp.Tabs[idx] with { IsPinned = pinned };
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// Computes an immutable snapshot of workspace tabs eligible for bulk close,
+    /// protecting the target workspace and all pinned workspaces.
+    /// </summary>
+    public IReadOnlyList<WorkspaceTabState> GetWorkspaceBulkCloseTargets(string targetWorkspaceId, BulkCloseScope scope)
+    {
+        int targetIdx = _workspaces.FindIndex(w => string.Equals(w.WorkspaceId, targetWorkspaceId, StringComparison.OrdinalIgnoreCase));
+        if (targetIdx < 0)
+            return [];
+
+        var targets = new List<WorkspaceTabState>();
+        for (int i = 0; i < _workspaces.Count; i++)
+        {
+            if (i == targetIdx)
+                continue;
+            bool include = scope switch
+            {
+                BulkCloseScope.Others => true,
+                BulkCloseScope.ToLeft => i < targetIdx,
+                BulkCloseScope.ToRight => i > targetIdx,
+                _ => false
+            };
+            if (include && !_workspaces[i].IsPinned)
+                targets.Add(_workspaces[i]);
+        }
+        return targets;
+    }
+
+    /// <summary>
+    /// Computes an immutable snapshot of pane tabs eligible for bulk close inside a tab group,
+    /// protecting the target tab and all pinned tabs.
+    /// </summary>
+    public static IReadOnlyList<WorkspacePaneDescriptor> GetTabBulkCloseTargets(
+        WorkspaceTabState ws,
+        string groupId,
+        string targetPaneId,
+        BulkCloseScope scope)
+    {
+        ArgumentNullException.ThrowIfNull(ws);
+        PaneTabGroup? grp = EnumerateGroups(ws.Root)
+            .FirstOrDefault(g => string.Equals(g.GroupId, groupId, StringComparison.OrdinalIgnoreCase));
+        if (grp is null)
+            return [];
+
+        int targetIdx = grp.Tabs.FindIndex(t => string.Equals(t.PaneId, targetPaneId, StringComparison.OrdinalIgnoreCase));
+        if (targetIdx < 0)
+            return [];
+
+        var targets = new List<WorkspacePaneDescriptor>();
+        for (int i = 0; i < grp.Tabs.Count; i++)
+        {
+            if (i == targetIdx)
+                continue;
+            bool include = scope switch
+            {
+                BulkCloseScope.Others => true,
+                BulkCloseScope.ToLeft => i < targetIdx,
+                BulkCloseScope.ToRight => i > targetIdx,
+                _ => false
+            };
+            if (include && !grp.Tabs[i].IsPinned)
+                targets.Add(grp.Tabs[i]);
+        }
+        return targets;
+    }
+
+    /// <summary>
+    /// Reorders a top-level workspace tab without modifying ActiveWorkspaceId, pane groups,
+    /// selected internal tabs, session IDs, running processes, or dirty buffers.
+    /// targetIndex is the visual insertion slot in [0, Workspaces.Count].
+    /// </summary>
+    public bool MoveWorkspace(string workspaceId, int targetIndex)
+    {
+        if (string.IsNullOrWhiteSpace(workspaceId))
+            return false;
+
+        int oldIndex = _workspaces.FindIndex(w => string.Equals(w.WorkspaceId, workspaceId, StringComparison.OrdinalIgnoreCase));
+        if (oldIndex < 0)
+            return false;
+
+        int clampedSlot = Math.Clamp(targetIndex, 0, _workspaces.Count);
+        int insertIndex = oldIndex < clampedSlot ? clampedSlot - 1 : clampedSlot;
+        insertIndex = Math.Clamp(insertIndex, 0, _workspaces.Count - 1);
+        if (insertIndex == oldIndex)
+            return false;
+
+        WorkspaceTabState ws = _workspaces[oldIndex];
+        _workspaces.RemoveAt(oldIndex);
+        _workspaces.Insert(insertIndex, ws);
         return true;
     }
 
@@ -239,6 +439,89 @@ public sealed class DynamicWorkspaceEngine
         if (changed)
             ws.ContextGeneration++;
         return ws.ContextGeneration;
+    }
+
+    /// <summary>
+    /// Atomically updates workspace project context and propagates metadata to FollowWorkspace panes
+    /// using a two-phase snapshot so group.Tabs is never mutated during enumeration and reentrant
+    /// context changes or pane closures cannot apply stale updates.
+    /// </summary>
+    public long ApplyWorkspaceProjectContext(
+        WorkspaceTabState targetWs,
+        string? projectId,
+        string? projectRootPath,
+        string? sourcePaneId = null,
+        Action<ProjectContextPaneNotification>? onPaneNotified = null)
+    {
+        ArgumentNullException.ThrowIfNull(targetWs);
+
+        long generation = SetWorkspaceProjectContext(targetWs, projectId, projectRootPath);
+        if (!string.IsNullOrWhiteSpace(sourcePaneId))
+            UpdatePaneMetadata(targetWs, sourcePaneId, projectId: projectId, workingDirectory: projectRootPath);
+
+        // Phase 1: Collect stable snapshot of eligible FollowWorkspace pane IDs before mutating any group.Tabs list.
+        var targets = new List<(string PaneId, WorkspacePaneType PaneType)>();
+        foreach (PaneTabGroup grp in EnumerateGroups(targetWs.Root))
+        {
+            foreach (WorkspacePaneDescriptor p in grp.Tabs)
+            {
+                if (p.ContextSyncMode != PaneContextSyncMode.FollowWorkspace)
+                    continue;
+                if (p.PaneType is WorkspacePaneType.Verification or WorkspacePaneType.Files or WorkspacePaneType.VisualPreview)
+                    targets.Add((p.PaneId, p.PaneType));
+            }
+        }
+
+        // Apply metadata updates without holding any active enumerator over group.Tabs.
+        var notifications = new List<ProjectContextPaneNotification>(targets.Count);
+        foreach ((string paneId, WorkspacePaneType paneType) in targets)
+        {
+            if (targetWs.ContextGeneration != generation)
+                break;
+
+            (_, WorkspacePaneDescriptor? current) = FindPaneById(targetWs, paneId);
+            if (current is null || current.ContextSyncMode != PaneContextSyncMode.FollowWorkspace || current.PaneType != paneType)
+                continue;
+
+            if (paneType == WorkspacePaneType.VisualPreview)
+            {
+                UpdatePaneMetadata(
+                    targetWs,
+                    paneId,
+                    projectId: projectId,
+                    workingDirectory: projectRootPath,
+                    clearProjectId: string.IsNullOrWhiteSpace(projectId),
+                    clearTargetFilePath: true,
+                    clearPreviewRunId: true,
+                    clearPreviewProjectRoot: true,
+                    clearPreviewL4RunId: true,
+                    previewContextGeneration: generation);
+            }
+            else
+            {
+                UpdatePaneMetadata(targetWs, paneId, projectId: projectId, workingDirectory: projectRootPath);
+            }
+
+            notifications.Add(new ProjectContextPaneNotification(paneId, paneType, projectId, projectRootPath, generation));
+        }
+
+        // Phase 2: Invoke UI/control callbacks with generation and liveness re-validation to guard against reentrancy.
+        if (onPaneNotified is not null)
+        {
+            foreach (ProjectContextPaneNotification note in notifications)
+            {
+                if (targetWs.ContextGeneration != generation)
+                    break;
+
+                (_, WorkspacePaneDescriptor? live) = FindPaneById(targetWs, note.PaneId);
+                if (live is null || live.ContextSyncMode != PaneContextSyncMode.FollowWorkspace || live.PaneType != note.PaneType)
+                    continue;
+
+                onPaneNotified(note);
+            }
+        }
+
+        return generation;
     }
 
     public bool UpdatePaneMetadata(
@@ -1060,6 +1343,228 @@ public sealed class DynamicWorkspaceEngine
         return (false, null, false);
     }
 
+    /// <summary>
+    /// Atomically moves an existing live pane tab within a group, into another group, or into a new
+    /// directional split (Left/Right/Top/Bottom) without recreating or altering its PaneId, SessionId,
+    /// WorkingDirectory, ProjectId, or ContextSyncMode. Collapses empty source groups automatically.
+    /// </summary>
+    public WorkspaceOperationResult MoveTab(
+        WorkspaceTabState ws,
+        string paneId,
+        string targetGroupId,
+        TabDropZone dropZone,
+        int? targetInsertIndex = null)
+    {
+        ArgumentNullException.ThrowIfNull(ws);
+        if (string.IsNullOrWhiteSpace(paneId) || string.IsNullOrWhiteSpace(targetGroupId))
+            return new WorkspaceOperationResult(false, null, null, "Source pane and target group are required.");
+
+        (PaneTabGroup? sourceGroup, WorkspacePaneDescriptor? pane) = FindPaneById(ws, paneId.Trim());
+        if (sourceGroup is null || pane is null)
+            return new WorkspaceOperationResult(false, null, null, $"Pane '{paneId}' not found in workspace '{ws.WorkspaceId}'.");
+
+        (WorkspaceLayoutNode? targetLeaf, WorkspaceLayoutNode? _, bool _, int targetDepth) =
+            FindLeafByGroupId(ws.Root, targetGroupId.Trim(), null, false, 0);
+        if (targetLeaf?.TabGroup is null)
+            return new WorkspaceOperationResult(false, null, null, $"Target group '{targetGroupId}' not found in workspace '{ws.WorkspaceId}'.");
+
+        PaneTabGroup targetGroup = targetLeaf.TabGroup;
+        bool sameGroup = string.Equals(sourceGroup.GroupId, targetGroup.GroupId, StringComparison.OrdinalIgnoreCase);
+
+        // Case A: Same-group reorder or center no-op
+        if (sameGroup && dropZone is TabDropZone.TabStripInsert or TabDropZone.Center)
+        {
+            int curIdx = sourceGroup.Tabs.FindIndex(t => string.Equals(t.PaneId, pane.PaneId, StringComparison.OrdinalIgnoreCase));
+            if (curIdx < 0)
+                return new WorkspaceOperationResult(false, null, sourceGroup.GroupId, "Source tab index invalid.");
+
+            if (dropZone == TabDropZone.TabStripInsert && targetInsertIndex.HasValue && sourceGroup.Tabs.Count > 1)
+            {
+                int desired = Math.Clamp(targetInsertIndex.Value, 0, sourceGroup.Tabs.Count);
+                if (desired > curIdx) desired--;
+                desired = Math.Clamp(desired, 0, sourceGroup.Tabs.Count - 1);
+                if (desired != curIdx)
+                {
+                    sourceGroup.Tabs.RemoveAt(curIdx);
+                    sourceGroup.Tabs.Insert(desired, pane);
+                }
+            }
+
+            sourceGroup.ActivePaneId = pane.PaneId;
+            ws.ActiveGroupId = sourceGroup.GroupId;
+            Emit("workspace.tab_moved", "ok", new Dictionary<string, string>
+            {
+                ["workspace_id"] = ws.WorkspaceId,
+                ["pane_id"] = pane.PaneId,
+                ["drop_zone"] = dropZone.ToString(),
+                ["source_group_id"] = sourceGroup.GroupId,
+                ["target_group_id"] = targetGroup.GroupId
+            });
+            return new WorkspaceOperationResult(true, pane.PaneId, sourceGroup.GroupId, $"Moved '{pane.Title}' within pane.");
+        }
+
+        // Case B: Cross-group tab move (tab strip insertion or center docking)
+        if (!sameGroup && dropZone is TabDropZone.TabStripInsert or TabDropZone.Center)
+        {
+            if (targetGroup.Tabs.Count >= WorkspaceLayoutLimits.MaxTabsPerGroup)
+                return new WorkspaceOperationResult(false, null, targetGroup.GroupId, $"Target pane reached maximum tabs ({WorkspaceLayoutLimits.MaxTabsPerGroup}).");
+
+            int srcIdx = sourceGroup.Tabs.FindIndex(t => string.Equals(t.PaneId, pane.PaneId, StringComparison.OrdinalIgnoreCase));
+            if (srcIdx < 0)
+                return new WorkspaceOperationResult(false, null, sourceGroup.GroupId, "Source tab index invalid.");
+
+            sourceGroup.Tabs.RemoveAt(srcIdx);
+            int insertAt = dropZone == TabDropZone.TabStripInsert && targetInsertIndex.HasValue
+                ? Math.Clamp(targetInsertIndex.Value, 0, targetGroup.Tabs.Count)
+                : targetGroup.Tabs.Count;
+            targetGroup.Tabs.Insert(insertAt, pane);
+            targetGroup.ActivePaneId = pane.PaneId;
+
+            if (sourceGroup.Tabs.Count == 0)
+            {
+                RemoveEmptyGroupNode(ws, sourceGroup.GroupId);
+            }
+            else if (string.Equals(sourceGroup.ActivePaneId, pane.PaneId, StringComparison.OrdinalIgnoreCase))
+            {
+                sourceGroup.ActivePaneId = sourceGroup.Tabs[Math.Min(srcIdx, sourceGroup.Tabs.Count - 1)].PaneId;
+            }
+
+            ws.ActiveGroupId = targetGroup.GroupId;
+            ws.MaximizedPaneId = null;
+
+            Emit("workspace.tab_moved", "ok", new Dictionary<string, string>
+            {
+                ["workspace_id"] = ws.WorkspaceId,
+                ["pane_id"] = pane.PaneId,
+                ["drop_zone"] = dropZone.ToString(),
+                ["source_group_id"] = sourceGroup.GroupId,
+                ["target_group_id"] = targetGroup.GroupId
+            });
+            return new WorkspaceOperationResult(true, pane.PaneId, targetGroup.GroupId, $"Moved '{pane.Title}' into target pane.");
+        }
+
+        // Case C: Edge docking (Left / Right / Top / Bottom)
+        if (sameGroup && sourceGroup.Tabs.Count <= 1)
+        {
+            ws.ActiveGroupId = sourceGroup.GroupId;
+            return new WorkspaceOperationResult(true, pane.PaneId, sourceGroup.GroupId, "Tab is already the only tab in this pane.");
+        }
+
+        // Pre-validate split depth (if sourceGroup has >1 tab, source won't collapse so targetDepth stays unchanged)
+        if (sourceGroup.Tabs.Count > 1 && targetDepth >= WorkspaceLayoutLimits.MaxSplitDepth)
+            return new WorkspaceOperationResult(false, null, targetGroup.GroupId, $"Maximum split nesting depth ({WorkspaceLayoutLimits.MaxSplitDepth}) reached.");
+
+        int removeIdx = sourceGroup.Tabs.FindIndex(t => string.Equals(t.PaneId, pane.PaneId, StringComparison.OrdinalIgnoreCase));
+        if (removeIdx < 0)
+            return new WorkspaceOperationResult(false, null, sourceGroup.GroupId, "Source tab index invalid.");
+
+        // If source will become empty, verify post-collapse depth of targetLeaf before mutating
+        bool sourceWillCollapse = sourceGroup.Tabs.Count == 1;
+        if (sourceWillCollapse)
+        {
+            // Temporarily check if collapsing source still leaves target at max depth:
+            // safe when source is not an ancestor/sibling reducing depth; check after collapse with rollback if exceeded.
+            WorkspaceLayoutNode? backupRoot = null;
+            if (targetDepth >= WorkspaceLayoutLimits.MaxSplitDepth)
+            {
+                // Only proceed if targetDepth actually shrinks after collapse
+                sourceGroup.Tabs.RemoveAt(removeIdx);
+                // Re-check depth in a non-destructive way by checking whether sourceGroup and targetGroup share the same parent
+                (_, WorkspaceLayoutNode? srcParent, _, _) = FindLeafByGroupId(ws.Root, sourceGroup.GroupId, null, false, 0);
+                (_, WorkspaceLayoutNode? tgtParent, _, _) = FindLeafByGroupId(ws.Root, targetGroup.GroupId, null, false, 0);
+                if (!ReferenceEquals(srcParent, tgtParent))
+                {
+                    sourceGroup.Tabs.Insert(removeIdx, pane);
+                    return new WorkspaceOperationResult(false, null, targetGroup.GroupId, $"Maximum split nesting depth ({WorkspaceLayoutLimits.MaxSplitDepth}) reached.");
+                }
+                _ = backupRoot;
+            }
+            else
+            {
+                sourceGroup.Tabs.RemoveAt(removeIdx);
+            }
+
+            RemoveEmptyGroupNode(ws, sourceGroup.GroupId);
+        }
+        else
+        {
+            sourceGroup.Tabs.RemoveAt(removeIdx);
+            if (string.Equals(sourceGroup.ActivePaneId, pane.PaneId, StringComparison.OrdinalIgnoreCase))
+                sourceGroup.ActivePaneId = sourceGroup.Tabs[Math.Min(removeIdx, sourceGroup.Tabs.Count - 1)].PaneId;
+        }
+
+        // Re-locate targetLeaf in updated tree (handles post-collapse parent changes cleanly)
+        (WorkspaceLayoutNode? liveTargetLeaf, WorkspaceLayoutNode? liveParent, bool liveIsFirst, _) =
+            FindLeafByGroupId(ws.Root, targetGroup.GroupId, null, false, 0);
+        if (liveTargetLeaf is null)
+        {
+            // Defensive fallback: attach as root if tree became unexpected
+            var fallbackGroup = new PaneTabGroup { ActivePaneId = pane.PaneId };
+            fallbackGroup.Tabs.Add(pane);
+            ws.Root = WorkspaceLayoutNode.CreateLeaf(fallbackGroup);
+            ws.ActiveGroupId = fallbackGroup.GroupId;
+            ws.MaximizedPaneId = null;
+            return new WorkspaceOperationResult(true, pane.PaneId, fallbackGroup.GroupId);
+        }
+
+        var dockedGroup = new PaneTabGroup { ActivePaneId = pane.PaneId };
+        dockedGroup.Tabs.Add(pane);
+        WorkspaceLayoutNode dockedLeaf = WorkspaceLayoutNode.CreateLeaf(dockedGroup);
+
+        SplitOrientation orientation = dropZone is TabDropZone.Left or TabDropZone.Right
+            ? SplitOrientation.Vertical
+            : SplitOrientation.Horizontal;
+        bool placeFirst = dropZone is TabDropZone.Left or TabDropZone.Top;
+
+        WorkspaceLayoutNode newSplit = WorkspaceLayoutNode.CreateSplit(
+            orientation,
+            placeFirst ? dockedLeaf : liveTargetLeaf,
+            placeFirst ? liveTargetLeaf : dockedLeaf,
+            ratio: 0.5);
+
+        if (liveParent is null)
+            ws.Root = newSplit;
+        else if (liveIsFirst)
+            liveParent.First = newSplit;
+        else
+            liveParent.Second = newSplit;
+
+        ws.ActiveGroupId = dockedGroup.GroupId;
+        ws.MaximizedPaneId = null;
+
+        Emit("workspace.tab_moved", "ok", new Dictionary<string, string>
+        {
+            ["workspace_id"] = ws.WorkspaceId,
+            ["pane_id"] = pane.PaneId,
+            ["drop_zone"] = dropZone.ToString(),
+            ["source_group_id"] = sourceGroup.GroupId,
+            ["target_group_id"] = dockedGroup.GroupId
+        });
+        return new WorkspaceOperationResult(true, pane.PaneId, dockedGroup.GroupId, $"Docked '{pane.Title}' to {dropZone}.");
+    }
+
+    /// <summary>
+    /// Keyboard-accessible tab movement helper: moves a tab to the previous (-1) or next (+1) pane group.
+    /// </summary>
+    public WorkspaceOperationResult MoveTabToRelativeGroup(WorkspaceTabState ws, string paneId, int delta)
+    {
+        ArgumentNullException.ThrowIfNull(ws);
+        List<PaneTabGroup> groups = EnumerateGroups(ws.Root).ToList();
+        if (groups.Count < 2)
+            return new WorkspaceOperationResult(false, null, null, "Need at least two pane groups to move tab to another pane.");
+
+        (PaneTabGroup? srcGroup, WorkspacePaneDescriptor? pane) = FindPaneById(ws, paneId);
+        if (srcGroup is null || pane is null)
+            return new WorkspaceOperationResult(false, null, null, "Pane not found.");
+
+        int idx = groups.FindIndex(g => string.Equals(g.GroupId, srcGroup.GroupId, StringComparison.OrdinalIgnoreCase));
+        if (idx < 0)
+            return new WorkspaceOperationResult(false, null, null, "Source pane group not found.");
+
+        int targetIdx = ((idx + delta) % groups.Count + groups.Count) % groups.Count;
+        return MoveTab(ws, pane.PaneId, groups[targetIdx].GroupId, TabDropZone.Center);
+    }
+
     public IReadOnlyList<WorkspacePaneDescriptor> CloseWorkspace(string workspaceId)
     {
         WorkspaceTabState? ws = _workspaces.FirstOrDefault(w => string.Equals(w.WorkspaceId, workspaceId, StringComparison.OrdinalIgnoreCase));
@@ -1081,6 +1586,8 @@ public sealed class DynamicWorkspaceEngine
     public PersistedWorkspaceLayout ExportMetadata(WorkspaceTabState ws) => new()
     {
         WorkspaceName = ws.Name,
+        CustomName = ws.CustomName,
+        IsPinned = ws.IsPinned,
         ProjectId = ws.ProjectId,
         ProjectRootPath = ws.ProjectRootPath,
         PresetName = ws.PresetName,
@@ -1140,6 +1647,8 @@ public sealed class DynamicWorkspaceEngine
         var ws = new WorkspaceTabState
         {
             Name = string.IsNullOrWhiteSpace(persisted.WorkspaceName) ? "Workspace" : persisted.WorkspaceName.Trim(),
+            CustomName = SanitizeCustomTitle(persisted.CustomName),
+            IsPinned = persisted.IsPinned,
             ProjectId = persisted.ProjectId,
             ProjectRootPath = persisted.ProjectRootPath,
             PresetName = persisted.PresetName,
