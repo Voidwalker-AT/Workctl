@@ -62,6 +62,12 @@ public sealed class IntelligenceIpcHandler : IWorkCtlLiveCommandHost
     public long CurrentStateRevision => 1;
     public bool MutationsEnabled => false;
 
+    /// <summary>
+    /// Internal test-only boundary invoked after completion and before post-completion re-verification (R8.2A A0-04).
+    /// Null in production (zero overhead).
+    /// </summary>
+    internal Func<CancellationToken, Task>? OnBeforePostCompleteReverifyAsync { get; set; }
+
     public IntelligenceIpcHandler(
         string instanceId,
         SessionIntelligenceRegistry registry,
@@ -255,6 +261,12 @@ public sealed class IntelligenceIpcHandler : IWorkCtlLiveCommandHost
                 CancellationToken: deadlineCts.Token);
 
             StructuredCompletionResult result = _completion.Complete(compReq, settings);
+
+            Func<CancellationToken, Task>? testBoundary = OnBeforePostCompleteReverifyAsync;
+            if (testBoundary is not null)
+            {
+                await testBoundary(cancellationToken).ConfigureAwait(false);
+            }
 
             // Re-verify live session authorization AND exact identity + ContextGeneration right before returning (R7.3A).
             // Discard stale results if CWD, project, generation, pane, workspace, or window changed mid-request.

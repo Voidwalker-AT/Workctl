@@ -23,6 +23,8 @@ public sealed class WorkCtlNativePredictor : ICommandPredictor
 
     private static readonly object RegistrationLock = new();
     private static WorkCtlNativePredictor? _registeredInstance;
+    private static readonly object ObservedGenLock = new();
+    private static readonly Dictionary<string, long> ObservedMaxGenerationBySession = new(StringComparer.Ordinal);
 
     private readonly bool _feedbackEnabled;
     private readonly object _corrLock = new();
@@ -219,9 +221,33 @@ public sealed class WorkCtlNativePredictor : ICommandPredictor
             if (!await ReadExactAsync(pipe, respBuf, respLen, dTok).ConfigureAwait(false))
                 return null;
 
-            // F-13: Fail-fast rejection of complete malformed JSON frames without waiting for timeout.
-            if (!IsValidJsonObjectFrame(respBuf.AsSpan(0, respLen), requestId, sessionId, expectedContextGeneration))
+            long minObservedGen = 0;
+            lock (ObservedGenLock)
+            {
+                ObservedMaxGenerationBySession.TryGetValue(sessionId, out minObservedGen);
+            }
+
+            // R8.2A (A0-03): Complete IPC identity and envelope validation (requestId, sessionId, contextGeneration, duplicate keys).
+            if (!ValidateResponseFrame(
+                respBuf.AsSpan(0, respLen),
+                requestId,
+                sessionId,
+                expectedContextGeneration,
+                minObservedGen,
+                out bool isOk,
+                out long observedGen))
                 return null;
+
+            if (isOk && observedGen > 0)
+            {
+                lock (ObservedGenLock)
+                {
+                    if (ObservedMaxGenerationBySession.Count > 64 && !ObservedMaxGenerationBySession.ContainsKey(sessionId))
+                        ObservedMaxGenerationBySession.Clear();
+                    if (!ObservedMaxGenerationBySession.TryGetValue(sessionId, out long prev) || observedGen > prev)
+                        ObservedMaxGenerationBySession[sessionId] = observedGen;
+                }
+            }
 
             return Encoding.UTF8.GetString(respBuf, 0, respLen);
         }
@@ -236,53 +262,20 @@ public sealed class WorkCtlNativePredictor : ICommandPredictor
         string expectedRequestId,
         string expectedSessionId,
         long expectedContextGeneration)
-    {
-        try
-        {
-            var reader = new Utf8JsonReader(utf8Bytes, isFinalBlock: true, state: default);
-            if (!reader.Read() || reader.TokenType != JsonTokenType.StartObject)
-                return false;
+        => ValidateResponseFrame(utf8Bytes, expectedRequestId, expectedSessionId, expectedContextGeneration, 0, out _, out _);
 
-            while (reader.Read())
-            {
-                if (reader.TokenType == JsonTokenType.PropertyName && reader.CurrentDepth == 1)
-                {
-                    if (reader.ValueTextEquals("requestId"u8) && reader.Read() && reader.TokenType == JsonTokenType.String)
-                    {
-                        string? respReqId = reader.GetString();
-                        if (!string.IsNullOrEmpty(respReqId) && !string.Equals(respReqId, expectedRequestId, StringComparison.Ordinal))
-                            return false;
-                    }
-                    else if (reader.ValueTextEquals("data"u8) && reader.Read() && reader.TokenType == JsonTokenType.StartObject)
-                    {
-                        int dataDepth = reader.CurrentDepth;
-                        while (reader.Read() && reader.CurrentDepth >= dataDepth)
-                        {
-                            if (reader.TokenType == JsonTokenType.PropertyName && reader.CurrentDepth == dataDepth)
-                            {
-                                if (reader.ValueTextEquals("sessionId"u8) && reader.Read() && reader.TokenType == JsonTokenType.String)
-                                {
-                                    string? respSid = reader.GetString();
-                                    if (!string.IsNullOrEmpty(respSid) && !string.Equals(respSid, expectedSessionId, StringComparison.Ordinal))
-                                        return false;
-                                }
-                                else if (expectedContextGeneration > 0 && reader.ValueTextEquals("contextGeneration"u8) && reader.Read() && reader.TokenType == JsonTokenType.Number)
-                                {
-                                    if (reader.TryGetInt64(out long respGen) && respGen > 0 && respGen < expectedContextGeneration)
-                                        return false;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            return true;
-        }
-        catch
-        {
-            return false;
-        }
-    }
+    /// <summary>
+    /// Validates a framed JSON IPC response against strict R8.2A (A0-03) identity contracts:
+    /// - Rejects malformed JSON, non-object roots, trailing tokens, and duplicate identity/envelope keys.
+    /// - Requires boolean 'ok'.
+    /// - Preserves explicit error responses (ok == false) without requiring data.sessionId/contextGeneration,
+    ///   while still enforcing requestId match if present.
+    /// - Requires successful responses (ok == true) to contain exact requestId, data object,
+    ///   exact data.sessionId, and valid positive data.contextGeneration matching expectedContextGeneration
+    ///   when authorized (> 0) or non-regressing against minObservedContextGeneration.
+    /// </summary>
+    public static bool ValidateResponseFrame(ReadOnlySpan<byte> utf8Bytes,string expectedRequestId,string expectedSessionId,long expectedContextGeneration,long minObservedContextGeneration,out bool isOk,out long observedContextGeneration)
+        => WorkCtlPredictorFrameValidator.ValidateResponseFrame(utf8Bytes,expectedRequestId,expectedSessionId,expectedContextGeneration,minObservedContextGeneration,out isOk,out observedContextGeneration);
 
     private List<PredictiveSuggestion> QueryWarmIpc(string input, CancellationToken ct)
     {

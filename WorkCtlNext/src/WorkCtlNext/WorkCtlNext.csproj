@@ -10,6 +10,9 @@
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
   </PropertyGroup>
   <ItemGroup>
+    <InternalsVisibleTo Include="WorkCtlNext.Tests" />
+  </ItemGroup>
+  <ItemGroup>
     <ProjectReference Include="..\WorkCtl.Predictor\WorkCtl.Predictor.csproj" ReferenceOutputAssembly="false" />
     <Content Include="..\..\editor\neovim\**\*">
       <Link>editor\neovim\%(RecursiveDir)%(Filename)%(Extension)</Link>
