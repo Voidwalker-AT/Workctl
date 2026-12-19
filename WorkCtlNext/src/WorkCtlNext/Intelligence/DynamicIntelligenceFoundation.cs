@@ -1,8 +1,10 @@
 using System.Collections.Concurrent;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using System.Xml.Linq;
+using Microsoft.Win32.SafeHandles;
 using WorkCtlNext.Core;
 
 namespace WorkCtlNext.Intelligence;
@@ -755,10 +757,105 @@ public static class ProjectManifestDiscovery
             RejectedManifestEntries: rejectedEntries);
     }
 
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern uint GetFinalPathNameByHandleW(
+        SafeFileHandle hFile,
+        [Out] char[] lpszFilePath,
+        uint cchFilePath,
+        uint dwFlags);
+
+    private const uint FileNameNormalized = 0x0;
+
     /// <summary>
-    /// E5: Centralized safe manifest reader enforcing root containment, sensitive-path exclusion,
+    /// Phase 3.1 Sec 14 &amp; 15: Resolves the canonical Win32 path of an already-opened SafeFileHandle
+    /// via GetFinalPathNameByHandleW so symlink/junction redirection and TOCTOU swaps are detected on the
+    /// actual opened handle rather than only by lexical path string.
+    /// </summary>
+    public static bool TryResolveCanonicalHandlePath(SafeFileHandle handle, out string canonicalPath)
+    {
+        canonicalPath = string.Empty;
+        if (handle is null || handle.IsInvalid || handle.IsClosed)
+            return false;
+
+        if (!OperatingSystem.IsWindows())
+            return false;
+
+        try
+        {
+            char[] buf = new char[1024];
+            uint len = GetFinalPathNameByHandleW(handle, buf, (uint)buf.Length, FileNameNormalized);
+            if (len == 0)
+                return false;
+            if (len >= buf.Length)
+            {
+                if (len > 32768)
+                    return false;
+                buf = new char[len + 1];
+                len = GetFinalPathNameByHandleW(handle, buf, (uint)buf.Length, FileNameNormalized);
+                if (len == 0 || len >= buf.Length)
+                    return false;
+            }
+
+            string raw = new string(buf, 0, (int)len);
+            if (raw.StartsWith(@"\\?\UNC\", StringComparison.OrdinalIgnoreCase))
+            {
+                canonicalPath = @"\\" + raw[8..];
+                return true;
+            }
+            if (raw.StartsWith(@"\\?\", StringComparison.Ordinal))
+            {
+                canonicalPath = raw[4..];
+                return true;
+            }
+
+            canonicalPath = raw;
+            return !string.IsNullOrWhiteSpace(canonicalPath);
+        }
+        catch
+        {
+            canonicalPath = string.Empty;
+            return false;
+        }
+    }
+
+    public static bool TryResolveCanonicalPathForFile(string filePath, out string canonicalPath)
+    {
+        canonicalPath = string.Empty;
+        if (string.IsNullOrWhiteSpace(filePath) || WorkspaceFactsCache.IsNetworkOrUncPath(filePath))
+            return false;
+
+        try
+        {
+            using var fs = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            if (TryResolveCanonicalHandlePath(fs.SafeFileHandle, out canonicalPath))
+                return true;
+
+            var fi = new FileInfo(filePath);
+            if ((fi.Attributes & FileAttributes.ReparsePoint) != 0)
+            {
+                FileSystemInfo? target = fi.ResolveLinkTarget(returnFinalTarget: true);
+                if (target is not null)
+                {
+                    canonicalPath = Path.GetFullPath(target.FullName);
+                    return true;
+                }
+                return false;
+            }
+
+            canonicalPath = Path.GetFullPath(filePath);
+            return true;
+        }
+        catch
+        {
+            canonicalPath = string.Empty;
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// E5 + Phase 3.1 Sec 15: Centralized safe manifest reader enforcing root containment, sensitive-path exclusion,
     /// directory and leaf reparse-point/symlink rejection, bounded byte size, FileShare.Read,
-    /// and post-open TOCTOU verification.
+    /// and opened-handle canonical path verification (GetFinalPathNameByHandleW) to close TOCTOU and junction escapes.
     /// </summary>
     public static bool TryReadContainedManifestBytes(
         string rootDirectory,
@@ -785,6 +882,9 @@ public static class ProjectManifestDiscovery
             if (!normFile.StartsWith(normRoot + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
                 return false;
 
+            if (StructuredCompletionService.HasReparsePointInPath(fullRoot))
+                return false;
+
             string? parentDir = Path.GetDirectoryName(fullFile);
             if (string.IsNullOrWhiteSpace(parentDir) || StructuredCompletionService.HasReparsePointInPath(parentDir))
                 return false;
@@ -794,6 +894,26 @@ public static class ProjectManifestDiscovery
                 return false;
 
             using var fs = new FileStream(fullFile, FileMode.Open, FileAccess.Read, FileShare.Read);
+
+            // Phase 3.1 Sec 15: Verify the ACTUAL opened OS handle resolves inside the canonical root
+            // and was not redirected through a symlink, junction, mount point, or TOCTOU swap.
+            if (OperatingSystem.IsWindows())
+            {
+                if (!TryResolveCanonicalHandlePath(fs.SafeFileHandle, out string finalHandlePath))
+                    return false;
+
+                if (WorkspaceFactsCache.IsNetworkOrUncPath(finalHandlePath) ||
+                    StructuredCompletionService.IsExcludedSensitivePath(finalHandlePath))
+                    return false;
+
+                string normFinal = PathNormalizer.NormalizeForCompare(finalHandlePath);
+                if (!normFinal.StartsWith(normRoot + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
+                    return false;
+
+                if (!string.Equals(normFinal, normFile, StringComparison.OrdinalIgnoreCase))
+                    return false;
+            }
+
             if (fs.Length <= 0 || fs.Length > maxBytes)
                 return false;
 
@@ -801,21 +921,26 @@ public static class ProjectManifestDiscovery
             if ((File.GetAttributes(fullFile) & FileAttributes.ReparsePoint) != 0)
                 return false;
 
-            int toRead = (int)fs.Length;
-            byte[] buffer = new byte[toRead];
-            int totalRead = 0;
-            while (totalRead < toRead)
+            int cap = (int)Math.Min(maxBytes, int.MaxValue - 1);
+            int initialLen = (int)Math.Min(fs.Length, cap);
+            using var ms = new MemoryStream(initialLen);
+            byte[] chunk = new byte[Math.Min(8192, cap + 1)];
+            long totalRead = 0;
+            while (true)
             {
-                int n = fs.Read(buffer, totalRead, toRead - totalRead);
+                int n = fs.Read(chunk, 0, chunk.Length);
                 if (n <= 0)
                     break;
                 totalRead += n;
+                if (totalRead > maxBytes)
+                    return false;
+                ms.Write(chunk, 0, n);
             }
 
-            if (totalRead != toRead)
-                Array.Resize(ref buffer, totalRead);
+            if (totalRead <= 0)
+                return false;
 
-            bytes = buffer;
+            bytes = ms.ToArray();
             return true;
         }
         catch
@@ -1074,7 +1199,8 @@ public sealed record PreparedCompletionSnapshot(
     IReadOnlyDictionary<string, ProviderAvailabilityState> SessionExecutableAvailability,
     ProjectManifestSnapshot ProjectManifest,
     DateTimeOffset CapturedAtUtc,
-    DateTimeOffset ExpiresAtUtc)
+    DateTimeOffset ExpiresAtUtc,
+    DiscoveredComponentDescriptor? ActiveComponent = null)
 {
     public bool IsFreshFor(long expectedGeneration, DateTimeOffset nowUtc)
         => Status == IntelligenceSnapshotStatus.Ready &&
@@ -1098,7 +1224,8 @@ public sealed record MultiRuntimeContextEnvelope(
     string? VerificationScope,
     string? RepositoryRoot = null,
     DiscoveredComponentDescriptor? ActiveComponent = null,
-    string? ComponentBadgeLabel = null);
+    string? ComponentBadgeLabel = null,
+    string? ComponentDiscoveryStatus = null);
 
 /// <summary>
 /// Minimal user-facing intelligence status (Ready / Refreshing / Unavailable) with

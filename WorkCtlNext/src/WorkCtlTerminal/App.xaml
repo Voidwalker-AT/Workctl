@@ -27,7 +27,7 @@
         <Color x:Key="BorderFocusColor">#5E6672</Color>
         <Color x:Key="TextPrimaryColor">#EEEEEE</Color>
         <Color x:Key="TextSecondaryColor">#A5A8AE</Color>
-        <Color x:Key="TextMutedColor">#7D818A</Color>
+        <Color x:Key="TextMutedColor">#9DA3AE</Color>
 
         <!-- Backward-compatible surface aliases mapped to Quiet Graphite tokens -->
         <Color x:Key="SurfaceBgColor">#0C0C0D</Color>

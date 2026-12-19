@@ -1867,12 +1867,38 @@ public sealed class ProviderKnowledgeDiscoveryService
         if (!IsSafeVerifiedAbsoluteExecutablePath(resolvedExePath, allowNonExeShim, untrustedRoots, out denialReason))
             return ProviderExecutableTrustLevel.Untrusted;
 
-        // E2: Enforce verified installation provenance or explicit approval root before authorizing probe execution.
+        // E2 + Phase 3.1 Sec 14: Enforce verified installation provenance on BOTH the lexical path
+        // AND the canonical resolved final target path (symlink/junction target + opened-handle final path),
+        // rejecting any symlink/junction that escapes trusted installation roots or enters untrusted roots.
         string full = Path.GetFullPath(resolvedExePath!.Trim());
         if (!IsVerifiedInstallProvenancePath(full, explicitlyApprovedRoots))
         {
             denialReason = "unverified_install_provenance";
             return ProviderExecutableTrustLevel.SessionResolvable;
+        }
+
+        if (ProjectManifestDiscovery.TryResolveCanonicalPathForFile(full, out string canonicalTarget))
+        {
+            if (WorkspaceFactsCache.IsNetworkOrUncPath(canonicalTarget))
+            {
+                denialReason = "canonical_target_unc_path";
+                return ProviderExecutableTrustLevel.Untrusted;
+            }
+            if (IsUnderAnyUntrustedRoot(canonicalTarget, untrustedRoots))
+            {
+                denialReason = "canonical_target_untrusted_root";
+                return ProviderExecutableTrustLevel.Untrusted;
+            }
+            if (!IsVerifiedInstallProvenancePath(canonicalTarget, explicitlyApprovedRoots))
+            {
+                denialReason = "canonical_target_unverified_install_provenance";
+                return ProviderExecutableTrustLevel.SessionResolvable;
+            }
+        }
+        else if (OperatingSystem.IsWindows())
+        {
+            denialReason = "canonical_target_unresolvable";
+            return ProviderExecutableTrustLevel.Untrusted;
         }
 
         return ProviderExecutableTrustLevel.TrustedForProbe;

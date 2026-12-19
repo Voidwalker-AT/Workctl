@@ -353,7 +353,7 @@ public sealed class WorkspaceFactsCache
             List<string> actions = manifest.Capabilities
                 .Where(c => string.Equals(c.RunnerTool, "npm", StringComparison.OrdinalIgnoreCase))
                 .Select(c => c.ActionName)
-                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .Distinct(StringComparer.Ordinal)
                 .Take(MaxDeclaredActions)
                 .ToList();
 
@@ -584,6 +584,18 @@ public sealed record SessionOutcomeHistoryEntry(
     CommandOutcomeAssessment Assessment,
     bool IsCurrentContext);
 
+/// <summary>
+/// Truthful per-session native intelligence diagnostics state (Phase 3.1 Sec 17).
+/// Never uses global ActiveSessionCount as a proxy for a specific pane's integration status.
+/// </summary>
+public sealed record SessionDiagnosticsState(
+    bool SessionExists,
+    bool IsAlive,
+    bool IntegrationScriptInjected,
+    bool PredictorRegistered,
+    bool LiveQueryVerified,
+    DateTimeOffset? LastLiveQueryAtUtc);
+
 public sealed class SessionIntelligenceRegistry
 {
     public const int MaxOutcomesPerSession = 25;
@@ -597,6 +609,10 @@ public sealed class SessionIntelligenceRegistry
         public object OutcomeLock { get; } = new();
         public LinkedList<CommandOutcomeAssessment> RecentOutcomes { get; } = new();
         public CommandExecutionStartContext? ActiveCommandStart;
+        public volatile bool IntegrationScriptInjected;
+        public volatile bool PredictorRegistered;
+        public volatile bool LiveQueryVerified;
+        public long LastLiveQueryUtcTicks;
     }
 
     private readonly ConcurrentDictionary<string, SessionEntry> _sessions = new(StringComparer.OrdinalIgnoreCase);
@@ -608,6 +624,53 @@ public sealed class SessionIntelligenceRegistry
     /// this single shared registry without creating parallel engines or persisting raw output.
     /// </summary>
     public event Action<string, CommandOutcomeAssessment>? OutcomeRecorded;
+
+    /// <summary>
+    /// Raised when a session's PreparedCompletionSnapshot is committed in the background so UI
+    /// badges/surfaces can refresh asynchronously without blocking the UI thread (Phase 3.1 Sec 11).
+    /// </summary>
+    public event Action<string>? PreparedSnapshotUpdated;
+
+    public void MarkSessionIntegrationInjected(string? sessionId, bool predictorRegistered = false)
+    {
+        if (string.IsNullOrWhiteSpace(sessionId) || !_sessions.TryGetValue(sessionId.Trim(), out SessionEntry? entry))
+            return;
+        entry.IntegrationScriptInjected = true;
+        if (predictorRegistered)
+            entry.PredictorRegistered = true;
+    }
+
+    public void MarkSessionPredictorRegistered(string? sessionId)
+    {
+        if (string.IsNullOrWhiteSpace(sessionId) || !_sessions.TryGetValue(sessionId.Trim(), out SessionEntry? entry))
+            return;
+        entry.IntegrationScriptInjected = true;
+        entry.PredictorRegistered = true;
+    }
+
+    public void RecordLiveQueryVerified(string? sessionId)
+    {
+        if (string.IsNullOrWhiteSpace(sessionId) || !_sessions.TryGetValue(sessionId.Trim(), out SessionEntry? entry))
+            return;
+        entry.IntegrationScriptInjected = true;
+        entry.LiveQueryVerified = true;
+        Interlocked.Exchange(ref entry.LastLiveQueryUtcTicks, DateTimeOffset.UtcNow.UtcTicks);
+    }
+
+    public SessionDiagnosticsState GetSessionDiagnosticsState(string? sessionId)
+    {
+        if (string.IsNullOrWhiteSpace(sessionId) || !_sessions.TryGetValue(sessionId.Trim(), out SessionEntry? entry))
+            return new SessionDiagnosticsState(false, false, false, false, false, null);
+
+        long ticks = Interlocked.Read(ref entry.LastLiveQueryUtcTicks);
+        return new SessionDiagnosticsState(
+            SessionExists: true,
+            IsAlive: entry.Snapshot.IsAlive,
+            IntegrationScriptInjected: entry.IntegrationScriptInjected,
+            PredictorRegistered: entry.PredictorRegistered,
+            LiveQueryVerified: entry.LiveQueryVerified,
+            LastLiveQueryAtUtc: ticks > 0 ? new DateTimeOffset(ticks, TimeSpan.Zero) : null);
+    }
 
     public WorkspaceFactsCache FactsCache => _factsCache;
 
@@ -972,7 +1035,14 @@ public sealed class SessionIntelligenceRegistry
         return computed;
     }
 
-    private readonly ConcurrentDictionary<string, byte> _inFlightSnapshotRefreshes = new(StringComparer.OrdinalIgnoreCase);
+    private long _preparedRefreshInvocationCount;
+
+    /// <summary>
+    /// Total number of actual single-flight prepared snapshot refresh executions started (Phase 3.1 Sec 13).
+    /// </summary>
+    public long PreparedRefreshInvocationCount => Interlocked.Read(ref _preparedRefreshInvocationCount);
+
+    public int InFlightPreparedRefreshCount => _inFlightPreparedRefreshes.Count;
 
     internal IReadOnlyList<string> GetSessionUntrustedRoots(string? sessionId)
     {
@@ -993,8 +1063,9 @@ public sealed class SessionIntelligenceRegistry
     }
 
     /// <summary>
-    /// Non-blocking, coalesced background refresh of a session's immutable PreparedCompletionSnapshot
-    /// (and optional bounded warmup of approved provider capabilities off the keystroke/UI hot path).
+    /// Phase 3.1 Sec 13: Unified single-flight background refresh entry point.
+    /// Coalesces with TryAwaitOrRefreshPreparedSnapshotAsync per (sessionId, ContextGeneration) so
+    /// concurrent background requests and IPC awaits never run duplicate refreshes for the same context.
     /// </summary>
     public bool RequestBackgroundPreparedSnapshotRefresh(
         string? sessionId,
@@ -1008,36 +1079,21 @@ public sealed class SessionIntelligenceRegistry
         if (!_sessions.TryGetValue(key, out SessionEntry? entry) || !entry.Snapshot.IsAlive)
             return false;
 
-        if (!_inFlightSnapshotRefreshes.TryAdd(key, 0))
-            return false;
+        SessionIntelligenceContextSnapshot live = entry.Snapshot;
+        string flightKey = $"{live.SessionId}|{live.ContextGeneration}";
+        bool createdNew = false;
 
-        string? sessionPath = entry.Snapshot.EffectivePath;
-        IReadOnlyList<string> untrustedRoots = GetSessionUntrustedRoots(key);
+        Lazy<Task<PreparedCompletionSnapshot?>> lazy = _inFlightPreparedRefreshes.GetOrAdd(
+            flightKey,
+            _ =>
+            {
+                createdNew = true;
+                return CreateCoalescedRefreshLazy(flightKey, live.SessionId, discovery, warmProviders);
+            });
 
-        _ = Task.Run(async () =>
-        {
-            try
-            {
-                if (warmProviders)
-                {
-                    await discovery.WarmApprovedProvidersAsync(
-                        sessionPath,
-                        CancellationToken.None,
-                        untrustedRoots,
-                        () => GetSessionUntrustedRoots(key)).ConfigureAwait(false);
-                }
-                await RefreshPreparedSnapshotAsync(key, discovery).ConfigureAwait(false);
-            }
-            catch
-            {
-                // Best-effort background refresh; hot path handles missing snapshot safely.
-            }
-            finally
-            {
-                _inFlightSnapshotRefreshes.TryRemove(key, out _);
-            }
-        });
-        return true;
+        // Materialize the single-flight task on the thread pool without blocking the caller.
+        _ = lazy.Value;
+        return createdNew;
     }
 
     /// <summary>
@@ -1288,9 +1344,7 @@ public sealed class SessionIntelligenceRegistry
         string key = $"{live.SessionId}|{live.ContextGeneration}";
         Lazy<Task<PreparedCompletionSnapshot?>> lazyRefresh = _inFlightPreparedRefreshes.GetOrAdd(
             key,
-            _ => new Lazy<Task<PreparedCompletionSnapshot?>>(
-                () => Task.Run(() => RunCoalescedPreparedRefreshAsync(key, live.SessionId, discovery)),
-                LazyThreadSafetyMode.ExecutionAndPublication));
+            _ => CreateCoalescedRefreshLazy(key, live.SessionId, discovery, warmProviders: false));
 
         Task<PreparedCompletionSnapshot?> refreshTask = lazyRefresh.Value;
 
@@ -1321,14 +1375,42 @@ public sealed class SessionIntelligenceRegistry
         }
     }
 
+    private Lazy<Task<PreparedCompletionSnapshot?>> CreateCoalescedRefreshLazy(
+        string flightKey,
+        string sessionId,
+        ProviderKnowledgeDiscoveryService discovery,
+        bool warmProviders)
+    {
+        Lazy<Task<PreparedCompletionSnapshot?>>? holder = null;
+        holder = new Lazy<Task<PreparedCompletionSnapshot?>>(
+            () => Task.Run(() => RunCoalescedPreparedRefreshAsync(flightKey, holder!, sessionId, discovery, warmProviders)),
+            LazyThreadSafetyMode.ExecutionAndPublication);
+        return holder;
+    }
+
     private async Task<PreparedCompletionSnapshot?> RunCoalescedPreparedRefreshAsync(
         string key,
+        Lazy<Task<PreparedCompletionSnapshot?>> selfLazy,
         string sessionId,
-        ProviderKnowledgeDiscoveryService discovery)
+        ProviderKnowledgeDiscoveryService discovery,
+        bool warmProviders)
     {
+        Interlocked.Increment(ref _preparedRefreshInvocationCount);
+        using var workerCts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
         try
         {
-            return await RefreshPreparedSnapshotAsync(sessionId, discovery, cancellationToken: CancellationToken.None).ConfigureAwait(false);
+            if (warmProviders && _sessions.TryGetValue(sessionId, out SessionEntry? entry) && entry.Snapshot.IsAlive)
+            {
+                string? sessionPath = entry.Snapshot.EffectivePath;
+                IReadOnlyList<string> untrustedRoots = GetSessionUntrustedRoots(sessionId);
+                await discovery.WarmApprovedProvidersAsync(
+                    sessionPath,
+                    workerCts.Token,
+                    untrustedRoots,
+                    () => GetSessionUntrustedRoots(sessionId)).ConfigureAwait(false);
+            }
+
+            return await RefreshPreparedSnapshotAsync(sessionId, discovery, cancellationToken: workerCts.Token).ConfigureAwait(false);
         }
         catch
         {
@@ -1336,7 +1418,9 @@ public sealed class SessionIntelligenceRegistry
         }
         finally
         {
-            _inFlightPreparedRefreshes.TryRemove(key, out _);
+            // Exact-entry removal ensures a failed/cancelled flight never poisons future refreshes
+            // and never evicts a newer flight entry.
+            _inFlightPreparedRefreshes.TryRemove(new KeyValuePair<string, Lazy<Task<PreparedCompletionSnapshot?>>>(key, selfLazy));
         }
     }
 
@@ -1555,6 +1639,44 @@ public sealed class SessionIntelligenceRegistry
             ? ProjectManifestDiscovery.ScanDirectory(capturedCwd, captured.ShellKind)
             : ProjectManifestSnapshot.Empty;
 
+        // Phase 3.1 Sec 10 & 11: Warm shared static topology cache off the UI thread and project
+        // this session's independent runtime availability and ULVO binding onto the active component.
+        // Registered project ownership remains authoritative; unregistered repos may fall back to a
+        // verified local Git/manifest root strictly for static discovery (never registering in WSCTL
+        // and never implying a verified runtime or UTAVO identity).
+        DiscoveredComponentDescriptor? projectedActiveComponent = null;
+        if (!string.IsNullOrWhiteSpace(capturedCwd) && !cancellationToken.IsCancellationRequested)
+        {
+            AuthoritativeProjectMapping mapping = ResolveAuthoritativeProjectMapping(
+                capturedCwd, captured.KnownProjects, captured.KnownUtavoProjectIds);
+            string? registeredRoot = captured.OwningProjectRoot ?? mapping.OwningProjectRoot;
+            string? discoveryRoot = !string.IsNullOrWhiteSpace(registeredRoot)
+                ? registeredRoot
+                : FullStackComponentDiscovery.TryResolveVerifiedUnregisteredDiscoveryRoot(capturedCwd, cancellationToken);
+
+            if (!string.IsNullOrWhiteSpace(discoveryRoot) &&
+                !WorkspaceFactsCache.IsNetworkOrUncPath(discoveryRoot) &&
+                !StructuredCompletionService.HasReparsePointInPath(discoveryRoot) &&
+                Directory.Exists(discoveryRoot))
+            {
+                FullStackWorkspaceTopology staticTopo = GetOrDiscoverStaticTopology(discoveryRoot, captured.ShellKind, cancellationToken);
+                DiscoveredComponentDescriptor? staticComp = FullStackComponentDiscovery.ResolveComponentForPath(staticTopo, capturedCwd);
+                if (staticComp is not null)
+                    projectedActiveComponent = FullStackComponentDiscovery.ProjectDescriptorForSession(staticComp, sessionAvail, captured.RuntimeBinding);
+            }
+
+            if (projectedActiveComponent is null &&
+                !WorkspaceFactsCache.IsNetworkOrUncPath(capturedCwd) &&
+                !StructuredCompletionService.HasReparsePointInPath(capturedCwd) &&
+                Directory.Exists(capturedCwd))
+            {
+                DiscoveredComponentDescriptor staticSingle = FullStackComponentDiscovery.InspectComponentDirectory(
+                    capturedCwd, workspaceRoot: registeredRoot, repositoryRoot: null, shell: captured.ShellKind,
+                    sessionToolAvailability: null, verifiedRuntimeBinding: null);
+                projectedActiveComponent = FullStackComponentDiscovery.ProjectDescriptorForSession(staticSingle, sessionAvail, captured.RuntimeBinding);
+            }
+        }
+
         if (beforeCommitHookForTests is not null)
             await beforeCommitHookForTests(cancellationToken).ConfigureAwait(false);
 
@@ -1570,8 +1692,10 @@ public sealed class SessionIntelligenceRegistry
             SessionExecutableAvailability: sessionAvail,
             ProjectManifest: manifest,
             CapturedAtUtc: now,
-            ExpiresAtUtc: now.Add(ttl ?? TimeSpan.FromMinutes(2)));
+            ExpiresAtUtc: now.Add(ttl ?? TimeSpan.FromMinutes(2)),
+            ActiveComponent: projectedActiveComponent);
 
+        bool committed = false;
         lock (entry.OutcomeLock)
         {
             // Reject late background results if session closed or generation advanced while refreshing!
@@ -1579,20 +1703,33 @@ public sealed class SessionIntelligenceRegistry
                 return null;
 
             entry.PreparedSnapshot = built;
-            return built;
+            committed = true;
         }
+
+        if (committed)
+        {
+            try { PreparedSnapshotUpdated?.Invoke(captured.SessionId); } catch { }
+        }
+
+        return built;
     }
 
     /// <summary>
     /// Projects the minimum multi-runtime context envelope from a session's authoritative snapshot (Section 12).
-    /// Keeps workspace, component, project, selected file, terminal CWD, runtime binding, dev service,
-    /// and verification scope cleanly distinct without creating parallel context systems.
+    /// Phase 3.1 Sec 10 &amp; 11:
+    /// - Shared topology cache stores ONLY static repository topology; runtime availability and ULVO binding
+    ///   are projected independently per session in memory.
+    /// - When allowSynchronousScan is false (mandatory for UI thread calls), performs ZERO filesystem scans,
+    ///   reusing prepared snapshots and cached static topology only, and returns explicit status
+    ///   ("Detecting...", "Refreshing...", "Unknown", "Unavailable") on miss/stale.
     /// </summary>
     public MultiRuntimeContextEnvelope? GetMultiRuntimeContextEnvelope(
         string? sessionId,
         string? workspaceRoot = null,
         string? selectedFile = null,
-        string? developmentService = null)
+        string? developmentService = null,
+        bool allowSynchronousScan = true,
+        ProviderKnowledgeDiscoveryService? discoveryForBackgroundRefresh = null)
     {
         if (string.IsNullOrWhiteSpace(sessionId) || !_sessions.TryGetValue(sessionId.Trim(), out SessionEntry? entry))
             return null;
@@ -1604,36 +1741,92 @@ public sealed class SessionIntelligenceRegistry
         AuthoritativeProjectMapping mapping = ResolveAuthoritativeProjectMapping(
             snap.TerminalCwd, snap.KnownProjects, snap.KnownUtavoProjectIds);
 
-        IReadOnlyDictionary<string, ProviderAvailabilityState>? sessionAvail = entry.PreparedSnapshot?.SessionExecutableAvailability;
+        PreparedCompletionSnapshot? prepared = entry.PreparedSnapshot;
+        bool preparedFresh = prepared is not null && prepared.IsFreshFor(snap.ContextGeneration, DateTimeOffset.UtcNow);
+        IReadOnlyDictionary<string, ProviderAvailabilityState>? sessionAvail = preparedFresh
+            ? prepared!.SessionExecutableAvailability
+            : null;
         string? effectiveWorkspaceRoot = workspaceRoot ?? snap.OwningProjectRoot ?? mapping.OwningProjectRoot;
         DiscoveredComponentDescriptor? activeComp = null;
+        string? discoveryStatus = null;
 
-        // E3: Resolve nested subdirectories against cached workspace topology first (longest-prefix match),
-        // avoiding redundant synchronous directory scans on UI calls and correctly attributing nested paths
-        // like frontend/src/components or backend/app/services to their owning component.
-        if (!string.IsNullOrWhiteSpace(snap.TerminalCwd) &&
-            !string.IsNullOrWhiteSpace(effectiveWorkspaceRoot) &&
-            !WorkspaceFactsCache.IsNetworkOrUncPath(effectiveWorkspaceRoot) &&
-            Directory.Exists(effectiveWorkspaceRoot))
+        if (!allowSynchronousScan)
         {
-            FullStackWorkspaceTopology topo = GetOrDiscoverCachedTopology(
-                effectiveWorkspaceRoot, snap.ShellKind, sessionAvail, snap.RuntimeBinding);
-            activeComp = FullStackComponentDiscovery.ResolveComponentForPath(topo, snap.TerminalCwd);
-        }
+            // Strictly non-blocking UI path: ZERO Directory.Exists, ZERO disk scans.
+            if (preparedFresh && prepared!.ActiveComponent is not null)
+            {
+                activeComp = FullStackComponentDiscovery.ProjectDescriptorForSession(
+                    prepared.ActiveComponent, sessionAvail, snap.RuntimeBinding);
+            }
+            else if (!string.IsNullOrWhiteSpace(snap.TerminalCwd) && !string.IsNullOrWhiteSpace(effectiveWorkspaceRoot))
+            {
+                FullStackWorkspaceTopology? cachedStatic = TryGetCachedStaticTopology(effectiveWorkspaceRoot, snap.ShellKind);
+                if (cachedStatic is not null)
+                {
+                    DiscoveredComponentDescriptor? staticComp = FullStackComponentDiscovery.ResolveComponentForPath(cachedStatic, snap.TerminalCwd);
+                    if (staticComp is not null)
+                        activeComp = FullStackComponentDiscovery.ProjectDescriptorForSession(staticComp, sessionAvail, snap.RuntimeBinding);
+                }
+            }
 
-        if (activeComp is null && !string.IsNullOrWhiteSpace(snap.TerminalCwd))
-        {
-            activeComp = FullStackComponentDiscovery.InspectComponentDirectory(
-                snap.TerminalCwd,
-                workspaceRoot: effectiveWorkspaceRoot,
-                repositoryRoot: null,
-                shell: snap.ShellKind,
-                sessionToolAvailability: sessionAvail,
-                verifiedRuntimeBinding: snap.RuntimeBinding);
+            if (activeComp is null &&
+                snap.WorkspaceFacts.ActiveComponent is not null &&
+                (prepared is not null || snap.WorkspaceFacts.ActiveComponent.PrimaryEcosystem is not ("generic" or "unknown")))
+            {
+                activeComp = FullStackComponentDiscovery.ProjectDescriptorForSession(
+                    snap.WorkspaceFacts.ActiveComponent, sessionAvail, snap.RuntimeBinding);
+            }
+
+            if (activeComp is null)
+            {
+                if (string.IsNullOrWhiteSpace(snap.TerminalCwd) || WorkspaceFactsCache.IsNetworkOrUncPath(snap.TerminalCwd))
+                {
+                    discoveryStatus = "Unavailable";
+                }
+                else
+                {
+                    string flightKey = $"{snap.SessionId}|{snap.ContextGeneration}";
+                    bool alreadyInFlight = _inFlightPreparedRefreshes.ContainsKey(flightKey);
+                    if (discoveryForBackgroundRefresh is not null)
+                        RequestBackgroundPreparedSnapshotRefresh(snap.SessionId, discoveryForBackgroundRefresh, warmProviders: false);
+
+                    discoveryStatus = alreadyInFlight || discoveryForBackgroundRefresh is not null
+                        ? (prepared is not null ? "Refreshing..." : "Detecting...")
+                        : "Unknown";
+                }
+            }
         }
-        else if (activeComp is null)
+        else
         {
-            activeComp = snap.WorkspaceFacts.ActiveComponent;
+            // Synchronous/background resolution path: read pure static topology from shared cache, then project
+            // THIS session's runtime availability and ULVO binding independently in memory (Sec 10).
+            if (!string.IsNullOrWhiteSpace(snap.TerminalCwd) &&
+                !string.IsNullOrWhiteSpace(effectiveWorkspaceRoot) &&
+                !WorkspaceFactsCache.IsNetworkOrUncPath(effectiveWorkspaceRoot) &&
+                Directory.Exists(effectiveWorkspaceRoot))
+            {
+                FullStackWorkspaceTopology staticTopo = GetOrDiscoverStaticTopology(effectiveWorkspaceRoot, snap.ShellKind);
+                DiscoveredComponentDescriptor? staticComp = FullStackComponentDiscovery.ResolveComponentForPath(staticTopo, snap.TerminalCwd);
+                if (staticComp is not null)
+                    activeComp = FullStackComponentDiscovery.ProjectDescriptorForSession(staticComp, sessionAvail, snap.RuntimeBinding);
+            }
+
+            if (activeComp is null && !string.IsNullOrWhiteSpace(snap.TerminalCwd))
+            {
+                DiscoveredComponentDescriptor staticSingle = FullStackComponentDiscovery.InspectComponentDirectory(
+                    snap.TerminalCwd,
+                    workspaceRoot: effectiveWorkspaceRoot,
+                    repositoryRoot: null,
+                    shell: snap.ShellKind,
+                    sessionToolAvailability: null,
+                    verifiedRuntimeBinding: null);
+                activeComp = FullStackComponentDiscovery.ProjectDescriptorForSession(staticSingle, sessionAvail, snap.RuntimeBinding);
+            }
+            else if (activeComp is null && snap.WorkspaceFacts.ActiveComponent is not null)
+            {
+                activeComp = FullStackComponentDiscovery.ProjectDescriptorForSession(
+                    snap.WorkspaceFacts.ActiveComponent, sessionAvail, snap.RuntimeBinding);
+            }
         }
 
         string? resolvedDevService = developmentService ??
@@ -1653,18 +1846,36 @@ public sealed class SessionIntelligenceRegistry
             VerificationScope: mapping.VerificationProjectId,
             RepositoryRoot: activeComp?.RepositoryRoot,
             ActiveComponent: activeComp,
-            ComponentBadgeLabel: activeComp?.ShortBadgeLabel);
+            ComponentBadgeLabel: activeComp?.ShortBadgeLabel ?? discoveryStatus,
+            ComponentDiscoveryStatus: discoveryStatus);
     }
 
-    private FullStackWorkspaceTopology GetOrDiscoverCachedTopology(
+    private FullStackWorkspaceTopology? TryGetCachedStaticTopology(string workspaceRoot, CompletionShellKind shell)
+    {
+        if (string.IsNullOrWhiteSpace(workspaceRoot) || WorkspaceFactsCache.IsNetworkOrUncPath(workspaceRoot))
+            return null;
+
+        string normRoot = PathNormalizer.NormalizeForCompare(workspaceRoot);
+        string cacheKey = $"{normRoot}|{shell}";
+        long currentStamp = Volatile.Read(ref _topologyInvalidationStamp);
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+
+        if (_topologyCache.TryGetValue(cacheKey, out var cached) &&
+            cached.InvalidationStamp == currentStamp &&
+            now - cached.CapturedAtUtc < TimeSpan.FromMinutes(2))
+        {
+            return cached.Topology;
+        }
+        return null;
+    }
+
+    private FullStackWorkspaceTopology GetOrDiscoverStaticTopology(
         string workspaceRoot,
         CompletionShellKind shell,
-        IReadOnlyDictionary<string, ProviderAvailabilityState>? sessionAvail,
-        SessionRuntimeBinding? runtimeBinding)
+        CancellationToken cancellationToken = default)
     {
         string normRoot = PathNormalizer.NormalizeForCompare(workspaceRoot);
-        string rtKey = runtimeBinding is { IsUlvoBound: true, State: RuntimeResolutionState.Resolved } ? "ulvo" : "std";
-        string cacheKey = $"{normRoot}|{shell}|{rtKey}";
+        string cacheKey = $"{normRoot}|{shell}";
         long currentStamp = Volatile.Read(ref _topologyInvalidationStamp);
         DateTimeOffset now = DateTimeOffset.UtcNow;
 
@@ -1675,11 +1886,16 @@ public sealed class SessionIntelligenceRegistry
             return cached.Topology;
         }
 
+        // Phase 3.1 Sec 10: Cache ONLY pure static repository topology (null session availability / null runtime binding).
         FullStackWorkspaceTopology fresh = FullStackComponentDiscovery.DiscoverWorkspaceComponents(
             workspaceRoot,
+            maxDepth: 2,
+            maxComponents: 24,
             shell: shell,
-            sessionToolAvailability: sessionAvail,
-            verifiedRuntimeBinding: runtimeBinding);
+            sessionToolAvailability: null,
+            verifiedRuntimeBinding: null,
+            maxDirectoriesVisited: 128,
+            cancellationToken: cancellationToken);
 
         if (_topologyCache.Count >= 32)
             _topologyCache.Clear();

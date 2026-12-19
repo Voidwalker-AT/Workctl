@@ -179,6 +179,9 @@ public sealed class IntelligenceIpcHandler : IWorkCtlLiveCommandHost
                     $"Stale context generation {expectedGen}; live generation is {snapshot.ContextGeneration}.");
             }
 
+            // Phase 3.1 Sec 17: Mark THIS specific session as having verified live IPC responsiveness.
+            _registry.RecordLiveQueryVerified(snapshot.SessionId);
+
             // Optional caller-provided CWD hint (e.g. from PSReadLine before OSC 9;9 arrives),
             // validated for safety and never allowed to touch UNC paths, relative paths, control chars,
             // cross-session state, or broad workspace scans. Project ownership is ALWAYS re-resolved
@@ -302,7 +305,7 @@ public sealed class IntelligenceIpcHandler : IWorkCtlLiveCommandHost
                         string[] refreshedNpmActions = prepared.ProjectManifest.Capabilities
                             .Where(c => string.Equals(c.RunnerTool, "npm", StringComparison.OrdinalIgnoreCase))
                             .Select(c => c.ActionName)
-                            .Distinct(StringComparer.OrdinalIgnoreCase)
+                            .Distinct(StringComparer.Ordinal)
                             .ToArray();
                         effectiveFacts = effectiveFacts with
                         {

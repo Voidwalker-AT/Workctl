@@ -674,6 +674,14 @@ public partial class MainWindow
             extraEnvironmentVariables: sessionEnvHints,
             nativeIntelligenceScript: nativeIntelScript);
 
+        if (!string.IsNullOrWhiteSpace(nativeIntelScript))
+        {
+            bool predictorIntended = profile == TerminalShellProfile.PowerShell &&
+                                     _effectiveSettings.Intelligence.EnableNativePowerShellPredictor &&
+                                     File.Exists(PowerShellIntegrationScripts.ResolvePredictorAssemblyPath());
+            _services.SessionIntelligence.MarkSessionIntegrationInjected(sessionId, predictorRegistered: predictorIntended);
+        }
+
         _services.SessionIntelligence.UpdateSessionEffectivePath(sessionId, session.EffectiveSessionPath);
         _services.SessionIntelligence.WarmSessionToolOverlayAsync(sessionId, _services.ProviderDiscovery);
 
@@ -1606,6 +1614,13 @@ public partial class MainWindow
         {
             SyncActiveWorkspaceView(focusActivePane: true);
             StatusText.Text = res.Message ?? $"Switched workspace layout to {targetPreset}.";
+        }
+        else
+        {
+            // Phase 3.1 Sec 17: Always surface layout switch refusal reason truthfully.
+            StatusText.Text = !string.IsNullOrWhiteSpace(res.Message)
+                ? res.Message
+                : $"Could not switch workspace layout to {targetPreset}.";
         }
     }
 

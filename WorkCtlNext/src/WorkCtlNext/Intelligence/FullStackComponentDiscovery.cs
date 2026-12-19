@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Text.Json;
 using System.Xml;
 using System.Xml.Linq;
@@ -87,7 +88,8 @@ public sealed record DiscoveredComponentDescriptor(
     IReadOnlyList<DeclaredDevServiceSpec> DeclaredServices,
     ProjectManifestSnapshot Manifest,
     string ShortBadgeLabel,
-    string ProvenanceSummary);
+    string ProvenanceSummary,
+    bool HasUlvoManifest = false);
 
 public sealed record FullStackWorkspaceTopology(
     string WorkspaceRoot,
@@ -285,12 +287,84 @@ public static class FullStackComponentDiscovery
             DeclaredServices: declaredServices,
             Manifest: manifest,
             ShortBadgeLabel: badge,
-            ProvenanceSummary: provenance);
+            ProvenanceSummary: provenance,
+            HasUlvoManifest: hasUlvo);
     }
 
     /// <summary>
-    /// Discovers root and nested components inside a workspace or monorepo root with strict depth,
-    /// entry-count, and reparse-point safety bounds.
+    /// Phase 3.1 Sec 10: Pure in-memory (zero filesystem I/O) projection of a cached static
+    /// DiscoveredComponentDescriptor onto a specific session's runtime availability and ULVO binding.
+    /// Ensures shared repository topology caches never leak Pane A's runtime state into Pane B.
+    /// </summary>
+    public static DiscoveredComponentDescriptor ProjectDescriptorForSession(
+        DiscoveredComponentDescriptor staticDescriptor,
+        IReadOnlyDictionary<string, ProviderAvailabilityState>? sessionToolAvailability,
+        SessionRuntimeBinding? verifiedRuntimeBinding)
+    {
+        ArgumentNullException.ThrowIfNull(staticDescriptor);
+        if (staticDescriptor.PrimaryEcosystem is "unknown" or "generic")
+            return staticDescriptor;
+
+        ComponentRuntimeRequirement? runtimeReq = BuildRuntimeRequirement(
+            staticDescriptor.PrimaryEcosystem,
+            staticDescriptor.PrimaryRuntime?.DeclaredConstraint,
+            staticDescriptor.PrimaryRuntime?.PackageManager,
+            staticDescriptor.HasUlvoManifest,
+            sessionToolAvailability,
+            verifiedRuntimeBinding);
+
+        ComponentCompatibilityLevel compatLevel = ComputeCompatibilityLevel(
+            staticDescriptor.PrimaryEcosystem,
+            staticDescriptor.Manifest,
+            staticDescriptor.DetectedFrameworks,
+            staticDescriptor.DeclaredServices,
+            runtimeReq);
+
+        string provenance = BuildProvenanceSummary(
+            staticDescriptor.ComponentId,
+            staticDescriptor.Role,
+            staticDescriptor.PrimaryEcosystem,
+            staticDescriptor.DetectedFrameworks,
+            runtimeReq,
+            staticDescriptor.DeclaredServices,
+            compatLevel);
+
+        return staticDescriptor with
+        {
+            CompatibilityLevel = compatLevel,
+            PrimaryRuntime = runtimeReq,
+            ProvenanceSummary = provenance
+        };
+    }
+
+    /// <summary>
+    /// Phase 3.1 Sec 10: Pure in-memory projection of a shared static FullStackWorkspaceTopology
+    /// onto a specific session's runtime availability and ULVO binding.
+    /// </summary>
+    public static FullStackWorkspaceTopology ProjectTopologyForSession(
+        FullStackWorkspaceTopology staticTopology,
+        IReadOnlyDictionary<string, ProviderAvailabilityState>? sessionToolAvailability,
+        SessionRuntimeBinding? verifiedRuntimeBinding)
+    {
+        ArgumentNullException.ThrowIfNull(staticTopology);
+        if (staticTopology.Components.Count == 0)
+            return staticTopology;
+
+        var projected = new List<DiscoveredComponentDescriptor>(staticTopology.Components.Count);
+        foreach (DiscoveredComponentDescriptor comp in staticTopology.Components)
+            projected.Add(ProjectDescriptorForSession(comp, sessionToolAvailability, verifiedRuntimeBinding));
+
+        return staticTopology with { Components = projected };
+    }
+
+    public const int DefaultMaxDirectoriesVisited = 128;
+    public const int DefaultMaxEntriesExaminedPerDir = 256;
+    public const int DefaultMaxSelectedSubdirsPerDir = 48;
+    public const int DefaultMaxFilesExaminedPerDir = 128;
+    public const int DefaultMaxElapsedMs = 750;
+
+    /// <summary>
+    /// Compatibility overload without CancellationToken for synchronous callers.
     /// </summary>
     public static FullStackWorkspaceTopology DiscoverWorkspaceComponents(
         string workspaceRoot,
@@ -299,11 +373,41 @@ public static class FullStackComponentDiscovery
         CompletionShellKind shell = CompletionShellKind.PowerShell7,
         IReadOnlyDictionary<string, ProviderAvailabilityState>? sessionToolAvailability = null,
         SessionRuntimeBinding? verifiedRuntimeBinding = null)
+        => DiscoverWorkspaceComponents(
+            workspaceRoot,
+            maxDepth,
+            maxComponents,
+            shell,
+            sessionToolAvailability,
+            verifiedRuntimeBinding,
+            DefaultMaxDirectoriesVisited,
+            DefaultMaxEntriesExaminedPerDir,
+            DefaultMaxSelectedSubdirsPerDir,
+            DefaultMaxElapsedMs,
+            CancellationToken.None);
+
+    /// <summary>
+    /// Discovers root and nested components inside a workspace or monorepo root with strict depth,
+    /// directory/file/time budgets, CancellationToken support, and filter-before-cap traversal (Phase 3.1 Sec 12).
+    /// </summary>
+    public static FullStackWorkspaceTopology DiscoverWorkspaceComponents(
+        string workspaceRoot,
+        int maxDepth,
+        int maxComponents,
+        CompletionShellKind shell,
+        IReadOnlyDictionary<string, ProviderAvailabilityState>? sessionToolAvailability,
+        SessionRuntimeBinding? verifiedRuntimeBinding,
+        int maxDirectoriesVisited,
+        int maxEntriesExaminedPerDir = DefaultMaxEntriesExaminedPerDir,
+        int maxSelectedSubdirsPerDir = DefaultMaxSelectedSubdirsPerDir,
+        int maxElapsedMs = DefaultMaxElapsedMs,
+        CancellationToken cancellationToken = default)
     {
         if (string.IsNullOrWhiteSpace(workspaceRoot) ||
             WorkspaceFactsCache.IsNetworkOrUncPath(workspaceRoot) ||
             !Directory.Exists(workspaceRoot) ||
-            StructuredCompletionService.HasReparsePointInPath(workspaceRoot))
+            StructuredCompletionService.HasReparsePointInPath(workspaceRoot) ||
+            cancellationToken.IsCancellationRequested)
         {
             return FullStackWorkspaceTopology.Empty;
         }
@@ -314,9 +418,17 @@ public static class FullStackComponentDiscovery
         var queue = new Queue<(string Dir, int Depth)>();
         queue.Enqueue((normWs, 0));
 
-        while (queue.Count > 0 && components.Count < maxComponents)
+        var sw = Stopwatch.StartNew();
+        int visitedDirs = 0;
+
+        while (queue.Count > 0 &&
+               components.Count < maxComponents &&
+               visitedDirs < maxDirectoriesVisited &&
+               !cancellationToken.IsCancellationRequested &&
+               sw.ElapsedMilliseconds < maxElapsedMs)
         {
             (string currentDir, int depth) = queue.Dequeue();
+            visitedDirs++;
 
             if (depth > 0 && StructuredCompletionService.HasReparsePointInPath(currentDir))
                 continue;
@@ -331,15 +443,24 @@ public static class FullStackComponentDiscovery
             if (hasManifestOrService)
                 components.Add(desc);
 
-            if (depth >= maxDepth)
+            if (depth >= maxDepth || cancellationToken.IsCancellationRequested || sw.ElapsedMilliseconds >= maxElapsedMs)
                 continue;
 
             try
             {
-                foreach (string subDir in Directory.EnumerateDirectories(currentDir)
-                             .OrderBy(d => d, StringComparer.OrdinalIgnoreCase)
-                             .Take(48))
+                // Phase 3.1 Sec 12: Filter ignored/hidden/reparse directories BEFORE applying the
+                // bounded per-directory selection cap, and sort ONLY the bounded eligible list
+                // (never sorting an unbounded directory listing or letting ignored dirs exhaust the cap).
+                var eligibleSubDirs = new List<string>(Math.Min(maxSelectedSubdirsPerDir, 64));
+                int examined = 0;
+                foreach (string subDir in Directory.EnumerateDirectories(currentDir))
                 {
+                    if (cancellationToken.IsCancellationRequested || sw.ElapsedMilliseconds >= maxElapsedMs)
+                        break;
+
+                    if (examined++ >= maxEntriesExaminedPerDir)
+                        break;
+
                     string name = Path.GetFileName(subDir);
                     if (string.IsNullOrWhiteSpace(name) || name.StartsWith('.') || SkippedDirectories.Contains(name))
                         continue;
@@ -356,7 +477,16 @@ public static class FullStackComponentDiscovery
                         continue;
                     }
 
-                    queue.Enqueue((subDir, depth + 1));
+                    eligibleSubDirs.Add(subDir);
+                    if (eligibleSubDirs.Count >= maxSelectedSubdirsPerDir * 2)
+                        break;
+                }
+
+                eligibleSubDirs.Sort(StringComparer.OrdinalIgnoreCase);
+                int toEnqueue = Math.Min(eligibleSubDirs.Count, maxSelectedSubdirsPerDir);
+                for (int i = 0; i < toEnqueue; i++)
+                {
+                    queue.Enqueue((eligibleSubDirs[i], depth + 1));
                 }
             }
             catch
@@ -389,6 +519,12 @@ public static class FullStackComponentDiscovery
     {
         if (topology is null || topology.Components.Count == 0 || string.IsNullOrWhiteSpace(targetPath))
             return null;
+
+        if (WorkspaceFactsCache.IsNetworkOrUncPath(targetPath) ||
+            StructuredCompletionService.HasReparsePointInPath(targetPath))
+        {
+            return null;
+        }
 
         string normTarget = PathNormalizer.NormalizeForCompare(targetPath);
         if (string.IsNullOrEmpty(normTarget))
@@ -454,8 +590,11 @@ public static class FullStackComponentDiscovery
 
         try
         {
+            int filesExamined = 0;
             foreach (string f in Directory.EnumerateFiles(dir))
             {
+                if (filesExamined++ >= DefaultMaxFilesExaminedPerDir)
+                    break;
                 string fn = Path.GetFileName(f);
                 if (fn.StartsWith("vite.config.", StringComparison.OrdinalIgnoreCase))
                     frameworks.Add("Vite");
@@ -997,6 +1136,141 @@ public static class FullStackComponentDiscovery
         return Path.GetFileName(componentRoot);
     }
 
+    private static readonly string[] SupportedUnregisteredManifestNames =
+    [
+        "package.json",
+        "pyproject.toml",
+        "requirements.txt",
+        "Cargo.toml",
+        "go.mod",
+        "pom.xml",
+        "build.gradle",
+        "build.gradle.kts",
+        "CMakeLists.txt"
+    ];
+
+    /// <summary>
+    /// Phase 3.1 Sec 11: Bounded, zero-subprocess, reparse-point-safe background root discovery for
+    /// unregistered repositories. Never registers projects in WSCTL, never implies runtime/UTAVO identity,
+    /// never scans external gitdir targets, and rejects symlink/junction boundary escapes.
+    /// </summary>
+    internal static string? TryResolveVerifiedUnregisteredDiscoveryRoot(
+        string? startDir,
+        CancellationToken cancellationToken = default)
+    {
+        if (string.IsNullOrWhiteSpace(startDir) ||
+            WorkspaceFactsCache.IsNetworkOrUncPath(startDir) ||
+            !Directory.Exists(startDir) ||
+            StructuredCompletionService.HasReparsePointInPath(startDir))
+        {
+            return null;
+        }
+
+        try
+        {
+            string? cur = Path.GetFullPath(startDir);
+            string? nearestManifestAncestor = null;
+
+            for (int depth = 0; depth < 8 && !string.IsNullOrWhiteSpace(cur); depth++)
+            {
+                if (cancellationToken.IsCancellationRequested)
+                    return null;
+
+                if (WorkspaceFactsCache.IsNetworkOrUncPath(cur) ||
+                    !Directory.Exists(cur) ||
+                    StructuredCompletionService.HasReparsePointInPath(cur))
+                {
+                    break;
+                }
+
+                // Do not treat a bare volume root (e.g. C:\) as an unregistered repository root.
+                string? parent = Path.GetDirectoryName(cur);
+                if (string.IsNullOrWhiteSpace(parent))
+                    break;
+
+                string dotGit = Path.Combine(cur, ".git");
+                if (IsVerifiedLocalGitMarker(dotGit, cur))
+                    return PathNormalizer.NormalizeDisplayPath(cur);
+
+                if (nearestManifestAncestor is null && depth < 4 && HasNonReparseSupportedManifest(cur))
+                    nearestManifestAncestor = PathNormalizer.NormalizeDisplayPath(cur);
+
+                cur = parent;
+            }
+
+            return nearestManifestAncestor;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static bool IsVerifiedLocalGitMarker(string dotGitPath, string worktreeRoot)
+    {
+        try
+        {
+            if (Directory.Exists(dotGitPath))
+            {
+                FileAttributes attrs = File.GetAttributes(dotGitPath);
+                return (attrs & FileAttributes.ReparsePoint) == 0;
+            }
+
+            if (File.Exists(dotGitPath))
+            {
+                var fi = new FileInfo(dotGitPath);
+                if ((fi.Attributes & FileAttributes.ReparsePoint) != 0 || fi.Length <= 0 || fi.Length > 4096)
+                    return false;
+
+                string? firstLine = File.ReadLines(dotGitPath).FirstOrDefault()?.Trim();
+                if (string.IsNullOrWhiteSpace(firstLine) ||
+                    !firstLine.StartsWith("gitdir:", StringComparison.OrdinalIgnoreCase))
+                {
+                    return false;
+                }
+
+                string rawTarget = firstLine["gitdir:".Length..].Trim();
+                if (string.IsNullOrWhiteSpace(rawTarget))
+                    return false;
+
+                string resolvedTarget = Path.IsPathRooted(rawTarget)
+                    ? Path.GetFullPath(rawTarget)
+                    : Path.GetFullPath(Path.Combine(worktreeRoot, rawTarget));
+
+                // Validate that the gitdir pointer references an existing local directory without
+                // ever using that external gitdir target as a workspace scan root.
+                return !WorkspaceFactsCache.IsNetworkOrUncPath(resolvedTarget) &&
+                       Directory.Exists(resolvedTarget);
+            }
+        }
+        catch { }
+        return false;
+    }
+
+    private static bool HasNonReparseSupportedManifest(string dir)
+    {
+        try
+        {
+            foreach (string name in SupportedUnregisteredManifestNames)
+            {
+                string path = Path.Combine(dir, name);
+                if (File.Exists(path) && (File.GetAttributes(path) & FileAttributes.ReparsePoint) == 0)
+                    return true;
+            }
+
+            foreach (string pattern in new[] { "*.csproj", "*.sln", "*.slnx" })
+            {
+                foreach (string file in Directory.EnumerateFiles(dir, pattern, SearchOption.TopDirectoryOnly))
+                {
+                    if ((File.GetAttributes(file) & FileAttributes.ReparsePoint) == 0)
+                        return true;
+                }
+            }
+        }
+        catch { }
+        return false;
+    }
+
     private static string? FindNearestGitRoot(string startDir)
     {
         try
@@ -1005,7 +1279,7 @@ public static class FullStackComponentDiscovery
             for (int i = 0; i < 8 && !string.IsNullOrWhiteSpace(cur); i++)
             {
                 string dotGit = Path.Combine(cur, ".git");
-                if (Directory.Exists(dotGit) || File.Exists(dotGit))
+                if (IsVerifiedLocalGitMarker(dotGit, cur))
                     return PathNormalizer.NormalizeDisplayPath(cur);
                 cur = Path.GetDirectoryName(cur);
             }

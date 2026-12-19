@@ -109,6 +109,7 @@ public partial class MainWindow : Window
         _workspaceEngine = new DynamicWorkspaceEngine(_telemetryLogger);
         _paneRegistry = new PaneRuntimeRegistry(_windowId);
         _services.SessionIntelligence.OutcomeRecorded += OnSessionOutcomeRecorded;
+        _services.SessionIntelligence.PreparedSnapshotUpdated += OnPreparedSnapshotUpdated;
         InitializeWorkspaceViewport();
 
         _initialCwd = initialCwd;
@@ -240,6 +241,7 @@ public partial class MainWindow : Window
         Closed += (_, _) =>
         {
             _services.SessionIntelligence.OutcomeRecorded -= OnSessionOutcomeRecorded;
+            _services.SessionIntelligence.PreparedSnapshotUpdated -= OnPreparedSnapshotUpdated;
             _services.UnregisterWindow(this);
             SystemParameters.StaticPropertyChanged -= OnSystemParametersChanged;
             CancelShortcutCaptureIfActive();
@@ -799,18 +801,43 @@ public partial class MainWindow : Window
         if (!string.IsNullOrEmpty(setChord)) shortcutParts.Add($"{setChord} Settings");
         bool isPs7 = term.Profile == TerminalShellProfile.PowerShell;
         bool predictorDllPresent = System.IO.File.Exists(WorkCtlNext.ShellIntegration.PowerShellIntegrationScripts.ResolvePredictorAssemblyPath());
+        // Phase 3.1 Sec 17: Truthful per-pane diagnostics (never use global ActiveSessionCount as proxy).
+        SessionDiagnosticsState paneDiag = _services.SessionIntelligence.GetSessionDiagnosticsState(term.SessionId);
         var intelReport = WorkCtlNext.ShellIntegration.PowerShellIntegrationScripts.EvaluateActivationStatus(
             _effectiveSettings.Intelligence,
             isPowerShell7: isPs7,
             ipcPipeReady: _services.IsLiveControlRunning,
             predictorAssemblyPresent: predictorDllPresent,
-            scriptInjected: _services.SessionIntelligence.ActiveSessionCount > 0,
-            liveQueryVerified: false);
-        string intelLabel = WorkCtlNext.ShellIntegration.PowerShellIntegrationScripts.ToDiagnosticsLabel(intelReport);
+            scriptInjected: paneDiag.IntegrationScriptInjected,
+            liveQueryVerified: paneDiag.LiveQueryVerified);
+        string paneStatusLabel = FormatTruthfulPaneDiagnosticsLabel(term.Profile, paneDiag, intelReport, _effectiveSettings.Intelligence);
         string shortcutLine = shortcutParts.Count > 0 ? $"\nShortcuts: {string.Join(" \u00B7 ", shortcutParts)}" : string.Empty;
-        TxtProfileInfo.ToolTip = $"{term.Label} \u00B7 PID {term.Session.ProcessId}\nExecutable: {term.Session.ShellExecutable}\nIntelligence: {intelLabel} ({intelReport.Detail}){shortcutLine}";
+        TxtProfileInfo.ToolTip = $"{term.Label} \u00B7 PID {term.Session.ProcessId}\nExecutable: {term.Session.ShellExecutable}\nIntelligence: {paneStatusLabel} ({intelReport.Detail}){shortcutLine}";
 
         UpdateContextualComponentBadge(term.SessionId);
+    }
+
+    private static string FormatTruthfulPaneDiagnosticsLabel(
+        TerminalShellProfile profile,
+        SessionDiagnosticsState paneDiag,
+        WorkCtlNext.ShellIntegration.PowerShellIntegrationScripts.NativeIntelligenceActivationReport report,
+        IntelligenceSettings settings)
+    {
+        if (!settings.EnableCommandKnowledge && !settings.EnableWorkspaceContextIntelligence)
+            return "Disabled";
+        if (profile == TerminalShellProfile.Cmd)
+            return "Shell connected";
+        if (!settings.EnableNativePowerShellCompletion && !settings.EnableNativePowerShellPredictor)
+            return "Disabled";
+        if (report.State == WorkCtlNext.ShellIntegration.PowerShellIntegrationScripts.NativeIntelligenceActivationState.Unavailable)
+            return "Unavailable";
+        if (paneDiag.LiveQueryVerified)
+            return "Responding";
+        if (paneDiag.PredictorRegistered)
+            return "Predictor registered";
+        if (paneDiag.IntegrationScriptInjected)
+            return "Integration initializing";
+        return paneDiag.IsAlive ? "Shell connected" : "Unavailable";
     }
 
     private void UpdateContextualComponentBadge(string? sessionId)
@@ -826,10 +853,30 @@ public partial class MainWindow : Window
 
         try
         {
-            var envelope = _services.SessionIntelligence.GetMultiRuntimeContextEnvelope(sessionId);
-            if (envelope is null || envelope.ActiveComponent is null)
+            // Phase 3.1 Sec 11: Strictly non-blocking UI projection (zero filesystem scans on UI thread).
+            var envelope = _services.SessionIntelligence.GetMultiRuntimeContextEnvelope(
+                sessionId,
+                allowSynchronousScan: false,
+                discoveryForBackgroundRefresh: _services.ProviderDiscovery);
+            if (envelope is null)
             {
                 ComponentBadgeBorder.Visibility = Visibility.Collapsed;
+                return;
+            }
+
+            if (envelope.ActiveComponent is null)
+            {
+                if (!string.IsNullOrWhiteSpace(envelope.ComponentDiscoveryStatus) &&
+                    envelope.ComponentDiscoveryStatus is "Detecting..." or "Refreshing...")
+                {
+                    TxtComponentBadge.Text = envelope.ComponentDiscoveryStatus;
+                    ComponentBadgeBorder.ToolTip = $"Workspace context: {envelope.ComponentDiscoveryStatus}";
+                    ComponentBadgeBorder.Visibility = Visibility.Visible;
+                }
+                else
+                {
+                    ComponentBadgeBorder.Visibility = Visibility.Collapsed;
+                }
                 return;
             }
 
@@ -2717,6 +2764,24 @@ public partial class MainWindow : Window
             StatusText.Text = string.Empty;
         else
             Dispatcher.BeginInvoke(() => { if (!_windowClosed) StatusText.Text = string.Empty; });
+    }
+
+    private void OnPreparedSnapshotUpdated(string sessionId)
+    {
+        if (_windowClosed || string.IsNullOrWhiteSpace(sessionId))
+            return;
+
+        Dispatcher.BeginInvoke(() =>
+        {
+            if (_windowClosed)
+                return;
+
+            TerminalPaneRuntime? activeTerm = _activeTerminalRuntime;
+            if (activeTerm is not null && string.Equals(activeTerm.SessionId, sessionId, StringComparison.OrdinalIgnoreCase))
+            {
+                UpdateContextualComponentBadge(activeTerm.SessionId);
+            }
+        });
     }
 
     private void OnSessionOutcomeRecorded(string sessionId, CommandOutcomeAssessment assessment)

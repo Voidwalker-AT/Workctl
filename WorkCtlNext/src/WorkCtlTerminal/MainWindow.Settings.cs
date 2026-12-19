@@ -25,10 +25,10 @@ public partial class MainWindow
         new("appearance", "APPEARANCE", "Theme & Font", "AccentNeutralBrush"),
         new("terminal", "TERMINAL", "Behavior & I/O", "AccentNeutralBrush"),
         new("shortcuts", "SHORTCUTS", "Keybindings", "AccentNeutralBrush"),
-        new("intelligence", "AI ASSISTANT", "Intelligence", "AccentAiBrush"),
-        new("assistant", "AI ASSISTANT", "Local Model", "AccentAiBrush"),
-        new("learning", "AI ASSISTANT", "Learning", "AccentAiBrush"),
-        new("security", "AI ASSISTANT", "Privacy & Safety", "AccentWarningBrush"),
+        new("intelligence", "SUGGESTIONS & AI", "Suggestions", "AccentAiBrush"),
+        new("assistant", "SUGGESTIONS & AI", "Local AI", "AccentAiBrush"),
+        new("learning", "SUGGESTIONS & AI", "Feedback & Learning", "AccentAiBrush"),
+        new("security", "SUGGESTIONS & AI", "Privacy & Safety", "AccentWarningBrush"),
         new("modules", "TOOLS & INTEGRATIONS", "Modules", "AccentFilesBrush"),
         new("integrations", "TOOLS & INTEGRATIONS", "Integrations", "AccentDevelopmentBrush"),
         new("performance", "TOOLS & INTEGRATIONS", "Performance", "AccentPackagesBrush"),
@@ -178,7 +178,7 @@ public partial class MainWindow
             SetBrush("ScrollThumbDragBrush", "#646974");
             SetBrush("TextPrimaryBrush", "#EEEEEE");
             SetBrush("TextSecondaryBrush", "#A5A8AE");
-            SetBrush("TextMutedBrush", "#7D818A");
+            SetBrush("TextMutedBrush", "#9DA3AE");
             SetBrush("BorderSubtleBrush", "#34363A");
             SetBrush("BorderFocusBrush", "#5E6672");
         }
@@ -1599,14 +1599,20 @@ public partial class MainWindow
         string ipcStatus = _services.IsLiveControlRunning ? $"Warm IPC Active ({_services.ActivePipeName})" : "Warm IPC Standby (starts when LiveControl or Native Shell is enabled)";
         int liveSessions = _services.SessionIntelligence.ActiveSessionCount;
         bool predictorDllPresent = System.IO.File.Exists(WorkCtlNext.ShellIntegration.PowerShellIntegrationScripts.ResolvePredictorAssemblyPath());
+        WorkCtlTerminal.Workspaces.TerminalPaneRuntime? activeTerm = _activeTerminalRuntime;
+        SessionDiagnosticsState activeDiag = _services.SessionIntelligence.GetSessionDiagnosticsState(activeTerm?.SessionId);
+        TerminalShellProfile activeProfile = activeTerm?.Profile ?? TerminalShellProfile.PowerShell;
+        bool activeIsPwsh7 = activeTerm is not null && activeTerm.Profile == TerminalShellProfile.PowerShell;
         var activationReport = WorkCtlNext.ShellIntegration.PowerShellIntegrationScripts.EvaluateActivationStatus(
             d.Intelligence,
-            isPowerShell7: true,
+            isPowerShell7: activeIsPwsh7,
             ipcPipeReady: _services.IsLiveControlRunning,
             predictorAssemblyPresent: predictorDllPresent,
-            scriptInjected: liveSessions > 0,
-            liveQueryVerified: false);
-        string activationLabel = WorkCtlNext.ShellIntegration.PowerShellIntegrationScripts.ToDiagnosticsLabel(activationReport);
+            scriptInjected: activeDiag.IntegrationScriptInjected,
+            liveQueryVerified: activeDiag.LiveQueryVerified);
+        string activationLabel = activeTerm is not null
+            ? FormatTruthfulPaneDiagnosticsLabel(activeProfile, activeDiag, activationReport, d.Intelligence)
+            : "Unavailable";
         IReadOnlyList<ReviewedLearningCandidate> reviewCands = _learningStore.GetReviewCandidates();
         int pendingReviews = reviewCands.Count(c => c.State == LearningReviewState.PendingReview);
         int approvedReviews = reviewCands.Count(c => c.State == LearningReviewState.Approved);

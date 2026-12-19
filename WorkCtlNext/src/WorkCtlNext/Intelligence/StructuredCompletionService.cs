@@ -842,7 +842,9 @@ public sealed class StructuredCompletionService
         List<StructuredCompletionCandidate> output)
     {
         SessionWorkspaceFacts facts = ResolveWorkspaceFacts(request);
-        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        // Phase 3.1 Sec 16: Preserve exact case-sensitive identity for provider-defined actions (e.g. dev / Dev / DEV)
+        // while keeping prefix matching case-insensitive.
+        var seen = new HashSet<string>(StringComparer.Ordinal);
 
         foreach (string action in facts.DeclaredActions)
         {
@@ -1508,9 +1510,21 @@ public sealed class StructuredCompletionService
     private sealed class CategoryInsertKeyComparer : IEqualityComparer<(CompletionCategory Category, string InsertText)>
     {
         public bool Equals((CompletionCategory Category, string InsertText) x, (CompletionCategory Category, string InsertText) y)
-            => x.Category == y.Category && string.Equals(x.InsertText, y.InsertText, StringComparison.OrdinalIgnoreCase);
+        {
+            if (x.Category != y.Category)
+                return false;
+            StringComparison cmp = x.Category == CompletionCategory.Action
+                ? StringComparison.Ordinal
+                : StringComparison.OrdinalIgnoreCase;
+            return string.Equals(x.InsertText, y.InsertText, cmp);
+        }
 
         public int GetHashCode((CompletionCategory Category, string InsertText) obj)
-            => HashCode.Combine(obj.Category, StringComparer.OrdinalIgnoreCase.GetHashCode(obj.InsertText));
+        {
+            StringComparer cmp = obj.Category == CompletionCategory.Action
+                ? StringComparer.Ordinal
+                : StringComparer.OrdinalIgnoreCase;
+            return HashCode.Combine(obj.Category, cmp.GetHashCode(obj.InsertText));
+        }
     }
 }
