@@ -257,11 +257,19 @@ public sealed class IntelligenceIpcHandler : IWorkCtlLiveCommandHost
                 _discovery is not null &&
                 snapshot.EffectivePath is not null)
             {
-                (prepared, snapshotStatus) = await _registry.TryAwaitOrRefreshPreparedSnapshotAsync(
-                    snapshot.SessionId,
-                    _discovery,
-                    TimeSpan.FromMilliseconds(Math.Min(35, Math.Max(10, IntelligenceIpcConstants.CompletionDeadlineMs - 10))),
-                    deadlineCts.Token).ConfigureAwait(false);
+                try
+                {
+                    (prepared, snapshotStatus) = await _registry.TryAwaitOrRefreshPreparedSnapshotAsync(
+                        snapshot.SessionId,
+                        _discovery,
+                        TimeSpan.FromMilliseconds(Math.Min(35, Math.Max(10, IntelligenceIpcConstants.CompletionDeadlineMs - 10))),
+                        deadlineCts.Token).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+                {
+                    prepared = null;
+                    snapshotStatus = IntelligenceSnapshotStatus.Initializing;
+                }
             }
 
             if (prepared is not null)

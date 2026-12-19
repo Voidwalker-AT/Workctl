@@ -97,17 +97,17 @@ public sealed class SharedIntelligenceService
             if (!string.IsNullOrWhiteSpace(fileDir) && Directory.Exists(fileDir) && !WorkspaceFactsCache.IsNetworkOrUncPath(fileDir))
                 activeComponent = FullStackComponentDiscovery.InspectComponentDirectory(fileDir, workspaceRoot: owner?.FullPath, shell: shell);
         }
-        string? badge = activeComponent is { CompatibilityLevel: >= ComponentCompatibilityLevel.L2ManifestDetected }
+        string? badge = activeComponent is { CompatibilityLevel: >= ComponentCompatibilityLevel.L1StaticManifest }
             ? activeComponent.ShortBadgeLabel
             : null;
 
-        // Determine runtime binding state explicitly without ever mislabeling PATH Python as verified ULVO-bound.
+        // E4: Explicitly distinguish verified active ULVO runtime binding from static .ulvo/manifest.toml presence.
         string? effectiveUlvoRoot = activeComponent?.ComponentRoot ?? owner?.FullPath;
-        bool projectHasUlvo = !string.IsNullOrWhiteSpace(effectiveUlvoRoot) &&
-                              !WorkspaceFactsCache.IsNetworkOrUncPath(effectiveUlvoRoot) &&
-                              File.Exists(Path.Combine(effectiveUlvoRoot, ".ulvo", "manifest.toml"));
-        bool isUlvoBound = (runtimeBinding?.IsUlvoBound == true && runtimeBinding.State == RuntimeResolutionState.Resolved) ||
-                           (runtimeBinding is null && projectHasUlvo);
+        bool projectHasUlvoConfig = !string.IsNullOrWhiteSpace(effectiveUlvoRoot) &&
+                                    !WorkspaceFactsCache.IsNetworkOrUncPath(effectiveUlvoRoot) &&
+                                    File.Exists(Path.Combine(effectiveUlvoRoot, ".ulvo", "manifest.toml"));
+        bool isUlvoVerifiedBound = runtimeBinding?.IsUlvoBound == true &&
+                                   runtimeBinding.State == RuntimeResolutionState.Resolved;
 
         if (ext == ".py")
         {
@@ -120,13 +120,22 @@ public sealed class SharedIntelligenceService
                     RuntimeResolutionState.Unavailable, activeComponent, badge);
             }
 
-            if (isUlvoBound)
+            if (isUlvoVerifiedBound)
             {
                 return new FileIntelligenceAdvice(
                     filePath, "Python Script", owner?.Id, "ulvo:python", $"ulvo run . -- python {quotedPath}",
-                    CommandRiskLevel.Interactive, CommandKnowledgeProvenance.WorkspaceManifest, false,
-                    "Python source file in ULVO-bound project. Run through ULVO's bound interpreter (not raw PATH Python).",
+                    CommandRiskLevel.Interactive, CommandKnowledgeProvenance.VerifiedCliProbe, false,
+                    "Python source file in verified ULVO-bound project. Run through ULVO's bound interpreter (not raw PATH Python).",
                     RuntimeResolutionState.Resolved, activeComponent, badge);
+            }
+
+            if (projectHasUlvoConfig)
+            {
+                return new FileIntelligenceAdvice(
+                    filePath, "Python Script", owner?.Id, "ulvo:python (declared)", $"ulvo run . -- python {quotedPath}",
+                    CommandRiskLevel.Interactive, CommandKnowledgeProvenance.WorkspaceManifest, false,
+                    "ULVO configuration (.ulvo/manifest.toml) detected statically; verify active binding with 'ulvo inspect .' or run via ULVO.",
+                    RuntimeResolutionState.Inferred, activeComponent, badge);
             }
 
             return new FileIntelligenceAdvice(

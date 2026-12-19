@@ -722,7 +722,7 @@ public static class ProjectManifestDiscovery
         if (File.Exists(pkgPath) && !StructuredCompletionService.IsExcludedSensitivePath(pkgPath))
         {
             ecosystems.Add("node");
-            rejectedEntries += ParsePackageJson(pkgPath, shell, capabilities, npmWorkspaces);
+            rejectedEntries += ParsePackageJson(directory, pkgPath, shell, capabilities, npmWorkspaces);
         }
 
         // 2. pyproject.toml (project.scripts / tool.poetry.scripts) — pure static TOML line parse, zero execution
@@ -730,7 +730,7 @@ public static class ProjectManifestDiscovery
         if (File.Exists(pyProjPath) && !StructuredCompletionService.IsExcludedSensitivePath(pyProjPath))
         {
             ecosystems.Add("python");
-            rejectedEntries += ParsePyprojectToml(pyProjPath, shell, capabilities, pythonEntries);
+            rejectedEntries += ParsePyprojectToml(directory, pyProjPath, shell, capabilities, pythonEntries);
         }
 
         // 3. .NET (.csproj / .sln / .slnx) — pure static XML/text metadata, zero execution
@@ -755,7 +755,92 @@ public static class ProjectManifestDiscovery
             RejectedManifestEntries: rejectedEntries);
     }
 
+    /// <summary>
+    /// E5: Centralized safe manifest reader enforcing root containment, sensitive-path exclusion,
+    /// directory and leaf reparse-point/symlink rejection, bounded byte size, FileShare.Read,
+    /// and post-open TOCTOU verification.
+    /// </summary>
+    public static bool TryReadContainedManifestBytes(
+        string rootDirectory,
+        string filePath,
+        long maxBytes,
+        out byte[]? bytes)
+    {
+        bytes = null;
+        if (string.IsNullOrWhiteSpace(rootDirectory) || string.IsNullOrWhiteSpace(filePath) || maxBytes <= 0 || maxBytes > int.MaxValue)
+            return false;
+
+        if (WorkspaceFactsCache.IsNetworkOrUncPath(rootDirectory) ||
+            WorkspaceFactsCache.IsNetworkOrUncPath(filePath) ||
+            StructuredCompletionService.IsExcludedSensitivePath(filePath))
+            return false;
+
+        try
+        {
+            string fullRoot = Path.GetFullPath(rootDirectory);
+            string fullFile = Path.GetFullPath(filePath);
+            string normRoot = PathNormalizer.NormalizeForCompare(fullRoot);
+            string normFile = PathNormalizer.NormalizeForCompare(fullFile);
+
+            if (!normFile.StartsWith(normRoot + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
+                return false;
+
+            string? parentDir = Path.GetDirectoryName(fullFile);
+            if (string.IsNullOrWhiteSpace(parentDir) || StructuredCompletionService.HasReparsePointInPath(parentDir))
+                return false;
+
+            var fi = new FileInfo(fullFile);
+            if (!fi.Exists || (fi.Attributes & FileAttributes.ReparsePoint) != 0)
+                return false;
+
+            using var fs = new FileStream(fullFile, FileMode.Open, FileAccess.Read, FileShare.Read);
+            if (fs.Length <= 0 || fs.Length > maxBytes)
+                return false;
+
+            // Post-open TOCTOU guard: re-verify the path has not become a reparse point.
+            if ((File.GetAttributes(fullFile) & FileAttributes.ReparsePoint) != 0)
+                return false;
+
+            int toRead = (int)fs.Length;
+            byte[] buffer = new byte[toRead];
+            int totalRead = 0;
+            while (totalRead < toRead)
+            {
+                int n = fs.Read(buffer, totalRead, toRead - totalRead);
+                if (n <= 0)
+                    break;
+                totalRead += n;
+            }
+
+            if (totalRead != toRead)
+                Array.Resize(ref buffer, totalRead);
+
+            bytes = buffer;
+            return true;
+        }
+        catch
+        {
+            bytes = null;
+            return false;
+        }
+    }
+
+    public static bool TryReadContainedManifestText(
+        string rootDirectory,
+        string filePath,
+        long maxBytes,
+        out string? text)
+    {
+        text = null;
+        if (!TryReadContainedManifestBytes(rootDirectory, filePath, maxBytes, out byte[]? bytes) || bytes is null)
+            return false;
+
+        text = System.Text.Encoding.UTF8.GetString(bytes);
+        return true;
+    }
+
     private static int ParsePackageJson(
+        string rootDir,
         string pkgPath,
         CompletionShellKind shell,
         List<ProjectDiscoveredCapability> capabilities,
@@ -764,12 +849,11 @@ public static class ProjectManifestDiscovery
         int rejected = 0;
         try
         {
-            var info = new FileInfo(pkgPath);
-            if (!info.Exists || info.Length == 0 || info.Length > MaxManifestBytes)
+            if (!TryReadContainedManifestBytes(rootDir, pkgPath, MaxManifestBytes, out byte[]? bytes) || bytes is null)
                 return 0;
 
-            using FileStream fs = File.OpenRead(pkgPath);
-            using JsonDocument doc = JsonDocument.Parse(fs);
+            using var ms = new MemoryStream(bytes, writable: false);
+            using JsonDocument doc = JsonDocument.Parse(ms);
             if (doc.RootElement.ValueKind != JsonValueKind.Object)
                 return 0;
 
@@ -825,6 +909,7 @@ public static class ProjectManifestDiscovery
     }
 
     private static int ParsePyprojectToml(
+        string rootDir,
         string pyProjPath,
         CompletionShellKind shell,
         List<ProjectDiscoveredCapability> capabilities,
@@ -833,14 +918,16 @@ public static class ProjectManifestDiscovery
         int rejected = 0;
         try
         {
-            var info = new FileInfo(pyProjPath);
-            if (!info.Exists || info.Length == 0 || info.Length > MaxManifestBytes)
+            if (!TryReadContainedManifestText(rootDir, pyProjPath, MaxManifestBytes, out string? content) || content is null)
                 return 0;
 
             string currentSection = string.Empty;
             int count = 0;
-            foreach (string rawLine in File.ReadLines(pyProjPath).Take(512))
+            using var reader = new StringReader(content);
+            int lineNum = 0;
+            while (lineNum < 512 && reader.ReadLine() is string rawLine)
             {
+                lineNum++;
                 string line = rawLine.Trim();
                 if (string.IsNullOrEmpty(line) || line.StartsWith('#'))
                     continue;

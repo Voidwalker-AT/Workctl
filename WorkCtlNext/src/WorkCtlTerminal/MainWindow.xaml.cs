@@ -809,6 +809,47 @@ public partial class MainWindow : Window
         string intelLabel = WorkCtlNext.ShellIntegration.PowerShellIntegrationScripts.ToDiagnosticsLabel(intelReport);
         string shortcutLine = shortcutParts.Count > 0 ? $"\nShortcuts: {string.Join(" \u00B7 ", shortcutParts)}" : string.Empty;
         TxtProfileInfo.ToolTip = $"{term.Label} \u00B7 PID {term.Session.ProcessId}\nExecutable: {term.Session.ShellExecutable}\nIntelligence: {intelLabel} ({intelReport.Detail}){shortcutLine}";
+
+        UpdateContextualComponentBadge(term.SessionId);
+    }
+
+    private void UpdateContextualComponentBadge(string? sessionId)
+    {
+        if (ComponentBadgeBorder is null || TxtComponentBadge is null)
+            return;
+
+        if (string.IsNullOrWhiteSpace(sessionId))
+        {
+            ComponentBadgeBorder.Visibility = Visibility.Collapsed;
+            return;
+        }
+
+        try
+        {
+            var envelope = _services.SessionIntelligence.GetMultiRuntimeContextEnvelope(sessionId);
+            if (envelope is null || envelope.ActiveComponent is null)
+            {
+                ComponentBadgeBorder.Visibility = Visibility.Collapsed;
+                return;
+            }
+
+            var comp = envelope.ActiveComponent;
+            string badgeText = !string.IsNullOrWhiteSpace(comp.ShortBadgeLabel)
+                ? comp.ShortBadgeLabel
+                : (!string.IsNullOrWhiteSpace(comp.ComponentId) ? comp.ComponentId : comp.Role.ToString());
+            string friendlyStatus = WorkCtlNext.Intelligence.FullStackComponentDiscovery.GetUserFriendlyStatusLabel(comp.CompatibilityLevel);
+            string fwDetail = comp.DetectedFrameworks.Count > 0
+                ? $"\nFrameworks: {string.Join(", ", comp.DetectedFrameworks)}"
+                : string.Empty;
+
+            TxtComponentBadge.Text = badgeText;
+            ComponentBadgeBorder.ToolTip = $"{comp.DisplayName} ({comp.Role})\nStatus: {friendlyStatus}\nEcosystem: {comp.PrimaryEcosystem}{fwDetail}";
+            ComponentBadgeBorder.Visibility = Visibility.Visible;
+        }
+        catch
+        {
+            ComponentBadgeBorder.Visibility = Visibility.Collapsed;
+        }
     }
 
     private ShellSessionEvaluation EvaluateTerminalRuntime(TerminalPaneRuntime term)
@@ -2334,7 +2375,7 @@ public partial class MainWindow : Window
                 ? overlayPreparedSnap.ProviderCapabilities
                 : _services.ProviderDiscovery.GetSharedDynamicProviderOverlay();
         IntelligenceStatusSummary intelStatus = _services.ProviderDiscovery.BuildIntelligenceStatusSummary();
-        string componentSegment = runtimeEnvelope?.ActiveComponent is { CompatibilityLevel: >= ComponentCompatibilityLevel.L2ManifestDetected } activeComp
+        string componentSegment = runtimeEnvelope?.ActiveComponent is { CompatibilityLevel: >= ComponentCompatibilityLevel.L1StaticManifest } activeComp
             ? $" \u00B7 {activeComp.ShortBadgeLabel}"
             : string.Empty;
         OverlaySubtitle.Text = $"{guideCtx.SubtitleText}{componentSegment} \u00B7 Intelligence: {intelStatus.StatusLabel}";
@@ -2443,6 +2484,11 @@ public partial class MainWindow : Window
             new("WORKSPACE", "Split Pane Down", Chord("workspace.split_down"), "horizontal split pane", () => SplitActivePane(SplitOrientation.Horizontal)),
             new("WORKSPACE", "Toggle Maximize Pane", Chord("workspace.toggle_maximize"), "zoom pane restore", () => ToggleMaximizePane()),
             new("WORKSPACE", "Equalize Split Ratios", Chord("workspace.equalize_splits"), "balance panes", EqualizeActiveWorkspaceSplits),
+            new("WORKSPACE", "Switch Layout: Terminal (Preserve Sessions)", string.Empty, "workspace layout preset terminal focus", () => SwitchActiveWorkspacePreset("Terminal")),
+            new("WORKSPACE", "Switch Layout: Coding (Preserve Sessions)", string.Empty, "workspace layout preset coding editor files", () => SwitchActiveWorkspacePreset("Coding")),
+            new("WORKSPACE", "Switch Layout: Full Stack (Preserve Sessions)", string.Empty, "workspace layout preset fullstack quad multi-pane", () => SwitchActiveWorkspacePreset("FullStack")),
+            new("WORKSPACE", "New Workspace: Coding", string.Empty, "workspace layout coding", OpenCodingWorkspacePreset),
+            new("WORKSPACE", "New Workspace: Full Stack", string.Empty, "workspace layout fullstack quad", OpenFullStackWorkspacePreset),
             new("WORKSPACE", "Preset: Dual Terminal", string.Empty, "workspace layout two terminals", () => OpenPresetWorkspace(WorkspacePresetKind.DualTerminal)),
             new("WORKSPACE", "Preset: Development (Files + Terminal)", string.Empty, "workspace layout dev", () => OpenPresetWorkspace(WorkspacePresetKind.Development)),
             new("WORKSPACE", "Preset: Project Workspace", string.Empty, "workspace layout projects files", () => OpenPresetWorkspace(WorkspacePresetKind.ProjectWorkspace)),

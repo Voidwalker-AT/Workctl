@@ -1589,6 +1589,14 @@ public partial class MainWindow
         StatusText.Text = "Opened Quad Workspace (4-Pane).";
     }
 
+    private void OpenFullStackWorkspacePreset()
+    {
+        string? startDir = _activeTerminalRuntime?.CurrentWorkingDirectory ?? _initialCwd ?? ResolveDefaultStartingDirectory();
+        _workspaceEngine.CreateFullStackWorkspacePreset(workingDirectory: startDir);
+        SyncActiveWorkspaceView(focusActivePane: true);
+        StatusText.Text = "Opened Full Stack workstation layout.";
+    }
+
     private void SwitchActiveWorkspacePreset(string targetPreset)
     {
         WorkspaceTabState? ws = _workspaceEngine.ActiveWorkspace;
@@ -2148,18 +2156,18 @@ public partial class MainWindow
             menu.Items.Add(mi);
         }
 
-        AddItem("Preset: Default Terminal", () => OpenPresetWorkspace(WorkspacePresetKind.DefaultTerminal));
-        AddItem("Preset: Dual Terminal", () => OpenPresetWorkspace(WorkspacePresetKind.DualTerminal));
-        AddItem("Preset: Development", () => OpenPresetWorkspace(WorkspacePresetKind.Development));
-        AddItem("Preset: Project Workspace", () => OpenPresetWorkspace(WorkspacePresetKind.ProjectWorkspace));
-        AddItem("Preset: Coding Workspace (Focused)", OpenCodingWorkspacePreset, "Coding Workspace Preset");
-        AddItem("Preset: Quad Workspace (4-Pane)", OpenQuadWorkspacePreset, "Quad Workspace Preset");
-        if (_workspaceEngine.ActiveWorkspace is { } activeWs && DynamicWorkspaceEngine.CountPanes(activeWs.Root) > 1)
+        if (_workspaceEngine.ActiveWorkspace is not null)
         {
+            AddItem("Switch Layout: Terminal (Preserve Sessions)", () => SwitchActiveWorkspacePreset("Terminal"), "Switch to Terminal Layout");
+            AddItem("Switch Layout: Coding (Preserve Sessions)", () => SwitchActiveWorkspacePreset("Coding"), "Switch to Coding Layout");
+            AddItem("Switch Layout: Full Stack (Preserve Sessions)", () => SwitchActiveWorkspacePreset("FullStack"), "Switch to Full Stack Layout");
             menu.Items.Add(new Separator());
-            AddItem("Switch Layout: Focused Coding (Preserve Sessions)", () => SwitchActiveWorkspacePreset("CodingWorkspace"), "Switch to Focused Coding Layout");
-            AddItem("Switch Layout: Quad 4-Pane (Preserve Sessions)", () => SwitchActiveWorkspacePreset("QuadWorkspace"), "Switch to Quad 4-Pane Layout");
         }
+        AddItem("New Workspace: Terminal", () => OpenPresetWorkspace(WorkspacePresetKind.DefaultTerminal), "New Terminal Workspace");
+        AddItem("New Workspace: Coding", OpenCodingWorkspacePreset, "New Coding Workspace");
+        AddItem("New Workspace: Full Stack", OpenFullStackWorkspacePreset, "New Full Stack Workspace");
+        AddItem("New Workspace: Dual Terminal", () => OpenPresetWorkspace(WorkspacePresetKind.DualTerminal));
+        AddItem("New Workspace: Project Workspace", () => OpenPresetWorkspace(WorkspacePresetKind.ProjectWorkspace));
         menu.Items.Add(new Separator());
         AddItem("Split Pane Right (Alt+Shift+V)", () => SplitActivePane(SplitOrientation.Vertical), "Split Pane Right");
         AddItem("Split Pane Down (Alt+Shift+H)", () => SplitActivePane(SplitOrientation.Horizontal), "Split Pane Down");

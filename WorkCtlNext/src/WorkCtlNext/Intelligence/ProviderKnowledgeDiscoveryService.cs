@@ -79,6 +79,7 @@ public sealed class ProviderKnowledgeDiscoveryService
 
     private readonly TimeSpan _probeTimeout;
     private readonly TimeSpan _cacheTtl;
+    private readonly IReadOnlyList<string>? _explicitlyApprovedProbeRoots;
     private volatile SharedDynamicOverlayState? _sharedDynamicOverlayState;
     private long _invalidationEpoch;
     private int _activeCapabilityProbes;
@@ -118,11 +119,13 @@ public sealed class ProviderKnowledgeDiscoveryService
     public ProviderKnowledgeDiscoveryService(
         IProcessRunner runner,
         TimeSpan? probeTimeout = null,
-        TimeSpan? cacheTtl = null)
+        TimeSpan? cacheTtl = null,
+        IReadOnlyList<string>? explicitlyApprovedProbeRoots = null)
     {
         _runner = runner ?? throw new ArgumentNullException(nameof(runner));
         _probeTimeout = probeTimeout ?? TimeSpan.FromMilliseconds(1500);
         _cacheTtl = cacheTtl ?? TimeSpan.FromMinutes(10);
+        _explicitlyApprovedProbeRoots = explicitlyApprovedProbeRoots;
     }
 
     public void InvalidateAll()
@@ -1108,14 +1111,14 @@ public sealed class ProviderKnowledgeDiscoveryService
         string? resolvedExe = null;
         if (!string.IsNullOrWhiteSpace(explicitAbsoluteExePath))
         {
-            if (AuthorizeProviderProbeExecution(normalized, explicitAbsoluteExePath, contract.AllowNonExeShim, effectiveUntrustedRoots, out _))
+            if (AuthorizeProviderProbeExecution(normalized, explicitAbsoluteExePath, contract.AllowNonExeShim, effectiveUntrustedRoots, _explicitlyApprovedProbeRoots, out _))
                 resolvedExe = NormalizeExecutablePathForIdentity(explicitAbsoluteExePath);
         }
         else
         {
             (_, string? realPath, _) = ResolveExecutableAndShim(normalized);
             if (!string.IsNullOrWhiteSpace(realPath) &&
-                AuthorizeProviderProbeExecution(normalized, realPath, contract.AllowNonExeShim, effectiveUntrustedRoots, out _))
+                AuthorizeProviderProbeExecution(normalized, realPath, contract.AllowNonExeShim, effectiveUntrustedRoots, _explicitlyApprovedProbeRoots, out _))
                 resolvedExe = NormalizeExecutablePathForIdentity(realPath);
         }
 
@@ -1197,7 +1200,7 @@ public sealed class ProviderKnowledgeDiscoveryService
             // Re-enforce authorization right before launching any subprocess to account for project/context
             // changes that occurred while this refresh was queued or pending.
             IReadOnlyList<string>? preExecUntrustedRoots = MergeUntrustedRoots(untrustedRoots, untrustedRootsProvider?.Invoke());
-            if (!AuthorizeProviderProbeExecution(normalizedToolId, resolvedExe, contract.AllowNonExeShim, preExecUntrustedRoots, out _))
+            if (!AuthorizeProviderProbeExecution(normalizedToolId, resolvedExe, contract.AllowNonExeShim, preExecUntrustedRoots, _explicitlyApprovedProbeRoots, out _))
             {
                 return new DiscoveredProviderCapabilities(
                     ToolId: normalizedToolId,
@@ -1362,7 +1365,7 @@ public sealed class ProviderKnowledgeDiscoveryService
             bool invalidatedMidFlight = Volatile.Read(ref _invalidationEpoch) != startInvalidationEpoch;
             bool identityStillMatches = string.Equals(BuildFastFileIdentityStamp(resolvedExe), identityStamp, StringComparison.Ordinal);
             IReadOnlyList<string>? postProbeUntrustedRoots = MergeUntrustedRoots(untrustedRoots, untrustedRootsProvider?.Invoke());
-            bool stillAuthorized = AuthorizeProviderProbeExecution(normalizedToolId, resolvedExe, contract.AllowNonExeShim, postProbeUntrustedRoots, out _);
+            bool stillAuthorized = AuthorizeProviderProbeExecution(normalizedToolId, resolvedExe, contract.AllowNonExeShim, postProbeUntrustedRoots, _explicitlyApprovedProbeRoots, out _);
             if (!probeFailed && !invalidatedMidFlight && identityStillMatches && stillAuthorized)
             {
                 CommandToolSpec? mergedSpec = BuildMergedToolSpecFromCapabilities(caps);
@@ -1424,7 +1427,7 @@ public sealed class ProviderKnowledgeDiscoveryService
 
             IReadOnlyList<string>? effectiveUntrustedRoots = MergeUntrustedRoots(untrustedRoots, untrustedRootsProvider?.Invoke());
             if (string.IsNullOrWhiteSpace(resolvedExe) ||
-                !AuthorizeProviderProbeExecution(contract.ToolId, resolvedExe, contract.AllowNonExeShim, effectiveUntrustedRoots, out _))
+                !AuthorizeProviderProbeExecution(contract.ToolId, resolvedExe, contract.AllowNonExeShim, effectiveUntrustedRoots, _explicitlyApprovedProbeRoots, out _))
                 continue;
 
             tasks.Add(DiscoverCapabilitiesAsync(
@@ -1514,7 +1517,7 @@ public sealed class ProviderKnowledgeDiscoveryService
             return null;
 
         IReadOnlyList<string>? effectiveUntrustedRoots = MergeUntrustedRoots(untrustedRoots, untrustedRootsProvider?.Invoke());
-        if (!AuthorizeProviderProbeExecution(normalizedTool, resolvedExePath, contract.AllowNonExeShim, effectiveUntrustedRoots, out _))
+        if (!AuthorizeProviderProbeExecution(normalizedTool, resolvedExePath, contract.AllowNonExeShim, effectiveUntrustedRoots, _explicitlyApprovedProbeRoots, out _))
             return null;
 
         string canonicalExe = NormalizeExecutablePathForIdentity(resolvedExePath);
@@ -1809,9 +1812,21 @@ public sealed class ProviderKnowledgeDiscoveryService
     private static readonly string[] ScriptShimExtensions = [".cmd", ".bat", ".ps1", ".vbs", ".vbe", ".js", ".jse", ".wsf", ".wsh"];
 
     /// <summary>
-    /// Explicitly separates descriptive discovery from probe execution authorization (Phase 2.0 H6).
+    /// E2: Explicit trust level separating passive discovery from probe execution authorization.
+    /// </summary>
+    public enum ProviderExecutableTrustLevel
+    {
+        Untrusted = 0,
+        Discovered = 1,
+        SessionResolvable = 2,
+        TrustedForProbe = 3,
+        VerifiedCapability = 4
+    }
+
+    /// <summary>
+    /// Explicitly separates descriptive discovery from probe execution authorization (Phase 2.0 H6 + Phase 3.0 E2).
     /// Blocks repo-local shadow executables, unapproved identities, unexpected reparse-point targets,
-    /// untrusted script shims, and unexpected PATH-precedence replacements.
+    /// untrusted script shims, unverified install provenance locations, and unexpected PATH-precedence replacements.
     /// </summary>
     public static bool AuthorizeProviderProbeExecution(
         string toolId,
@@ -1819,18 +1834,124 @@ public sealed class ProviderKnowledgeDiscoveryService
         bool allowNonExeShim,
         IReadOnlyList<string>? untrustedRoots,
         out string? denialReason)
+        => AuthorizeProviderProbeExecution(toolId, resolvedExePath, allowNonExeShim, untrustedRoots, explicitlyApprovedRoots: null, out denialReason);
+
+    public static bool AuthorizeProviderProbeExecution(
+        string toolId,
+        string? resolvedExePath,
+        bool allowNonExeShim,
+        IReadOnlyList<string>? untrustedRoots,
+        IReadOnlyList<string>? explicitlyApprovedRoots,
+        out string? denialReason)
+    {
+        ProviderExecutableTrustLevel trust = EvaluateProviderExecutableTrustLevel(
+            toolId, resolvedExePath, allowNonExeShim, untrustedRoots, explicitlyApprovedRoots, out denialReason);
+        return trust >= ProviderExecutableTrustLevel.TrustedForProbe;
+    }
+
+    public static ProviderExecutableTrustLevel EvaluateProviderExecutableTrustLevel(
+        string toolId,
+        string? resolvedExePath,
+        bool allowNonExeShim,
+        IReadOnlyList<string>? untrustedRoots,
+        IReadOnlyList<string>? explicitlyApprovedRoots,
+        out string? denialReason)
     {
         denialReason = null;
         if (string.IsNullOrWhiteSpace(toolId) || ApprovedProviderDiscoveryContracts.TryGet(toolId) is null)
         {
             denialReason = "unapproved_provider_contract";
-            return false;
+            return ProviderExecutableTrustLevel.Untrusted;
         }
 
         if (!IsSafeVerifiedAbsoluteExecutablePath(resolvedExePath, allowNonExeShim, untrustedRoots, out denialReason))
+            return ProviderExecutableTrustLevel.Untrusted;
+
+        // E2: Enforce verified installation provenance or explicit approval root before authorizing probe execution.
+        string full = Path.GetFullPath(resolvedExePath!.Trim());
+        if (!IsVerifiedInstallProvenancePath(full, explicitlyApprovedRoots))
+        {
+            denialReason = "unverified_install_provenance";
+            return ProviderExecutableTrustLevel.SessionResolvable;
+        }
+
+        return ProviderExecutableTrustLevel.TrustedForProbe;
+    }
+
+    public static bool IsVerifiedInstallProvenancePath(
+        string fullPath,
+        IReadOnlyList<string>? explicitlyApprovedRoots = null)
+    {
+        if (string.IsNullOrWhiteSpace(fullPath))
             return false;
 
-        return true;
+        string normPath = PathNormalizer.NormalizeForCompare(fullPath);
+        if (string.IsNullOrEmpty(normPath))
+            return false;
+
+        if (explicitlyApprovedRoots is not null && IsUnderAnyRootList(normPath, explicitlyApprovedRoots))
+            return true;
+
+        var trustedRoots = new List<string>(16);
+        void AddIfNonEmpty(string? root)
+        {
+            if (!string.IsNullOrWhiteSpace(root))
+                trustedRoots.Add(root);
+        }
+
+        AddIfNonEmpty(Environment.GetFolderPath(Environment.SpecialFolder.Windows));
+        AddIfNonEmpty(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles));
+        AddIfNonEmpty(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86));
+
+        string programData = Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData);
+        if (!string.IsNullOrWhiteSpace(programData))
+            trustedRoots.Add(Path.Combine(programData, "chocolatey"));
+
+        string userProfile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        if (!string.IsNullOrWhiteSpace(userProfile))
+        {
+            trustedRoots.Add(Path.Combine(userProfile, "scoop"));
+            trustedRoots.Add(Path.Combine(userProfile, ".dotnet"));
+            trustedRoots.Add(Path.Combine(userProfile, ".cargo", "bin"));
+            trustedRoots.Add(Path.Combine(userProfile, ".local", "bin"));
+            trustedRoots.Add(Path.Combine(userProfile, "go", "bin"));
+        }
+
+        string localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+        if (!string.IsNullOrWhiteSpace(localAppData))
+        {
+            trustedRoots.Add(Path.Combine(localAppData, "Programs"));
+            trustedRoots.Add(Path.Combine(localAppData, "Microsoft"));
+            trustedRoots.Add(Path.Combine(localAppData, "pnpm"));
+            trustedRoots.Add(Path.Combine(localAppData, "Volta"));
+            trustedRoots.Add(Path.Combine(localAppData, "uv"));
+        }
+
+        string roamingAppData = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
+        if (!string.IsNullOrWhiteSpace(roamingAppData))
+            trustedRoots.Add(Path.Combine(roamingAppData, "npm"));
+
+        AddIfNonEmpty(AppContext.BaseDirectory);
+
+        return IsUnderAnyRootList(normPath, trustedRoots);
+    }
+
+    private static bool IsUnderAnyRootList(string normPath, IReadOnlyList<string> roots)
+    {
+        foreach (string rawRoot in roots)
+        {
+            if (string.IsNullOrWhiteSpace(rawRoot))
+                continue;
+            string normRoot = PathNormalizer.NormalizeForCompare(rawRoot);
+            if (string.IsNullOrEmpty(normRoot))
+                continue;
+            if (normPath.Equals(normRoot, StringComparison.OrdinalIgnoreCase) ||
+                normPath.StartsWith(normRoot + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+        return false;
     }
 
     public static bool IsSafeVerifiedAbsoluteExecutablePath(

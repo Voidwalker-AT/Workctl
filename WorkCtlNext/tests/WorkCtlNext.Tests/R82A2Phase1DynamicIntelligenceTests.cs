@@ -1,4 +1,4 @@
-using System.Diagnostics;
+﻿using System.Diagnostics;
 using System.Text.Json;
 using WorkCtlNext.Core;
 using WorkCtlNext.Intelligence;
@@ -81,7 +81,7 @@ public sealed class R82A2Phase1DynamicIntelligenceTests
                 }
             };
 
-            var discovery = new ProviderKnowledgeDiscoveryService(runner);
+            var discovery = new ProviderKnowledgeDiscoveryService(runner, explicitlyApprovedProbeRoots: [Path.GetTempPath()]);
             var completion = new StructuredCompletionService();
 
             // Discover v1
@@ -233,7 +233,7 @@ public sealed class R82A2Phase1DynamicIntelligenceTests
             string unknownExe = Path.Combine(dir, "mystery-unknown-tool.exe");
             File.WriteAllText(unknownExe, "fake");
             var runner = new MockProbeRunner();
-            var discovery = new ProviderKnowledgeDiscoveryService(runner);
+            var discovery = new ProviderKnowledgeDiscoveryService(runner, explicitlyApprovedProbeRoots: [Path.GetTempPath()]);
 
             DiscoveredProviderCapabilities caps = await discovery.DiscoverCapabilitiesAsync("mystery-unknown-tool", unknownExe, cancellationToken: TestContext.Current.CancellationToken);
             Assert.Equal(0, runner.CallCount); // ZERO execution!
@@ -279,7 +279,7 @@ public sealed class R82A2Phase1DynamicIntelligenceTests
                     : new SubprocessResult(0, hostileHelp, "", 2, false, false, false)
             };
 
-            var discovery = new ProviderKnowledgeDiscoveryService(runner);
+            var discovery = new ProviderKnowledgeDiscoveryService(runner, explicitlyApprovedProbeRoots: [Path.GetTempPath()]);
             DiscoveredProviderCapabilities caps = await discovery.DiscoverCapabilitiesAsync(toolId, fakeExe, cancellationToken: TestContext.Current.CancellationToken);
 
             Assert.True(caps.RejectedHostileLines >= 3);
@@ -361,7 +361,7 @@ public sealed class R82A2Phase1DynamicIntelligenceTests
             };
 
             CancellationToken ct = TestContext.Current.CancellationToken;
-            var discovery = new ProviderKnowledgeDiscoveryService(runner);
+            var discovery = new ProviderKnowledgeDiscoveryService(runner, explicitlyApprovedProbeRoots: [Path.GetTempPath()]);
             await discovery.DiscoverCapabilitiesAsync(toolId, fakeExe, cancellationToken: ct);
             IReadOnlyDictionary<string, CommandToolSpec> sharedOverlay = discovery.GetSharedDynamicProviderOverlay();
 
@@ -425,7 +425,7 @@ public sealed class R82A2Phase1DynamicIntelligenceTests
                 Handler = (_, _, _, _, _) => new SubprocessResult(0, "git version 2.56.1", "", 1, false, false, false)
             };
 
-            var discovery = new ProviderKnowledgeDiscoveryService(runner);
+            var discovery = new ProviderKnowledgeDiscoveryService(runner, explicitlyApprovedProbeRoots: [Path.GetTempPath()]);
             await discovery.DiscoverCapabilitiesAsync("git", fakeGit, cancellationToken: TestContext.Current.CancellationToken);
 
             Assert.NotEmpty(runner.Calls);
@@ -515,7 +515,7 @@ public sealed class R82A2Phase1DynamicIntelligenceTests
             };
 
             CancellationToken ct = TestContext.Current.CancellationToken;
-            var discovery = new ProviderKnowledgeDiscoveryService(runner);
+            var discovery = new ProviderKnowledgeDiscoveryService(runner, explicitlyApprovedProbeRoots: [Path.GetTempPath()]);
             long tDisc0 = Stopwatch.GetTimestamp();
             await discovery.DiscoverCapabilitiesAsync(dynTool1, fakeExe1, cancellationToken: ct);
             await discovery.DiscoverCapabilitiesAsync(dynTool2, fakeExe2, cancellationToken: ct);
@@ -644,7 +644,7 @@ public sealed class R82A2Phase1DynamicIntelligenceTests
 
             Assert.Equal(48, cases.Length);
 
-            // Realistic Mode B session PATH (includes projA + inherited workstation PATH — NOT artificially crippled)
+            // Realistic Mode B session PATH (includes projA + inherited workstation PATH â€” NOT artificially crippled)
             IReadOnlyDictionary<string, CommandToolSpec> availOverlay = discovery.BuildSessionScopedCatalogOverlay(sessionPath: realisticPath);
             IReadOnlyDictionary<string, CommandToolSpec> dynOverlay = discovery.GetSharedDynamicProviderOverlay();
             SessionWorkspaceFacts projFactsA = registry.FactsCache.GetOrScan(projA, cancellationToken: ct);
@@ -830,7 +830,7 @@ public sealed class R82A2Phase1DynamicIntelligenceTests
                 }
             };
 
-            var discovery = new ProviderKnowledgeDiscoveryService(runner);
+            var discovery = new ProviderKnowledgeDiscoveryService(runner, explicitlyApprovedProbeRoots: [Path.GetTempPath()]);
             CancellationToken ct = TestContext.Current.CancellationToken;
 
             DiscoveredProviderCapabilities capV1 = await discovery.DiscoverCapabilitiesAsync(toolId, exeV1, cancellationToken: ct);
@@ -886,7 +886,7 @@ public sealed class R82A2Phase1DynamicIntelligenceTests
                 }
             };
 
-            var discovery = new ProviderKnowledgeDiscoveryService(runner, cacheTtl: TimeSpan.FromMilliseconds(80));
+            var discovery = new ProviderKnowledgeDiscoveryService(runner, cacheTtl: TimeSpan.FromMilliseconds(80), explicitlyApprovedProbeRoots: [Path.GetTempPath()]);
             CancellationToken ct = TestContext.Current.CancellationToken;
 
             await discovery.DiscoverCapabilitiesAsync(toolId, exe, cancellationToken: ct);
@@ -941,7 +941,7 @@ public sealed class R82A2Phase1DynamicIntelligenceTests
                     : new SubprocessResult(0, """{"version":"1.0.0","commands":[{"name":"ok","summary":"ok"}]}""", "", 1, false, false, false)
             };
 
-            var discovery = new ProviderKnowledgeDiscoveryService(runner);
+            var discovery = new ProviderKnowledgeDiscoveryService(runner, explicitlyApprovedProbeRoots: [Path.GetTempPath()]);
             CancellationToken ct = TestContext.Current.CancellationToken;
 
             for (int i = 0; i < 135; i++)
@@ -995,7 +995,7 @@ public sealed class R82A2Phase1DynamicIntelligenceTests
                     : new SubprocessResult(0, """{"version":"1.0.0","commands":[{"name":"coalesced","summary":"ok"}]}""", "", 1, false, false, false);
             });
 
-            var discovery = new ProviderKnowledgeDiscoveryService(slowRunner);
+            var discovery = new ProviderKnowledgeDiscoveryService(slowRunner, explicitlyApprovedProbeRoots: [Path.GetTempPath()]);
             using var callerACts = new CancellationTokenSource();
             CancellationToken ct = TestContext.Current.CancellationToken;
 
@@ -1030,7 +1030,7 @@ public sealed class R82A2Phase1DynamicIntelligenceTests
                     : new SubprocessResult(0, """{"version":"1.0.0","commands":[{"name":"ok","summary":"ok"}]}""", "", 1, false, false, false);
             });
 
-            var boundedDiscovery = new ProviderKnowledgeDiscoveryService(boundedRunner);
+            var boundedDiscovery = new ProviderKnowledgeDiscoveryService(boundedRunner, explicitlyApprovedProbeRoots: [Path.GetTempPath()]);
             var parallelTasks = new List<Task<DiscoveredProviderCapabilities>>();
             for (int i = 0; i < 6; i++)
             {
@@ -1058,7 +1058,7 @@ public sealed class R82A2Phase1DynamicIntelligenceTests
                         : new SubprocessResult(0, """{"version":"1.0.0","commands":[{"name":"recovered","summary":"ok"}]}""", "", 1, false, false, false);
                 }
             };
-            var flakyDiscovery = new ProviderKnowledgeDiscoveryService(flakyRunner);
+            var flakyDiscovery = new ProviderKnowledgeDiscoveryService(flakyRunner, explicitlyApprovedProbeRoots: [Path.GetTempPath()]);
             DiscoveredProviderCapabilities first = await flakyDiscovery.DiscoverCapabilitiesAsync(toolId, exe1, cancellationToken: ct);
             Assert.NotEqual(KnowledgeFreshnessState.Verified, first.Freshness);
             DiscoveredProviderCapabilities second = await flakyDiscovery.DiscoverCapabilitiesAsync(toolId, exe1, cancellationToken: ct);
@@ -1217,7 +1217,7 @@ public sealed class R82A2Phase1DynamicIntelligenceTests
             };
 
             CancellationToken ct = TestContext.Current.CancellationToken;
-            var discovery = new ProviderKnowledgeDiscoveryService(runner);
+            var discovery = new ProviderKnowledgeDiscoveryService(runner, explicitlyApprovedProbeRoots: [Path.GetTempPath()]);
             await discovery.DiscoverCapabilitiesAsync(toolId, exe, cancellationToken: ct);
             int probesBeforeHotPath = probeCalls;
 
@@ -1316,7 +1316,7 @@ public sealed class R82A2Phase1DynamicIntelligenceTests
             };
 
             CancellationToken ct = TestContext.Current.CancellationToken;
-            var discovery = new ProviderKnowledgeDiscoveryService(runner);
+            var discovery = new ProviderKnowledgeDiscoveryService(runner, explicitlyApprovedProbeRoots: [Path.GetTempPath()]);
             await discovery.DiscoverCapabilitiesAsync(toolId, exeV1, cancellationToken: ct);
             await discovery.DiscoverCapabilitiesAsync(toolId, exeV2, cancellationToken: ct);
             await discovery.DiscoverCapabilitiesAsync("npm", npmExe, cancellationToken: ct);

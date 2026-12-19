@@ -4,7 +4,7 @@
              ShutdownMode="OnLastWindowClose">
     <Application.Resources>
         <!-- ================================================================ -->
-        <!-- WorkCtl Design System V3.1 — Quiet Graphite Native WPF Hierarchy -->
+        <!-- WorkCtl Design System V4 — Quiet Graphite Native WPF Hierarchy   -->
         <!-- ================================================================ -->
         <Color x:Key="SurfaceWindowColor">#101113</Color>
         <Color x:Key="SurfaceTerminalColor">#0C0C0D</Color>
@@ -14,6 +14,15 @@
         <Color x:Key="SurfaceControlColor">#222428</Color>
         <Color x:Key="SurfaceHoverColor">#26282C</Color>
         <Color x:Key="SurfaceSelectedColor">#30343A</Color>
+        <Color x:Key="SurfaceTabInactiveColor">#17181A</Color>
+        <Color x:Key="SurfaceBadgeColor">#222428</Color>
+        <Color x:Key="SurfaceOverlayDrawerColor">#F5141414</Color>
+        <Color x:Key="SurfaceOverlayDialogColor">#F50E0E0E</Color>
+        <Color x:Key="SurfaceConfirmBackdropColor">#B80A0B0C</Color>
+        <Color x:Key="SurfaceBackdropScrimColor">#990A0B0C</Color>
+        <Color x:Key="ScrollThumbColor">#303338</Color>
+        <Color x:Key="ScrollThumbHoverColor">#4C5058</Color>
+        <Color x:Key="ScrollThumbDragColor">#646974</Color>
         <Color x:Key="BorderSubtleColor">#34363A</Color>
         <Color x:Key="BorderFocusColor">#5E6672</Color>
         <Color x:Key="TextPrimaryColor">#EEEEEE</Color>
@@ -45,6 +54,15 @@
         <SolidColorBrush x:Key="SurfaceControlBrush" Color="{StaticResource SurfaceControlColor}"/>
         <SolidColorBrush x:Key="SurfaceHoverBrush" Color="{StaticResource SurfaceHoverColor}"/>
         <SolidColorBrush x:Key="SurfaceSelectedBrush" Color="{StaticResource SurfaceSelectedColor}"/>
+        <SolidColorBrush x:Key="SurfaceTabInactiveBrush" Color="{StaticResource SurfaceTabInactiveColor}"/>
+        <SolidColorBrush x:Key="SurfaceBadgeBrush" Color="{StaticResource SurfaceBadgeColor}"/>
+        <SolidColorBrush x:Key="SurfaceOverlayDrawerBrush" Color="{StaticResource SurfaceOverlayDrawerColor}"/>
+        <SolidColorBrush x:Key="SurfaceOverlayDialogBrush" Color="{StaticResource SurfaceOverlayDialogColor}"/>
+        <SolidColorBrush x:Key="SurfaceConfirmBackdropBrush" Color="{StaticResource SurfaceConfirmBackdropColor}"/>
+        <SolidColorBrush x:Key="SurfaceBackdropScrimBrush" Color="{StaticResource SurfaceBackdropScrimColor}"/>
+        <SolidColorBrush x:Key="ScrollThumbBrush" Color="{StaticResource ScrollThumbColor}"/>
+        <SolidColorBrush x:Key="ScrollThumbHoverBrush" Color="{StaticResource ScrollThumbHoverColor}"/>
+        <SolidColorBrush x:Key="ScrollThumbDragBrush" Color="{StaticResource ScrollThumbDragColor}"/>
         <SolidColorBrush x:Key="BorderSubtleBrush" Color="{StaticResource BorderSubtleColor}"/>
         <SolidColorBrush x:Key="BorderFocusBrush" Color="{StaticResource BorderFocusColor}"/>
         <SolidColorBrush x:Key="TextPrimaryBrush" Color="{StaticResource TextPrimaryColor}"/>
@@ -336,13 +354,13 @@
                                     <Thumb>
                                         <Thumb.Template>
                                             <ControlTemplate TargetType="Thumb">
-                                                <Border x:Name="ThumbBd" Background="#303338" CornerRadius="4" Margin="1,2"/>
+                                                <Border x:Name="ThumbBd" Background="{DynamicResource ScrollThumbBrush}" CornerRadius="4" Margin="1,2"/>
                                                 <ControlTemplate.Triggers>
                                                     <Trigger Property="IsMouseOver" Value="True">
-                                                        <Setter TargetName="ThumbBd" Property="Background" Value="#4C5058"/>
+                                                        <Setter TargetName="ThumbBd" Property="Background" Value="{DynamicResource ScrollThumbHoverBrush}"/>
                                                     </Trigger>
                                                     <Trigger Property="IsDragging" Value="True">
-                                                        <Setter TargetName="ThumbBd" Property="Background" Value="#646974"/>
+                                                        <Setter TargetName="ThumbBd" Property="Background" Value="{DynamicResource ScrollThumbDragBrush}"/>
                                                     </Trigger>
                                                 </ControlTemplate.Triggers>
                                             </ControlTemplate>
@@ -368,10 +386,13 @@
                                             <Thumb>
                                                 <Thumb.Template>
                                                     <ControlTemplate TargetType="Thumb">
-                                                        <Border x:Name="ThumbBd" Background="#303338" CornerRadius="4" Margin="2,1"/>
+                                                        <Border x:Name="ThumbBd" Background="{DynamicResource ScrollThumbBrush}" CornerRadius="4" Margin="2,1"/>
                                                         <ControlTemplate.Triggers>
                                                             <Trigger Property="IsMouseOver" Value="True">
-                                                                <Setter TargetName="ThumbBd" Property="Background" Value="#4C5058"/>
+                                                                <Setter TargetName="ThumbBd" Property="Background" Value="{DynamicResource ScrollThumbHoverBrush}"/>
+                                                            </Trigger>
+                                                            <Trigger Property="IsDragging" Value="True">
+                                                                <Setter TargetName="ThumbBd" Property="Background" Value="{DynamicResource ScrollThumbDragBrush}"/>
                                                             </Trigger>
                                                         </ControlTemplate.Triggers>
                                                     </ControlTemplate>
@@ -504,7 +525,7 @@
         <!-- Shared Centered Picker & Command Palette Styles (Quiet Graphite) -->
         <!-- ================================================================ -->
         <Style x:Key="CenteredPickerBackdropStyle" TargetType="Grid">
-            <Setter Property="Background" Value="#990A0B0C"/>
+            <Setter Property="Background" Value="{DynamicResource SurfaceBackdropScrimBrush}"/>
         </Style>
 
         <Style x:Key="CenteredPickerCardStyle" TargetType="Border">

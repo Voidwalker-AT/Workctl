@@ -1251,13 +1251,18 @@ public sealed class SessionIntelligenceRegistry
         return true;
     }
 
-    private readonly ConcurrentDictionary<string, Task<PreparedCompletionSnapshot?>> _inFlightPreparedRefreshes =
+    private readonly ConcurrentDictionary<string, Lazy<Task<PreparedCompletionSnapshot?>>> _inFlightPreparedRefreshes =
         new(StringComparer.OrdinalIgnoreCase);
 
+    private readonly ConcurrentDictionary<string, (long InvalidationStamp, DateTimeOffset CapturedAtUtc, FullStackWorkspaceTopology Topology)> _topologyCache =
+        new(StringComparer.OrdinalIgnoreCase);
+
+    private long _topologyInvalidationStamp;
+
     /// <summary>
-    /// H1: Bounded first-call readiness helper for cold sessions with known EffectivePath.
-    /// Coalesces in-flight PreparedCompletionSnapshot refreshes per (sessionId, ContextGeneration) and
-    /// awaits up to boundedWaitBudget (zero subprocesses when warmProviders is false).
+    /// H1 / E1: Bounded first-call readiness helper for cold sessions with known EffectivePath.
+    /// Coalesces in-flight PreparedCompletionSnapshot refreshes per (sessionId, ContextGeneration) via Lazy
+    /// scheduled off the caller thread (Task.Run), and awaits up to boundedWaitBudget (zero subprocesses when warmProviders is false).
     /// Returns Ready with the snapshot if ready within budget, or Initializing if still refreshing in background.
     /// </summary>
     public async Task<(PreparedCompletionSnapshot? Snapshot, IntelligenceSnapshotStatus Status)> TryAwaitOrRefreshPreparedSnapshotAsync(
@@ -1281,9 +1286,13 @@ public sealed class SessionIntelligenceRegistry
             return (null, IntelligenceSnapshotStatus.Unavailable);
 
         string key = $"{live.SessionId}|{live.ContextGeneration}";
-        Task<PreparedCompletionSnapshot?> refreshTask = _inFlightPreparedRefreshes.GetOrAdd(
+        Lazy<Task<PreparedCompletionSnapshot?>> lazyRefresh = _inFlightPreparedRefreshes.GetOrAdd(
             key,
-            _ => RunCoalescedPreparedRefreshAsync(key, live.SessionId, discovery));
+            _ => new Lazy<Task<PreparedCompletionSnapshot?>>(
+                () => Task.Run(() => RunCoalescedPreparedRefreshAsync(key, live.SessionId, discovery)),
+                LazyThreadSafetyMode.ExecutionAndPublication));
+
+        Task<PreparedCompletionSnapshot?> refreshTask = lazyRefresh.Value;
 
         if (boundedWaitBudget <= TimeSpan.Zero)
             return (null, IntelligenceSnapshotStatus.Initializing);
@@ -1376,6 +1385,8 @@ public sealed class SessionIntelligenceRegistry
 
         string normManifestDir = PathNormalizer.NormalizeForCompare(manifestDir);
         _factsCache.Invalidate(manifestDir);
+        Interlocked.Increment(ref _topologyInvalidationStamp);
+        InvalidateTopologyCacheForDirectory(normManifestDir);
 
         int invalidatedSessions = 0;
         foreach (KeyValuePair<string, SessionEntry> kv in _sessions)
@@ -1594,14 +1605,36 @@ public sealed class SessionIntelligenceRegistry
             snap.TerminalCwd, snap.KnownProjects, snap.KnownUtavoProjectIds);
 
         IReadOnlyDictionary<string, ProviderAvailabilityState>? sessionAvail = entry.PreparedSnapshot?.SessionExecutableAvailability;
-        DiscoveredComponentDescriptor? activeComp = !string.IsNullOrWhiteSpace(snap.TerminalCwd)
-            ? FullStackComponentDiscovery.InspectComponentDirectory(
+        string? effectiveWorkspaceRoot = workspaceRoot ?? snap.OwningProjectRoot ?? mapping.OwningProjectRoot;
+        DiscoveredComponentDescriptor? activeComp = null;
+
+        // E3: Resolve nested subdirectories against cached workspace topology first (longest-prefix match),
+        // avoiding redundant synchronous directory scans on UI calls and correctly attributing nested paths
+        // like frontend/src/components or backend/app/services to their owning component.
+        if (!string.IsNullOrWhiteSpace(snap.TerminalCwd) &&
+            !string.IsNullOrWhiteSpace(effectiveWorkspaceRoot) &&
+            !WorkspaceFactsCache.IsNetworkOrUncPath(effectiveWorkspaceRoot) &&
+            Directory.Exists(effectiveWorkspaceRoot))
+        {
+            FullStackWorkspaceTopology topo = GetOrDiscoverCachedTopology(
+                effectiveWorkspaceRoot, snap.ShellKind, sessionAvail, snap.RuntimeBinding);
+            activeComp = FullStackComponentDiscovery.ResolveComponentForPath(topo, snap.TerminalCwd);
+        }
+
+        if (activeComp is null && !string.IsNullOrWhiteSpace(snap.TerminalCwd))
+        {
+            activeComp = FullStackComponentDiscovery.InspectComponentDirectory(
                 snap.TerminalCwd,
-                workspaceRoot: workspaceRoot ?? snap.OwningProjectRoot,
+                workspaceRoot: effectiveWorkspaceRoot,
                 repositoryRoot: null,
                 shell: snap.ShellKind,
-                sessionToolAvailability: sessionAvail)
-            : snap.WorkspaceFacts.ActiveComponent;
+                sessionToolAvailability: sessionAvail,
+                verifiedRuntimeBinding: snap.RuntimeBinding);
+        }
+        else if (activeComp is null)
+        {
+            activeComp = snap.WorkspaceFacts.ActiveComponent;
+        }
 
         string? resolvedDevService = developmentService ??
             (activeComp?.DeclaredServices.Count > 0
@@ -1609,7 +1642,7 @@ public sealed class SessionIntelligenceRegistry
                 : null);
 
         return new MultiRuntimeContextEnvelope(
-            WorkspaceRoot: workspaceRoot ?? snap.OwningProjectRoot,
+            WorkspaceRoot: effectiveWorkspaceRoot,
             ComponentRoot: activeComp?.ComponentRoot ?? snap.WorkspaceFacts.RootDirectory ?? snap.TerminalCwd,
             AssignedProjectId: mapping.OwningProjectId,
             AssignedProjectRoot: mapping.OwningProjectRoot,
@@ -1621,6 +1654,49 @@ public sealed class SessionIntelligenceRegistry
             RepositoryRoot: activeComp?.RepositoryRoot,
             ActiveComponent: activeComp,
             ComponentBadgeLabel: activeComp?.ShortBadgeLabel);
+    }
+
+    private FullStackWorkspaceTopology GetOrDiscoverCachedTopology(
+        string workspaceRoot,
+        CompletionShellKind shell,
+        IReadOnlyDictionary<string, ProviderAvailabilityState>? sessionAvail,
+        SessionRuntimeBinding? runtimeBinding)
+    {
+        string normRoot = PathNormalizer.NormalizeForCompare(workspaceRoot);
+        string rtKey = runtimeBinding is { IsUlvoBound: true, State: RuntimeResolutionState.Resolved } ? "ulvo" : "std";
+        string cacheKey = $"{normRoot}|{shell}|{rtKey}";
+        long currentStamp = Volatile.Read(ref _topologyInvalidationStamp);
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+
+        if (_topologyCache.TryGetValue(cacheKey, out var cached) &&
+            cached.InvalidationStamp == currentStamp &&
+            now - cached.CapturedAtUtc < TimeSpan.FromMinutes(2))
+        {
+            return cached.Topology;
+        }
+
+        FullStackWorkspaceTopology fresh = FullStackComponentDiscovery.DiscoverWorkspaceComponents(
+            workspaceRoot,
+            shell: shell,
+            sessionToolAvailability: sessionAvail,
+            verifiedRuntimeBinding: runtimeBinding);
+
+        if (_topologyCache.Count >= 32)
+            _topologyCache.Clear();
+
+        _topologyCache[cacheKey] = (currentStamp, now, fresh);
+        return fresh;
+    }
+
+    private void InvalidateTopologyCacheForDirectory(string normManifestDir)
+    {
+        foreach (string key in _topologyCache.Keys.ToArray())
+        {
+            int pipe = key.IndexOf('|');
+            string root = pipe > 0 ? key[..pipe] : key;
+            if (PathOverlapsDirectory(root, normManifestDir))
+                _topologyCache.TryRemove(key, out _);
+        }
     }
 
     /// <summary>

@@ -285,6 +285,12 @@ public sealed class DynamicWorkspaceEngine
                 workingDirectory: workingDirectory);
         }
 
+        if (preset == WorkspacePresetKind.Coding)
+            return CreateCodingWorkspacePreset(projectId, workingDirectory, name);
+
+        if (preset == WorkspacePresetKind.FullStack)
+            return CreateFullStackWorkspacePreset(projectId, workingDirectory, name);
+
         WorkspaceLayoutNode root;
         string activeGroupId;
         string defaultTitle;
@@ -909,16 +915,99 @@ public sealed class DynamicWorkspaceEngine
     }
 
     /// <summary>
-    /// Switches an existing workspace between Focused Coding ("CodingWorkspace") and Quad ("QuadWorkspace") layouts
+    /// Creates the first-class Quiet Graphite V4 Full Stack preset:
+    /// TOP-LEFT: Editor | TOP-RIGHT: Terminal | BOTTOM-LEFT: Files + Projects | BOTTOM-RIGHT: Verification + Preview.
+    /// Assistant remains optional and off by default; all non-primary panes are lazy.
+    /// </summary>
+    public WorkspaceTabState CreateFullStackWorkspacePreset(string? projectId = null, string? workingDirectory = null, string? name = null)
+    {
+        PaneTabGroup MakeGroup(params (WorkspacePaneType Type, string Title)[] items)
+        {
+            var g = new PaneTabGroup();
+            foreach ((WorkspacePaneType type, string title) in items)
+            {
+                g.Tabs.Add(new WorkspacePaneDescriptor(
+                    PaneId: NewPaneId(),
+                    PaneType: type,
+                    Title: title,
+                    ProjectId: projectId,
+                    WorkingDirectory: workingDirectory,
+                    SessionId: null,
+                    IsSessionSpawned: false,
+                    CreatedUtc: DateTimeOffset.UtcNow));
+            }
+            g.ActivePaneId = g.Tabs[0].PaneId;
+            return g;
+        }
+
+        PaneTabGroup topLeft = MakeGroup((WorkspacePaneType.Editor, "Editor"));
+        PaneTabGroup topRight = MakeGroup((WorkspacePaneType.Terminal, "Terminal"));
+        PaneTabGroup bottomLeft = MakeGroup((WorkspacePaneType.Files, "Files"), (WorkspacePaneType.Projects, "Projects"));
+        PaneTabGroup bottomRight = MakeGroup((WorkspacePaneType.Verification, "Verification"), (WorkspacePaneType.VisualPreview, "Preview"));
+
+        WorkspaceLayoutNode topRow = WorkspaceLayoutNode.CreateSplit(
+            SplitOrientation.Vertical,
+            WorkspaceLayoutNode.CreateLeaf(topLeft),
+            WorkspaceLayoutNode.CreateLeaf(topRight),
+            ratio: 0.54);
+
+        WorkspaceLayoutNode bottomRow = WorkspaceLayoutNode.CreateSplit(
+            SplitOrientation.Vertical,
+            WorkspaceLayoutNode.CreateLeaf(bottomLeft),
+            WorkspaceLayoutNode.CreateLeaf(bottomRight),
+            ratio: 0.48);
+
+        WorkspaceLayoutNode root = WorkspaceLayoutNode.CreateSplit(
+            SplitOrientation.Horizontal,
+            topRow,
+            bottomRow,
+            ratio: 0.62);
+
+        var ws = new WorkspaceTabState
+        {
+            Name = string.IsNullOrWhiteSpace(name) ? (projectId ?? "Full Stack") : name.Trim(),
+            ProjectId = projectId,
+            PresetName = "FullStack",
+            Root = root,
+            ActiveGroupId = topRight.GroupId
+        };
+
+        _workspaces.Add(ws);
+        ActiveWorkspaceId = ws.WorkspaceId;
+        Emit("workspace.preset_created", "ok", new Dictionary<string, string>
+        {
+            ["workspace_id"] = ws.WorkspaceId,
+            ["preset"] = "FullStack",
+            ["pane_count"] = CountPanes(ws.Root).ToString()
+        });
+        return ws;
+    }
+
+    /// <summary>
+    /// Switches an existing workspace between Terminal ("Terminal"), Focused Coding ("Coding" / "CodingWorkspace"),
+    /// and Full Stack ("FullStack" / "QuadWorkspace") layouts
     /// while preserving all existing pane descriptors, PaneIds, live SessionIds, working directories,
     /// active internal tabs (e.g., Editor B instead of resetting to Editor A), focused role, and compatible maximize state.
     /// </summary>
     public WorkspaceOperationResult SwitchWorkspacePresetPreservingPanes(WorkspaceTabState ws, string targetPreset)
     {
-        bool toQuad = string.Equals(targetPreset, "QuadWorkspace", StringComparison.OrdinalIgnoreCase)
+        bool toTerminal = string.Equals(targetPreset, "Terminal", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(targetPreset, "DefaultTerminal", StringComparison.OrdinalIgnoreCase);
+        bool toFullStackName = string.Equals(targetPreset, "FullStack", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(targetPreset, "Full Stack", StringComparison.OrdinalIgnoreCase);
+        bool toQuad = toFullStackName
+            || string.Equals(targetPreset, "QuadWorkspace", StringComparison.OrdinalIgnoreCase)
             || string.Equals(targetPreset, "quad", StringComparison.OrdinalIgnoreCase)
             || string.Equals(targetPreset, "Coding4Pane", StringComparison.OrdinalIgnoreCase);
-        string normalizedPreset = toQuad ? "QuadWorkspace" : "CodingWorkspace";
+        string normalizedPreset = toTerminal
+            ? "Terminal"
+            : toFullStackName
+                ? "FullStack"
+                : toQuad
+                    ? "QuadWorkspace"
+                    : string.Equals(targetPreset, "Coding", StringComparison.OrdinalIgnoreCase)
+                        ? "Coding"
+                        : "CodingWorkspace";
 
         List<PaneTabGroup> priorGroups = EnumerateGroups(ws.Root).ToList();
         PaneTabGroup? priorActiveGroup = priorGroups.FirstOrDefault(g => string.Equals(g.GroupId, ws.ActiveGroupId, StringComparison.OrdinalIgnoreCase));
@@ -973,17 +1062,31 @@ public sealed class DynamicWorkspaceEngine
             group.ActivePaneId = matchedActive?.PaneId ?? group.Tabs[0].PaneId;
         }
 
-        WorkspacePaneDescriptor editor = TakeOrCreate(WorkspacePaneType.Editor, "Editor");
-        WorkspacePaneDescriptor terminal = TakeOrCreate(WorkspacePaneType.Terminal, "Terminal");
-        WorkspacePaneDescriptor files = TakeOrCreate(WorkspacePaneType.Files, "Files");
-        WorkspacePaneDescriptor verification = TakeOrCreate(WorkspacePaneType.Verification, "Verification");
-        WorkspacePaneDescriptor preview = TakeOrCreate(WorkspacePaneType.VisualPreview, "Preview");
-
         PaneTabGroup[] rebuiltGroups;
         PaneTabGroup fallbackActiveGroup;
+        WorkspacePaneDescriptor primaryFallbackPane;
 
-        if (toQuad)
+        if (toTerminal)
         {
+            WorkspacePaneDescriptor terminal = TakeOrCreate(WorkspacePaneType.Terminal, "Terminal");
+            PaneTabGroup single = BuildGroup(terminal);
+            foreach (WorkspacePaneDescriptor extra in existing)
+                single.Tabs.Add(extra);
+
+            rebuiltGroups = [single];
+            fallbackActiveGroup = single;
+            primaryFallbackPane = terminal;
+            ws.Root = WorkspaceLayoutNode.CreateLeaf(single);
+        }
+        else if (toQuad)
+        {
+            WorkspacePaneDescriptor editor = TakeOrCreate(WorkspacePaneType.Editor, "Editor");
+            WorkspacePaneDescriptor terminal = TakeOrCreate(WorkspacePaneType.Terminal, "Terminal");
+            WorkspacePaneDescriptor files = TakeOrCreate(WorkspacePaneType.Files, "Files");
+            WorkspacePaneDescriptor verification = TakeOrCreate(WorkspacePaneType.Verification, "Verification");
+            WorkspacePaneDescriptor preview = TakeOrCreate(WorkspacePaneType.VisualPreview, "Preview");
+            primaryFallbackPane = editor;
+
             PaneTabGroup topLeft = BuildGroup(editor);
             PaneTabGroup topRight = BuildGroup(terminal);
             PaneTabGroup bottomLeft = BuildGroup(files);
@@ -1013,6 +1116,13 @@ public sealed class DynamicWorkspaceEngine
         }
         else
         {
+            WorkspacePaneDescriptor editor = TakeOrCreate(WorkspacePaneType.Editor, "Editor");
+            WorkspacePaneDescriptor terminal = TakeOrCreate(WorkspacePaneType.Terminal, "Terminal");
+            WorkspacePaneDescriptor files = TakeOrCreate(WorkspacePaneType.Files, "Files");
+            WorkspacePaneDescriptor verification = TakeOrCreate(WorkspacePaneType.Verification, "Verification");
+            WorkspacePaneDescriptor preview = TakeOrCreate(WorkspacePaneType.VisualPreview, "Preview");
+            primaryFallbackPane = editor;
+
             PaneTabGroup leftNav = BuildGroup(files);
             PaneTabGroup mainEditor = BuildGroup(editor);
             PaneTabGroup bottomTools = BuildGroup(terminal, verification, preview);
@@ -1051,7 +1161,14 @@ public sealed class DynamicWorkspaceEngine
             && rebuiltGroups.Any(g => g.Tabs.Any(t => string.Equals(t.PaneId, priorMaximizedPaneId, StringComparison.OrdinalIgnoreCase)));
         ws.MaximizedPaneId = maximizedStillPresent ? priorMaximizedPaneId : null;
 
-        string activePaneId = chosenActiveGroup.ActivePane?.PaneId ?? editor.PaneId;
+        if (toTerminal && rebuiltGroups.Length == 1)
+        {
+            WorkspacePaneDescriptor? activePane = rebuiltGroups[0].ActivePane;
+            if (activePane is null || activePane.PaneType != WorkspacePaneType.Terminal)
+                rebuiltGroups[0].ActivePaneId = primaryFallbackPane.PaneId;
+        }
+
+        string activePaneId = chosenActiveGroup.ActivePane?.PaneId ?? primaryFallbackPane.PaneId;
         Emit("workspace.preset_switched", "ok", new Dictionary<string, string>
         {
             ["workspace_id"] = ws.WorkspaceId,

@@ -6,16 +6,17 @@ using WorkCtlNext.Core;
 namespace WorkCtlNext.Intelligence;
 
 /// <summary>
-/// Full-stack component compatibility levels (Phase 2.1 L0-L5).
+/// Full-stack component compatibility levels (Phase 3.0 E6 reconciled L0-L5).
+/// Static discovery produces at most L3RuntimeBound; L4 and L5 require runtime pane/verification authority.
 /// </summary>
 public enum ComponentCompatibilityLevel
 {
-    L0Unknown = 0,
-    L1GenericDirectory = 1,
-    L2ManifestDetected = 2,
-    L3FrameworkAndScripts = 3,
-    L4MultiComponentAndRuntimeBound = 4,
-    L5FullStackVerified = 5
+    L0Generic = 0,
+    L1StaticManifest = 1,
+    L2RoleAndFramework = 2,
+    L3RuntimeBound = 3,
+    L4MultiPaneIsolated = 4,
+    L5VerificationOwned = 5
 }
 
 public enum ComponentRoleKind
@@ -32,7 +33,8 @@ public enum ComponentRoleKind
 
 /// <summary>
 /// Explicitly separates declared runtime requirements, on-disk installations, session-resolvable
-/// runtimes, version-verified probes, ULVO-managed bindings, and unknown/unavailable states.
+/// runtimes, version-verified probes, static ULVO config declaration, verified ULVO-managed bindings,
+/// and unknown/unavailable states (Phase 3.0 E4).
 /// </summary>
 public enum RuntimeBindingVerificationState
 {
@@ -41,7 +43,8 @@ public enum RuntimeBindingVerificationState
     InstalledOnDisk = 2,
     SessionResolvable = 3,
     VersionVerified = 4,
-    UlvoManaged = 5
+    UlvoConfigDeclared = 5,
+    UlvoManaged = 6
 }
 
 /// <summary>
@@ -128,7 +131,8 @@ public static class FullStackComponentDiscovery
         string? workspaceRoot = null,
         string? repositoryRoot = null,
         CompletionShellKind shell = CompletionShellKind.PowerShell7,
-        IReadOnlyDictionary<string, ProviderAvailabilityState>? sessionToolAvailability = null)
+        IReadOnlyDictionary<string, ProviderAvailabilityState>? sessionToolAvailability = null,
+        SessionRuntimeBinding? verifiedRuntimeBinding = null)
     {
         if (string.IsNullOrWhiteSpace(componentDir) ||
             WorkspaceFactsCache.IsNetworkOrUncPath(componentDir) ||
@@ -145,7 +149,7 @@ public static class FullStackComponentDiscovery
                 PrimaryEcosystem: "unknown",
                 DetectedFrameworks: [],
                 DetectedTestRunners: [],
-                CompatibilityLevel: ComponentCompatibilityLevel.L0Unknown,
+                CompatibilityLevel: ComponentCompatibilityLevel.L0Generic,
                 PrimaryRuntime: null,
                 DeclaredServices: [],
                 Manifest: ProjectManifestSnapshot.Empty,
@@ -205,7 +209,7 @@ public static class FullStackComponentDiscovery
             if (string.IsNullOrWhiteSpace(packageManager))
                 packageManager = DetectPythonPackageManager(normalizedRoot);
 
-            InspectPythonMetadata(pyprojectPath, reqPath, frameworks, testRunners, ref declaredConstraint);
+            InspectPythonMetadata(normalizedRoot, pyprojectPath, reqPath, frameworks, testRunners, ref declaredConstraint);
             if (role == ComponentRoleKind.Unknown)
                 role = ComponentRoleKind.Backend;
         }
@@ -249,9 +253,9 @@ public static class FullStackComponentDiscovery
         List<string> distinctFrameworks = frameworks.Distinct(StringComparer.OrdinalIgnoreCase).ToList();
         List<string> distinctTests = testRunners.Distinct(StringComparer.OrdinalIgnoreCase).ToList();
 
-        // Runtime binding state separation
+        // Runtime binding state separation (E4: UlvoConfigDeclared vs verified UlvoManaged)
         ComponentRuntimeRequirement? runtimeReq = BuildRuntimeRequirement(
-            primaryEcosystem, declaredConstraint, packageManager, hasUlvo, sessionToolAvailability);
+            primaryEcosystem, declaredConstraint, packageManager, hasUlvo, sessionToolAvailability, verifiedRuntimeBinding);
 
         // Compatibility Level L0-L5
         ComponentCompatibilityLevel compatLevel = ComputeCompatibilityLevel(
@@ -293,7 +297,8 @@ public static class FullStackComponentDiscovery
         int maxDepth = DefaultMaxDepth,
         int maxComponents = DefaultMaxComponents,
         CompletionShellKind shell = CompletionShellKind.PowerShell7,
-        IReadOnlyDictionary<string, ProviderAvailabilityState>? sessionToolAvailability = null)
+        IReadOnlyDictionary<string, ProviderAvailabilityState>? sessionToolAvailability = null,
+        SessionRuntimeBinding? verifiedRuntimeBinding = null)
     {
         if (string.IsNullOrWhiteSpace(workspaceRoot) ||
             WorkspaceFactsCache.IsNetworkOrUncPath(workspaceRoot) ||
@@ -317,10 +322,10 @@ public static class FullStackComponentDiscovery
                 continue;
 
             DiscoveredComponentDescriptor desc = InspectComponentDirectory(
-                currentDir, normWs, repoRoot, shell, sessionToolAvailability);
+                currentDir, normWs, repoRoot, shell, sessionToolAvailability, verifiedRuntimeBinding);
 
             bool hasManifestOrService =
-                desc.CompatibilityLevel >= ComponentCompatibilityLevel.L2ManifestDetected ||
+                desc.CompatibilityLevel >= ComponentCompatibilityLevel.L1StaticManifest ||
                 desc.DeclaredServices.Count > 0;
 
             if (hasManifestOrService)
@@ -363,22 +368,7 @@ public static class FullStackComponentDiscovery
         bool isMonorepo = components.Count > 1 ||
                           components.Any(c => c.Manifest.NpmWorkspaces.Count > 0);
 
-        // Upgrade compatibility level to L4 for multi-component runtime-bound topologies
-        if (isMonorepo)
-        {
-            for (int i = 0; i < components.Count; i++)
-            {
-                DiscoveredComponentDescriptor c = components[i];
-                if (c.CompatibilityLevel == ComponentCompatibilityLevel.L3FrameworkAndScripts &&
-                    c.PrimaryRuntime is not null &&
-                    c.PrimaryRuntime.VerificationState is RuntimeBindingVerificationState.SessionResolvable
-                        or RuntimeBindingVerificationState.VersionVerified
-                        or RuntimeBindingVerificationState.UlvoManaged)
-                {
-                    components[i] = c with { CompatibilityLevel = ComponentCompatibilityLevel.L4MultiComponentAndRuntimeBound };
-                }
-            }
-        }
+        // E6: Static discovery never claims L4MultiPaneIsolated or L5VerificationOwned without live pane/verification authority.
 
         return new FullStackWorkspaceTopology(
             WorkspaceRoot: normWs,
@@ -477,12 +467,11 @@ public static class FullStackComponentDiscovery
 
         try
         {
-            var info = new FileInfo(pkgPath);
-            if (!info.Exists || info.Length == 0 || info.Length > MaxInspectBytes)
+            if (!ProjectManifestDiscovery.TryReadContainedManifestBytes(dir, pkgPath, MaxInspectBytes, out byte[]? bytes) || bytes is null)
                 return;
 
-            using FileStream fs = File.OpenRead(pkgPath);
-            using JsonDocument doc = JsonDocument.Parse(fs);
+            using var ms = new MemoryStream(bytes, writable: false);
+            using JsonDocument doc = JsonDocument.Parse(ms);
             if (doc.RootElement.ValueKind != JsonValueKind.Object)
                 return;
 
@@ -526,6 +515,7 @@ public static class FullStackComponentDiscovery
     }
 
     private static void InspectPythonMetadata(
+        string dir,
         string pyprojectPath,
         string reqPath,
         List<string> frameworks,
@@ -536,11 +526,13 @@ public static class FullStackComponentDiscovery
         {
             try
             {
-                var info = new FileInfo(pyprojectPath);
-                if (info.Exists && info.Length <= MaxInspectBytes)
+                if (ProjectManifestDiscovery.TryReadContainedManifestText(dir, pyprojectPath, MaxInspectBytes, out string? content) && content is not null)
                 {
-                    foreach (string rawLine in File.ReadLines(pyprojectPath).Take(512))
+                    using var reader = new StringReader(content);
+                    int lineNum = 0;
+                    while (lineNum < 512 && reader.ReadLine() is string rawLine)
                     {
+                        lineNum++;
                         string line = rawLine.Trim();
                         if (string.IsNullOrEmpty(line) || line.StartsWith('#'))
                             continue;
@@ -568,11 +560,13 @@ public static class FullStackComponentDiscovery
         {
             try
             {
-                var info = new FileInfo(reqPath);
-                if (info.Exists && info.Length <= MaxInspectBytes)
+                if (ProjectManifestDiscovery.TryReadContainedManifestText(dir, reqPath, MaxInspectBytes, out string? reqContent) && reqContent is not null)
                 {
-                    foreach (string rawLine in File.ReadLines(reqPath).Take(256))
+                    using var reader = new StringReader(reqContent);
+                    int lineNum = 0;
+                    while (lineNum < 256 && reader.ReadLine() is string rawLine)
                     {
+                        lineNum++;
                         string line = rawLine.Trim().ToLowerInvariant();
                         if (string.IsNullOrEmpty(line) || line.StartsWith('#') || line.StartsWith('-'))
                             continue;
@@ -614,11 +608,10 @@ public static class FullStackComponentDiscovery
             found = true;
             try
             {
-                var info = new FileInfo(globalJson);
-                if (info.Length <= MaxInspectBytes)
+                if (ProjectManifestDiscovery.TryReadContainedManifestBytes(dir, globalJson, MaxInspectBytes, out byte[]? bytes) && bytes is null == false)
                 {
-                    using FileStream fs = File.OpenRead(globalJson);
-                    using JsonDocument doc = JsonDocument.Parse(fs);
+                    using var ms = new MemoryStream(bytes, writable: false);
+                    using JsonDocument doc = JsonDocument.Parse(ms);
                     if (doc.RootElement.TryGetProperty("sdk", out JsonElement sdk) &&
                         sdk.ValueKind == JsonValueKind.Object &&
                         sdk.TryGetProperty("version", out JsonElement ver) &&
@@ -646,13 +639,13 @@ public static class FullStackComponentDiscovery
                 if (!file.EndsWith(".csproj", StringComparison.OrdinalIgnoreCase))
                     continue;
 
-                var info = new FileInfo(file);
-                if (!info.Exists || info.Length > MaxInspectBytes)
+                if (!ProjectManifestDiscovery.TryReadContainedManifestText(dir, file, MaxInspectBytes, out string? xmlText) || xmlText is null)
                     continue;
 
                 try
                 {
-                    using var reader = XmlReader.Create(file, xmlSettings);
+                    using var sr = new StringReader(xmlText);
+                    using var reader = XmlReader.Create(sr, xmlSettings);
                     XDocument xdoc = XDocument.Load(reader);
                     string? sdkAttr = xdoc.Root?.Attribute("Sdk")?.Value;
                     if (!string.IsNullOrWhiteSpace(sdkAttr) &&
@@ -694,11 +687,13 @@ public static class FullStackComponentDiscovery
             var ports = new List<string>();
             try
             {
-                var info = new FileInfo(dockerfile);
-                if (info.Length <= MaxInspectBytes)
+                if (ProjectManifestDiscovery.TryReadContainedManifestText(dir, dockerfile, MaxInspectBytes, out string? dfContent) && dfContent is not null)
                 {
-                    foreach (string rawLine in File.ReadLines(dockerfile).Take(256))
+                    using var reader = new StringReader(dfContent);
+                    int lineNum = 0;
+                    while (lineNum < 256 && reader.ReadLine() is string rawLine)
                     {
+                        lineNum++;
                         string line = rawLine.Trim();
                         if (line.StartsWith("EXPOSE ", StringComparison.OrdinalIgnoreCase))
                         {
@@ -724,17 +719,16 @@ public static class FullStackComponentDiscovery
             if (!File.Exists(composePath) || StructuredCompletionService.IsExcludedSensitivePath(composePath))
                 continue;
 
-            ParseComposeServicesStatic(composePath, composeName, services);
+            ParseComposeServicesStatic(dir, composePath, composeName, services);
             break;
         }
     }
 
-    private static void ParseComposeServicesStatic(string composePath, string fileName, List<DeclaredDevServiceSpec> services)
+    private static void ParseComposeServicesStatic(string dir, string composePath, string fileName, List<DeclaredDevServiceSpec> services)
     {
         try
         {
-            var info = new FileInfo(composePath);
-            if (!info.Exists || info.Length == 0 || info.Length > MaxInspectBytes)
+            if (!ProjectManifestDiscovery.TryReadContainedManifestText(dir, composePath, MaxInspectBytes, out string? content) || content is null)
                 return;
 
             bool inServices = false;
@@ -761,8 +755,11 @@ public static class FullStackComponentDiscovery
                 inSensitiveBlock = false;
             }
 
-            foreach (string rawLine in File.ReadLines(composePath).Take(512))
+            using var reader = new StringReader(content);
+            int lineNum = 0;
+            while (lineNum < 512 && reader.ReadLine() is string rawLine)
             {
+                lineNum++;
                 if (string.IsNullOrWhiteSpace(rawLine))
                     continue;
                 string trimmed = rawLine.Trim();
@@ -839,7 +836,8 @@ public static class FullStackComponentDiscovery
         string? declaredConstraint,
         string? packageManager,
         bool hasUlvo,
-        IReadOnlyDictionary<string, ProviderAvailabilityState>? sessionToolAvailability)
+        IReadOnlyDictionary<string, ProviderAvailabilityState>? sessionToolAvailability,
+        SessionRuntimeBinding? verifiedRuntimeBinding)
     {
         if (primaryEcosystem == "generic")
             return null;
@@ -858,10 +856,16 @@ public static class FullStackComponentDiscovery
         RuntimeBindingVerificationState state = RuntimeBindingVerificationState.UnknownOrUnavailable;
         string detail;
 
-        if (hasUlvo && primaryEcosystem == "python")
+        if (verifiedRuntimeBinding is { IsUlvoBound: true, State: RuntimeResolutionState.Resolved } &&
+            primaryEcosystem == "python")
         {
             state = RuntimeBindingVerificationState.UlvoManaged;
-            detail = "ULVO manifest (.ulvo/manifest.toml) detected; ULVO is runtime authority.";
+            detail = "Verified active ULVO runtime binding from ULVO authority.";
+        }
+        else if (hasUlvo && primaryEcosystem == "python")
+        {
+            state = RuntimeBindingVerificationState.UlvoConfigDeclared;
+            detail = "ULVO manifest (.ulvo/manifest.toml) declared statically; awaiting verified ULVO runtime binding.";
         }
         else if (sessionToolAvailability is not null &&
                  sessionToolAvailability.TryGetValue(toolKey, out ProviderAvailabilityState avail))
@@ -902,18 +906,33 @@ public static class FullStackComponentDiscovery
         ComponentRuntimeRequirement? runtimeReq)
     {
         if (primaryEcosystem == "generic" && manifest.DetectedEcosystems.Count == 0 && declaredServices.Count == 0)
-            return ComponentCompatibilityLevel.L1GenericDirectory;
+            return ComponentCompatibilityLevel.L0Generic;
 
         bool hasFrameworkOrScripts = frameworks.Count > 0 || manifest.Capabilities.Count > 0 || declaredServices.Count > 0;
         if (!hasFrameworkOrScripts)
-            return ComponentCompatibilityLevel.L2ManifestDetected;
+            return ComponentCompatibilityLevel.L1StaticManifest;
 
         if (runtimeReq is not null &&
-            runtimeReq.VerificationState is RuntimeBindingVerificationState.UlvoManaged or RuntimeBindingVerificationState.VersionVerified)
-            return ComponentCompatibilityLevel.L4MultiComponentAndRuntimeBound;
+            runtimeReq.VerificationState is RuntimeBindingVerificationState.SessionResolvable
+                or RuntimeBindingVerificationState.VersionVerified
+                or RuntimeBindingVerificationState.UlvoManaged)
+            return ComponentCompatibilityLevel.L3RuntimeBound;
 
-        return ComponentCompatibilityLevel.L3FrameworkAndScripts;
+        return ComponentCompatibilityLevel.L2RoleAndFramework;
     }
+
+    /// <summary>
+    /// E6: Product-facing plain-language label for UI surfaces (never exposes internal L0-L5 codes).
+    /// </summary>
+    public static string GetUserFriendlyStatusLabel(ComponentCompatibilityLevel level) => level switch
+    {
+        ComponentCompatibilityLevel.L1StaticManifest => "Project detected",
+        ComponentCompatibilityLevel.L2RoleAndFramework => "Framework detected",
+        ComponentCompatibilityLevel.L3RuntimeBound => "Runtime ready",
+        ComponentCompatibilityLevel.L4MultiPaneIsolated => "Workspace active",
+        ComponentCompatibilityLevel.L5VerificationOwned => "Verification ready",
+        _ => "Folder"
+    };
 
     private static string BuildShortBadgeLabel(ComponentRoleKind role, string ecosystem)
     {

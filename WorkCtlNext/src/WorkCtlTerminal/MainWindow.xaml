@@ -73,7 +73,7 @@
         <ws:WorkspaceViewportControl x:Name="WorkspaceViewport" Grid.Row="2"/>
 
         <!-- Non-Blocking Monochrome Management Drawer (Overlay — never disrupts live ConPTY shell sessions) -->
-        <Border x:Name="ModuleOverlay" Grid.Row="2" Visibility="Collapsed" Background="#F5141414" BorderBrush="{DynamicResource BorderSubtleBrush}" BorderThickness="1,0,0,0" Width="580" MaxWidth="720" HorizontalAlignment="Right">
+        <Border x:Name="ModuleOverlay" Grid.Row="2" Visibility="Collapsed" Background="{DynamicResource SurfaceOverlayDrawerBrush}" BorderBrush="{DynamicResource BorderSubtleBrush}" BorderThickness="1,0,0,0" Width="580" MaxWidth="720" HorizontalAlignment="Right">
             <DockPanel>
                 <!-- Restrained 2px semantic category indicator bar -->
                 <Border x:Name="OverlayAccentBar" DockPanel.Dock="Top" Height="2" Background="{DynamicResource BorderSubtleBrush}"/>
@@ -85,7 +85,7 @@
                             <Path Data="{StaticResource IconClose}" Stroke="{DynamicResource TextSecondaryBrush}" StrokeThickness="1.5" Width="11" Height="11" Stretch="Uniform"/>
                         </Button>
                         <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                            <Border x:Name="OverlayCategoryPill" Background="{DynamicResource SurfaceSelectionBrush}" BorderBrush="{DynamicResource BorderSubtleBrush}" BorderThickness="1" CornerRadius="2" Padding="5,1" Margin="0,0,8,0">
+                            <Border x:Name="OverlayCategoryPill" Visibility="Collapsed" Background="{DynamicResource SurfaceSelectionBrush}" BorderBrush="{DynamicResource BorderSubtleBrush}" BorderThickness="1" CornerRadius="2" Padding="5,1" Margin="0,0,8,0">
                                 <TextBlock x:Name="OverlayCategoryBadge" Text="MODULE" FontFamily="Cascadia Mono, Consolas" FontSize="10" FontWeight="SemiBold" Foreground="{DynamicResource TextSecondaryBrush}"/>
                             </Border>
                             <TextBlock x:Name="OverlayTitle" Text="Module" FontWeight="SemiBold" FontSize="14" Foreground="{DynamicResource TextPrimaryBrush}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
@@ -140,7 +140,7 @@
                             <TextBox x:Name="AssistantInput" AutomationProperties.Name="Ask WorkCtl Assistant" Background="{DynamicResource SurfaceControlBrush}" Foreground="{DynamicResource TextPrimaryBrush}" BorderBrush="{DynamicResource BorderSubtleBrush}" CaretBrush="{DynamicResource TextPrimaryBrush}" Padding="10,7" FontFamily="Segoe UI, Cascadia Mono" FontSize="12" KeyDown="OnAssistantInputKeyDown"/>
                         </DockPanel>
                         <DockPanel>
-                            <CheckBox x:Name="ChkUseLocalLlm" Content="Use local model when available" IsChecked="True" Foreground="{DynamicResource TextMutedBrush}" FontSize="11" VerticalAlignment="Center"/>
+                            <CheckBox x:Name="ChkUseLocalLlm" Content="Use local model when available" IsChecked="False" Foreground="{DynamicResource TextMutedBrush}" FontSize="11" VerticalAlignment="Center"/>
                             <TextBlock x:Name="TxtAssistantRuntime" DockPanel.Dock="Right" Text="Deterministic mode" Foreground="{DynamicResource TextMutedBrush}" FontSize="11" VerticalAlignment="Center"/>
                         </DockPanel>
                     </StackPanel>
@@ -185,13 +185,10 @@
         </Border>
 
         <!-- Dedicated Searchable Keyboard Shortcut Quick Reference Overlay (Ctrl+Shift+/) -->
-        <Border x:Name="ShortcutRefOverlay" Grid.Row="2" Visibility="Collapsed" Background="#F50E0E0E" BorderBrush="{DynamicResource BorderSubtleBrush}" BorderThickness="1" CornerRadius="6" Margin="24,16" MaxWidth="920">
+        <Border x:Name="ShortcutRefOverlay" Grid.Row="2" Visibility="Collapsed" Background="{DynamicResource SurfaceOverlayDialogBrush}" BorderBrush="{DynamicResource BorderSubtleBrush}" BorderThickness="1" CornerRadius="6" Margin="24,16" MaxWidth="920">
             <DockPanel Margin="16">
                 <DockPanel DockPanel.Dock="Top" Margin="0,0,0,8">
                     <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                        <Border Background="{DynamicResource SurfaceSelectionBrush}" BorderBrush="{DynamicResource BorderSubtleBrush}" BorderThickness="1" CornerRadius="3" Padding="6,2" Margin="0,0,8,0">
-                            <TextBlock Text="SHORTCUTS" FontFamily="Cascadia Mono, Consolas" FontSize="10" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimaryBrush}"/>
-                        </Border>
                         <TextBlock Text="Keyboard Shortcut Quick Reference" FontWeight="SemiBold" FontSize="15" Foreground="{DynamicResource TextPrimaryBrush}" VerticalAlignment="Center"/>
                     </StackPanel>
                     <StackPanel Orientation="Horizontal" DockPanel.Dock="Right">
@@ -249,7 +246,7 @@
                     <!-- Left: Search + Category Navigation -->
                     <Border Grid.Column="0" Background="{DynamicResource SurfaceSecondaryBrush}" BorderBrush="{DynamicResource BorderSubtleBrush}" BorderThickness="0,0,1,0" Padding="10">
                         <DockPanel>
-                            <TextBlock DockPanel.Dock="Top" Text="SETTINGS" FontFamily="Cascadia Mono, Consolas" FontWeight="SemiBold" FontSize="12" Foreground="{DynamicResource TextPrimaryBrush}" Margin="2,0,0,8"/>
+                            <TextBlock DockPanel.Dock="Top" Text="Settings" FontWeight="SemiBold" FontSize="14" Foreground="{DynamicResource TextPrimaryBrush}" Margin="2,0,0,8"/>
                             <TextBox x:Name="SettingsSearchBox" DockPanel.Dock="Top" Background="{DynamicResource SurfaceBgBrush}" Foreground="{DynamicResource TextPrimaryBrush}" BorderBrush="{DynamicResource BorderSubtleBrush}" CaretBrush="{DynamicResource TextPrimaryBrush}" Padding="7,5" FontSize="12" Margin="0,0,0,8" ToolTip="Search settings (e.g. 'larger text', 'disable AI', 'CMD', 'slow packages')" TextChanged="OnSettingsSearchChanged"/>
                             <ListBox x:Name="SettingsCategoryList" ScrollViewer.HorizontalScrollBarVisibility="Disabled" Background="Transparent" Foreground="{DynamicResource TextPrimaryBrush}" BorderThickness="0" FontSize="12" SelectionChanged="OnSettingsCategoryChanged"/>
                         </DockPanel>
@@ -340,7 +337,7 @@
         </Grid>
 
         <!-- Quiet Graphite Dark Confirmation Dialog Overlay (replaces white Win32 MessageBox) -->
-        <Grid x:Name="ConfirmDialogOverlay" Grid.Row="0" Grid.RowSpan="4" Visibility="Collapsed" Background="#B80A0B0C"
+        <Grid x:Name="ConfirmDialogOverlay" Grid.Row="0" Grid.RowSpan="4" Visibility="Collapsed" Background="{DynamicResource SurfaceConfirmBackdropBrush}"
               KeyboardNavigation.TabNavigation="Cycle" KeyboardNavigation.ControlTabNavigation="Contained" KeyboardNavigation.DirectionalNavigation="Cycle"
               AutomationProperties.Name="WorkCtl Confirmation Dialog">
             <Border Background="{DynamicResource SurfacePanelBrush}" BorderBrush="{DynamicResource BorderFocusBrush}" BorderThickness="1" CornerRadius="8" Width="460" VerticalAlignment="Center" HorizontalAlignment="Center" Padding="20">
@@ -360,7 +357,7 @@
 
         <!-- Compact Monochrome Status Footer -->
         <Border Grid.Row="3" Background="{DynamicResource SurfaceSecondaryBrush}" BorderBrush="{DynamicResource BorderSubtleBrush}" BorderThickness="0,1,0,0" Padding="10,0">
-            <DockPanel>
+            <DockPanel LastChildFill="True">
                 <StackPanel x:Name="FailureMarkerStrip" DockPanel.Dock="Left" Orientation="Horizontal" VerticalAlignment="Center" Visibility="Collapsed" Margin="0,0,12,0">
                     <TextBlock x:Name="TxtFailureMarkerSummary" Foreground="{DynamicResource AccentWarningBrush}" FontSize="11" FontWeight="SemiBold" VerticalAlignment="Center" Margin="0,0,8,0"/>
                     <Button x:Name="BtnFailureMarkerOpen" Content="Open failure" Click="OnFailureMarkerOpenClick" Padding="6,1" Margin="0,0,4,0" FontSize="11" Background="{DynamicResource SurfaceTabInactiveBrush}" Foreground="{DynamicResource TextPrimaryBrush}" BorderBrush="{DynamicResource BorderSubtleBrush}"/>
@@ -368,8 +365,11 @@
                     <Button x:Name="BtnFailureMarkerDetails" Content="Details" Click="OnFailureMarkerDetailsClick" Padding="6,1" Margin="0,0,4,0" FontSize="11" Background="{DynamicResource SurfaceTabInactiveBrush}" Foreground="{DynamicResource TextSecondaryBrush}" BorderBrush="{DynamicResource BorderSubtleBrush}"/>
                     <Button x:Name="BtnFailureMarkerDismiss" Content="×" Click="OnFailureMarkerDismissClick" Padding="5,1" FontSize="11" Background="Transparent" Foreground="{DynamicResource TextSecondaryBrush}" BorderThickness="0" ToolTip="Dismiss failure marker"/>
                 </StackPanel>
-                <TextBlock x:Name="StatusText" Text="Ready — native shell active" Foreground="{DynamicResource TextSecondaryBrush}" FontSize="11" VerticalAlignment="Center"/>
-                <TextBlock x:Name="TxtProfileInfo" DockPanel.Dock="Right" Foreground="{DynamicResource TextSecondaryBrush}" FontSize="11" VerticalAlignment="Center" Margin="12,0,0,0"/>
+                <TextBlock x:Name="TxtProfileInfo" DockPanel.Dock="Right" Foreground="{DynamicResource TextSecondaryBrush}" FontSize="11" VerticalAlignment="Center" Margin="10,0,0,0" MaxWidth="420" TextTrimming="CharacterEllipsis"/>
+                <Border x:Name="ComponentBadgeBorder" DockPanel.Dock="Right" Visibility="Collapsed" Background="{DynamicResource SurfaceBadgeBrush}" BorderBrush="{DynamicResource BorderSubtleBrush}" BorderThickness="1" CornerRadius="3" Padding="6,1" Margin="10,0,0,0" VerticalAlignment="Center" MaxWidth="220">
+                    <TextBlock x:Name="TxtComponentBadge" Foreground="{DynamicResource TextSecondaryBrush}" FontSize="10.5" TextTrimming="CharacterEllipsis" VerticalAlignment="Center"/>
+                </Border>
+                <TextBlock x:Name="StatusText" Text="Ready — native shell active" Foreground="{DynamicResource TextSecondaryBrush}" FontSize="11" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
             </DockPanel>
         </Border>
     </Grid>

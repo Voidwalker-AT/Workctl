@@ -156,7 +156,7 @@ public sealed class R82A2Phase2FullStackComponentTests : IDisposable
         Assert.Equal("pnpm", fe.PrimaryRuntime?.PackageManager);
         Assert.Equal(">=20", fe.PrimaryRuntime?.DeclaredConstraint);
         Assert.Equal(RuntimeBindingVerificationState.SessionResolvable, fe.PrimaryRuntime?.VerificationState);
-        Assert.Equal(ComponentCompatibilityLevel.L4MultiComponentAndRuntimeBound, fe.CompatibilityLevel);
+        Assert.Equal(ComponentCompatibilityLevel.L3RuntimeBound, fe.CompatibilityLevel);
         Assert.True(fe.Manifest.RejectedManifestEntries >= 1);
         Assert.DoesNotContain(fe.Manifest.Capabilities, c => c.ActionName.Contains(';'));
 
@@ -174,7 +174,7 @@ public sealed class R82A2Phase2FullStackComponentTests : IDisposable
         Assert.Contains("pytest", be.DetectedTestRunners);
         Assert.Equal("uv", be.PrimaryRuntime?.PackageManager);
         Assert.Equal(">=3.11", be.PrimaryRuntime?.DeclaredConstraint);
-        Assert.Equal(RuntimeBindingVerificationState.UlvoManaged, be.PrimaryRuntime?.VerificationState);
+        Assert.Equal(RuntimeBindingVerificationState.UlvoConfigDeclared, be.PrimaryRuntime?.VerificationState);
 
         // Slice D: .NET API (ASP.NET Core + xunit + declared requirement when session unavailable)
         DiscoveredComponentDescriptor dotnetApi = Assert.Single(topo.Components, c => c.ComponentId == "api-dotnet");
@@ -245,7 +245,7 @@ public sealed class R82A2Phase2FullStackComponentTests : IDisposable
 
         Assert.Equal("Frontend · Node.js", feFile.ComponentBadgeLabel);
         Assert.Equal("Backend · Python", beFile.ComponentBadgeLabel);
-        Assert.Equal("ulvo:python", beFile.RuntimeHint);
+        Assert.Equal("ulvo:python (declared)", beFile.RuntimeHint);
         Assert.Equal("Infra · Docker", infraFile.ComponentBadgeLabel);
         Assert.True(envSecret.PrivacyExcluded);
     }
@@ -258,11 +258,11 @@ public sealed class R82A2Phase2FullStackComponentTests : IDisposable
         File.WriteAllText(Path.Combine(removedDir, "package.json"), """{"name":"gone","scripts":{"dev":"vite"}}""");
 
         DiscoveredComponentDescriptor before = FullStackComponentDiscovery.InspectComponentDirectory(removedDir);
-        Assert.Equal(ComponentCompatibilityLevel.L3FrameworkAndScripts, before.CompatibilityLevel);
+        Assert.Equal(ComponentCompatibilityLevel.L2RoleAndFramework, before.CompatibilityLevel);
 
         Directory.Delete(removedDir, recursive: true);
         DiscoveredComponentDescriptor after = FullStackComponentDiscovery.InspectComponentDirectory(removedDir);
-        Assert.Equal(ComponentCompatibilityLevel.L0Unknown, after.CompatibilityLevel);
+        Assert.Equal(ComponentCompatibilityLevel.L0Generic, after.CompatibilityLevel);
 
         // Ambiguous equal-length component roots MUST fail closed (return null)
         string dupRoot = Path.Combine(_tempRoot, "dup");

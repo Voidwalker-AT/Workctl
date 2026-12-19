@@ -23,7 +23,9 @@ public enum WorkspacePresetKind
     DefaultTerminal,
     Development,
     DualTerminal,
-    ProjectWorkspace
+    ProjectWorkspace,
+    Coding,
+    FullStack
 }
 
 [JsonConverter(typeof(JsonStringEnumConverter))]

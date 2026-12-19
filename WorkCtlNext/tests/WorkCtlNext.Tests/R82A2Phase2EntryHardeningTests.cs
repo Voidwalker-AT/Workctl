@@ -161,7 +161,7 @@ public sealed class R82A2Phase2EntryHardeningTests : IDisposable
                     return OkResult("utavo 2.0.0");
                 return OkResult("""{"version":"2.0.0","commands":[{"name":"status","summary":"Check status"},{"name":"v2check","summary":"New v2 command"}]}""");
             });
-            var svcComplete = new ProviderKnowledgeDiscoveryService(runnerComplete);
+            var svcComplete = new ProviderKnowledgeDiscoveryService(runnerComplete, explicitlyApprovedProbeRoots: [_tempRoot]);
             DiscoveredProviderCapabilities capsComplete = await svcComplete.DiscoverCapabilitiesAsync("utavo", fakeExe, forceRefresh: true, ct);
 
             Assert.Equal(DiscoveryCompleteness.AuthoritativeComplete, capsComplete.Completeness);
@@ -187,7 +187,7 @@ public sealed class R82A2Phase2EntryHardeningTests : IDisposable
                     return OkResult("utavo 1.4.1");
                 return OkResult("Commands:\n  v2partial    Partial command\n");
             });
-            var svcPartial = new ProviderKnowledgeDiscoveryService(runnerPartial);
+            var svcPartial = new ProviderKnowledgeDiscoveryService(runnerPartial, explicitlyApprovedProbeRoots: [_tempRoot]);
             DiscoveredProviderCapabilities capsPartial = await svcPartial.DiscoverCapabilitiesAsync("utavo", fakeExe, forceRefresh: true, ct);
 
             Assert.Equal(DiscoveryCompleteness.PartialDiscovery, capsPartial.Completeness);
@@ -197,7 +197,7 @@ public sealed class R82A2Phase2EntryHardeningTests : IDisposable
 
             // FailedDiscovery (nonzero exit, empty commands) must not poison cache
             var runnerFail = new StubProcessRunner((_, _) => FailResult(1, "boom"));
-            var svcFail = new ProviderKnowledgeDiscoveryService(runnerFail);
+            var svcFail = new ProviderKnowledgeDiscoveryService(runnerFail, explicitlyApprovedProbeRoots: [_tempRoot]);
             DiscoveredProviderCapabilities capsFail = await svcFail.DiscoverCapabilitiesAsync("utavo", fakeExe, forceRefresh: true, ct);
             Assert.Equal(DiscoveryCompleteness.FailedDiscovery, capsFail.Completeness);
             Assert.Equal(0, svcFail.CapabilityCacheCount);
@@ -230,7 +230,7 @@ public sealed class R82A2Phase2EntryHardeningTests : IDisposable
             return OkResult("Commands:\n  status    Check status\n");
         });
 
-        var svc = new ProviderKnowledgeDiscoveryService(runner);
+        var svc = new ProviderKnowledgeDiscoveryService(runner, explicitlyApprovedProbeRoots: [_tempRoot]);
         DiscoveredProviderCapabilities v1 = await svc.DiscoverCapabilitiesAsync("utavo", exePath, forceRefresh: true, ct);
         Assert.NotNull(svc.TryGetCachedCapabilities("utavo", exePath));
         Assert.Equal("utavo 1.0.0", v1.VerifiedVersion);
@@ -281,7 +281,7 @@ public sealed class R82A2Phase2EntryHardeningTests : IDisposable
             return OkResult(isV2 ? "Commands:\n  v2only    V2 command\n" : "Commands:\n  v1only    V1 command\n");
         });
 
-        var svc = new ProviderKnowledgeDiscoveryService(runner);
+        var svc = new ProviderKnowledgeDiscoveryService(runner, explicitlyApprovedProbeRoots: [_tempRoot]);
         await svc.DiscoverCapabilitiesAsync("customh5", exeV1, forceRefresh: true, ct);
         await svc.DiscoverCapabilitiesAsync("customh5", exeV2, forceRefresh: true, ct);
 
@@ -322,8 +322,13 @@ public sealed class R82A2Phase2EntryHardeningTests : IDisposable
         Assert.False(shadowAllowed);
         Assert.Equal("repo_local_shadow_executable", shadowReason);
 
+        bool unverifiedTempAllowed = ProviderKnowledgeDiscoveryService.AuthorizeProviderProbeExecution(
+            "git", trustedExe, allowNonExeShim: false, [repoRoot], out string? unverifiedReason);
+        Assert.False(unverifiedTempAllowed);
+        Assert.Equal("unverified_install_provenance", unverifiedReason);
+
         bool trustedAllowed = ProviderKnowledgeDiscoveryService.AuthorizeProviderProbeExecution(
-            "git", trustedExe, allowNonExeShim: false, [repoRoot], out string? trustedReason);
+            "git", trustedExe, allowNonExeShim: false, [repoRoot], [trustedBin], out string? trustedReason);
         Assert.True(trustedAllowed);
         Assert.Null(trustedReason);
 
@@ -495,7 +500,7 @@ public sealed class R82A2Phase2EntryHardeningTests : IDisposable
             Interlocked.Increment(ref runnerInvocations);
             return new SubprocessResult(0, "{\"commands\":[]}", string.Empty, 1, false, false, false);
         });
-        var discovery = new ProviderKnowledgeDiscoveryService(stubRunner);
+        var discovery = new ProviderKnowledgeDiscoveryService(stubRunner, explicitlyApprovedProbeRoots: [_tempRoot]);
 
         DiscoveredProviderCapabilities blocked = await discovery.DiscoverCapabilitiesAsync(
             "utavo",
@@ -536,7 +541,7 @@ public sealed class R82A2Phase2EntryHardeningTests : IDisposable
                 false,
                 false);
         });
-        var discovery = new ProviderKnowledgeDiscoveryService(stubRunner);
+        var discovery = new ProviderKnowledgeDiscoveryService(stubRunner, explicitlyApprovedProbeRoots: [_tempRoot]);
 
         DiscoveredProviderCapabilities first = await discovery.DiscoverCapabilitiesAsync("utavo", fakeExe, forceRefresh: true, ct);
         Assert.Equal(DiscoveryCompleteness.FailedDiscovery, first.Completeness);
@@ -569,7 +574,7 @@ public sealed class R82A2Phase2EntryHardeningTests : IDisposable
             Interlocked.Increment(ref runnerInvocations);
             return new SubprocessResult(0, "{\"commands\":[]}", string.Empty, 1, false, false, false);
         });
-        var discovery = new ProviderKnowledgeDiscoveryService(stubRunner);
+        var discovery = new ProviderKnowledgeDiscoveryService(stubRunner, explicitlyApprovedProbeRoots: [_tempRoot]);
 
         DiscoveredProviderCapabilities initial = await discovery.DiscoverCapabilitiesAsync(
             "utavo",
@@ -633,7 +638,7 @@ public sealed class R82A2Phase2EntryHardeningTests : IDisposable
             return new SubprocessResult(0, "1.0.0", string.Empty, 1, false, false, false);
         });
 
-        var discovery = new ProviderKnowledgeDiscoveryService(asyncRunner);
+        var discovery = new ProviderKnowledgeDiscoveryService(asyncRunner, explicitlyApprovedProbeRoots: [_tempRoot]);
 
         // Saturate all 3 capability probe slots so the upcoming utavo refresh queues behind _capabilityProbeGate.
         Task<DiscoveredProviderCapabilities> blocker1 = discovery.DiscoverCapabilitiesAsync("git", gitExe, forceRefresh: true, ct);
@@ -701,7 +706,7 @@ public sealed class R82A2Phase2EntryHardeningTests : IDisposable
                 false);
         });
 
-        var discovery = new ProviderKnowledgeDiscoveryService(asyncRunner);
+        var discovery = new ProviderKnowledgeDiscoveryService(asyncRunner, explicitlyApprovedProbeRoots: [_tempRoot]);
 
         Task<DiscoveredProviderCapabilities>? t1 = discovery.ScheduleBackgroundCapabilityReverify("UTAVO", unnormalizedUpperExe, cancellationToken: ct);
         Task<DiscoveredProviderCapabilities>? t2 = discovery.ScheduleBackgroundCapabilityReverify("utavo", lowerExe, cancellationToken: ct);
@@ -759,7 +764,7 @@ public sealed class R82A2Phase2EntryHardeningTests : IDisposable
                 false);
         });
 
-        var discovery = new ProviderKnowledgeDiscoveryService(asyncRunner);
+        var discovery = new ProviderKnowledgeDiscoveryService(asyncRunner, explicitlyApprovedProbeRoots: [_tempRoot]);
 
         Task<DiscoveredProviderCapabilities>? tA = discovery.ScheduleBackgroundCapabilityReverify("utavo", exeA, cancellationToken: ct);
         Task<DiscoveredProviderCapabilities>? tB = discovery.ScheduleBackgroundCapabilityReverify("utavo", exeB, cancellationToken: ct);
@@ -810,7 +815,7 @@ public sealed class R82A2Phase2EntryHardeningTests : IDisposable
                 false));
         });
 
-        var discovery = new ProviderKnowledgeDiscoveryService(asyncRunner);
+        var discovery = new ProviderKnowledgeDiscoveryService(asyncRunner, explicitlyApprovedProbeRoots: [_tempRoot]);
 
         // 1) Cancelled revalidation must clean up _inFlightReverifies
         Task<DiscoveredProviderCapabilities>? cancelledTask = discovery.ScheduleBackgroundCapabilityReverify("utavo", exe, cancellationToken: ct);
