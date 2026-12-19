@@ -1677,7 +1677,12 @@ public partial class MainWindow : Window
                 }
 
                 long? liveAvailableRamMb = SystemResourceProbe.TryGetAvailablePhysicalMemoryMb();
-                IReadOnlyDictionary<string, CommandToolSpec>? liveRuntimeOverrides = _services.ProviderDiscovery.GetCachedToolOverrides();
+                IReadOnlyDictionary<string, CommandToolSpec>? liveRuntimeOverrides =
+                    !string.IsNullOrWhiteSpace(activeTermSessionId) &&
+                    _services.SessionIntelligence.TryGetPreparedSnapshot(activeTermSessionId, out PreparedCompletionSnapshot? preparedAssistantSnap) &&
+                    preparedAssistantSnap?.ProviderCapabilities is not null
+                        ? preparedAssistantSnap.ProviderCapabilities
+                        : _services.ProviderDiscovery.GetSharedDynamicProviderOverlay();
 
                 long requestTrustGen = ticket.Generation;
                 StreamingTrustState beginTrust = StreamingTrustBoundary.BeginExplaining(requestTrustGen);
@@ -2266,7 +2271,12 @@ public partial class MainWindow : Window
         statuses["wctl"] = GuideCatalog.GuideToolStatus.InstalledVerified;
         statuses["workctl"] = GuideCatalog.GuideToolStatus.InstalledVerified;
 
-        IReadOnlyDictionary<string, CommandToolSpec>? discovered = _services.ProviderDiscovery.GetCachedToolOverrides();
+        IReadOnlyDictionary<string, CommandToolSpec>? discovered =
+            _activeTerminalRuntime is not null &&
+            _services.SessionIntelligence.TryGetPreparedSnapshot(_activeTerminalRuntime.SessionId, out PreparedCompletionSnapshot? guidePreparedSnap) &&
+            guidePreparedSnap?.ProviderCapabilities is not null
+                ? guidePreparedSnap.ProviderCapabilities
+                : _services.ProviderDiscovery.GetSharedDynamicProviderOverlay();
         if (discovered is not null)
         {
             foreach ((string key, CommandToolSpec spec) in discovered)
@@ -2300,15 +2310,43 @@ public partial class MainWindow : Window
         OverlaySubtitle.Text = guideCtx.SubtitleText;
         ApplyModuleCategoryHeader("REFERENCE", "AccentNeutralBrush", guideCtx.HeaderContextText);
 
-        IReadOnlyCollection<string>? activeRuntimes = !string.IsNullOrWhiteSpace(guideCtx.ActiveRuntimeFamily)
-            ? [guideCtx.ActiveRuntimeFamily]
+        MultiRuntimeContextEnvelope? runtimeEnvelope = _activeTerminalRuntime is not null
+            ? _services.SessionIntelligence.GetMultiRuntimeContextEnvelope(_activeTerminalRuntime.SessionId)
             : null;
+        PreparedCompletionSnapshot? overlayPreparedSnap = null;
+        if (_activeTerminalRuntime is not null)
+            _services.SessionIntelligence.TryGetPreparedSnapshot(_activeTerminalRuntime.SessionId, out overlayPreparedSnap);
+
+        var activeRuntimeSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        if (!string.IsNullOrWhiteSpace(guideCtx.ActiveRuntimeFamily))
+            activeRuntimeSet.Add(guideCtx.ActiveRuntimeFamily);
+        if (!string.IsNullOrWhiteSpace(runtimeEnvelope?.RuntimeBinding.RuntimeKind))
+            activeRuntimeSet.Add(runtimeEnvelope.RuntimeBinding.RuntimeKind);
+        if (overlayPreparedSnap?.ProjectManifest?.DetectedEcosystems is { Count: > 0 } ecosystems)
+        {
+            foreach (string rf in ecosystems)
+                activeRuntimeSet.Add(rf);
+        }
+        IReadOnlyCollection<string>? activeRuntimes = activeRuntimeSet.Count > 0 ? activeRuntimeSet : null;
         IReadOnlyDictionary<string, GuideCatalog.GuideToolStatus> toolStatuses = BuildGuideToolStatuses();
+        IReadOnlyDictionary<string, CommandToolSpec> dynamicProviders =
+            overlayPreparedSnap?.ProviderCapabilities is not null
+                ? overlayPreparedSnap.ProviderCapabilities
+                : _services.ProviderDiscovery.GetSharedDynamicProviderOverlay();
+        IntelligenceStatusSummary intelStatus = _services.ProviderDiscovery.BuildIntelligenceStatusSummary();
+        OverlaySubtitle.Text = $"{guideCtx.SubtitleText} \u00B7 Intelligence: {intelStatus.StatusLabel}";
+        var tooltipLines = new List<string>(intelStatus.DetailLines);
+        if (activeRuntimeSet.Count > 0)
+            tooltipLines.Add($"Detected runtimes: {string.Join(", ", activeRuntimeSet.OrderBy(r => r, StringComparer.OrdinalIgnoreCase))}");
+        if (!string.IsNullOrWhiteSpace(runtimeEnvelope?.ComponentRoot))
+            tooltipLines.Add($"Component root: {runtimeEnvelope.ComponentRoot}");
+        OverlaySubtitle.ToolTip = string.Join(Environment.NewLine, tooltipLines);
 
         var contextualHits = GuideCatalog.SearchContextual(
             query: string.Empty,
             runtimeFamilies: activeRuntimes,
             toolStatuses: toolStatuses,
+            dynamicProviders: dynamicProviders,
             limit: Math.Max(50, GuideCatalog.All.Count));
 
         IEnumerable<GuideCatalog.ContextualGuideHit> ordered = _learningStore.Enabled
@@ -2827,12 +2865,18 @@ public partial class MainWindow : Window
         // Shared Intelligence Command Knowledge suggestions (read-only copy; never auto-executes).
         if (!string.IsNullOrWhiteSpace(filter) && _effectiveSettings.Intelligence.EnableCommandKnowledge)
         {
+            IReadOnlyDictionary<string, CommandToolSpec> paletteOverrides =
+                _activeTerminalRuntime is not null &&
+                _services.SessionIntelligence.TryGetPreparedSnapshot(_activeTerminalRuntime.SessionId, out PreparedCompletionSnapshot? palettePreparedSnap) &&
+                palettePreparedSnap?.ProviderCapabilities is not null
+                    ? palettePreparedSnap.ProviderCapabilities
+                    : _services.ProviderDiscovery.GetSharedDynamicProviderOverlay();
             var intelResult = _services.SharedIntelligence.SearchCommandPalette(
                 query: filter,
                 terminalCwd: _activeTerminalRuntime?.CurrentWorkingDirectory,
                 activeProjectId: _workspaceEngine.ActiveWorkspace?.ProjectId,
                 knownProjects: null,
-                runtimeOverrides: _services.ProviderDiscovery.GetCachedRuntimeCatalogOverlay(),
+                runtimeOverrides: paletteOverrides,
                 maxItems: 5);
 
             foreach (var cand in intelResult.Candidates)

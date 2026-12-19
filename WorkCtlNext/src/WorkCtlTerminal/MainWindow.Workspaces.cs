@@ -565,6 +565,7 @@ public partial class MainWindow
         buffer.WorkingDirectoryChanged += newCwd =>
         {
             _services.SessionIntelligence.UpdateSessionContext(sessionId, newCwd: newCwd);
+            _services.SessionIntelligence.RequestBackgroundPreparedSnapshotRefresh(sessionId, _services.ProviderDiscovery, warmProviders: false);
             if (_services.SessionIntelligence.TryGetSnapshot(sessionId, out SessionIntelligenceContextSnapshot? updatedSnap) &&
                 updatedSnap is not null)
             {

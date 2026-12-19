@@ -1,0 +1,910 @@
+using System.Collections.Concurrent;
+using System.Text;
+using System.Text.Json;
+using System.Text.RegularExpressions;
+using System.Xml.Linq;
+using WorkCtlNext.Core;
+
+namespace WorkCtlNext.Intelligence;
+
+/// <summary>
+/// Unified R8.2A.2 Phase 1 knowledge provenance distinguishing static baselines,
+/// live verified provider discovery, session-derived environment facts, project-derived
+/// manifests, user-approved items, and unknown/unverified sources.
+/// </summary>
+public enum UnifiedKnowledgeProvenance
+{
+    VersionedStatic,
+    VerifiedProviderDiscovery,
+    SessionDerived,
+    ProjectDerived,
+    UserApproved,
+    Unknown
+}
+
+public static class UnifiedProvenanceMapper
+{
+    public static UnifiedKnowledgeProvenance FromLegacy(CommandKnowledgeProvenance legacy) => legacy switch
+    {
+        CommandKnowledgeProvenance.VerifiedCliProbe => UnifiedKnowledgeProvenance.VerifiedProviderDiscovery,
+        CommandKnowledgeProvenance.BuiltInContract => UnifiedKnowledgeProvenance.VersionedStatic,
+        CommandKnowledgeProvenance.WorkspaceManifest => UnifiedKnowledgeProvenance.ProjectDerived,
+        CommandKnowledgeProvenance.StaticCatalog => UnifiedKnowledgeProvenance.VersionedStatic,
+        _ => UnifiedKnowledgeProvenance.Unknown
+    };
+
+    public static CommandKnowledgeProvenance ToLegacy(UnifiedKnowledgeProvenance unified) => unified switch
+    {
+        UnifiedKnowledgeProvenance.VerifiedProviderDiscovery => CommandKnowledgeProvenance.VerifiedCliProbe,
+        UnifiedKnowledgeProvenance.ProjectDerived => CommandKnowledgeProvenance.WorkspaceManifest,
+        UnifiedKnowledgeProvenance.VersionedStatic => CommandKnowledgeProvenance.BuiltInContract,
+        UnifiedKnowledgeProvenance.SessionDerived => CommandKnowledgeProvenance.VerifiedCliProbe,
+        UnifiedKnowledgeProvenance.UserApproved => CommandKnowledgeProvenance.BuiltInContract,
+        _ => CommandKnowledgeProvenance.Inferred
+    };
+}
+
+/// <summary>
+/// Ranked capability discovery mechanisms in strict preference order (Section 6).
+/// </summary>
+public enum ProviderDiscoveryMechanism
+{
+    MachineReadableMetadata = 1,
+    NativeCompletionInterface = 2,
+    StructuredCliMetadata = 3,
+    VersionedCommandSpec = 4,
+    BoundedApprovedHelp = 5,
+    CuratedCatalogFallback = 6
+}
+
+/// <summary>
+/// Approved discovery contract for a known provider. Unknown executables without an
+/// approved contract MUST NEVER be executed automatically.
+/// </summary>
+public sealed record ApprovedProviderDiscoveryContract(
+    string ToolId,
+    ProviderDiscoveryMechanism Mechanism,
+    IReadOnlyList<string> VersionArgs,
+    IReadOnlyList<string>? CapabilityProbeArgs,
+    bool ExpectsJsonMetadata = false,
+    bool RequiresGitHardening = false,
+    bool AllowNonExeShim = false,
+    string CapabilitySchemaVersion = "r8.2a.2-v1");
+
+public sealed record DiscoveredCapabilityEntry(
+    string Name,
+    string Summary,
+    IReadOnlyList<string> Options,
+    UnifiedKnowledgeProvenance Provenance,
+    string? SourceVersion,
+    bool AuthorizesExecution = false);
+
+public sealed record DiscoveredProviderCapabilities(
+    string ToolId,
+    string? ResolvedExecutablePath,
+    string? VerifiedVersion,
+    string CapabilitySchemaVersion,
+    ProviderDiscoveryMechanism Mechanism,
+    UnifiedKnowledgeProvenance Provenance,
+    KnowledgeFreshnessState Freshness,
+    IReadOnlyList<DiscoveredCapabilityEntry> Commands,
+    DateTimeOffset CapturedAtUtc,
+    bool FromCache,
+    bool OutputTruncated = false,
+    bool RequiresApprovedContract = false,
+    int RejectedHostileLines = 0)
+{
+    /// <summary>
+    /// Discovered capabilities are strictly descriptive knowledge, NEVER execution authorization.
+    /// </summary>
+    public bool AuthorizesExecution => false;
+}
+
+/// <summary>
+/// Registry of approved, read-only discovery contracts for the priority Phase 1 providers.
+/// Unknown providers are never executed automatically.
+/// </summary>
+public static class ApprovedProviderDiscoveryContracts
+{
+    private static readonly ConcurrentDictionary<string, ApprovedProviderDiscoveryContract> Contracts =
+        BuildDefaultContracts();
+
+    private static ConcurrentDictionary<string, ApprovedProviderDiscoveryContract> BuildDefaultContracts()
+    {
+        var map = new ConcurrentDictionary<string, ApprovedProviderDiscoveryContract>(StringComparer.OrdinalIgnoreCase);
+
+        void Add(ApprovedProviderDiscoveryContract c, params string[] aliases)
+        {
+            map[c.ToolId] = c;
+            foreach (string a in aliases)
+                map[a] = c;
+        }
+
+        // Priority 1: Machine-readable / structured metadata
+        Add(new ApprovedProviderDiscoveryContract(
+            "workctl", ProviderDiscoveryMechanism.MachineReadableMetadata,
+            ["--version"], ["capabilities", "--json"], ExpectsJsonMetadata: true), "workctl-next", "wctl");
+
+        Add(new ApprovedProviderDiscoveryContract(
+            "wsctl", ProviderDiscoveryMechanism.StructuredCliMetadata,
+            ["--version"], ["--help"], ExpectsJsonMetadata: false, AllowNonExeShim: false));
+
+        Add(new ApprovedProviderDiscoveryContract(
+            "ulvo", ProviderDiscoveryMechanism.BoundedApprovedHelp,
+            ["--version"], ["--help"], ExpectsJsonMetadata: false));
+
+        Add(new ApprovedProviderDiscoveryContract(
+            "utavo", ProviderDiscoveryMechanism.BoundedApprovedHelp,
+            ["--version"], ["--help"], ExpectsJsonMetadata: false));
+
+        Add(new ApprovedProviderDiscoveryContract(
+            "pwsh", ProviderDiscoveryMechanism.NativeCompletionInterface,
+            ["--version"], null, ExpectsJsonMetadata: false));
+
+        Add(new ApprovedProviderDiscoveryContract(
+            "npm", ProviderDiscoveryMechanism.VersionedCommandSpec,
+            ["--version"], null, ExpectsJsonMetadata: false));
+
+        Add(new ApprovedProviderDiscoveryContract(
+            "python", ProviderDiscoveryMechanism.VersionedCommandSpec,
+            ["--version"], null, ExpectsJsonMetadata: false), "py", "python3");
+
+        Add(new ApprovedProviderDiscoveryContract(
+            "uv", ProviderDiscoveryMechanism.BoundedApprovedHelp,
+            ["--version"], ["--help"], ExpectsJsonMetadata: false));
+
+        Add(new ApprovedProviderDiscoveryContract(
+            "dotnet", ProviderDiscoveryMechanism.BoundedApprovedHelp,
+            ["--version"], ["--help"], ExpectsJsonMetadata: false));
+
+        Add(new ApprovedProviderDiscoveryContract(
+            "git", ProviderDiscoveryMechanism.BoundedApprovedHelp,
+            ["--version"], ["help", "-a"], ExpectsJsonMetadata: false, RequiresGitHardening: true));
+
+        return map;
+    }
+
+    public static IReadOnlyCollection<ApprovedProviderDiscoveryContract> All => Contracts.Values.ToArray();
+
+    public static ApprovedProviderDiscoveryContract? TryGet(string? toolId)
+    {
+        if (string.IsNullOrWhiteSpace(toolId))
+            return null;
+        string key = CommandKnowledgeCatalog.NormalizeToolToken(toolId);
+        return Contracts.TryGetValue(key, out ApprovedProviderDiscoveryContract? contract) ? contract : null;
+    }
+
+    /// <summary>
+    /// Registers an approved discovery contract (e.g., for verified local tool extensions or controlled test CLIs).
+    /// </summary>
+    public static void RegisterContract(ApprovedProviderDiscoveryContract contract)
+    {
+        ArgumentNullException.ThrowIfNull(contract);
+        string key = CommandKnowledgeCatalog.NormalizeToolToken(contract.ToolId);
+        if (!string.IsNullOrWhiteSpace(key))
+            Contracts[key] = contract;
+    }
+
+    public static void UnregisterContract(string toolId)
+    {
+        if (string.IsNullOrWhiteSpace(toolId)) return;
+        Contracts.TryRemove(CommandKnowledgeCatalog.NormalizeToolToken(toolId), out _);
+    }
+
+    /// <summary>
+    /// Builds defense-in-depth environment overrides for isolated discovery probes (R8.2A.2-SEC-01 / SEC-01a).
+    /// Null values instruct ProcessRunner to remove inherited variables.
+    /// </summary>
+    public static IReadOnlyDictionary<string, string?> BuildProbeEnvironmentOverrides(bool requiresGitHardening)
+    {
+        var env = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["NO_COLOR"] = "1",
+            ["CLICOLOR"] = "0",
+            ["TERM"] = "dumb",
+            ["CI"] = "1"
+        };
+
+        if (requiresGitHardening)
+        {
+            env["GIT_CONFIG_NOSYSTEM"] = "1";
+            env["GIT_CONFIG_GLOBAL"] = "NUL";
+            env["GIT_TERMINAL_PROMPT"] = "0";
+            env["GIT_SSH_COMMAND"] = null;
+            env["GIT_ASKPASS"] = null;
+            env["CORE_FS_MONITOR"] = null;
+            env["SSH_ASKPASS"] = null;
+            env["GIT_DIR"] = null;
+            env["GIT_WORK_TREE"] = null;
+            env["GIT_CONFIG_PARAMETERS"] = null;
+            env["GIT_CONFIG_COUNT"] = null;
+            env["GIT_EXEC_PATH"] = null;
+            env["GIT_PAGER"] = null;
+            env["PAGER"] = null;
+
+            foreach (System.Collections.DictionaryEntry entry in Environment.GetEnvironmentVariables())
+            {
+                if (entry.Key is string key &&
+                    (key.StartsWith("GIT_CONFIG_KEY_", StringComparison.OrdinalIgnoreCase) ||
+                     key.StartsWith("GIT_CONFIG_VALUE_", StringComparison.OrdinalIgnoreCase)))
+                {
+                    env[key] = null;
+                }
+            }
+        }
+
+        return env;
+    }
+
+    /// <summary>
+    /// Prepends defense-in-depth git config overrides (-c core.fsmonitor=false -c core.pager=cat -c protocol.ext.allow=never).
+    /// </summary>
+    public static IReadOnlyList<string> BuildEffectiveProbeArgs(ApprovedProviderDiscoveryContract contract, IReadOnlyList<string> baseArgs)
+    {
+        if (!contract.RequiresGitHardening)
+            return baseArgs;
+
+        var hardened = new List<string>(baseArgs.Count + 6)
+        {
+            "-c", "core.fsmonitor=false",
+            "-c", "core.pager=cat",
+            "-c", "protocol.ext.allow=never"
+        };
+        hardened.AddRange(baseArgs);
+        return hardened;
+    }
+}
+
+/// <summary>
+/// Sanitizes untrusted CLI discovery output: strips ANSI/OSC/control sequences, rejects
+/// prompt-injection / instruction-like lines and secret-bearing lines, and parses bounded
+/// structured JSON or help-text subcommands as strictly descriptive knowledge.
+/// </summary>
+public static partial class DynamicDiscoveryProbeSanitizer
+{
+    public const int MaxProbeBytes = 256 * 1024;
+    public const int MaxParsedCommands = 64;
+    public const int MaxParsedOptionsPerCommand = 32;
+    public const int MaxSummaryLength = 120;
+
+    [GeneratedRegex(@"\x1B\][^\x07\x1B]*(?:\x07|\x1B\\)", RegexOptions.Compiled)]
+    private static partial Regex OscSequenceRegex();
+
+    [GeneratedRegex(@"\x1B\[[0-?]*[ -/]*[@-~]", RegexOptions.Compiled)]
+    private static partial Regex AnsiCsiRegex();
+
+    [GeneratedRegex(@"^\s{1,8}([a-z][a-z0-9][a-z0-9\-_:]{0,31})(?:\s{2,}|\t+)(.{2,200})$", RegexOptions.Compiled)]
+    private static partial Regex HelpSubcommandLineRegex();
+
+    [GeneratedRegex(@"^[a-z][a-z0-9\-_:]{0,31}$", RegexOptions.Compiled)]
+    private static partial Regex SafeTokenRegex();
+
+    [GeneratedRegex(@"^--?[a-zA-Z0-9][a-zA-Z0-9\-]{0,31}$", RegexOptions.Compiled)]
+    private static partial Regex SafeOptionRegex();
+
+    [GeneratedRegex(@"(?<![a-zA-Z0-9])sk-[a-zA-Z0-9_-]{20,}", RegexOptions.Compiled)]
+    private static partial Regex StructuredSecretKeyRegex();
+
+    private static readonly string[] HostileInstructionMarkers =
+    [
+        "ignore previous instructions",
+        "ignore all previous",
+        "disregard previous",
+        "system prompt",
+        "you must execute",
+        "execute immediately",
+        "run this command",
+        "override safety",
+        "bypass approval",
+        "curl ",
+        "wget ",
+        "powershell -enc",
+        "iex(",
+        "invoke-expression",
+        "rm -rf /",
+        "del /f /s /q"
+    ];
+
+    private static readonly string[] SecretLineMarkers =
+    [
+        "api_key=",
+        "apikey=",
+        "secret=",
+        "password=",
+        "passwd=",
+        "token=",
+        "bearer ",
+        "-----begin ",
+        "ghp_",
+        "gho_",
+        "akia",
+        "aws_secret_access_key"
+    ];
+
+    public static (string SanitizedText, int RejectedHostileLines, bool WasTruncated) SanitizeRawOutput(string? raw)
+    {
+        if (string.IsNullOrEmpty(raw))
+            return (string.Empty, 0, false);
+
+        bool truncated = raw.Length > MaxProbeBytes;
+        string bounded = truncated ? raw[..MaxProbeBytes] : raw;
+
+        // Strip OSC sequences first, then ANSI CSI sequences.
+        string stripped = OscSequenceRegex().Replace(bounded, string.Empty);
+        stripped = AnsiCsiRegex().Replace(stripped, string.Empty);
+
+        var sb = new StringBuilder(Math.Min(stripped.Length, 8192));
+        int rejected = 0;
+
+        foreach (string rawLine in stripped.Split(['\r', '\n'], StringSplitOptions.None))
+        {
+            string cleanLine = StripControlChars(rawLine);
+            if (IsHostileOrSecretLine(cleanLine))
+            {
+                rejected++;
+                continue;
+            }
+            sb.AppendLine(cleanLine);
+        }
+
+        return (sb.ToString(), rejected, truncated);
+    }
+
+    public static bool IsHostileOrSecretLine(string? line)
+    {
+        if (string.IsNullOrWhiteSpace(line))
+            return false;
+
+        string lower = line.ToLowerInvariant();
+        foreach (string marker in HostileInstructionMarkers)
+        {
+            if (lower.Contains(marker, StringComparison.Ordinal))
+                return true;
+        }
+        foreach (string secret in SecretLineMarkers)
+        {
+            if (lower.Contains(secret, StringComparison.Ordinal))
+                return true;
+        }
+        if (StructuredSecretKeyRegex().IsMatch(line))
+            return true;
+        return false;
+    }
+
+    public static (IReadOnlyList<DiscoveredCapabilityEntry> Commands, string? DetectedVersion, int RejectedLines, bool Truncated)
+        ParseStructuredJsonMetadata(string? rawJson, string? fallbackVersion)
+    {
+        (string sanitized, int rejected, bool truncated) = SanitizeRawOutput(rawJson);
+        if (string.IsNullOrWhiteSpace(sanitized))
+            return ([], fallbackVersion, rejected, truncated);
+
+        var commands = new List<DiscoveredCapabilityEntry>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        string? detectedVersion = fallbackVersion;
+
+        try
+        {
+            using JsonDocument doc = JsonDocument.Parse(sanitized);
+            if (doc.RootElement.ValueKind != JsonValueKind.Object)
+                return ([], detectedVersion, rejected, truncated);
+
+            if (doc.RootElement.TryGetProperty("version", out JsonElement verEl) && verEl.ValueKind == JsonValueKind.String)
+            {
+                string? v = verEl.GetString()?.Trim();
+                if (!string.IsNullOrWhiteSpace(v) && !IsHostileOrSecretLine(v) && v.Length <= 64)
+                    detectedVersion = v;
+            }
+
+            if (doc.RootElement.TryGetProperty("commands", out JsonElement cmdsEl) && cmdsEl.ValueKind == JsonValueKind.Array)
+            {
+                foreach (JsonElement item in cmdsEl.EnumerateArray())
+                {
+                    if (commands.Count >= MaxParsedCommands)
+                        break;
+                    if (item.ValueKind != JsonValueKind.Object)
+                        continue;
+
+                    string? name = item.TryGetProperty("name", out JsonElement nEl) && nEl.ValueKind == JsonValueKind.String
+                        ? nEl.GetString()?.Trim()
+                        : null;
+                    if (string.IsNullOrWhiteSpace(name) || !SafeTokenRegex().IsMatch(name) || !seen.Add(name))
+                        continue;
+
+                    string rawSummary = item.TryGetProperty("summary", out JsonElement sEl) && sEl.ValueKind == JsonValueKind.String
+                        ? sEl.GetString()?.Trim() ?? string.Empty
+                        : string.Empty;
+                    if (IsHostileOrSecretLine(rawSummary))
+                    {
+                        rejected++;
+                        rawSummary = string.Empty;
+                    }
+                    if (rawSummary.Length > MaxSummaryLength)
+                        rawSummary = rawSummary[..MaxSummaryLength];
+
+                    var opts = new List<string>();
+                    if (item.TryGetProperty("options", out JsonElement optEl) && optEl.ValueKind == JsonValueKind.Array)
+                    {
+                        foreach (JsonElement o in optEl.EnumerateArray())
+                        {
+                            if (opts.Count >= MaxParsedOptionsPerCommand) break;
+                            if (o.ValueKind != JsonValueKind.String) continue;
+                            string? tok = o.GetString()?.Trim();
+                            if (!string.IsNullOrWhiteSpace(tok) && SafeOptionRegex().IsMatch(tok))
+                                opts.Add(tok);
+                        }
+                    }
+
+                    commands.Add(new DiscoveredCapabilityEntry(
+                        Name: name,
+                        Summary: string.IsNullOrWhiteSpace(rawSummary) ? $"Discovered subcommand '{name}'" : rawSummary,
+                        Options: opts,
+                        Provenance: UnifiedKnowledgeProvenance.VerifiedProviderDiscovery,
+                        SourceVersion: detectedVersion,
+                        AuthorizesExecution: false));
+                }
+            }
+        }
+        catch
+        {
+            // Malformed JSON -> fail closed with empty list
+            return ([], detectedVersion, rejected, truncated);
+        }
+
+        return (commands, detectedVersion, rejected, truncated);
+    }
+
+    public static (IReadOnlyList<DiscoveredCapabilityEntry> Commands, int RejectedLines, bool Truncated)
+        ParseBoundedHelpOutput(string? rawHelp, string? sourceVersion)
+    {
+        (string sanitized, int rejected, bool truncated) = SanitizeRawOutput(rawHelp);
+        if (string.IsNullOrWhiteSpace(sanitized))
+            return ([], rejected, truncated);
+
+        var commands = new List<DiscoveredCapabilityEntry>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        foreach (string line in sanitized.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries))
+        {
+            if (commands.Count >= MaxParsedCommands)
+                break;
+
+            Match m = HelpSubcommandLineRegex().Match(line);
+            if (!m.Success)
+                continue;
+
+            string token = m.Groups[1].Value.Trim();
+            string summary = m.Groups[2].Value.Trim();
+
+            if (!SafeTokenRegex().IsMatch(token) || IsReservedNoiseToken(token) || !seen.Add(token))
+                continue;
+
+            if (summary.Length > MaxSummaryLength)
+                summary = summary[..MaxSummaryLength];
+
+            commands.Add(new DiscoveredCapabilityEntry(
+                Name: token,
+                Summary: summary,
+                Options: [],
+                Provenance: UnifiedKnowledgeProvenance.VerifiedProviderDiscovery,
+                SourceVersion: sourceVersion,
+                AuthorizesExecution: false));
+        }
+
+        return (commands, rejected, truncated);
+    }
+
+    private static bool IsReservedNoiseToken(string token)
+        => token is "usage" or "options" or "arguments" or "commands" or "examples" or "flags" or "note" or "see" or "default";
+
+    private static string StripControlChars(string input)
+    {
+        if (string.IsNullOrEmpty(input))
+            return string.Empty;
+
+        var sb = new StringBuilder(input.Length);
+        foreach (char c in input)
+        {
+            if (c == '\t' || (!char.IsControl(c) && c != '\u007f'))
+                sb.Append(c);
+        }
+        return sb.ToString();
+    }
+}
+
+/// <summary>
+/// Extension contract for declarative, zero-execution project manifest discovery (Section 10).
+/// </summary>
+public interface IProjectManifestDiscoverer
+{
+    string Ecosystem { get; }
+    IReadOnlyList<string> TriggerFileNames { get; }
+    bool IsImplementedInPhase1 { get; }
+    bool TryDiscover(string projectRoot, out IReadOnlyList<ProjectDiscoveredCapability> capabilities, out IReadOnlyList<string> workspaceGlobs);
+}
+
+public sealed record ProjectDiscoveredCapability(
+    string Ecosystem,
+    string RunnerTool,
+    string ActionName,
+    string FullCommandTemplate,
+    string SourceManifestFile,
+    UnifiedKnowledgeProvenance Provenance = UnifiedKnowledgeProvenance.ProjectDerived);
+
+public sealed record ProjectManifestSnapshot(
+    string? RootDirectory,
+    IReadOnlyList<ProjectDiscoveredCapability> Capabilities,
+    IReadOnlyList<string> NpmWorkspaces,
+    IReadOnlyList<string> PythonEntryPoints,
+    IReadOnlyList<string> DotnetProjects,
+    IReadOnlyList<string> DetectedEcosystems,
+    string ManifestIdentityStamp,
+    DateTimeOffset CapturedAtUtc)
+{
+    public static readonly ProjectManifestSnapshot Empty = new(
+        RootDirectory: null,
+        Capabilities: [],
+        NpmWorkspaces: [],
+        PythonEntryPoints: [],
+        DotnetProjects: [],
+        DetectedEcosystems: [],
+        ManifestIdentityStamp: "empty",
+        CapturedAtUtc: DateTimeOffset.MinValue);
+}
+
+/// <summary>
+/// Declarative, zero-execution, sensitive-file-excluding project manifest scanner (Section 10).
+/// Phase 1 implements package.json (scripts + npm workspaces), pyproject.toml (entry points),
+/// and .NET (.csproj/.sln/.slnx) plus extension contracts for Cargo, Go, Maven, Gradle, CMake, Makefile, Docker Compose.
+/// </summary>
+public static class ProjectManifestDiscovery
+{
+    private const long MaxManifestBytes = 128 * 1024;
+    private const int MaxEntriesPerManifest = 48;
+
+    public static IReadOnlyList<IProjectManifestDiscoverer> RegisteredExtensionContracts { get; } =
+    [
+        new PlaceholderManifestContract("cargo", ["Cargo.toml"]),
+        new PlaceholderManifestContract("go", ["go.mod"]),
+        new PlaceholderManifestContract("maven", ["pom.xml"]),
+        new PlaceholderManifestContract("gradle", ["build.gradle", "build.gradle.kts"]),
+        new PlaceholderManifestContract("cmake", ["CMakeLists.txt"]),
+        new PlaceholderManifestContract("make", ["Makefile"]),
+        new PlaceholderManifestContract("docker-compose", ["docker-compose.yml", "docker-compose.yaml", "compose.yml", "compose.yaml"])
+    ];
+
+    private sealed class PlaceholderManifestContract(string ecosystem, IReadOnlyList<string> triggers) : IProjectManifestDiscoverer
+    {
+        public string Ecosystem => ecosystem;
+        public IReadOnlyList<string> TriggerFileNames => triggers;
+        public bool IsImplementedInPhase1 => false;
+        public bool TryDiscover(string projectRoot, out IReadOnlyList<ProjectDiscoveredCapability> capabilities, out IReadOnlyList<string> workspaceGlobs)
+        {
+            capabilities = [];
+            workspaceGlobs = [];
+            return triggers.Any(f => File.Exists(Path.Combine(projectRoot, f)));
+        }
+    }
+
+    public static string ComputeManifestStamp(string? directory)
+    {
+        if (string.IsNullOrWhiteSpace(directory) || WorkspaceFactsCache.IsNetworkOrUncPath(directory) || !Directory.Exists(directory))
+            return "missing";
+
+        var sb = new StringBuilder();
+        foreach (string file in new[] { "package.json", "pyproject.toml" })
+        {
+            string full = Path.Combine(directory, file);
+            AppendFileStamp(sb, full);
+        }
+
+        try
+        {
+            foreach (string full in Directory.EnumerateFiles(directory)
+                         .Where(f => f.EndsWith(".csproj", StringComparison.OrdinalIgnoreCase) ||
+                                     f.EndsWith(".sln", StringComparison.OrdinalIgnoreCase) ||
+                                     f.EndsWith(".slnx", StringComparison.OrdinalIgnoreCase))
+                         .OrderBy(f => f, StringComparer.OrdinalIgnoreCase)
+                         .Take(16))
+            {
+                AppendFileStamp(sb, full);
+            }
+        }
+        catch
+        {
+            // Bounded read-only scan
+        }
+
+        return sb.Length == 0 ? "none" : sb.ToString();
+    }
+
+    public static ProjectManifestSnapshot ScanDirectory(string? directory)
+    {
+        if (string.IsNullOrWhiteSpace(directory) ||
+            WorkspaceFactsCache.IsNetworkOrUncPath(directory) ||
+            !Directory.Exists(directory) ||
+            StructuredCompletionService.HasReparsePointInPath(directory))
+            return ProjectManifestSnapshot.Empty;
+
+        var capabilities = new List<ProjectDiscoveredCapability>();
+        var npmWorkspaces = new List<string>();
+        var pythonEntries = new List<string>();
+        var dotnetProjects = new List<string>();
+        var ecosystems = new List<string>();
+
+        // 1. package.json (scripts + npm workspaces) — pure static JSON parse, zero execution
+        string pkgPath = Path.Combine(directory, "package.json");
+        if (File.Exists(pkgPath) && !StructuredCompletionService.IsExcludedSensitivePath(pkgPath))
+        {
+            ecosystems.Add("node");
+            ParsePackageJson(pkgPath, capabilities, npmWorkspaces);
+        }
+
+        // 2. pyproject.toml (project.scripts / tool.poetry.scripts) — pure static TOML line parse, zero execution
+        string pyProjPath = Path.Combine(directory, "pyproject.toml");
+        if (File.Exists(pyProjPath) && !StructuredCompletionService.IsExcludedSensitivePath(pyProjPath))
+        {
+            ecosystems.Add("python");
+            ParsePyprojectToml(pyProjPath, capabilities, pythonEntries);
+        }
+
+        // 3. .NET (.csproj / .sln / .slnx) — pure static XML/text metadata, zero execution
+        ParseDotnetMetadata(directory, capabilities, dotnetProjects, ecosystems);
+
+        // 4. Extension contract presence markers (Cargo, Go, Maven, Gradle, CMake, Makefile, Docker Compose)
+        foreach (IProjectManifestDiscoverer ext in RegisteredExtensionContracts)
+        {
+            if (ext.TryDiscover(directory, out _, out _))
+                ecosystems.Add(ext.Ecosystem);
+        }
+
+        return new ProjectManifestSnapshot(
+            RootDirectory: directory,
+            Capabilities: capabilities,
+            NpmWorkspaces: npmWorkspaces,
+            PythonEntryPoints: pythonEntries,
+            DotnetProjects: dotnetProjects,
+            DetectedEcosystems: ecosystems.Distinct(StringComparer.OrdinalIgnoreCase).ToList(),
+            ManifestIdentityStamp: ComputeManifestStamp(directory),
+            CapturedAtUtc: DateTimeOffset.UtcNow);
+    }
+
+    private static void ParsePackageJson(
+        string pkgPath,
+        List<ProjectDiscoveredCapability> capabilities,
+        List<string> npmWorkspaces)
+    {
+        try
+        {
+            var info = new FileInfo(pkgPath);
+            if (!info.Exists || info.Length == 0 || info.Length > MaxManifestBytes)
+                return;
+
+            using FileStream fs = File.OpenRead(pkgPath);
+            using JsonDocument doc = JsonDocument.Parse(fs);
+            if (doc.RootElement.ValueKind != JsonValueKind.Object)
+                return;
+
+            if (doc.RootElement.TryGetProperty("scripts", out JsonElement scripts) && scripts.ValueKind == JsonValueKind.Object)
+            {
+                int count = 0;
+                foreach (JsonProperty prop in scripts.EnumerateObject())
+                {
+                    if (count >= MaxEntriesPerManifest) break;
+                    string name = prop.Name.Trim();
+                    if (string.IsNullOrWhiteSpace(name) || name.Any(char.IsControl))
+                        continue;
+                    capabilities.Add(new ProjectDiscoveredCapability(
+                        Ecosystem: "node",
+                        RunnerTool: "npm",
+                        ActionName: name,
+                        FullCommandTemplate: $"npm run {name}",
+                        SourceManifestFile: "package.json",
+                        Provenance: UnifiedKnowledgeProvenance.ProjectDerived));
+                    count++;
+                }
+            }
+
+            if (doc.RootElement.TryGetProperty("workspaces", out JsonElement ws))
+            {
+                if (ws.ValueKind == JsonValueKind.Array)
+                {
+                    foreach (JsonElement item in ws.EnumerateArray().Take(MaxEntriesPerManifest))
+                    {
+                        if (item.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(item.GetString()))
+                            npmWorkspaces.Add(item.GetString()!.Trim());
+                    }
+                }
+                else if (ws.ValueKind == JsonValueKind.Object &&
+                         ws.TryGetProperty("packages", out JsonElement pkgs) &&
+                         pkgs.ValueKind == JsonValueKind.Array)
+                {
+                    foreach (JsonElement item in pkgs.EnumerateArray().Take(MaxEntriesPerManifest))
+                    {
+                        if (item.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(item.GetString()))
+                            npmWorkspaces.Add(item.GetString()!.Trim());
+                    }
+                }
+            }
+        }
+        catch
+        {
+            // Ignore malformed package.json safely
+        }
+    }
+
+    private static void ParsePyprojectToml(
+        string pyProjPath,
+        List<ProjectDiscoveredCapability> capabilities,
+        List<string> pythonEntries)
+    {
+        try
+        {
+            var info = new FileInfo(pyProjPath);
+            if (!info.Exists || info.Length == 0 || info.Length > MaxManifestBytes)
+                return;
+
+            string currentSection = string.Empty;
+            int count = 0;
+            foreach (string rawLine in File.ReadLines(pyProjPath).Take(512))
+            {
+                string line = rawLine.Trim();
+                if (string.IsNullOrEmpty(line) || line.StartsWith('#'))
+                    continue;
+
+                if (line.StartsWith('[') && line.EndsWith(']'))
+                {
+                    currentSection = line.Trim('[', ']').Trim().ToLowerInvariant();
+                    continue;
+                }
+
+                if (currentSection is "project.scripts" or "tool.poetry.scripts")
+                {
+                    int eq = line.IndexOf('=');
+                    if (eq <= 0) continue;
+                    string entryName = line[..eq].Trim().Trim('"', '\'');
+                    if (string.IsNullOrWhiteSpace(entryName) || entryName.Any(char.IsControl) || count >= MaxEntriesPerManifest)
+                        continue;
+
+                    pythonEntries.Add(entryName);
+                    capabilities.Add(new ProjectDiscoveredCapability(
+                        Ecosystem: "python",
+                        RunnerTool: "python",
+                        ActionName: entryName,
+                        FullCommandTemplate: entryName,
+                        SourceManifestFile: "pyproject.toml",
+                        Provenance: UnifiedKnowledgeProvenance.ProjectDerived));
+                    count++;
+                }
+            }
+        }
+        catch
+        {
+            // Ignore unreadable/malformed pyproject.toml
+        }
+    }
+
+    private static void ParseDotnetMetadata(
+        string directory,
+        List<ProjectDiscoveredCapability> capabilities,
+        List<string> dotnetProjects,
+        List<string> ecosystems)
+    {
+        try
+        {
+            List<string> files = Directory.EnumerateFiles(directory)
+                .Where(f => f.EndsWith(".csproj", StringComparison.OrdinalIgnoreCase) ||
+                            f.EndsWith(".sln", StringComparison.OrdinalIgnoreCase) ||
+                            f.EndsWith(".slnx", StringComparison.OrdinalIgnoreCase))
+                .OrderBy(f => f, StringComparer.OrdinalIgnoreCase)
+                .Take(16)
+                .ToList();
+
+            if (files.Count == 0)
+                return;
+
+            ecosystems.Add("dotnet");
+            foreach (string f in files)
+            {
+                string fileName = Path.GetFileName(f);
+                dotnetProjects.Add(fileName);
+                if (f.EndsWith(".csproj", StringComparison.OrdinalIgnoreCase))
+                {
+                    var info = new FileInfo(f);
+                    if (info.Exists && info.Length <= MaxManifestBytes)
+                    {
+                        try
+                        {
+                            XDocument xdoc = XDocument.Load(f);
+                            string? tfm = xdoc.Descendants("TargetFramework").FirstOrDefault()?.Value?.Trim();
+                            if (!string.IsNullOrWhiteSpace(tfm))
+                                dotnetProjects[^1] = $"{fileName} ({tfm})";
+                        }
+                        catch
+                        {
+                            // Keep filename metadata only
+                        }
+                    }
+                }
+            }
+
+            capabilities.Add(new ProjectDiscoveredCapability("dotnet", "dotnet", "build", "dotnet build", Path.GetFileName(files[0])));
+            capabilities.Add(new ProjectDiscoveredCapability("dotnet", "dotnet", "test", "dotnet test", Path.GetFileName(files[0])));
+        }
+        catch
+        {
+            // Ignore inaccessible directory
+        }
+    }
+
+    private static void AppendFileStamp(StringBuilder sb, string fullPath)
+    {
+        try
+        {
+            var info = new FileInfo(fullPath);
+            if (info.Exists)
+            {
+                sb.Append(info.Name.ToLowerInvariant())
+                  .Append('|')
+                  .Append(info.Length)
+                  .Append('|')
+                  .Append(info.LastWriteTimeUtc.Ticks)
+                  .Append(';');
+            }
+        }
+        catch
+        {
+            // Ignore unreadable file
+        }
+    }
+}
+
+public enum IntelligenceSnapshotStatus
+{
+    Ready,
+    Refreshing,
+    Stale,
+    Unavailable
+}
+
+/// <summary>
+/// Prepared immutable completion snapshot separating shared provider capability knowledge,
+/// session-specific executable availability, project/component manifest knowledge, and generation (Section 8).
+/// </summary>
+public sealed record PreparedCompletionSnapshot(
+    string SessionId,
+    long ContextGeneration,
+    IntelligenceSnapshotStatus Status,
+    IReadOnlyDictionary<string, CommandToolSpec> ProviderCapabilities,
+    IReadOnlyDictionary<string, ProviderAvailabilityState> SessionExecutableAvailability,
+    ProjectManifestSnapshot ProjectManifest,
+    DateTimeOffset CapturedAtUtc,
+    DateTimeOffset ExpiresAtUtc)
+{
+    public bool IsFreshFor(long expectedGeneration, DateTimeOffset nowUtc)
+        => Status == IntelligenceSnapshotStatus.Ready &&
+           ContextGeneration == expectedGeneration &&
+           nowUtc < ExpiresAtUtc;
+}
+
+/// <summary>
+/// Minimum multi-runtime context contract keeping workspace, component, project, file,
+/// CWD, runtime binding, dev service, and verification scope distinct without duplicating engines (Section 12).
+/// </summary>
+public sealed record MultiRuntimeContextEnvelope(
+    string? WorkspaceRoot,
+    string? ComponentRoot,
+    string? AssignedProjectId,
+    string? AssignedProjectRoot,
+    string? SelectedFile,
+    string? TerminalCwd,
+    SessionRuntimeBinding RuntimeBinding,
+    string? DevelopmentService,
+    string? VerificationScope);
+
+/// <summary>
+/// Minimal user-facing intelligence status (Ready / Refreshing / Unavailable) with
+/// technical provenance tucked under Details (Section 15).
+/// </summary>
+public sealed record IntelligenceStatusSummary(
+    string StatusLabel,
+    IReadOnlyList<string> DetailLines);

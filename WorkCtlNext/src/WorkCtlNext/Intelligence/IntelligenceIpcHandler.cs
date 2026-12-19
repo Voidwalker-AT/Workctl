@@ -212,6 +212,16 @@ public sealed class IntelligenceIpcHandler : IWorkCtlLiveCommandHost
                 }
             }
 
+            if (!string.IsNullOrWhiteSpace(effectiveCwd))
+            {
+                SessionWorkspaceFacts? warmCachedFacts = _registry.FactsCache.TryGetCached(effectiveCwd);
+                if (warmCachedFacts is not null &&
+                    (effectiveFacts is null || warmCachedFacts.CapturedAtUtc > effectiveFacts.CapturedAtUtc))
+                {
+                    effectiveFacts = warmCachedFacts;
+                }
+            }
+
             // Authoritative project & UTAVO mapping without arbitrary first-project fallback (R7.3A).
             AuthoritativeProjectMapping mapping = SessionIntelligenceRegistry.ResolveAuthoritativeProjectMapping(
                 effectiveCwd,
@@ -236,13 +246,66 @@ public sealed class IntelligenceIpcHandler : IWorkCtlLiveCommandHost
 
             IntelligenceSettings settings = _getSettings();
 
-            // Fail closed on session PATH: when EffectivePath is explicitly set (including empty string ""),
-            // compute the session-scoped overlay strictly against that PATH rather than falling back globally.
-            IReadOnlyDictionary<string, CommandToolSpec>? runtimeOverrides = _discovery is not null
-                ? (snapshot.EffectivePath is not null
-                    ? _registry.GetOrComputeSessionToolOverlay(snapshot.SessionId, _discovery)
-                    : _discovery.GetCachedRuntimeCatalogOverlay())
-                : null;
+            // Authoritative hot-path composition (B1): consume immutable PreparedCompletionSnapshot
+            // with zero synchronous PATH scan, subprocess, manifest parse, repo scan, or AI call.
+            IReadOnlyDictionary<string, CommandToolSpec>? runtimeOverrides = null;
+            if (_registry.TryGetPreparedSnapshot(snapshot.SessionId, snapshot.ContextGeneration, out PreparedCompletionSnapshot? prepared) &&
+                prepared is not null)
+            {
+                runtimeOverrides = prepared.ProviderCapabilities;
+                if (string.Equals(effectiveCwd, snapshot.TerminalCwd, StringComparison.OrdinalIgnoreCase) &&
+                    (prepared.ProjectManifest.DetectedEcosystems.Count > 0 ||
+                     prepared.ProjectManifest.Capabilities.Count > 0 ||
+                     effectiveFacts.ManifestSnapshot is not null ||
+                     effectiveFacts.HasNodeProject))
+                {
+                    bool effectiveManifestIsFresher =
+                        effectiveFacts.ManifestSnapshot is not null &&
+                        effectiveFacts.CapturedAtUtc > prepared.CapturedAtUtc &&
+                        !string.Equals(
+                            effectiveFacts.ManifestSnapshot.ManifestIdentityStamp,
+                            prepared.ProjectManifest.ManifestIdentityStamp,
+                            StringComparison.Ordinal);
+
+                    if (effectiveManifestIsFresher)
+                    {
+                        // Never revert a fresher workspace manifest scan back to an older prepared snapshot;
+                        // trigger a non-blocking background refresh so the prepared snapshot converges.
+                        if (_discovery is not null)
+                            _registry.RequestBackgroundPreparedSnapshotRefresh(snapshot.SessionId, _discovery, warmProviders: false);
+                    }
+                    else
+                    {
+                        string[] refreshedNpmActions = prepared.ProjectManifest.Capabilities
+                            .Where(c => string.Equals(c.RunnerTool, "npm", StringComparison.OrdinalIgnoreCase))
+                            .Select(c => c.ActionName)
+                            .Distinct(StringComparer.OrdinalIgnoreCase)
+                            .ToArray();
+                        effectiveFacts = effectiveFacts with
+                        {
+                            ManifestSnapshot = prepared.ProjectManifest,
+                            DeclaredActions = refreshedNpmActions
+                        };
+                    }
+                }
+            }
+            else if (_discovery is not null)
+            {
+                // Snapshot missing or expired: schedule non-blocking bounded refresh off the hot path.
+                _registry.RequestBackgroundPreparedSnapshotRefresh(snapshot.SessionId, _discovery, warmProviders: false);
+
+                if (snapshot.EffectivePath is not null &&
+                    _registry.TryGetCachedSessionToolOverlay(snapshot.SessionId, snapshot.ContextGeneration, out var cachedOverlay))
+                {
+                    runtimeOverrides = cachedOverlay;
+                }
+                else
+                {
+                    // Never run synchronous PATH scan on hot path, and never promote global provider overlay
+                    // as actionable when session PATH is unknown or session overlay is unavailable.
+                    runtimeOverrides = ProviderKnowledgeDiscoveryService.FailClosedUnavailableOverlay;
+                }
+            }
 
             var compReq = new StructuredCompletionRequest(
                 CommandBuffer: buffer,

@@ -64,7 +64,8 @@ public sealed record SessionWorkspaceFacts(
     bool HasPythonProject,
     bool HasNodeProject,
     IReadOnlyList<string> DeclaredActions,
-    DateTimeOffset CapturedAtUtc)
+    DateTimeOffset CapturedAtUtc,
+    ProjectManifestSnapshot? ManifestSnapshot = null)
 {
     public static readonly SessionWorkspaceFacts Empty = new(
         RootDirectory: null,
@@ -77,7 +78,8 @@ public sealed record SessionWorkspaceFacts(
         HasPythonProject: false,
         HasNodeProject: false,
         DeclaredActions: [],
-        CapturedAtUtc: DateTimeOffset.MinValue);
+        CapturedAtUtc: DateTimeOffset.MinValue,
+        ManifestSnapshot: ProjectManifestSnapshot.Empty);
 }
 
 /// <summary>
@@ -155,7 +157,12 @@ public sealed class WorkspaceFactsCache
         string key = NormalizeKey(directory);
         DateTimeOffset now = DateTimeOffset.UtcNow;
         if (_cache.TryGetValue(key, out CacheItem? existing) && now < existing.ExpiresAtUtc)
-            return existing.Facts;
+        {
+            string currentStamp = ProjectManifestDiscovery.ComputeManifestStamp(key);
+            string cachedStamp = existing.Facts.ManifestSnapshot?.ManifestIdentityStamp ?? "missing";
+            if (string.Equals(currentStamp, cachedStamp, StringComparison.Ordinal))
+                return existing.Facts;
+        }
 
         SessionWorkspaceFacts scanned = ScanDirectoryBounded(key, cancellationToken);
         _cache[key] = new CacheItem(scanned, now.Add(_ttl));
@@ -329,6 +336,7 @@ public sealed class WorkspaceFactsCache
                 if (cancellationToken.IsCancellationRequested || ++probed > MaxProjectProbeEntries)
                     break;
                 if (entry.EndsWith(".sln", StringComparison.OrdinalIgnoreCase) ||
+                    entry.EndsWith(".slnx", StringComparison.OrdinalIgnoreCase) ||
                     entry.EndsWith(".csproj", StringComparison.OrdinalIgnoreCase))
                 {
                     hasDotnet = true;
@@ -339,9 +347,13 @@ public sealed class WorkspaceFactsCache
             (bool hasGit, bool isWorktree, string? currentBranch, List<string> branches) =
                 ReadGitMetadataBounded(fullDir, cancellationToken);
 
-            List<string> actions = hasNode
-                ? ReadNpmScriptsBounded(packageJsonPath, cancellationToken)
-                : [];
+            ProjectManifestSnapshot manifest = ProjectManifestDiscovery.ScanDirectory(fullDir);
+            List<string> actions = manifest.Capabilities
+                .Where(c => string.Equals(c.RunnerTool, "npm", StringComparison.OrdinalIgnoreCase))
+                .Select(c => c.ActionName)
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .Take(MaxDeclaredActions)
+                .ToList();
 
             return new SessionWorkspaceFacts(
                 RootDirectory: fullDir,
@@ -354,7 +366,8 @@ public sealed class WorkspaceFactsCache
                 HasPythonProject: hasPython,
                 HasNodeProject: hasNode,
                 DeclaredActions: actions,
-                CapturedAtUtc: DateTimeOffset.UtcNow);
+                CapturedAtUtc: DateTimeOffset.UtcNow,
+                ManifestSnapshot: manifest);
         }
         catch
         {
@@ -572,6 +585,7 @@ public sealed class SessionIntelligenceRegistry
         public required byte[] TokenBytes { get; init; }
         public required string TokenString { get; init; }
         public volatile SessionIntelligenceContextSnapshot Snapshot = null!;
+        public volatile PreparedCompletionSnapshot? PreparedSnapshot;
         public object OutcomeLock { get; } = new();
         public LinkedList<CommandOutcomeAssessment> RecentOutcomes { get; } = new();
         public CommandExecutionStartContext? ActiveCommandStart;
@@ -701,6 +715,7 @@ public sealed class SessionIntelligenceRegistry
                 UpdatedAtUtc = DateTimeOffset.UtcNow
             };
             entry.Snapshot = updated;
+            entry.PreparedSnapshot = null; // Invalidate prepared snapshot on generation change
             return updated;
         }
     }
@@ -863,10 +878,47 @@ public sealed class SessionIntelligenceRegistry
                 ContextGeneration = entry.Snapshot.ContextGeneration + 1,
                 UpdatedAtUtc = DateTimeOffset.UtcNow
             };
+            entry.PreparedSnapshot = null; // Invalidate prepared snapshot on EffectivePath change (B2/M5)
         }
 
         _sessionOverlays.TryRemove(key, out _);
         return true;
+    }
+
+    /// <summary>
+    /// Pure O(1) in-memory lookup of a previously computed session overlay without triggering any
+    /// synchronous PATH scan or disk I/O (safe for hot IPC completion paths).
+    /// </summary>
+    public bool TryGetCachedSessionToolOverlay(
+        string? sessionId,
+        long expectedGeneration,
+        out IReadOnlyDictionary<string, CommandToolSpec>? overlay)
+    {
+        overlay = null;
+        if (string.IsNullOrWhiteSpace(sessionId))
+            return false;
+
+        string key = sessionId.Trim();
+        if (!_sessions.TryGetValue(key, out SessionEntry? entry) || !entry.Snapshot.IsAlive)
+            return false;
+
+        SessionIntelligenceContextSnapshot snap = entry.Snapshot;
+        if (expectedGeneration > 0 && snap.ContextGeneration != expectedGeneration)
+            return false;
+
+        if (snap.EffectivePath is null)
+            return false;
+
+        string effectivePath = snap.EffectivePath;
+        if (_sessionOverlays.TryGetValue(key, out CachedSessionOverlay? cached) &&
+            cached.ContextGeneration == snap.ContextGeneration &&
+            string.Equals(cached.EffectivePath, effectivePath, StringComparison.Ordinal) &&
+            (DateTimeOffset.UtcNow - cached.CapturedAtUtc) < TimeSpan.FromMinutes(2))
+        {
+            overlay = cached.Overlay;
+            return true;
+        }
+        return false;
     }
 
     public IReadOnlyDictionary<string, CommandToolSpec> GetOrComputeSessionToolOverlay(
@@ -909,27 +961,57 @@ public sealed class SessionIntelligenceRegistry
         return computed;
     }
 
+    private readonly ConcurrentDictionary<string, byte> _inFlightSnapshotRefreshes = new(StringComparer.OrdinalIgnoreCase);
+
     /// <summary>
-    /// Pre-warms the session-PATH-scoped catalog overlay off the keystroke hot path so the
-    /// very first completion/predictor query returns within the strict IPC deadline.
+    /// Non-blocking, coalesced background refresh of a session's immutable PreparedCompletionSnapshot
+    /// (and optional bounded warmup of approved provider capabilities off the keystroke/UI hot path).
     /// </summary>
-    public void WarmSessionToolOverlayAsync(string? sessionId, ProviderKnowledgeDiscoveryService? discovery)
+    public bool RequestBackgroundPreparedSnapshotRefresh(
+        string? sessionId,
+        ProviderKnowledgeDiscoveryService? discovery,
+        bool warmProviders = false)
     {
         if (string.IsNullOrWhiteSpace(sessionId) || discovery is null)
-            return;
+            return false;
 
         string key = sessionId.Trim();
-        _ = Task.Run(() =>
+        if (!_sessions.TryGetValue(key, out SessionEntry? entry) || !entry.Snapshot.IsAlive)
+            return false;
+
+        if (!_inFlightSnapshotRefreshes.TryAdd(key, 0))
+            return false;
+
+        string? sessionPath = entry.Snapshot.EffectivePath;
+        _ = Task.Run(async () =>
         {
             try
             {
-                GetOrComputeSessionToolOverlay(key, discovery);
+                if (warmProviders)
+                {
+                    await discovery.WarmApprovedProvidersAsync(sessionPath).ConfigureAwait(false);
+                }
+                await RefreshPreparedSnapshotAsync(key, discovery).ConfigureAwait(false);
             }
             catch
             {
-                // Best-effort pre-warm; hot path safely recomputes if needed.
+                // Best-effort background refresh; hot path handles missing snapshot safely.
+            }
+            finally
+            {
+                _inFlightSnapshotRefreshes.TryRemove(key, out _);
             }
         });
+        return true;
+    }
+
+    /// <summary>
+    /// Pre-warms the session-PATH-scoped catalog overlay and immutable PreparedCompletionSnapshot
+    /// off the keystroke hot path so completion/predictor queries return within the strict IPC deadline.
+    /// </summary>
+    public void WarmSessionToolOverlayAsync(string? sessionId, ProviderKnowledgeDiscoveryService? discovery)
+    {
+        RequestBackgroundPreparedSnapshotRefresh(sessionId, discovery, warmProviders: true);
     }
 
     public void UnregisterSession(string? sessionId)
@@ -950,6 +1032,7 @@ public sealed class SessionIntelligenceRegistry
                     UpdatedAtUtc = DateTimeOffset.UtcNow
                 };
                 entry.ActiveCommandStart = null;
+                entry.PreparedSnapshot = null;
                 entry.RecentOutcomes.Clear();
             }
         }
@@ -1101,6 +1184,157 @@ public sealed class SessionIntelligenceRegistry
     }
 
     public int ActiveSessionCount => _sessions.Count;
+
+    /// <summary>
+    /// Zero-spawn, O(1) hot-path lookup of a session's prepared immutable completion snapshot (Section 8).
+    /// Returns true ONLY when the session is alive, has a prepared snapshot, matches expectedGeneration,
+    /// and has not expired. Otherwise returns false so callers abstain and schedule bounded refresh.
+    /// </summary>
+    public bool TryGetPreparedSnapshot(
+        string? sessionId,
+        out PreparedCompletionSnapshot? prepared)
+        => TryGetPreparedSnapshot(sessionId, 0, out prepared);
+
+    public bool TryGetPreparedSnapshot(
+        string? sessionId,
+        long expectedGeneration,
+        out PreparedCompletionSnapshot? prepared)
+    {
+        prepared = null;
+        if (string.IsNullOrWhiteSpace(sessionId) || !_sessions.TryGetValue(sessionId.Trim(), out SessionEntry? entry))
+            return false;
+
+        SessionIntelligenceContextSnapshot live = entry.Snapshot;
+        if (!live.IsAlive || (expectedGeneration > 0 && live.ContextGeneration != expectedGeneration))
+            return false;
+
+        PreparedCompletionSnapshot? snap = entry.PreparedSnapshot;
+        if (snap is null || !snap.IsFreshFor(live.ContextGeneration, DateTimeOffset.UtcNow))
+            return false;
+
+        prepared = snap;
+        return true;
+    }
+
+    /// <summary>
+    /// Builds and commits an immutable PreparedCompletionSnapshot off the keystroke path (Sections 8 &amp; 9).
+    /// Reuses shared provider capability knowledge across sessions and strictly validates IsAlive and
+    /// ContextGeneration inside entry.OutcomeLock before publishing so closed or superseded sessions
+    /// NEVER receive late background results (Scenario F).
+    /// </summary>
+    public async Task<PreparedCompletionSnapshot?> RefreshPreparedSnapshotAsync(
+        string sessionId,
+        ProviderKnowledgeDiscoveryService discovery,
+        Func<CancellationToken, Task>? beforeCommitHookForTests = null,
+        TimeSpan? ttl = null,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(discovery);
+        if (string.IsNullOrWhiteSpace(sessionId) || !_sessions.TryGetValue(sessionId.Trim(), out SessionEntry? entry))
+            return null;
+
+        SessionIntelligenceContextSnapshot captured = entry.Snapshot;
+        if (!captured.IsAlive)
+            return null;
+
+        long capturedGen = captured.ContextGeneration;
+        string? capturedCwd = captured.TerminalCwd;
+
+        // Shared immutable provider capability overlay (never duplicated per pane)
+        IReadOnlyDictionary<string, CommandToolSpec> sharedProviders = discovery.GetSharedDynamicProviderOverlay();
+        IReadOnlyDictionary<string, CommandToolSpec> effectiveProviders = sharedProviders;
+
+        // Session-specific executable availability map
+        var sessionAvail = new Dictionary<string, ProviderAvailabilityState>(StringComparer.OrdinalIgnoreCase);
+        if (captured.EffectivePath is not null)
+        {
+            IReadOnlyDictionary<string, CommandToolSpec> scoped = GetOrComputeSessionToolOverlay(captured.SessionId, discovery);
+            effectiveProviders = scoped;
+            foreach (KeyValuePair<string, CommandToolSpec> kv in scoped)
+            {
+                sessionAvail[kv.Key] = kv.Value.Availability == CommandAvailabilityState.Installed
+                    ? ProviderAvailabilityState.ResolvableInSession
+                    : ProviderAvailabilityState.Unavailable;
+            }
+        }
+        else
+        {
+            // Unknown/missing session PATH must fail closed: never promote global descriptive provider overlay
+            // as actionable session executable availability.
+            effectiveProviders = ProviderKnowledgeDiscoveryService.FailClosedUnavailableOverlay;
+            foreach (KeyValuePair<string, CommandToolSpec> kv in effectiveProviders)
+            {
+                sessionAvail[kv.Key] = kv.Value.Availability == CommandAvailabilityState.Available
+                    ? ProviderAvailabilityState.ResolvableInSession
+                    : ProviderAvailabilityState.Unavailable;
+            }
+        }
+
+        // Dynamic project/component manifest snapshot (static, zero-execution)
+        ProjectManifestSnapshot manifest = !string.IsNullOrWhiteSpace(capturedCwd)
+            ? ProjectManifestDiscovery.ScanDirectory(capturedCwd)
+            : ProjectManifestSnapshot.Empty;
+
+        if (beforeCommitHookForTests is not null)
+            await beforeCommitHookForTests(cancellationToken).ConfigureAwait(false);
+
+        if (cancellationToken.IsCancellationRequested)
+            return null;
+
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+        var built = new PreparedCompletionSnapshot(
+            SessionId: captured.SessionId,
+            ContextGeneration: capturedGen,
+            Status: IntelligenceSnapshotStatus.Ready,
+            ProviderCapabilities: effectiveProviders,
+            SessionExecutableAvailability: sessionAvail,
+            ProjectManifest: manifest,
+            CapturedAtUtc: now,
+            ExpiresAtUtc: now.Add(ttl ?? TimeSpan.FromMinutes(2)));
+
+        lock (entry.OutcomeLock)
+        {
+            // Reject late background results if session closed or generation advanced while refreshing!
+            if (!entry.Snapshot.IsAlive || entry.Snapshot.ContextGeneration != capturedGen)
+                return null;
+
+            entry.PreparedSnapshot = built;
+            return built;
+        }
+    }
+
+    /// <summary>
+    /// Projects the minimum multi-runtime context envelope from a session's authoritative snapshot (Section 12).
+    /// Keeps workspace, component, project, selected file, terminal CWD, runtime binding, dev service,
+    /// and verification scope cleanly distinct without creating parallel context systems.
+    /// </summary>
+    public MultiRuntimeContextEnvelope? GetMultiRuntimeContextEnvelope(
+        string? sessionId,
+        string? workspaceRoot = null,
+        string? selectedFile = null,
+        string? developmentService = null)
+    {
+        if (string.IsNullOrWhiteSpace(sessionId) || !_sessions.TryGetValue(sessionId.Trim(), out SessionEntry? entry))
+            return null;
+
+        SessionIntelligenceContextSnapshot snap = entry.Snapshot;
+        if (!snap.IsAlive)
+            return null;
+
+        AuthoritativeProjectMapping mapping = ResolveAuthoritativeProjectMapping(
+            snap.TerminalCwd, snap.KnownProjects, snap.KnownUtavoProjectIds);
+
+        return new MultiRuntimeContextEnvelope(
+            WorkspaceRoot: workspaceRoot ?? snap.OwningProjectRoot,
+            ComponentRoot: snap.WorkspaceFacts.RootDirectory ?? snap.TerminalCwd,
+            AssignedProjectId: mapping.OwningProjectId,
+            AssignedProjectRoot: mapping.OwningProjectRoot,
+            SelectedFile: selectedFile,
+            TerminalCwd: snap.TerminalCwd,
+            RuntimeBinding: snap.RuntimeBinding,
+            DevelopmentService: developmentService,
+            VerificationScope: mapping.VerificationProjectId);
+    }
 
     /// <summary>
     /// Authoritatively resolves owning project and UTAVO verification project ID for a directory (R7.3A).

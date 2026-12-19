@@ -212,6 +212,107 @@ public static class GuideCatalog
     /// flag &amp; diagnostic error-code matching, runtime-family filtering (preserving mixed-runtime projects),
     /// and explicit tool availability/freshness classification.
     /// </summary>
+    /// <summary>
+    /// Contextual Guide search merging curated GuideCatalog entries with dynamically discovered
+    /// provider capabilities from ProviderKnowledgeDiscoveryService (R8.2A.2 Phase 1 Scenario G).
+    /// </summary>
+    public static IReadOnlyList<ContextualGuideHit> SearchContextual(
+        string? query,
+        IReadOnlyCollection<string>? runtimeFamilies,
+        IReadOnlyDictionary<string, GuideToolStatus>? toolStatuses,
+        IReadOnlyDictionary<string, Intelligence.CommandToolSpec>? dynamicProviders,
+        int limit = 12)
+    {
+        var baseHits = SearchContextual(query, runtimeFamilies, toolStatuses, limit).ToList();
+        if (dynamicProviders is null || dynamicProviders.Count == 0)
+            return baseHits;
+
+        string trimmed = query?.Trim() ?? string.Empty;
+        var seenCommands = new HashSet<string>(baseHits.Select(h => h.Entry.Command), StringComparer.OrdinalIgnoreCase);
+        var added = new List<ContextualGuideHit>();
+
+        foreach (Intelligence.CommandToolSpec spec in dynamicProviders.Values.DistinctBy(s => s.ToolId, StringComparer.OrdinalIgnoreCase))
+        {
+            if (spec.Availability == Intelligence.CommandAvailabilityState.Unavailable)
+                continue;
+
+            foreach (Intelligence.CommandSubcommandSpec sub in spec.Subcommands)
+            {
+                if (sub.Provenance != Intelligence.CommandKnowledgeProvenance.VerifiedCliProbe)
+                    continue;
+
+                string fullCmd = $"{spec.ToolId} {sub.FullPath}".Trim();
+                if (!seenCommands.Add(fullCmd))
+                    continue;
+
+                bool matches = string.IsNullOrEmpty(trimmed) ||
+                    fullCmd.Contains(trimmed, StringComparison.OrdinalIgnoreCase) ||
+                    sub.Summary.Contains(trimmed, StringComparison.OrdinalIgnoreCase) ||
+                    spec.ToolId.Contains(trimmed, StringComparison.OrdinalIgnoreCase);
+
+                if (!matches)
+                    continue;
+
+                var entry = new GuideEntry(
+                    Id: $"dyn.{spec.ToolId.ToLowerInvariant()}.{sub.FullPath.Replace(' ', '.')}",
+                    Provider: spec.DisplayName,
+                    Category: "Discovered Capabilities",
+                    Topic: $"{spec.DisplayName} ({spec.VerifiedVersion ?? "verified"})",
+                    Command: fullCmd,
+                    Summary: sub.Summary,
+                    Example: sub.Usage,
+                    Tags: [spec.ToolId, sub.FullPath, "discovered", "verified"]);
+
+                if (!MatchesRuntimeFamilies(entry, runtimeFamilies))
+                    continue;
+
+                double score;
+                bool isExact;
+                if (string.IsNullOrEmpty(trimmed))
+                {
+                    score = 8.0;
+                    isExact = false;
+                }
+                else if (fullCmd.Equals(trimmed, StringComparison.OrdinalIgnoreCase))
+                {
+                    score = 140.0;
+                    isExact = true;
+                }
+                else if (fullCmd.StartsWith(trimmed, StringComparison.OrdinalIgnoreCase))
+                {
+                    score = 75.0;
+                    isExact = false;
+                }
+                else
+                {
+                    score = 50.0;
+                    isExact = false;
+                }
+
+                GuideToolStatus resolvedStatus = (toolStatuses is not null &&
+                    toolStatuses.TryGetValue(spec.ToolId, out GuideToolStatus explicitStatus))
+                    ? explicitStatus
+                    : GuideToolStatus.InstalledVerified;
+
+                added.Add(new ContextualGuideHit(
+                    entry,
+                    score,
+                    isExact,
+                    resolvedStatus,
+                    $"VERIFIED_PROVIDER_DISCOVERY ({spec.VerifiedVersion ?? "verified"})"));
+            }
+        }
+
+        if (added.Count == 0)
+            return baseHits;
+
+        return added
+            .Concat(baseHits)
+            .OrderByDescending(h => h.Score)
+            .Take(Math.Clamp(limit, 1, 50))
+            .ToList();
+    }
+
     public static IReadOnlyList<ContextualGuideHit> SearchContextual(
         string? query,
         IReadOnlyCollection<string>? runtimeFamilies = null,

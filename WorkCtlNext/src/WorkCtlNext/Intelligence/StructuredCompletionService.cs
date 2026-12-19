@@ -218,11 +218,13 @@ public sealed class StructuredCompletionService
         if (request.Mode == CompletionSurfaceMode.NativeShell && !string.IsNullOrEmpty(prefix) && rawCandidates.Count > 0)
         {
             bool hasStrictMatch = rawCandidates.Any(c =>
-                c.InsertText.StartsWith(prefix, StringComparison.OrdinalIgnoreCase));
+                c.InsertText.StartsWith(prefix, StringComparison.OrdinalIgnoreCase) ||
+                c.Label.StartsWith(prefix, StringComparison.OrdinalIgnoreCase));
             if (hasStrictMatch || prefix.Length <= 3)
             {
                 rawCandidates.RemoveAll(c =>
-                    !c.InsertText.StartsWith(prefix, StringComparison.OrdinalIgnoreCase));
+                    !c.InsertText.StartsWith(prefix, StringComparison.OrdinalIgnoreCase) &&
+                    !c.Label.StartsWith(prefix, StringComparison.OrdinalIgnoreCase));
             }
         }
 
@@ -551,6 +553,10 @@ public sealed class StructuredCompletionService
                         CollectGitBranchCandidates(tool.ToolId, prefix, replaceStart, replaceLen, request, output);
                     else if (tool.ToolId == "npm" && string.Equals(exactSub.FullPath, "run", StringComparison.OrdinalIgnoreCase))
                         CollectDeclaredActionCandidates(tool.ToolId, prefix, replaceStart, replaceLen, request, output);
+                    else if (tool.ToolId == "dotnet" && exactSub.FullPath is "build" or "test" or "run")
+                        CollectManifestDotnetProjectCandidates(tool.ToolId, prefix, replaceStart, replaceLen, request, output);
+                    else if ((tool.ToolId == "uv" || tool.ToolId == "python") && string.Equals(exactSub.FullPath, "run", StringComparison.OrdinalIgnoreCase))
+                        CollectManifestPythonEntryCandidates(tool.ToolId, prefix, replaceStart, replaceLen, request, output);
                     else if (argKind is "path" or "directory" or "file")
                         CollectFilesystemCandidates(tool.ToolId, prefix, replaceStart, replaceLen, directoriesOnly: argKind == "directory", request, output);
                 }
@@ -822,6 +828,11 @@ public sealed class StructuredCompletionService
         }
     }
 
+    private static bool PassesShortPrefixManifestRule(string target, string prefix)
+        => string.IsNullOrEmpty(prefix) ||
+           prefix.Length > 3 ||
+           target.StartsWith(prefix, StringComparison.OrdinalIgnoreCase);
+
     private void CollectDeclaredActionCandidates(
         string toolId,
         string prefix,
@@ -831,11 +842,12 @@ public sealed class StructuredCompletionService
         List<StructuredCompletionCandidate> output)
     {
         SessionWorkspaceFacts facts = ResolveWorkspaceFacts(request);
-        if (facts.DeclaredActions.Count == 0)
-            return;
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
         foreach (string action in facts.DeclaredActions)
         {
+            if (string.IsNullOrWhiteSpace(action) || !seen.Add(action)) continue;
+            if (!PassesShortPrefixManifestRule(action, prefix)) continue;
             double match = ScoreTextMatch(action, prefix);
             if (!string.IsNullOrEmpty(prefix) && match <= 0) continue;
 
@@ -850,6 +862,98 @@ public sealed class StructuredCompletionService
                 request.EnableContextualRanking);
             string insert = QuoteArgumentForShell(action, request.Shell);
             output.Add(new StructuredCompletionCandidate(action, insert, replaceStart, replaceLen, CompletionCategory.Action, toolId, bd.Total, bd, CommandKnowledgeProvenance.WorkspaceManifest, CommandAvailabilityState.Available, CommandRiskLevel.Interactive, "Declared package.json script"));
+        }
+
+        if (facts.ManifestSnapshot is { Capabilities.Count: > 0 } manifest)
+        {
+            foreach (ProjectDiscoveredCapability cap in manifest.Capabilities)
+            {
+                if (!string.Equals(cap.RunnerTool, toolId, StringComparison.OrdinalIgnoreCase))
+                    continue;
+                if (string.IsNullOrWhiteSpace(cap.ActionName) || !seen.Add(cap.ActionName))
+                    continue;
+                if (!PassesShortPrefixManifestRule(cap.ActionName, prefix)) continue;
+                double match = ScoreTextMatch(cap.ActionName, prefix);
+                if (!string.IsNullOrEmpty(prefix) && match <= 0) continue;
+
+                var bd = BuildBreakdown(
+                    string.IsNullOrEmpty(prefix) ? 58.0 : match,
+                    request.EnableContextualRanking ? 10.0 : 0.0,
+                    request.IncludeWorkspaceContext ? 16.0 : 0.0,
+                    0.0,
+                    CommandRiskLevel.Interactive,
+                    CommandAvailabilityState.Available,
+                    !string.IsNullOrEmpty(prefix),
+                    request.EnableContextualRanking);
+                string insert = QuoteArgumentForShell(cap.ActionName, request.Shell);
+                output.Add(new StructuredCompletionCandidate(cap.ActionName, insert, replaceStart, replaceLen, CompletionCategory.Action, toolId, bd.Total, bd, CommandKnowledgeProvenance.WorkspaceManifest, CommandAvailabilityState.Available, CommandRiskLevel.Interactive, $"Discovered from {cap.SourceManifestFile}"));
+            }
+        }
+    }
+
+    private void CollectManifestDotnetProjectCandidates(
+        string toolId,
+        string prefix,
+        int replaceStart,
+        int replaceLen,
+        StructuredCompletionRequest request,
+        List<StructuredCompletionCandidate> output)
+    {
+        SessionWorkspaceFacts facts = ResolveWorkspaceFacts(request);
+        ProjectManifestSnapshot? manifest = facts.ManifestSnapshot;
+        if (manifest is null || manifest.DotnetProjects.Count == 0)
+            return;
+
+        foreach (string projFile in manifest.DotnetProjects)
+        {
+            if (!PassesShortPrefixManifestRule(projFile, prefix)) continue;
+            double match = ScoreTextMatch(projFile, prefix);
+            if (!string.IsNullOrEmpty(prefix) && match <= 0) continue;
+
+            var bd = BuildBreakdown(
+                string.IsNullOrEmpty(prefix) ? 56.0 : match,
+                request.EnableContextualRanking ? 10.0 : 0.0,
+                request.IncludeWorkspaceContext ? 16.0 : 0.0,
+                0.0,
+                CommandRiskLevel.ReadOnly,
+                CommandAvailabilityState.Available,
+                !string.IsNullOrEmpty(prefix),
+                request.EnableContextualRanking);
+            string insert = QuoteArgumentForShell(projFile, request.Shell);
+            output.Add(new StructuredCompletionCandidate(projFile, insert, replaceStart, replaceLen, CompletionCategory.Action, toolId, bd.Total, bd, CommandKnowledgeProvenance.WorkspaceManifest, CommandAvailabilityState.Available, CommandRiskLevel.ReadOnly, "Discovered .NET project/solution manifest"));
+        }
+    }
+
+    private void CollectManifestPythonEntryCandidates(
+        string toolId,
+        string prefix,
+        int replaceStart,
+        int replaceLen,
+        StructuredCompletionRequest request,
+        List<StructuredCompletionCandidate> output)
+    {
+        SessionWorkspaceFacts facts = ResolveWorkspaceFacts(request);
+        ProjectManifestSnapshot? manifest = facts.ManifestSnapshot;
+        if (manifest is null || manifest.PythonEntryPoints.Count == 0)
+            return;
+
+        foreach (string entry in manifest.PythonEntryPoints)
+        {
+            if (!PassesShortPrefixManifestRule(entry, prefix)) continue;
+            double match = ScoreTextMatch(entry, prefix);
+            if (!string.IsNullOrEmpty(prefix) && match <= 0) continue;
+
+            var bd = BuildBreakdown(
+                string.IsNullOrEmpty(prefix) ? 56.0 : match,
+                request.EnableContextualRanking ? 10.0 : 0.0,
+                request.IncludeWorkspaceContext ? 16.0 : 0.0,
+                0.0,
+                CommandRiskLevel.Interactive,
+                CommandAvailabilityState.Available,
+                !string.IsNullOrEmpty(prefix),
+                request.EnableContextualRanking);
+            string insert = QuoteArgumentForShell(entry, request.Shell);
+            output.Add(new StructuredCompletionCandidate(entry, insert, replaceStart, replaceLen, CompletionCategory.Action, toolId, bd.Total, bd, CommandKnowledgeProvenance.WorkspaceManifest, CommandAvailabilityState.Available, CommandRiskLevel.Interactive, "Discovered pyproject.toml entry point"));
         }
     }
 

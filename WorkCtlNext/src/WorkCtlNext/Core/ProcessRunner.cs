@@ -27,6 +27,21 @@ public interface IProcessRunner
         string? workingDirectory,
         TimeSpan timeout,
         CancellationToken cancellationToken);
+
+    /// <summary>
+    /// Bounded, isolated read-only subprocess execution with explicit environment sanitization
+    /// (null value removes inherited variable) and hard stdout/stderr byte caps (R8.2A.2 Phase 1).
+    /// Default implementation delegates to RunAsync for backward compatibility with test doubles.
+    /// </summary>
+    Task<SubprocessResult> RunBoundedAsync(
+        string executable,
+        IReadOnlyList<string> arguments,
+        string? workingDirectory,
+        TimeSpan timeout,
+        IReadOnlyDictionary<string, string?>? environmentOverrides,
+        int maxOutputBytes,
+        CancellationToken cancellationToken)
+        => RunAsync(executable, arguments, workingDirectory, timeout, cancellationToken);
 }
 
 /// <summary>
@@ -52,11 +67,21 @@ public sealed class ProcessRunner : IProcessRunner
         }
     }
 
-    public async Task<SubprocessResult> RunAsync(
+    public Task<SubprocessResult> RunAsync(
         string executable,
         IReadOnlyList<string> arguments,
         string? workingDirectory,
         TimeSpan timeout,
+        CancellationToken cancellationToken)
+        => RunBoundedAsync(executable, arguments, workingDirectory, timeout, environmentOverrides: null, maxOutputBytes: 0, cancellationToken);
+
+    public async Task<SubprocessResult> RunBoundedAsync(
+        string executable,
+        IReadOnlyList<string> arguments,
+        string? workingDirectory,
+        TimeSpan timeout,
+        IReadOnlyDictionary<string, string?>? environmentOverrides,
+        int maxOutputBytes,
         CancellationToken cancellationToken)
     {
         if (string.IsNullOrWhiteSpace(executable))
@@ -80,6 +105,17 @@ public sealed class ProcessRunner : IProcessRunner
             StandardOutputEncoding = Encoding.UTF8,
             StandardErrorEncoding = Encoding.UTF8
         };
+
+        if (environmentOverrides is not null)
+        {
+            foreach (KeyValuePair<string, string?> kv in environmentOverrides)
+            {
+                if (kv.Value is null)
+                    process.StartInfo.Environment.Remove(kv.Key);
+                else
+                    process.StartInfo.Environment[kv.Key] = kv.Value;
+            }
+        }
 
         foreach (string arg in arguments)
         {
@@ -115,8 +151,12 @@ public sealed class ProcessRunner : IProcessRunner
                 // Ignore if child closed stdin immediately.
             }
 
-            Task<string> stdoutTask = process.StandardOutput.ReadToEndAsync(CancellationToken.None);
-            Task<string> stderrTask = process.StandardError.ReadToEndAsync(CancellationToken.None);
+            Task<(string Text, bool Truncated)> stdoutTask = maxOutputBytes > 0
+                ? ReadStreamBoundedAsync(process.StandardOutput, maxOutputBytes)
+                : ReadStreamUnboundedAsync(process.StandardOutput);
+            Task<(string Text, bool Truncated)> stderrTask = maxOutputBytes > 0
+                ? ReadStreamBoundedAsync(process.StandardError, maxOutputBytes)
+                : ReadStreamUnboundedAsync(process.StandardError);
 
             using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             timeoutCts.CancelAfter(timeout);
@@ -139,7 +179,7 @@ public sealed class ProcessRunner : IProcessRunner
                 terminationConfirmed = TryKillProcessTree(process);
             }
 
-            (string stdout, string stderr, bool outputTruncated) = await DrainOutputsBoundedAsync(
+            (string stdout, string stderr, bool outputTruncated) = await DrainBoundedStreamsAsync(
                 stdoutTask,
                 stderrTask,
                 timedOut || cancelled).ConfigureAwait(false);
@@ -165,6 +205,75 @@ public sealed class ProcessRunner : IProcessRunner
         {
             if (pid > 0) _activeProcesses.TryRemove(pid, out _);
         }
+    }
+
+    private static async Task<(string Text, bool Truncated)> ReadStreamUnboundedAsync(StreamReader reader)
+    {
+        string text = await reader.ReadToEndAsync(CancellationToken.None).ConfigureAwait(false);
+        return (text, false);
+    }
+
+    private static async Task<(string Text, bool Truncated)> ReadStreamBoundedAsync(StreamReader reader, int maxChars)
+    {
+        var sb = new StringBuilder(Math.Min(maxChars, 4096));
+        char[] buf = new char[4096];
+        bool truncated = false;
+        while (true)
+        {
+            int read = await reader.ReadAsync(buf, 0, buf.Length).ConfigureAwait(false);
+            if (read <= 0)
+                break;
+            if (!truncated)
+            {
+                int remaining = maxChars - sb.Length;
+                if (remaining > 0)
+                {
+                    sb.Append(buf, 0, Math.Min(read, remaining));
+                }
+                if (read > remaining)
+                {
+                    // Continue draining the pipe to EOF without retaining extra bytes so the
+                    // child process never deadlocks on a full OS stdout/stderr pipe buffer.
+                    truncated = true;
+                }
+            }
+        }
+        return (sb.ToString(), truncated);
+    }
+
+    private static async Task<(string Stdout, string Stderr, bool Truncated)> DrainBoundedStreamsAsync(
+        Task<(string Text, bool Truncated)> stdoutTask,
+        Task<(string Text, bool Truncated)> stderrTask,
+        bool aborted)
+    {
+        TimeSpan sharedDeadline = aborted ? TimeSpan.FromMilliseconds(500) : TimeSpan.FromSeconds(5);
+        bool truncated = false;
+
+        if (!stdoutTask.IsCompleted || !stderrTask.IsCompleted)
+        {
+            try
+            {
+                await Task.WhenAll(stdoutTask, stderrTask).WaitAsync(sharedDeadline).ConfigureAwait(false);
+            }
+            catch
+            {
+                truncated = true;
+            }
+        }
+
+        string stdout = stdoutTask.IsCompletedSuccessfully ? stdoutTask.Result.Text : string.Empty;
+        string stderr = stderrTask.IsCompletedSuccessfully ? stderrTask.Result.Text : string.Empty;
+        if (stdoutTask.IsCompletedSuccessfully && stdoutTask.Result.Truncated) truncated = true;
+        if (stderrTask.IsCompletedSuccessfully && stderrTask.Result.Truncated) truncated = true;
+
+        if (!stdoutTask.IsCompletedSuccessfully || !stderrTask.IsCompletedSuccessfully)
+        {
+            truncated = true;
+            _ = stdoutTask.ContinueWith(static t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);
+            _ = stderrTask.ContinueWith(static t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);
+        }
+
+        return (stdout, stderr, truncated);
     }
 
     public static string? FindExecutableOnPath(string commandName, IEnumerable<string>? fallbackFullPaths = null)
@@ -228,40 +337,6 @@ public sealed class ProcessRunner : IProcessRunner
         {
             try { return process.HasExited; } catch { return false; }
         }
-    }
-
-    private static async Task<(string Stdout, string Stderr, bool Truncated)> DrainOutputsBoundedAsync(
-        Task<string> stdoutTask,
-        Task<string> stderrTask,
-        bool aborted)
-    {
-        TimeSpan sharedDeadline = aborted ? TimeSpan.FromMilliseconds(500) : TimeSpan.FromSeconds(5);
-        bool truncated = false;
-
-        if (!stdoutTask.IsCompleted || !stderrTask.IsCompleted)
-        {
-            try
-            {
-                await Task.WhenAll(stdoutTask, stderrTask).WaitAsync(sharedDeadline).ConfigureAwait(false);
-            }
-            catch
-            {
-                truncated = true;
-            }
-        }
-
-        string stdout = stdoutTask.IsCompletedSuccessfully ? stdoutTask.Result : string.Empty;
-        string stderr = stderrTask.IsCompletedSuccessfully ? stderrTask.Result : string.Empty;
-
-        if (!stdoutTask.IsCompletedSuccessfully || !stderrTask.IsCompletedSuccessfully)
-        {
-            truncated = true;
-            // Observe any late exceptions so they never surface as unobserved task exceptions.
-            _ = stdoutTask.ContinueWith(static t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);
-            _ = stderrTask.ContinueWith(static t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);
-        }
-
-        return (stdout, stderr, truncated);
     }
 
     private static int SafeExitCode(Process process)

@@ -54,10 +54,59 @@ public sealed class ProviderKnowledgeDiscoveryService
         DiscoveredProviderSnapshot Snapshot,
         DateTimeOffset ExpiresAtUtc);
 
+    private sealed record CapabilityCacheEntry(
+        string CacheKey,
+        string IdentityStamp,
+        DiscoveredProviderCapabilities Capabilities,
+        CommandToolSpec? MergedSpec,
+        DateTimeOffset ExpiresAtUtc);
+
+    public const int MaxConcurrentCapabilityProbes = 3;
+    public const int MaxCapabilityCacheEntries = 128;
+
     private readonly IProcessRunner _runner;
     private readonly ConcurrentDictionary<string, CacheEntry> _cache = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, CapabilityCacheEntry> _capabilityCache = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, Lazy<Task<DiscoveredProviderCapabilities>>> _inFlightCapabilityProbes = new(StringComparer.OrdinalIgnoreCase);
+    private readonly SemaphoreSlim _capabilityProbeGate = new(MaxConcurrentCapabilityProbes, MaxConcurrentCapabilityProbes);
+    private readonly object _capabilityCacheEvictionLock = new();
     private readonly TimeSpan _probeTimeout;
     private readonly TimeSpan _cacheTtl;
+    private volatile IReadOnlyDictionary<string, CommandToolSpec>? _sharedDynamicOverlay;
+    private long _sharedDynamicOverlayExpiresTicks;
+    private int _activeCapabilityProbes;
+    private int _maxObservedConcurrentProbes;
+
+    private static readonly Lazy<IReadOnlyDictionary<string, CommandToolSpec>> s_failClosedUnavailableOverlay = new(() =>
+    {
+        var dict = new Dictionary<string, CommandToolSpec>(StringComparer.OrdinalIgnoreCase);
+        foreach (CommandToolSpec baseSpec in CommandKnowledgeCatalog.All)
+        {
+            CommandAvailabilityState avail = string.Equals(baseSpec.ToolId, "workctl", StringComparison.OrdinalIgnoreCase) &&
+                                             baseSpec.Availability == CommandAvailabilityState.Available
+                ? CommandAvailabilityState.Available
+                : CommandAvailabilityState.Unavailable;
+            CommandToolSpec updated = baseSpec with
+            {
+                Availability = avail,
+                ResolutionKind = "FailClosedAwaitingPreparedSnapshot"
+            };
+            dict[updated.ToolId] = updated;
+            foreach (string alias in updated.Aliases)
+                dict[alias] = updated;
+        }
+        return dict;
+    }, LazyThreadSafetyMode.ExecutionAndPublication);
+
+    /// <summary>
+    /// O(1) allocation-free fail-closed overlay used on hot paths when a session has an explicit
+    /// EffectivePath but its PreparedCompletionSnapshot is still refreshing asynchronously (B1).
+    /// </summary>
+    public static IReadOnlyDictionary<string, CommandToolSpec> FailClosedUnavailableOverlay => s_failClosedUnavailableOverlay.Value;
+
+    public int ActiveCapabilityProbeCount => Volatile.Read(ref _activeCapabilityProbes);
+    public int MaxObservedConcurrentProbes => Volatile.Read(ref _maxObservedConcurrentProbes);
+    public int CapabilityCacheCount => _capabilityCache.Count;
 
     public ProviderKnowledgeDiscoveryService(
         IProcessRunner runner,
@@ -65,16 +114,36 @@ public sealed class ProviderKnowledgeDiscoveryService
         TimeSpan? cacheTtl = null)
     {
         _runner = runner ?? throw new ArgumentNullException(nameof(runner));
-        _probeTimeout = probeTimeout ?? TimeSpan.FromMilliseconds(2500);
+        _probeTimeout = probeTimeout ?? TimeSpan.FromMilliseconds(1500);
         _cacheTtl = cacheTtl ?? TimeSpan.FromMinutes(10);
     }
 
-    public void InvalidateAll() => _cache.Clear();
+    public void InvalidateAll()
+    {
+        _cache.Clear();
+        _capabilityCache.Clear();
+        ResetSharedOverlayCache();
+    }
 
     public void Invalidate(string toolId)
     {
         if (!string.IsNullOrWhiteSpace(toolId))
-            _cache.TryRemove(toolId.Trim(), out _);
+        {
+            string key = CommandKnowledgeCatalog.NormalizeToolToken(toolId);
+            _cache.TryRemove(key, out _);
+            foreach (KeyValuePair<string, CapabilityCacheEntry> kv in _capabilityCache)
+            {
+                if (string.Equals(kv.Value.Capabilities.ToolId, key, StringComparison.OrdinalIgnoreCase))
+                    _capabilityCache.TryRemove(kv.Key, out _);
+            }
+            ResetSharedOverlayCache();
+        }
+    }
+
+    private void ResetSharedOverlayCache()
+    {
+        _sharedDynamicOverlay = null;
+        Interlocked.Exchange(ref _sharedDynamicOverlayExpiresTicks, 0);
     }
 
     /// <summary>
@@ -146,6 +215,17 @@ public sealed class ProviderKnowledgeDiscoveryService
                     removed++;
             }
         }
+        foreach (KeyValuePair<string, CapabilityCacheEntry> kv in _capabilityCache)
+        {
+            string? capExe = kv.Value.Capabilities.ResolvedExecutablePath;
+            if (IsSameOrDescendantPath(capExe, normChanged))
+            {
+                if (_capabilityCache.TryRemove(kv.Key, out _))
+                    removed++;
+            }
+        }
+        if (removed > 0)
+            ResetSharedOverlayCache();
         return removed;
     }
 
@@ -472,9 +552,51 @@ public sealed class ProviderKnowledgeDiscoveryService
                 ResolutionKind = resolutionKind,
                 Provenance = baseSpec.Provenance
             };
+
+            // Merge dynamically discovered capabilities for the exact resolved executable identity (B1/B2).
+            if (sessionState == ProviderAvailabilityState.ResolvableInSession)
+            {
+                CapabilityCacheEntry? matchedCap = FindMatchingCapabilityEntry(baseSpec.ToolId, realPath ?? exe, now);
+                if (matchedCap?.MergedSpec is { } capSpec)
+                {
+                    updated = capSpec with
+                    {
+                        Availability = CommandAvailabilityState.Installed,
+                        ExecutablePath = exe ?? capSpec.ExecutablePath,
+                        ResolvedRealPath = realPath ?? capSpec.ResolvedRealPath,
+                        ResolutionKind = $"{resolutionKind}:DynamicVerified"
+                    };
+                }
+            }
+
             overlay[updated.ToolId] = updated;
             foreach (string alias in updated.Aliases)
                 overlay[alias] = updated;
+        }
+
+        // Also surface non-catalog approved dynamic providers whose resolved executable is on sessionPath.
+        if (!string.IsNullOrWhiteSpace(sessionPath))
+        {
+            string[] pathDirs = sessionPath.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+            foreach (KeyValuePair<string, CapabilityCacheEntry> kv in _capabilityCache)
+            {
+                CapabilityCacheEntry capEntry = kv.Value;
+                if (now >= capEntry.ExpiresAtUtc || capEntry.MergedSpec is null)
+                    continue;
+                if (overlay.ContainsKey(capEntry.MergedSpec.ToolId))
+                    continue;
+                string? capExe = capEntry.Capabilities.ResolvedExecutablePath;
+                if (string.IsNullOrWhiteSpace(capExe))
+                    continue;
+                string? capDir = Path.GetDirectoryName(capExe);
+                if (!string.IsNullOrWhiteSpace(capDir) &&
+                    pathDirs.Any(d => PathsMatch(d, capDir)))
+                {
+                    overlay[capEntry.MergedSpec.ToolId] = capEntry.MergedSpec;
+                    foreach (string alias in capEntry.MergedSpec.Aliases)
+                        overlay[alias] = capEntry.MergedSpec;
+                }
+            }
         }
 
         return overlay;
@@ -872,5 +994,556 @@ public sealed class ProviderKnowledgeDiscoveryService
         {
             return null;
         }
+    }
+
+    /// <summary>
+    /// R8.2A.2 Phase 1 dynamic capability discovery with strict security isolation:
+    /// - Unknown providers without an approved discovery contract are NEVER executed.
+    /// - Verified absolute executable paths only (no relative names, no repo-local shadowing, no UNC).
+    /// - Neutral isolated empty working directory (%LOCALAPPDATA%\WorkCtl\probe-cwd).
+    /// - Bounded global concurrency (max 3), duplicate refresh coalescing, bounded cache (max 128).
+    /// - Git defense-in-depth config overrides (-c core.fsmonitor=false -c core.pager=cat -c protocol.ext.allow=never)
+    ///   and env sanitization (GIT_CONFIG_NOSYSTEM=1, GIT_CONFIG_GLOBAL=NUL, GIT_TERMINAL_PROMPT=0).
+    /// - Untrusted stdout/stderr sanitized (ANSI/OSC/hostile instruction/secret stripping, 256 KB cap).
+    /// - Discovered capabilities are strictly descriptive knowledge, NEVER execution authorization.
+    /// </summary>
+    public Task<DiscoveredProviderCapabilities> DiscoverCapabilitiesAsync(
+        string toolId,
+        string? explicitAbsoluteExePath = null,
+        bool forceRefresh = false,
+        CancellationToken cancellationToken = default)
+    {
+        string normalized = CommandKnowledgeCatalog.NormalizeToolToken(toolId);
+        if (string.IsNullOrWhiteSpace(normalized))
+        {
+            return Task.FromResult(new DiscoveredProviderCapabilities(
+                ToolId: toolId ?? string.Empty,
+                ResolvedExecutablePath: null,
+                VerifiedVersion: null,
+                CapabilitySchemaVersion: "r8.2a.2-v1",
+                Mechanism: ProviderDiscoveryMechanism.CuratedCatalogFallback,
+                Provenance: UnifiedKnowledgeProvenance.Unknown,
+                Freshness: KnowledgeFreshnessState.Unknown,
+                Commands: [],
+                CapturedAtUtc: DateTimeOffset.UtcNow,
+                FromCache: false,
+                RequiresApprovedContract: true));
+        }
+
+        // Security invariant (Section 6/7): Unknown providers MUST NEVER be executed automatically.
+        ApprovedProviderDiscoveryContract? contract = ApprovedProviderDiscoveryContracts.TryGet(normalized);
+        if (contract is null)
+        {
+            return Task.FromResult(new DiscoveredProviderCapabilities(
+                ToolId: normalized,
+                ResolvedExecutablePath: null,
+                VerifiedVersion: null,
+                CapabilitySchemaVersion: "r8.2a.2-v1",
+                Mechanism: ProviderDiscoveryMechanism.CuratedCatalogFallback,
+                Provenance: UnifiedKnowledgeProvenance.Unknown,
+                Freshness: KnowledgeFreshnessState.Unknown,
+                Commands: [],
+                CapturedAtUtc: DateTimeOffset.UtcNow,
+                FromCache: false,
+                RequiresApprovedContract: true));
+        }
+
+        string? resolvedExe = null;
+        if (!string.IsNullOrWhiteSpace(explicitAbsoluteExePath))
+        {
+            if (IsSafeVerifiedAbsoluteExecutablePath(explicitAbsoluteExePath, contract.AllowNonExeShim))
+                resolvedExe = Path.GetFullPath(explicitAbsoluteExePath.Trim());
+        }
+        else
+        {
+            (_, string? realPath, _) = ResolveExecutableAndShim(normalized);
+            if (!string.IsNullOrWhiteSpace(realPath) && IsSafeVerifiedAbsoluteExecutablePath(realPath, contract.AllowNonExeShim))
+                resolvedExe = Path.GetFullPath(realPath);
+        }
+
+        if (string.IsNullOrWhiteSpace(resolvedExe))
+        {
+            return Task.FromResult(new DiscoveredProviderCapabilities(
+                ToolId: normalized,
+                ResolvedExecutablePath: null,
+                VerifiedVersion: null,
+                CapabilitySchemaVersion: contract.CapabilitySchemaVersion,
+                Mechanism: contract.Mechanism,
+                Provenance: UnifiedKnowledgeProvenance.Unknown,
+                Freshness: KnowledgeFreshnessState.Unavailable,
+                Commands: [],
+                CapturedAtUtc: DateTimeOffset.UtcNow,
+                FromCache: false));
+        }
+
+        string identityStamp = BuildFastFileIdentityStamp(resolvedExe);
+        string cacheKey = $"{normalized}|{resolvedExe}|{identityStamp}|{contract.CapabilitySchemaVersion}";
+
+        if (!forceRefresh &&
+            _capabilityCache.TryGetValue(cacheKey, out CapabilityCacheEntry? existing) &&
+            DateTimeOffset.UtcNow < existing.ExpiresAtUtc)
+        {
+            return Task.FromResult(existing.Capabilities with { FromCache = true });
+        }
+
+        // True single-flight coalescing via Lazy<Task> (ExecutionAndPublication) so concurrent callers
+        // for the exact same (tool, canonicalExePath, fileIdentityStamp, schemaVersion) launch at most
+        // one probe, and individual caller cancellation never aborts the shared operation for others (B3).
+        Lazy<Task<DiscoveredProviderCapabilities>> lazy = _inFlightCapabilityProbes.GetOrAdd(
+            cacheKey,
+            _ => new Lazy<Task<DiscoveredProviderCapabilities>>(
+                () => ExecuteCoalescedCapabilityProbeAsync(normalized, contract, resolvedExe, identityStamp, cacheKey),
+                LazyThreadSafetyMode.ExecutionAndPublication));
+
+        Task<DiscoveredProviderCapabilities> sharedTask = lazy.Value;
+        return cancellationToken.CanBeCanceled
+            ? AwaitCallerCancellableAsync(sharedTask, cancellationToken)
+            : sharedTask;
+    }
+
+    private static async Task<DiscoveredProviderCapabilities> AwaitCallerCancellableAsync(
+        Task<DiscoveredProviderCapabilities> sharedTask,
+        CancellationToken cancellationToken)
+    {
+        return await sharedTask.WaitAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    private async Task<DiscoveredProviderCapabilities> ExecuteCoalescedCapabilityProbeAsync(
+        string normalizedToolId,
+        ApprovedProviderDiscoveryContract contract,
+        string resolvedExe,
+        string identityStamp,
+        string cacheKey)
+    {
+        bool gateAcquired = false;
+        // Dedicated shared operation lifetime decoupled from any single caller's CancellationToken.
+        using var sharedOpCts = new CancellationTokenSource(TimeSpan.FromMilliseconds(Math.Max(3000, _probeTimeout.TotalMilliseconds * 3 + 1500)));
+        CancellationToken opToken = sharedOpCts.Token;
+        try
+        {
+            await _capabilityProbeGate.WaitAsync(opToken).ConfigureAwait(false);
+            gateAcquired = true;
+            int current = Interlocked.Increment(ref _activeCapabilityProbes);
+            int observed;
+            do
+            {
+                observed = Volatile.Read(ref _maxObservedConcurrentProbes);
+                if (current <= observed) break;
+            } while (Interlocked.CompareExchange(ref _maxObservedConcurrentProbes, current, observed) != observed);
+
+            string neutralCwd = EnsureNeutralIsolatedProbeDirectory();
+            IReadOnlyDictionary<string, string?> envOverrides =
+                ApprovedProviderDiscoveryContracts.BuildProbeEnvironmentOverrides(contract.RequiresGitHardening);
+
+            string? detectedVersion = null;
+            bool anyTruncated = false;
+            int rejectedLines = 0;
+            bool probeFailed = false;
+
+            if (contract.VersionArgs.Count > 0)
+            {
+                IReadOnlyList<string> verArgs = ApprovedProviderDiscoveryContracts.BuildEffectiveProbeArgs(contract, contract.VersionArgs);
+                SubprocessResult verRes = await _runner.RunBoundedAsync(
+                    resolvedExe,
+                    verArgs,
+                    neutralCwd,
+                    _probeTimeout,
+                    envOverrides,
+                    DynamicDiscoveryProbeSanitizer.MaxProbeBytes,
+                    opToken).ConfigureAwait(false);
+
+                if (verRes.OutputTruncated) anyTruncated = true;
+                if (verRes.StartFailed || verRes.TimedOut || verRes.Cancelled)
+                {
+                    probeFailed = true;
+                }
+                else if (verRes.ExitCode == 0)
+                {
+                    (string cleanVer, int verRejected, bool verTrunc) = DynamicDiscoveryProbeSanitizer.SanitizeRawOutput(verRes.Stdout);
+                    rejectedLines += verRejected;
+                    if (verTrunc) anyTruncated = true;
+                    string? firstLine = cleanVer.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries).FirstOrDefault()?.Trim();
+                    if (!string.IsNullOrWhiteSpace(firstLine))
+                        detectedVersion = firstLine.Length > 80 ? firstLine[..80] : firstLine;
+                }
+            }
+
+            IReadOnlyList<DiscoveredCapabilityEntry> commands = [];
+            if (contract.CapabilityProbeArgs is { Count: > 0 })
+            {
+                IReadOnlyList<string> capArgs = ApprovedProviderDiscoveryContracts.BuildEffectiveProbeArgs(contract, contract.CapabilityProbeArgs);
+                SubprocessResult capRes = await _runner.RunBoundedAsync(
+                    resolvedExe,
+                    capArgs,
+                    neutralCwd,
+                    _probeTimeout,
+                    envOverrides,
+                    DynamicDiscoveryProbeSanitizer.MaxProbeBytes,
+                    opToken).ConfigureAwait(false);
+
+                if (capRes.OutputTruncated) anyTruncated = true;
+                if (capRes.StartFailed || capRes.TimedOut || capRes.Cancelled)
+                {
+                    probeFailed = true;
+                }
+                else
+                {
+                    string combined = !string.IsNullOrWhiteSpace(capRes.Stdout) ? capRes.Stdout : capRes.Stderr;
+                    if (contract.ExpectsJsonMetadata)
+                    {
+                        var parsed = DynamicDiscoveryProbeSanitizer.ParseStructuredJsonMetadata(combined, detectedVersion);
+                        commands = parsed.Commands;
+                        detectedVersion = parsed.DetectedVersion ?? detectedVersion;
+                        rejectedLines += parsed.RejectedLines;
+                        if (parsed.Truncated) anyTruncated = true;
+                    }
+                    else
+                    {
+                        var parsed = DynamicDiscoveryProbeSanitizer.ParseBoundedHelpOutput(combined, detectedVersion);
+                        commands = parsed.Commands;
+                        rejectedLines += parsed.RejectedLines;
+                        if (parsed.Truncated) anyTruncated = true;
+                    }
+                }
+            }
+
+            bool hasVerifiedOutput = !probeFailed && (commands.Count > 0 || !string.IsNullOrWhiteSpace(detectedVersion));
+            var caps = new DiscoveredProviderCapabilities(
+                ToolId: normalizedToolId,
+                ResolvedExecutablePath: resolvedExe,
+                VerifiedVersion: detectedVersion,
+                CapabilitySchemaVersion: contract.CapabilitySchemaVersion,
+                Mechanism: contract.Mechanism,
+                Provenance: hasVerifiedOutput
+                    ? UnifiedKnowledgeProvenance.VerifiedProviderDiscovery
+                    : (probeFailed ? UnifiedKnowledgeProvenance.Unknown : UnifiedKnowledgeProvenance.VersionedStatic),
+                Freshness: probeFailed ? KnowledgeFreshnessState.Unavailable : KnowledgeFreshnessState.Verified,
+                Commands: commands,
+                CapturedAtUtc: DateTimeOffset.UtcNow,
+                FromCache: false,
+                OutputTruncated: anyTruncated,
+                RequiresApprovedContract: false,
+                RejectedHostileLines: rejectedLines);
+
+            // Never permanently poison the capability cache with failed/timed-out/cancelled probes (B3).
+            if (!probeFailed)
+            {
+                CommandToolSpec? mergedSpec = BuildMergedToolSpecFromCapabilities(caps);
+                lock (_capabilityCacheEvictionLock)
+                {
+                    EnforceBoundedCapabilityCacheSizeUnlocked();
+                    _capabilityCache[cacheKey] = new CapabilityCacheEntry(
+                        cacheKey,
+                        identityStamp,
+                        caps,
+                        mergedSpec,
+                        DateTimeOffset.UtcNow.Add(_cacheTtl));
+                }
+                ResetSharedOverlayCache();
+            }
+
+            return caps;
+        }
+        finally
+        {
+            if (gateAcquired)
+            {
+                Interlocked.Decrement(ref _activeCapabilityProbes);
+                _capabilityProbeGate.Release();
+            }
+            _inFlightCapabilityProbes.TryRemove(cacheKey, out _);
+        }
+    }
+
+    /// <summary>
+    /// Boundedly warms approved provider capability caches off the hot path for providers
+    /// currently resolvable in the target session PATH (or current process PATH).
+    /// </summary>
+    public async Task WarmApprovedProvidersAsync(string? sessionPath = null, CancellationToken cancellationToken = default)
+    {
+        var tasks = new List<Task>();
+        foreach (ApprovedProviderDiscoveryContract contract in ApprovedProviderDiscoveryContracts.All)
+        {
+            if (cancellationToken.IsCancellationRequested)
+                break;
+
+            string? resolvedExe = null;
+            if (!string.IsNullOrWhiteSpace(sessionPath))
+            {
+                (_, string? realPath, _, ProviderAvailabilityState state) =
+                    ResolveExecutableForSessionPath(contract.ToolId, sessionPath);
+                if (state == ProviderAvailabilityState.ResolvableInSession)
+                    resolvedExe = realPath;
+            }
+            else
+            {
+                (_, string? realPath, _) = ResolveExecutableAndShim(contract.ToolId);
+                resolvedExe = realPath;
+            }
+
+            if (string.IsNullOrWhiteSpace(resolvedExe) || !IsSafeVerifiedAbsoluteExecutablePath(resolvedExe, contract.AllowNonExeShim))
+                continue;
+
+            tasks.Add(DiscoverCapabilitiesAsync(contract.ToolId, explicitAbsoluteExePath: resolvedExe, forceRefresh: false, cancellationToken: cancellationToken));
+        }
+
+        if (tasks.Count > 0)
+        {
+            try
+            {
+                await Task.WhenAll(tasks).ConfigureAwait(false);
+            }
+            catch
+            {
+                // Best-effort bounded background warmup.
+            }
+        }
+    }
+
+    private CapabilityCacheEntry? FindMatchingCapabilityEntry(string toolId, string? resolvedExePath, DateTimeOffset now)
+    {
+        string normalized = CommandKnowledgeCatalog.NormalizeToolToken(toolId);
+        CapabilityCacheEntry? best = null;
+        foreach (KeyValuePair<string, CapabilityCacheEntry> kv in _capabilityCache)
+        {
+            CapabilityCacheEntry entry = kv.Value;
+            if (now >= entry.ExpiresAtUtc)
+                continue;
+            if (!string.Equals(entry.Capabilities.ToolId, normalized, StringComparison.OrdinalIgnoreCase))
+                continue;
+            if (!string.IsNullOrWhiteSpace(resolvedExePath) &&
+                !PathsMatch(resolvedExePath, entry.Capabilities.ResolvedExecutablePath))
+                continue;
+            if (best is null || entry.Capabilities.CapturedAtUtc > best.Capabilities.CapturedAtUtc)
+                best = entry;
+        }
+        return best;
+    }
+
+    /// <summary>
+    /// Returns a shared immutable runtime catalog overlay merging cached provider availability
+    /// and dynamically discovered provider capabilities (reused across sessions with matching identities).
+    /// Zero subprocesses, zero PATH scans — safe on hot completion paths. Rebuilds automatically on TTL expiry (B2).
+    /// </summary>
+    public IReadOnlyDictionary<string, CommandToolSpec> GetSharedDynamicProviderOverlay()
+    {
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+        IReadOnlyDictionary<string, CommandToolSpec>? cachedView = _sharedDynamicOverlay;
+        long expiresTicks = Interlocked.Read(ref _sharedDynamicOverlayExpiresTicks);
+        if (cachedView is not null && now.UtcTicks < expiresTicks)
+            return cachedView;
+
+        var overlay = new Dictionary<string, CommandToolSpec>(GetCachedRuntimeCatalogOverlay(), StringComparer.OrdinalIgnoreCase);
+        DateTimeOffset earliestExpiry = now.Add(_cacheTtl);
+
+        foreach (KeyValuePair<string, CacheEntry> kv in _cache)
+        {
+            if (now < kv.Value.ExpiresAtUtc && kv.Value.ExpiresAtUtc < earliestExpiry)
+                earliestExpiry = kv.Value.ExpiresAtUtc;
+        }
+
+        // Order oldest-to-newest so if multiple identities exist for the same tool, the freshest wins in the shared view.
+        foreach (CapabilityCacheEntry capEntry in _capabilityCache.Values
+                     .Where(e => now < e.ExpiresAtUtc && e.MergedSpec is not null)
+                     .OrderBy(e => e.Capabilities.CapturedAtUtc))
+        {
+            if (capEntry.ExpiresAtUtc < earliestExpiry)
+                earliestExpiry = capEntry.ExpiresAtUtc;
+
+            CommandToolSpec spec = capEntry.MergedSpec!;
+            overlay[spec.ToolId] = spec;
+            foreach (string alias in spec.Aliases)
+                overlay[alias] = spec;
+        }
+
+        IReadOnlyDictionary<string, CommandToolSpec> immutableView = overlay;
+        Interlocked.Exchange(ref _sharedDynamicOverlayExpiresTicks, earliestExpiry.UtcTicks);
+        _sharedDynamicOverlay = immutableView;
+        return immutableView;
+    }
+
+    public DiscoveredProviderCapabilities? TryGetCachedCapabilities(string toolId, string? explicitAbsoluteExePath = null)
+    {
+        if (string.IsNullOrWhiteSpace(toolId)) return null;
+        CapabilityCacheEntry? match = FindMatchingCapabilityEntry(toolId, explicitAbsoluteExePath, DateTimeOffset.UtcNow);
+        return match is not null ? match.Capabilities with { FromCache = true } : null;
+    }
+
+    public IntelligenceStatusSummary BuildIntelligenceStatusSummary()
+    {
+        if (ActiveCapabilityProbeCount > 0)
+        {
+            return new IntelligenceStatusSummary(
+                "Refreshing",
+                [$"Active discovery probes: {ActiveCapabilityProbeCount}", $"Cached provider specs: {_capabilityCache.Count}"]);
+        }
+
+        var details = new List<string>();
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+        int verifiedCount = 0;
+        foreach (KeyValuePair<string, CapabilityCacheEntry> kv in _capabilityCache)
+        {
+            if (now >= kv.Value.ExpiresAtUtc) continue;
+            verifiedCount++;
+            DiscoveredProviderCapabilities c = kv.Value.Capabilities;
+            details.Add($"{c.ToolId}: {c.VerifiedVersion ?? "verified"} ({c.Provenance}, {c.Commands.Count} commands, schema {c.CapabilitySchemaVersion})");
+        }
+
+        int liveInstalledCount = 0;
+        int liveUnavailableCount = 0;
+        foreach (KeyValuePair<string, CacheEntry> kv in _cache)
+        {
+            if (now >= kv.Value.ExpiresAtUtc) continue;
+            if (kv.Value.Snapshot.Availability == CommandAvailabilityState.Installed)
+                liveInstalledCount++;
+            else if (kv.Value.Snapshot.Availability == CommandAvailabilityState.Unavailable)
+                liveUnavailableCount++;
+        }
+
+        if (verifiedCount == 0 && liveInstalledCount == 0 && liveUnavailableCount > 0)
+        {
+            return new IntelligenceStatusSummary(
+                "Unavailable",
+                [$"No live providers available in current session ({liveUnavailableCount} probed unavailable)."]);
+        }
+
+        if (verifiedCount == 0 && _cache.IsEmpty)
+        {
+            return new IntelligenceStatusSummary(
+                "Ready",
+                ["Baseline: VERSIONED_STATIC curated catalog active; live provider discovery on demand."]);
+        }
+
+        if (details.Count == 0 && liveInstalledCount > 0)
+        {
+            details.Add($"Verified live providers in cache: {liveInstalledCount}");
+        }
+
+        return new IntelligenceStatusSummary("Ready", details);
+    }
+
+    private static CommandToolSpec? BuildMergedToolSpecFromCapabilities(DiscoveredProviderCapabilities caps)
+    {
+        CommandToolSpec? baseSpec = CommandKnowledgeCatalog.FindTool(caps.ToolId);
+        var discoveredSubs = caps.Commands
+            .Select(c => new CommandSubcommandSpec(
+                Path: [c.Name],
+                Summary: c.Summary,
+                Usage: $"{caps.ToolId} {c.Name}",
+                Options: c.Options.Select(o => new CommandOptionSpec(o, [], CommandOptionValueKind.Flag, $"Discovered option {o}")).ToList(),
+                PositionalArgKinds: [],
+                Risk: CommandRiskLevel.ReadOnly,
+                Provenance: UnifiedProvenanceMapper.ToLegacy(c.Provenance),
+                MinVersion: caps.VerifiedVersion,
+                Availability: CommandAvailabilityState.Installed))
+            .ToList();
+
+        if (baseSpec is null)
+        {
+            // Dynamically discovered provider not in static catalog (e.g. Scenario A versioned mock CLI)
+            if (discoveredSubs.Count == 0)
+                return null;
+
+            return new CommandToolSpec(
+                ToolId: caps.ToolId,
+                DisplayName: caps.ToolId,
+                Aliases: [],
+                Priority: 65,
+                Summary: $"Dynamically discovered provider ({caps.VerifiedVersion ?? "verified"})",
+                VerifiedVersion: caps.VerifiedVersion,
+                Availability: CommandAvailabilityState.Installed,
+                Provenance: CommandKnowledgeProvenance.VerifiedCliProbe,
+                GlobalOptions: [],
+                Subcommands: discoveredSubs,
+                ExecutablePath: caps.ResolvedExecutablePath,
+                ResolvedRealPath: caps.ResolvedExecutablePath,
+                ResolutionKind: $"DynamicDiscovery:{caps.Mechanism}");
+        }
+
+        // Merge newly discovered subcommands onto curated baseline without duplicating existing paths
+        var mergedSubs = new List<CommandSubcommandSpec>(baseSpec.Subcommands);
+        var existingPaths = new HashSet<string>(baseSpec.Subcommands.Select(s => s.FullPath), StringComparer.OrdinalIgnoreCase);
+        foreach (CommandSubcommandSpec sub in discoveredSubs)
+        {
+            if (existingPaths.Add(sub.FullPath))
+                mergedSubs.Add(sub);
+        }
+
+        return baseSpec with
+        {
+            Availability = CommandAvailabilityState.Installed,
+            VerifiedVersion = caps.VerifiedVersion ?? baseSpec.VerifiedVersion,
+            ExecutablePath = caps.ResolvedExecutablePath ?? baseSpec.ExecutablePath,
+            ResolvedRealPath = caps.ResolvedExecutablePath ?? baseSpec.ResolvedRealPath,
+            ResolutionKind = $"DynamicDiscovery:{caps.Mechanism}",
+            Provenance = caps.Commands.Count > 0 ? CommandKnowledgeProvenance.VerifiedCliProbe : baseSpec.Provenance,
+            Subcommands = mergedSubs
+        };
+    }
+
+    private void EnforceBoundedCapabilityCacheSizeUnlocked()
+    {
+        if (_capabilityCache.Count < MaxCapabilityCacheEntries)
+            return;
+
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+        foreach (KeyValuePair<string, CapabilityCacheEntry> kv in _capabilityCache)
+        {
+            if (now >= kv.Value.ExpiresAtUtc)
+                _capabilityCache.TryRemove(kv.Key, out _);
+        }
+
+        while (_capabilityCache.Count >= MaxCapabilityCacheEntries)
+        {
+            string? oldestKey = _capabilityCache
+                .OrderBy(kv => kv.Value.Capabilities.CapturedAtUtc)
+                .Select(kv => kv.Key)
+                .FirstOrDefault();
+            if (oldestKey is null || !_capabilityCache.TryRemove(oldestKey, out _))
+                break;
+        }
+    }
+
+    public static bool IsSafeVerifiedAbsoluteExecutablePath(string? path, bool allowNonExeShim = false)
+    {
+        if (string.IsNullOrWhiteSpace(path))
+            return false;
+
+        string trimmed = path.Trim();
+        if (trimmed.Any(char.IsControl) || WorkspaceFactsCache.IsNetworkOrUncPath(trimmed))
+            return false;
+
+        if (!Path.IsPathRooted(trimmed))
+            return false;
+
+        if (!allowNonExeShim && !trimmed.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+            return false;
+
+        try
+        {
+            string full = Path.GetFullPath(trimmed);
+            return File.Exists(full);
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    public static string EnsureNeutralIsolatedProbeDirectory()
+    {
+        string baseDir = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+        string probeDir = !string.IsNullOrWhiteSpace(baseDir)
+            ? Path.Combine(baseDir, "WorkCtl", "probe-cwd")
+            : Path.Combine(Path.GetTempPath(), "WorkCtl", "probe-cwd");
+        try
+        {
+            Directory.CreateDirectory(probeDir);
+        }
+        catch
+        {
+            probeDir = Path.GetTempPath();
+        }
+        return probeDir;
     }
 }
