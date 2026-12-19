@@ -65,7 +65,8 @@ public sealed record SessionWorkspaceFacts(
     bool HasNodeProject,
     IReadOnlyList<string> DeclaredActions,
     DateTimeOffset CapturedAtUtc,
-    ProjectManifestSnapshot? ManifestSnapshot = null)
+    ProjectManifestSnapshot? ManifestSnapshot = null,
+    DiscoveredComponentDescriptor? ActiveComponent = null)
 {
     public static readonly SessionWorkspaceFacts Empty = new(
         RootDirectory: null,
@@ -79,7 +80,8 @@ public sealed record SessionWorkspaceFacts(
         HasNodeProject: false,
         DeclaredActions: [],
         CapturedAtUtc: DateTimeOffset.MinValue,
-        ManifestSnapshot: ProjectManifestSnapshot.Empty);
+        ManifestSnapshot: ProjectManifestSnapshot.Empty,
+        ActiveComponent: null);
 }
 
 /// <summary>
@@ -355,6 +357,8 @@ public sealed class WorkspaceFactsCache
                 .Take(MaxDeclaredActions)
                 .ToList();
 
+            DiscoveredComponentDescriptor activeComponent = FullStackComponentDiscovery.InspectComponentDirectory(fullDir);
+
             return new SessionWorkspaceFacts(
                 RootDirectory: fullDir,
                 HasGitRepo: hasGit,
@@ -367,7 +371,8 @@ public sealed class WorkspaceFactsCache
                 HasNodeProject: hasNode,
                 DeclaredActions: actions,
                 CapturedAtUtc: DateTimeOffset.UtcNow,
-                ManifestSnapshot: manifest);
+                ManifestSnapshot: manifest,
+                ActiveComponent: activeComponent);
         }
         catch
         {
@@ -522,8 +527,11 @@ public sealed class WorkspaceFactsCache
                 {
                     if (actions.Count >= MaxDeclaredActions)
                         break;
-                    if (!string.IsNullOrWhiteSpace(prop.Name) && !prop.Name.Any(char.IsControl))
-                        actions.Add(prop.Name);
+                    if (ProjectManifestDiscovery.TryFormatSafeManifestActionArgument(
+                            prop.Name, CompletionShellKind.PowerShell7, out string safeName, out _, out _))
+                    {
+                        actions.Add(safeName);
+                    }
                 }
             }
         }
@@ -943,9 +951,12 @@ public sealed class SessionIntelligenceRegistry
             return cached.Overlay;
         }
 
+        IReadOnlyList<string> sessionUntrustedRoots = GetSessionUntrustedRoots(key);
         IReadOnlyDictionary<string, CommandToolSpec> computed = discovery.BuildSessionScopedCatalogOverlay(
             effectivePath,
-            userProfileOverride: userProfileOverride);
+            userProfileOverride: userProfileOverride,
+            untrustedRoots: sessionUntrustedRoots,
+            untrustedRootsProvider: () => GetSessionUntrustedRoots(key));
 
         // Guard cache insertion against concurrent UnregisterSession to prevent orphaned cache entries.
         lock (entry.OutcomeLock)
@@ -962,6 +973,24 @@ public sealed class SessionIntelligenceRegistry
     }
 
     private readonly ConcurrentDictionary<string, byte> _inFlightSnapshotRefreshes = new(StringComparer.OrdinalIgnoreCase);
+
+    internal IReadOnlyList<string> GetSessionUntrustedRoots(string? sessionId)
+    {
+        if (string.IsNullOrWhiteSpace(sessionId) || !_sessions.TryGetValue(sessionId.Trim(), out SessionEntry? entry))
+            return [];
+
+        SessionIntelligenceContextSnapshot snap = entry.Snapshot;
+        var roots = new List<string>(3);
+        if (!string.IsNullOrWhiteSpace(snap.TerminalCwd))
+            roots.Add(snap.TerminalCwd);
+        if (!string.IsNullOrWhiteSpace(snap.OwningProjectRoot) &&
+            !roots.Contains(snap.OwningProjectRoot, StringComparer.OrdinalIgnoreCase))
+            roots.Add(snap.OwningProjectRoot);
+        if (!string.IsNullOrWhiteSpace(snap.WorkspaceFacts.RootDirectory) &&
+            !roots.Contains(snap.WorkspaceFacts.RootDirectory, StringComparer.OrdinalIgnoreCase))
+            roots.Add(snap.WorkspaceFacts.RootDirectory);
+        return roots;
+    }
 
     /// <summary>
     /// Non-blocking, coalesced background refresh of a session's immutable PreparedCompletionSnapshot
@@ -983,13 +1012,19 @@ public sealed class SessionIntelligenceRegistry
             return false;
 
         string? sessionPath = entry.Snapshot.EffectivePath;
+        IReadOnlyList<string> untrustedRoots = GetSessionUntrustedRoots(key);
+
         _ = Task.Run(async () =>
         {
             try
             {
                 if (warmProviders)
                 {
-                    await discovery.WarmApprovedProvidersAsync(sessionPath).ConfigureAwait(false);
+                    await discovery.WarmApprovedProvidersAsync(
+                        sessionPath,
+                        CancellationToken.None,
+                        untrustedRoots,
+                        () => GetSessionUntrustedRoots(key)).ConfigureAwait(false);
                 }
                 await RefreshPreparedSnapshotAsync(key, discovery).ConfigureAwait(false);
             }
@@ -1216,6 +1251,240 @@ public sealed class SessionIntelligenceRegistry
         return true;
     }
 
+    private readonly ConcurrentDictionary<string, Task<PreparedCompletionSnapshot?>> _inFlightPreparedRefreshes =
+        new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// H1: Bounded first-call readiness helper for cold sessions with known EffectivePath.
+    /// Coalesces in-flight PreparedCompletionSnapshot refreshes per (sessionId, ContextGeneration) and
+    /// awaits up to boundedWaitBudget (zero subprocesses when warmProviders is false).
+    /// Returns Ready with the snapshot if ready within budget, or Initializing if still refreshing in background.
+    /// </summary>
+    public async Task<(PreparedCompletionSnapshot? Snapshot, IntelligenceSnapshotStatus Status)> TryAwaitOrRefreshPreparedSnapshotAsync(
+        string sessionId,
+        ProviderKnowledgeDiscoveryService discovery,
+        TimeSpan boundedWaitBudget,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(discovery);
+        if (string.IsNullOrWhiteSpace(sessionId) || !_sessions.TryGetValue(sessionId.Trim(), out SessionEntry? entry))
+            return (null, IntelligenceSnapshotStatus.Unavailable);
+
+        SessionIntelligenceContextSnapshot live = entry.Snapshot;
+        if (!live.IsAlive)
+            return (null, IntelligenceSnapshotStatus.Unavailable);
+
+        if (TryGetPreparedSnapshot(live.SessionId, live.ContextGeneration, out PreparedCompletionSnapshot? existing) && existing is not null)
+            return (existing, IntelligenceSnapshotStatus.Ready);
+
+        if (live.EffectivePath is null)
+            return (null, IntelligenceSnapshotStatus.Unavailable);
+
+        string key = $"{live.SessionId}|{live.ContextGeneration}";
+        Task<PreparedCompletionSnapshot?> refreshTask = _inFlightPreparedRefreshes.GetOrAdd(
+            key,
+            _ => RunCoalescedPreparedRefreshAsync(key, live.SessionId, discovery));
+
+        if (boundedWaitBudget <= TimeSpan.Zero)
+            return (null, IntelligenceSnapshotStatus.Initializing);
+
+        try
+        {
+            using var waitCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            waitCts.CancelAfter(boundedWaitBudget);
+            PreparedCompletionSnapshot? built = await refreshTask.WaitAsync(waitCts.Token).ConfigureAwait(false);
+            if (built is not null &&
+                TryGetPreparedSnapshot(live.SessionId, live.ContextGeneration, out PreparedCompletionSnapshot? verified) &&
+                verified is not null)
+            {
+                return (verified, IntelligenceSnapshotStatus.Ready);
+            }
+            return (null, IntelligenceSnapshotStatus.Initializing);
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+            // Bounded wait budget elapsed; background refresh continues safely without blocking hot path.
+            return (null, IntelligenceSnapshotStatus.Initializing);
+        }
+        catch (TimeoutException)
+        {
+            return (null, IntelligenceSnapshotStatus.Initializing);
+        }
+    }
+
+    private async Task<PreparedCompletionSnapshot?> RunCoalescedPreparedRefreshAsync(
+        string key,
+        string sessionId,
+        ProviderKnowledgeDiscoveryService discovery)
+    {
+        try
+        {
+            return await RefreshPreparedSnapshotAsync(sessionId, discovery, cancellationToken: CancellationToken.None).ConfigureAwait(false);
+        }
+        catch
+        {
+            return null;
+        }
+        finally
+        {
+            _inFlightPreparedRefreshes.TryRemove(key, out _);
+        }
+    }
+
+    /// <summary>
+    /// H7 (R-01): Watcher-driven manifest invalidation on active component/project roots.
+    /// Invalidates cached workspace facts and active session PreparedCompletionSnapshots when a manifest
+    /// file is edited in place, atomically replaced, deleted, or recreated, without requiring a CWD change,
+    /// manual scan, restart, or 2-minute TTL expiry. Returns the number of live sessions invalidated.
+    /// </summary>
+    public int InvalidateManifestForPathChange(
+        string? changedPath,
+        ProviderKnowledgeDiscoveryService? discovery = null)
+    {
+        if (string.IsNullOrWhiteSpace(changedPath) || WorkspaceFactsCache.IsNetworkOrUncPath(changedPath))
+            return 0;
+
+        string trimmed = changedPath.Trim();
+        string? manifestDir;
+        try
+        {
+            string full = Path.GetFullPath(trimmed);
+            if (Directory.Exists(full))
+            {
+                manifestDir = full;
+            }
+            else
+            {
+                if (!IsWatchedManifestPath(full))
+                    return 0;
+                manifestDir = Path.GetDirectoryName(full);
+                // If .ulvo/manifest.toml changed, invalidate its parent project root too.
+                if (!string.IsNullOrWhiteSpace(manifestDir) &&
+                    string.Equals(Path.GetFileName(manifestDir), ".ulvo", StringComparison.OrdinalIgnoreCase))
+                {
+                    manifestDir = Path.GetDirectoryName(manifestDir) ?? manifestDir;
+                }
+            }
+        }
+        catch
+        {
+            return 0;
+        }
+
+        if (string.IsNullOrWhiteSpace(manifestDir))
+            return 0;
+
+        string normManifestDir = PathNormalizer.NormalizeForCompare(manifestDir);
+        _factsCache.Invalidate(manifestDir);
+
+        int invalidatedSessions = 0;
+        foreach (KeyValuePair<string, SessionEntry> kv in _sessions)
+        {
+            SessionEntry entry = kv.Value;
+            bool affected = false;
+            string? sid = null;
+            lock (entry.OutcomeLock)
+            {
+                SessionIntelligenceContextSnapshot snap = entry.Snapshot;
+                if (!snap.IsAlive)
+                    continue;
+
+                bool cwdMatch = PathOverlapsDirectory(snap.TerminalCwd, normManifestDir);
+                bool rootMatch = PathOverlapsDirectory(snap.OwningProjectRoot, normManifestDir);
+                if (!cwdMatch && !rootMatch)
+                    continue;
+
+                if (!string.IsNullOrWhiteSpace(snap.TerminalCwd))
+                    _factsCache.Invalidate(snap.TerminalCwd);
+                if (!string.IsNullOrWhiteSpace(snap.OwningProjectRoot))
+                    _factsCache.Invalidate(snap.OwningProjectRoot);
+
+                SessionWorkspaceFacts refreshedFacts = !string.IsNullOrWhiteSpace(snap.TerminalCwd)
+                    ? _factsCache.GetOrScan(snap.TerminalCwd)
+                    : SessionWorkspaceFacts.Empty;
+
+                entry.Snapshot = snap with
+                {
+                    WorkspaceFacts = refreshedFacts,
+                    ContextGeneration = snap.ContextGeneration + 1,
+                    UpdatedAtUtc = DateTimeOffset.UtcNow
+                };
+                entry.PreparedSnapshot = null;
+                affected = true;
+                sid = snap.SessionId;
+                invalidatedSessions++;
+            }
+
+            if (affected && discovery is not null && !string.IsNullOrWhiteSpace(sid))
+            {
+                RequestBackgroundPreparedSnapshotRefresh(sid, discovery, warmProviders: false);
+            }
+        }
+
+        return invalidatedSessions;
+    }
+
+    public static bool IsWatchedManifestPath(string fullPath)
+    {
+        string fileName = Path.GetFileName(fullPath);
+        if (string.IsNullOrWhiteSpace(fileName))
+            return false;
+
+        if (fileName.Equals("package.json", StringComparison.OrdinalIgnoreCase) ||
+            fileName.Equals("package-lock.json", StringComparison.OrdinalIgnoreCase) ||
+            fileName.Equals("pnpm-lock.yaml", StringComparison.OrdinalIgnoreCase) ||
+            fileName.Equals("pnpm-workspace.yaml", StringComparison.OrdinalIgnoreCase) ||
+            fileName.Equals("yarn.lock", StringComparison.OrdinalIgnoreCase) ||
+            fileName.Equals("tsconfig.json", StringComparison.OrdinalIgnoreCase) ||
+            fileName.Equals("angular.json", StringComparison.OrdinalIgnoreCase) ||
+            fileName.Equals("pyproject.toml", StringComparison.OrdinalIgnoreCase) ||
+            fileName.Equals("requirements.txt", StringComparison.OrdinalIgnoreCase) ||
+            fileName.Equals("requirements-dev.txt", StringComparison.OrdinalIgnoreCase) ||
+            fileName.Equals("uv.lock", StringComparison.OrdinalIgnoreCase) ||
+            fileName.Equals("poetry.lock", StringComparison.OrdinalIgnoreCase) ||
+            fileName.Equals("global.json", StringComparison.OrdinalIgnoreCase) ||
+            fileName.Equals("Directory.Build.props", StringComparison.OrdinalIgnoreCase) ||
+            fileName.Equals("Cargo.toml", StringComparison.OrdinalIgnoreCase) ||
+            fileName.Equals("go.mod", StringComparison.OrdinalIgnoreCase) ||
+            fileName.Equals("pom.xml", StringComparison.OrdinalIgnoreCase) ||
+            fileName.Equals("build.gradle", StringComparison.OrdinalIgnoreCase) ||
+            fileName.Equals("build.gradle.kts", StringComparison.OrdinalIgnoreCase) ||
+            fileName.Equals("CMakeLists.txt", StringComparison.OrdinalIgnoreCase) ||
+            fileName.Equals("Dockerfile", StringComparison.OrdinalIgnoreCase) ||
+            fileName.Equals("compose.yaml", StringComparison.OrdinalIgnoreCase) ||
+            fileName.Equals("compose.yml", StringComparison.OrdinalIgnoreCase) ||
+            fileName.Equals("docker-compose.yml", StringComparison.OrdinalIgnoreCase) ||
+            fileName.Equals("docker-compose.yaml", StringComparison.OrdinalIgnoreCase) ||
+            fileName.Equals("manifest.toml", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        if (fileName.StartsWith("vite.config.", StringComparison.OrdinalIgnoreCase) ||
+            fileName.StartsWith("next.config.", StringComparison.OrdinalIgnoreCase) ||
+            fileName.StartsWith("Dockerfile.", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        string ext = Path.GetExtension(fileName);
+        return ext.Equals(".csproj", StringComparison.OrdinalIgnoreCase) ||
+               ext.Equals(".sln", StringComparison.OrdinalIgnoreCase) ||
+               ext.Equals(".slnx", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool PathOverlapsDirectory(string? candidateDir, string normManifestDir)
+    {
+        if (string.IsNullOrWhiteSpace(candidateDir))
+            return false;
+        string normCand = PathNormalizer.NormalizeForCompare(candidateDir);
+        if (string.IsNullOrEmpty(normCand))
+            return false;
+        return normCand.Equals(normManifestDir, StringComparison.OrdinalIgnoreCase) ||
+               normCand.StartsWith(normManifestDir + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase) ||
+               normManifestDir.StartsWith(normCand + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase);
+    }
+
     /// <summary>
     /// Builds and commits an immutable PreparedCompletionSnapshot off the keystroke path (Sections 8 &amp; 9).
     /// Reuses shared provider capability knowledge across sessions and strictly validates IsAlive and
@@ -1244,7 +1513,7 @@ public sealed class SessionIntelligenceRegistry
         IReadOnlyDictionary<string, CommandToolSpec> sharedProviders = discovery.GetSharedDynamicProviderOverlay();
         IReadOnlyDictionary<string, CommandToolSpec> effectiveProviders = sharedProviders;
 
-        // Session-specific executable availability map
+        // Session-specific executable availability map (R-04: unify Installed or Available across both branches)
         var sessionAvail = new Dictionary<string, ProviderAvailabilityState>(StringComparer.OrdinalIgnoreCase);
         if (captured.EffectivePath is not null)
         {
@@ -1252,7 +1521,7 @@ public sealed class SessionIntelligenceRegistry
             effectiveProviders = scoped;
             foreach (KeyValuePair<string, CommandToolSpec> kv in scoped)
             {
-                sessionAvail[kv.Key] = kv.Value.Availability == CommandAvailabilityState.Installed
+                sessionAvail[kv.Key] = kv.Value.Availability is CommandAvailabilityState.Installed or CommandAvailabilityState.Available
                     ? ProviderAvailabilityState.ResolvableInSession
                     : ProviderAvailabilityState.Unavailable;
             }
@@ -1264,7 +1533,7 @@ public sealed class SessionIntelligenceRegistry
             effectiveProviders = ProviderKnowledgeDiscoveryService.FailClosedUnavailableOverlay;
             foreach (KeyValuePair<string, CommandToolSpec> kv in effectiveProviders)
             {
-                sessionAvail[kv.Key] = kv.Value.Availability == CommandAvailabilityState.Available
+                sessionAvail[kv.Key] = kv.Value.Availability is CommandAvailabilityState.Installed or CommandAvailabilityState.Available
                     ? ProviderAvailabilityState.ResolvableInSession
                     : ProviderAvailabilityState.Unavailable;
             }
@@ -1272,7 +1541,7 @@ public sealed class SessionIntelligenceRegistry
 
         // Dynamic project/component manifest snapshot (static, zero-execution)
         ProjectManifestSnapshot manifest = !string.IsNullOrWhiteSpace(capturedCwd)
-            ? ProjectManifestDiscovery.ScanDirectory(capturedCwd)
+            ? ProjectManifestDiscovery.ScanDirectory(capturedCwd, captured.ShellKind)
             : ProjectManifestSnapshot.Empty;
 
         if (beforeCommitHookForTests is not null)
@@ -1324,16 +1593,34 @@ public sealed class SessionIntelligenceRegistry
         AuthoritativeProjectMapping mapping = ResolveAuthoritativeProjectMapping(
             snap.TerminalCwd, snap.KnownProjects, snap.KnownUtavoProjectIds);
 
+        IReadOnlyDictionary<string, ProviderAvailabilityState>? sessionAvail = entry.PreparedSnapshot?.SessionExecutableAvailability;
+        DiscoveredComponentDescriptor? activeComp = !string.IsNullOrWhiteSpace(snap.TerminalCwd)
+            ? FullStackComponentDiscovery.InspectComponentDirectory(
+                snap.TerminalCwd,
+                workspaceRoot: workspaceRoot ?? snap.OwningProjectRoot,
+                repositoryRoot: null,
+                shell: snap.ShellKind,
+                sessionToolAvailability: sessionAvail)
+            : snap.WorkspaceFacts.ActiveComponent;
+
+        string? resolvedDevService = developmentService ??
+            (activeComp?.DeclaredServices.Count > 0
+                ? $"{activeComp.DeclaredServices[0].ServiceName} (declared static)"
+                : null);
+
         return new MultiRuntimeContextEnvelope(
             WorkspaceRoot: workspaceRoot ?? snap.OwningProjectRoot,
-            ComponentRoot: snap.WorkspaceFacts.RootDirectory ?? snap.TerminalCwd,
+            ComponentRoot: activeComp?.ComponentRoot ?? snap.WorkspaceFacts.RootDirectory ?? snap.TerminalCwd,
             AssignedProjectId: mapping.OwningProjectId,
             AssignedProjectRoot: mapping.OwningProjectRoot,
             SelectedFile: selectedFile,
             TerminalCwd: snap.TerminalCwd,
             RuntimeBinding: snap.RuntimeBinding,
-            DevelopmentService: developmentService,
-            VerificationScope: mapping.VerificationProjectId);
+            DevelopmentService: resolvedDevService,
+            VerificationScope: mapping.VerificationProjectId,
+            RepositoryRoot: activeComp?.RepositoryRoot,
+            ActiveComponent: activeComp,
+            ComponentBadgeLabel: activeComp?.ShortBadgeLabel);
     }
 
     /// <summary>

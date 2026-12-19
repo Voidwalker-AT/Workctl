@@ -14,7 +14,9 @@ public sealed record FileIntelligenceAdvice(
     CommandKnowledgeProvenance Provenance,
     bool PrivacyExcluded,
     string Summary,
-    RuntimeResolutionState RuntimeState = RuntimeResolutionState.Unknown);
+    RuntimeResolutionState RuntimeState = RuntimeResolutionState.Unknown,
+    DiscoveredComponentDescriptor? ActiveComponent = null,
+    string? ComponentBadgeLabel = null);
 
 public sealed record ProjectIntelligenceSummary(
     string ProjectId,
@@ -23,7 +25,8 @@ public sealed record ProjectIntelligenceSummary(
     IReadOnlyList<string> SuggestedNextCommands,
     bool HasUlvoManifest,
     bool HasGitRepo,
-    CommandKnowledgeProvenance Provenance);
+    CommandKnowledgeProvenance Provenance,
+    FullStackWorkspaceTopology? Topology = null);
 
 public sealed record VerificationIntelligenceAdvice(
     string ProjectId,
@@ -81,10 +84,28 @@ public sealed class SharedIntelligenceService
         string ext = Path.GetExtension(filePath).ToLowerInvariant();
         string quotedPath = StructuredCompletionService.QuoteArgumentForShell(filePath, shell);
 
+        // Resolve component context cleanly (longest-prefix inside owning project topology, or direct file directory).
+        DiscoveredComponentDescriptor? activeComponent = null;
+        if (!string.IsNullOrWhiteSpace(owner?.FullPath) && !WorkspaceFactsCache.IsNetworkOrUncPath(owner.FullPath))
+        {
+            FullStackWorkspaceTopology topo = FullStackComponentDiscovery.DiscoverWorkspaceComponents(owner.FullPath, shell: shell);
+            activeComponent = FullStackComponentDiscovery.ResolveComponentForPath(topo, filePath);
+        }
+        if (activeComponent is null)
+        {
+            string? fileDir = Path.GetDirectoryName(filePath);
+            if (!string.IsNullOrWhiteSpace(fileDir) && Directory.Exists(fileDir) && !WorkspaceFactsCache.IsNetworkOrUncPath(fileDir))
+                activeComponent = FullStackComponentDiscovery.InspectComponentDirectory(fileDir, workspaceRoot: owner?.FullPath, shell: shell);
+        }
+        string? badge = activeComponent is { CompatibilityLevel: >= ComponentCompatibilityLevel.L2ManifestDetected }
+            ? activeComponent.ShortBadgeLabel
+            : null;
+
         // Determine runtime binding state explicitly without ever mislabeling PATH Python as verified ULVO-bound.
-        bool projectHasUlvo = !string.IsNullOrWhiteSpace(owner?.FullPath) &&
-                              !WorkspaceFactsCache.IsNetworkOrUncPath(owner.FullPath) &&
-                              File.Exists(Path.Combine(owner.FullPath, ".ulvo", "manifest.toml"));
+        string? effectiveUlvoRoot = activeComponent?.ComponentRoot ?? owner?.FullPath;
+        bool projectHasUlvo = !string.IsNullOrWhiteSpace(effectiveUlvoRoot) &&
+                              !WorkspaceFactsCache.IsNetworkOrUncPath(effectiveUlvoRoot) &&
+                              File.Exists(Path.Combine(effectiveUlvoRoot, ".ulvo", "manifest.toml"));
         bool isUlvoBound = (runtimeBinding?.IsUlvoBound == true && runtimeBinding.State == RuntimeResolutionState.Resolved) ||
                            (runtimeBinding is null && projectHasUlvo);
 
@@ -96,7 +117,7 @@ public sealed class SharedIntelligenceService
                     filePath, "Python Script", owner?.Id, "ulvo:python (unavailable)", "ulvo inspect . --json",
                     CommandRiskLevel.ReadOnly, CommandKnowledgeProvenance.VerifiedCliProbe, false,
                     "Bound Python runtime is currently unavailable. Inspect ULVO runtime status before running.",
-                    RuntimeResolutionState.Unavailable);
+                    RuntimeResolutionState.Unavailable, activeComponent, badge);
             }
 
             if (isUlvoBound)
@@ -105,43 +126,63 @@ public sealed class SharedIntelligenceService
                     filePath, "Python Script", owner?.Id, "ulvo:python", $"ulvo run . -- python {quotedPath}",
                     CommandRiskLevel.Interactive, CommandKnowledgeProvenance.WorkspaceManifest, false,
                     "Python source file in ULVO-bound project. Run through ULVO's bound interpreter (not raw PATH Python).",
-                    RuntimeResolutionState.Resolved);
+                    RuntimeResolutionState.Resolved, activeComponent, badge);
             }
 
             return new FileIntelligenceAdvice(
                 filePath, "Python Script", owner?.Id, "python (unverified)", $"python {quotedPath}",
                 CommandRiskLevel.Interactive, CommandKnowledgeProvenance.Inferred, false,
                 "Python source file (no verified ULVO binding detected; verify runtime with 'ulvo inspect .' rather than assuming ULVO-bound PATH Python).",
-                RuntimeResolutionState.Inferred);
+                RuntimeResolutionState.Inferred, activeComponent, badge);
+        }
+
+        string fileNameOnly = Path.GetFileName(filePath);
+        if (fileNameOnly.Equals("Dockerfile", StringComparison.OrdinalIgnoreCase) ||
+            fileNameOnly.Equals("compose.yaml", StringComparison.OrdinalIgnoreCase) ||
+            fileNameOnly.Equals("compose.yml", StringComparison.OrdinalIgnoreCase) ||
+            fileNameOnly.Equals("docker-compose.yml", StringComparison.OrdinalIgnoreCase) ||
+            fileNameOnly.Equals("docker-compose.yaml", StringComparison.OrdinalIgnoreCase))
+        {
+            return new FileIntelligenceAdvice(
+                filePath, "Container/Compose Manifest", owner?.Id, "docker (declared static)", $"nvim -R {quotedPath}",
+                CommandRiskLevel.ReadOnly, CommandKnowledgeProvenance.WorkspaceManifest, false,
+                "Static container/service declaration (ports are declared only, not live verified endpoints; containers are never auto-run).",
+                RuntimeResolutionState.Unknown, activeComponent, badge);
         }
 
         return ext switch
         {
-            ".cs" or ".csproj" or ".sln" => new FileIntelligenceAdvice(
+            ".cs" or ".csproj" or ".sln" or ".slnx" => new FileIntelligenceAdvice(
                 filePath, ".NET Source/Project", owner?.Id, "dotnet", "dotnet build -c Release",
                 CommandRiskLevel.Mutating, CommandKnowledgeProvenance.BuiltInContract, false,
                 ".NET project artifact. Use dotnet build or dotnet test from the project root.",
-                RuntimeResolutionState.Inferred),
+                RuntimeResolutionState.Inferred, activeComponent, badge),
+            ".ts" or ".tsx" or ".jsx" => new FileIntelligenceAdvice(
+                filePath, "TypeScript/UI Component", owner?.Id, activeComponent?.PrimaryRuntime?.PackageManager ?? "npm",
+                activeComponent?.Manifest.Capabilities.FirstOrDefault(c => c.ActionName is "dev" or "build" or "test")?.FullCommandTemplate ?? "npm run build",
+                CommandRiskLevel.Interactive, CommandKnowledgeProvenance.WorkspaceManifest, false,
+                "Frontend/TypeScript module scoped to its active component manifest.",
+                RuntimeResolutionState.Inferred, activeComponent, badge),
             ".js" or ".mjs" or ".cjs" => new FileIntelligenceAdvice(
                 filePath, "JavaScript Module", owner?.Id, "node", $"node {quotedPath}",
                 CommandRiskLevel.Interactive, CommandKnowledgeProvenance.BuiltInContract, false,
                 "Node.js JavaScript file.",
-                RuntimeResolutionState.Inferred),
+                RuntimeResolutionState.Inferred, activeComponent, badge),
             ".ps1" => new FileIntelligenceAdvice(
                 filePath, "PowerShell Script", owner?.Id, "pwsh", $"pwsh -NoProfile -File {quotedPath}",
                 CommandRiskLevel.Interactive, CommandKnowledgeProvenance.BuiltInContract, false,
                 "PowerShell script. Inspect before running.",
-                RuntimeResolutionState.Inferred),
+                RuntimeResolutionState.Inferred, activeComponent, badge),
             ".md" or ".txt" or ".json" or ".toml" or ".yaml" or ".yml" or ".log" => new FileIntelligenceAdvice(
                 filePath, "Text/Config/Evidence", owner?.Id, null, $"nvim -R {quotedPath}",
                 CommandRiskLevel.ReadOnly, CommandKnowledgeProvenance.BuiltInContract, false,
                 "Read-only inspectable text or configuration file.",
-                RuntimeResolutionState.Unknown),
+                RuntimeResolutionState.Unknown, activeComponent, badge),
             _ => new FileIntelligenceAdvice(
                 filePath, string.IsNullOrEmpty(ext) ? "File" : $"{ext} File", owner?.Id, null, null,
                 CommandRiskLevel.ReadOnly, CommandKnowledgeProvenance.StaticCatalog, false,
                 "Inspect metadata or open in editor/preview.",
-                RuntimeResolutionState.Unknown)
+                RuntimeResolutionState.Unknown, activeComponent, badge)
         };
     }
 
@@ -190,14 +231,22 @@ public sealed class SharedIntelligenceService
             commands.Add("utavo inspect . --json");
         }
 
+        FullStackWorkspaceTopology topology = FullStackComponentDiscovery.DiscoverWorkspaceComponents(projectRoot);
+        foreach (DiscoveredComponentDescriptor comp in topology.Components)
+        {
+            if (comp.PrimaryRuntime is not null && !string.IsNullOrWhiteSpace(comp.PrimaryRuntime.RuntimeId))
+                runtimes.Add(comp.PrimaryRuntime.RuntimeId);
+        }
+
         return new ProjectIntelligenceSummary(
             ProjectId: projectId,
             ProjectRoot: projectRoot,
-            DetectedRuntimes: runtimes,
+            DetectedRuntimes: runtimes.Distinct(StringComparer.OrdinalIgnoreCase).ToList(),
             SuggestedNextCommands: commands.Distinct(StringComparer.OrdinalIgnoreCase).ToList(),
             HasUlvoManifest: hasUlvo,
             HasGitRepo: hasGit,
-            Provenance: CommandKnowledgeProvenance.WorkspaceManifest);
+            Provenance: CommandKnowledgeProvenance.WorkspaceManifest,
+            Topology: topology);
     }
 
     public VerificationIntelligenceAdvice InspectVerificationNextActions(

@@ -40,7 +40,8 @@ public sealed record IntelligenceIpcCompleteData(
     string? InlineGhostSuffix,
     long ElapsedMicroseconds,
     bool ContextIsolated,
-    IReadOnlyList<IntelligenceIpcCandidateDto> Candidates);
+    IReadOnlyList<IntelligenceIpcCandidateDto> Candidates,
+    string SnapshotStatus = "Ready");
 
 /// <summary>
 /// Thread-safe, zero-UI-dispatcher-hop warm IPC handler for read-only native completion
@@ -246,12 +247,26 @@ public sealed class IntelligenceIpcHandler : IWorkCtlLiveCommandHost
 
             IntelligenceSettings settings = _getSettings();
 
-            // Authoritative hot-path composition (B1): consume immutable PreparedCompletionSnapshot
-            // with zero synchronous PATH scan, subprocess, manifest parse, repo scan, or AI call.
+            // Authoritative hot-path composition (B1 + Phase 2.0 H1): consume immutable PreparedCompletionSnapshot
+            // with zero synchronous subprocess spawning. On a cold session with known EffectivePath, allow a strict
+            // bounded first-call readiness wait (zero subprocesses) so first completion succeeds cleanly or abstains
+            // with explicit SnapshotStatus = Initializing.
             IReadOnlyDictionary<string, CommandToolSpec>? runtimeOverrides = null;
-            if (_registry.TryGetPreparedSnapshot(snapshot.SessionId, snapshot.ContextGeneration, out PreparedCompletionSnapshot? prepared) &&
-                prepared is not null)
+            IntelligenceSnapshotStatus snapshotStatus = IntelligenceSnapshotStatus.Ready;
+            if (!_registry.TryGetPreparedSnapshot(snapshot.SessionId, snapshot.ContextGeneration, out PreparedCompletionSnapshot? prepared) &&
+                _discovery is not null &&
+                snapshot.EffectivePath is not null)
             {
+                (prepared, snapshotStatus) = await _registry.TryAwaitOrRefreshPreparedSnapshotAsync(
+                    snapshot.SessionId,
+                    _discovery,
+                    TimeSpan.FromMilliseconds(Math.Min(35, Math.Max(10, IntelligenceIpcConstants.CompletionDeadlineMs - 10))),
+                    deadlineCts.Token).ConfigureAwait(false);
+            }
+
+            if (prepared is not null)
+            {
+                snapshotStatus = IntelligenceSnapshotStatus.Ready;
                 runtimeOverrides = prepared.ProviderCapabilities;
                 if (string.Equals(effectiveCwd, snapshot.TerminalCwd, StringComparison.OrdinalIgnoreCase) &&
                     (prepared.ProjectManifest.DetectedEcosystems.Count > 0 ||
@@ -298,12 +313,16 @@ public sealed class IntelligenceIpcHandler : IWorkCtlLiveCommandHost
                     _registry.TryGetCachedSessionToolOverlay(snapshot.SessionId, snapshot.ContextGeneration, out var cachedOverlay))
                 {
                     runtimeOverrides = cachedOverlay;
+                    snapshotStatus = IntelligenceSnapshotStatus.Ready;
                 }
                 else
                 {
                     // Never run synchronous PATH scan on hot path, and never promote global provider overlay
                     // as actionable when session PATH is unknown or session overlay is unavailable.
                     runtimeOverrides = ProviderKnowledgeDiscoveryService.FailClosedUnavailableOverlay;
+                    snapshotStatus = snapshot.EffectivePath is not null
+                        ? IntelligenceSnapshotStatus.Initializing
+                        : IntelligenceSnapshotStatus.Unavailable;
                 }
             }
 
@@ -385,7 +404,8 @@ public sealed class IntelligenceIpcHandler : IWorkCtlLiveCommandHost
                 InlineGhostSuffix: result.InlineGhostSuffix,
                 ElapsedMicroseconds: result.ElapsedMicroseconds,
                 ContextIsolated: result.ContextIsolated,
-                Candidates: dtoCandidates);
+                Candidates: dtoCandidates,
+                SnapshotStatus: snapshotStatus.ToString());
 
             return new IpcResponseEnvelope(
                 ProtocolVersion: IpcProtocol.ProtocolVersion,

@@ -2334,12 +2334,21 @@ public partial class MainWindow : Window
                 ? overlayPreparedSnap.ProviderCapabilities
                 : _services.ProviderDiscovery.GetSharedDynamicProviderOverlay();
         IntelligenceStatusSummary intelStatus = _services.ProviderDiscovery.BuildIntelligenceStatusSummary();
-        OverlaySubtitle.Text = $"{guideCtx.SubtitleText} \u00B7 Intelligence: {intelStatus.StatusLabel}";
+        string componentSegment = runtimeEnvelope?.ActiveComponent is { CompatibilityLevel: >= ComponentCompatibilityLevel.L2ManifestDetected } activeComp
+            ? $" \u00B7 {activeComp.ShortBadgeLabel}"
+            : string.Empty;
+        OverlaySubtitle.Text = $"{guideCtx.SubtitleText}{componentSegment} \u00B7 Intelligence: {intelStatus.StatusLabel}";
         var tooltipLines = new List<string>(intelStatus.DetailLines);
         if (activeRuntimeSet.Count > 0)
             tooltipLines.Add($"Detected runtimes: {string.Join(", ", activeRuntimeSet.OrderBy(r => r, StringComparer.OrdinalIgnoreCase))}");
+        if (!string.IsNullOrWhiteSpace(runtimeEnvelope?.RepositoryRoot))
+            tooltipLines.Add($"Repository root: {runtimeEnvelope.RepositoryRoot}");
         if (!string.IsNullOrWhiteSpace(runtimeEnvelope?.ComponentRoot))
             tooltipLines.Add($"Component root: {runtimeEnvelope.ComponentRoot}");
+        if (runtimeEnvelope?.ActiveComponent is { } compDetails)
+            tooltipLines.Add($"Details: {compDetails.ProvenanceSummary}");
+        if (!string.IsNullOrWhiteSpace(runtimeEnvelope?.DevelopmentService))
+            tooltipLines.Add($"Dev service (declared static): {runtimeEnvelope.DevelopmentService}");
         OverlaySubtitle.ToolTip = string.Join(Environment.NewLine, tooltipLines);
 
         var contextualHits = GuideCatalog.SearchContextual(

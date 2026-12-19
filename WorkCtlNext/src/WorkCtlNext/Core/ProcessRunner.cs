@@ -213,10 +213,24 @@ public sealed class ProcessRunner : IProcessRunner
         return (text, false);
     }
 
-    private static async Task<(string Text, bool Truncated)> ReadStreamBoundedAsync(StreamReader reader, int maxChars)
+    private static async Task<(string Text, bool Truncated)> ReadStreamBoundedAsync(StreamReader reader, int maxBytes)
     {
-        var sb = new StringBuilder(Math.Min(maxChars, 4096));
+        if (maxBytes <= 0)
+        {
+            char[] drainBuf = new char[4096];
+            bool sawAny = false;
+            while (true)
+            {
+                int r = await reader.ReadAsync(drainBuf, 0, drainBuf.Length).ConfigureAwait(false);
+                if (r <= 0) break;
+                sawAny = true;
+            }
+            return (string.Empty, sawAny);
+        }
+
+        var sb = new StringBuilder(Math.Min(maxBytes, 4096));
         char[] buf = new char[4096];
+        int capturedUtf8Bytes = 0;
         bool truncated = false;
         while (true)
         {
@@ -225,15 +239,30 @@ public sealed class ProcessRunner : IProcessRunner
                 break;
             if (!truncated)
             {
-                int remaining = maxChars - sb.Length;
-                if (remaining > 0)
+                int chunkBytes = Encoding.UTF8.GetByteCount(buf, 0, read);
+                if (capturedUtf8Bytes + chunkBytes <= maxBytes)
                 {
-                    sb.Append(buf, 0, Math.Min(read, remaining));
+                    sb.Append(buf, 0, read);
+                    capturedUtf8Bytes += chunkBytes;
                 }
-                if (read > remaining)
+                else
                 {
-                    // Continue draining the pipe to EOF without retaining extra bytes so the
-                    // child process never deadlocks on a full OS stdout/stderr pipe buffer.
+                    // Append character-by-character (keeping surrogate pairs intact) up to the literal UTF-8 byte bound,
+                    // then continue draining to EOF so the child process never deadlocks on a full OS pipe buffer.
+                    int i = 0;
+                    while (i < read)
+                    {
+                        int charLen = char.IsHighSurrogate(buf[i]) && i + 1 < read && char.IsLowSurrogate(buf[i + 1]) ? 2 : 1;
+                        int stepBytes = Encoding.UTF8.GetByteCount(buf, i, charLen);
+                        if (capturedUtf8Bytes + stepBytes > maxBytes)
+                        {
+                            truncated = true;
+                            break;
+                        }
+                        sb.Append(buf, i, charLen);
+                        capturedUtf8Bytes += stepBytes;
+                        i += charLen;
+                    }
                     truncated = true;
                 }
             }

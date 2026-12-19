@@ -45,6 +45,19 @@ public static class UnifiedProvenanceMapper
 }
 
 /// <summary>
+/// Distinguishes authoritative complete capability discovery from partial help output,
+/// curated static fallback, and failed discovery (Phase 2.0 H3).
+/// Only AuthoritativeComplete discovery may prune deprecated commands from a cataloged provider.
+/// </summary>
+public enum DiscoveryCompleteness
+{
+    AuthoritativeComplete = 1,
+    PartialDiscovery = 2,
+    CuratedFallback = 3,
+    FailedDiscovery = 4
+}
+
+/// <summary>
 /// Ranked capability discovery mechanisms in strict preference order (Section 6).
 /// </summary>
 public enum ProviderDiscoveryMechanism
@@ -69,7 +82,8 @@ public sealed record ApprovedProviderDiscoveryContract(
     bool ExpectsJsonMetadata = false,
     bool RequiresGitHardening = false,
     bool AllowNonExeShim = false,
-    string CapabilitySchemaVersion = "r8.2a.2-v1");
+    string CapabilitySchemaVersion = "r8.2a.2-v1",
+    bool ProducesAuthoritativeCompleteSchema = false);
 
 public sealed record DiscoveredCapabilityEntry(
     string Name,
@@ -92,7 +106,8 @@ public sealed record DiscoveredProviderCapabilities(
     bool FromCache,
     bool OutputTruncated = false,
     bool RequiresApprovedContract = false,
-    int RejectedHostileLines = 0)
+    int RejectedHostileLines = 0,
+    DiscoveryCompleteness Completeness = DiscoveryCompleteness.PartialDiscovery)
 {
     /// <summary>
     /// Discovered capabilities are strictly descriptive knowledge, NEVER execution authorization.
@@ -538,7 +553,8 @@ public sealed record ProjectManifestSnapshot(
     IReadOnlyList<string> DotnetProjects,
     IReadOnlyList<string> DetectedEcosystems,
     string ManifestIdentityStamp,
-    DateTimeOffset CapturedAtUtc)
+    DateTimeOffset CapturedAtUtc,
+    int RejectedManifestEntries = 0)
 {
     public static readonly ProjectManifestSnapshot Empty = new(
         RootDirectory: null,
@@ -548,7 +564,8 @@ public sealed record ProjectManifestSnapshot(
         DotnetProjects: [],
         DetectedEcosystems: [],
         ManifestIdentityStamp: "empty",
-        CapturedAtUtc: DateTimeOffset.MinValue);
+        CapturedAtUtc: DateTimeOffset.MinValue,
+        RejectedManifestEntries: 0);
 }
 
 /// <summary>
@@ -617,7 +634,75 @@ public static class ProjectManifestDiscovery
         return sb.Length == 0 ? "none" : sb.ToString();
     }
 
-    public static ProjectManifestSnapshot ScanDirectory(string? directory)
+    private static readonly char[] HostileManifestChars =
+        ['&', '|', ';', '<', '>', '`', '$', '(', ')', '{', '}', '^', '!', '\\', '*', '?', '[', ']', '~', '"', '\'', '\0', '\r', '\n', '\t'];
+
+    /// <summary>
+    /// Validates and formats a manifest-derived script/entry-point name as a safe typed shell argument (Phase 2.0 H8).
+    /// Treats all manifest text as untrusted data: rejects control characters, quotes, shell metacharacters,
+    /// leading-dash option injection, and oversized tokens; safely quotes permitted space-containing names.
+    /// </summary>
+    public static bool TryFormatSafeManifestActionArgument(
+        string? rawName,
+        CompletionShellKind shell,
+        out string safeDisplayName,
+        out string safeShellArgument,
+        out string? rejectionReason)
+    {
+        safeDisplayName = string.Empty;
+        safeShellArgument = string.Empty;
+        rejectionReason = null;
+
+        if (string.IsNullOrWhiteSpace(rawName))
+        {
+            rejectionReason = "empty";
+            return false;
+        }
+
+        // Reject raw control chars BEFORE trimming so embedded \r/\n/\t/\0 at boundaries cannot sneak past Trim().
+        if (rawName.Any(char.IsControl))
+        {
+            rejectionReason = "control_character";
+            return false;
+        }
+
+        string trimmed = rawName.Trim();
+        if (trimmed.Length == 0 || trimmed.Length > 96)
+        {
+            rejectionReason = "invalid_length";
+            return false;
+        }
+
+        if (trimmed.StartsWith('-'))
+        {
+            rejectionReason = "leading_dash_option_injection";
+            return false;
+        }
+
+        if (trimmed.IndexOfAny(HostileManifestChars) >= 0)
+        {
+            rejectionReason = "shell_metacharacter_or_quote";
+            return false;
+        }
+
+        foreach (char c in trimmed)
+        {
+            bool allowed = char.IsLetterOrDigit(c) || c is '.' or '_' or '-' or ':' or '@' or '/' or '+' or ' ';
+            if (!allowed)
+            {
+                rejectionReason = "unsupported_character";
+                return false;
+            }
+        }
+
+        safeDisplayName = trimmed;
+        safeShellArgument = trimmed.Contains(' ')
+            ? StructuredCompletionService.QuoteArgumentForShell(trimmed, shell)
+            : trimmed;
+        return true;
+    }
+
+    public static ProjectManifestSnapshot ScanDirectory(string? directory, CompletionShellKind shell = CompletionShellKind.PowerShell7)
     {
         if (string.IsNullOrWhiteSpace(directory) ||
             WorkspaceFactsCache.IsNetworkOrUncPath(directory) ||
@@ -630,13 +715,14 @@ public static class ProjectManifestDiscovery
         var pythonEntries = new List<string>();
         var dotnetProjects = new List<string>();
         var ecosystems = new List<string>();
+        int rejectedEntries = 0;
 
         // 1. package.json (scripts + npm workspaces) — pure static JSON parse, zero execution
         string pkgPath = Path.Combine(directory, "package.json");
         if (File.Exists(pkgPath) && !StructuredCompletionService.IsExcludedSensitivePath(pkgPath))
         {
             ecosystems.Add("node");
-            ParsePackageJson(pkgPath, capabilities, npmWorkspaces);
+            rejectedEntries += ParsePackageJson(pkgPath, shell, capabilities, npmWorkspaces);
         }
 
         // 2. pyproject.toml (project.scripts / tool.poetry.scripts) — pure static TOML line parse, zero execution
@@ -644,7 +730,7 @@ public static class ProjectManifestDiscovery
         if (File.Exists(pyProjPath) && !StructuredCompletionService.IsExcludedSensitivePath(pyProjPath))
         {
             ecosystems.Add("python");
-            ParsePyprojectToml(pyProjPath, capabilities, pythonEntries);
+            rejectedEntries += ParsePyprojectToml(pyProjPath, shell, capabilities, pythonEntries);
         }
 
         // 3. .NET (.csproj / .sln / .slnx) — pure static XML/text metadata, zero execution
@@ -665,24 +751,27 @@ public static class ProjectManifestDiscovery
             DotnetProjects: dotnetProjects,
             DetectedEcosystems: ecosystems.Distinct(StringComparer.OrdinalIgnoreCase).ToList(),
             ManifestIdentityStamp: ComputeManifestStamp(directory),
-            CapturedAtUtc: DateTimeOffset.UtcNow);
+            CapturedAtUtc: DateTimeOffset.UtcNow,
+            RejectedManifestEntries: rejectedEntries);
     }
 
-    private static void ParsePackageJson(
+    private static int ParsePackageJson(
         string pkgPath,
+        CompletionShellKind shell,
         List<ProjectDiscoveredCapability> capabilities,
         List<string> npmWorkspaces)
     {
+        int rejected = 0;
         try
         {
             var info = new FileInfo(pkgPath);
             if (!info.Exists || info.Length == 0 || info.Length > MaxManifestBytes)
-                return;
+                return 0;
 
             using FileStream fs = File.OpenRead(pkgPath);
             using JsonDocument doc = JsonDocument.Parse(fs);
             if (doc.RootElement.ValueKind != JsonValueKind.Object)
-                return;
+                return 0;
 
             if (doc.RootElement.TryGetProperty("scripts", out JsonElement scripts) && scripts.ValueKind == JsonValueKind.Object)
             {
@@ -690,14 +779,16 @@ public static class ProjectManifestDiscovery
                 foreach (JsonProperty prop in scripts.EnumerateObject())
                 {
                     if (count >= MaxEntriesPerManifest) break;
-                    string name = prop.Name.Trim();
-                    if (string.IsNullOrWhiteSpace(name) || name.Any(char.IsControl))
+                    if (!TryFormatSafeManifestActionArgument(prop.Name, shell, out string safeName, out string safeArg, out _))
+                    {
+                        rejected++;
                         continue;
+                    }
                     capabilities.Add(new ProjectDiscoveredCapability(
                         Ecosystem: "node",
                         RunnerTool: "npm",
-                        ActionName: name,
-                        FullCommandTemplate: $"npm run {name}",
+                        ActionName: safeName,
+                        FullCommandTemplate: $"npm run {safeArg}",
                         SourceManifestFile: "package.json",
                         Provenance: UnifiedKnowledgeProvenance.ProjectDerived));
                     count++;
@@ -730,18 +821,21 @@ public static class ProjectManifestDiscovery
         {
             // Ignore malformed package.json safely
         }
+        return rejected;
     }
 
-    private static void ParsePyprojectToml(
+    private static int ParsePyprojectToml(
         string pyProjPath,
+        CompletionShellKind shell,
         List<ProjectDiscoveredCapability> capabilities,
         List<string> pythonEntries)
     {
+        int rejected = 0;
         try
         {
             var info = new FileInfo(pyProjPath);
             if (!info.Exists || info.Length == 0 || info.Length > MaxManifestBytes)
-                return;
+                return 0;
 
             string currentSection = string.Empty;
             int count = 0;
@@ -761,16 +855,21 @@ public static class ProjectManifestDiscovery
                 {
                     int eq = line.IndexOf('=');
                     if (eq <= 0) continue;
-                    string entryName = line[..eq].Trim().Trim('"', '\'');
-                    if (string.IsNullOrWhiteSpace(entryName) || entryName.Any(char.IsControl) || count >= MaxEntriesPerManifest)
+                    string rawEntryName = line[..eq].Trim().Trim('"', '\'');
+                    if (count >= MaxEntriesPerManifest)
+                        break;
+                    if (!TryFormatSafeManifestActionArgument(rawEntryName, shell, out string safeEntry, out string safeArg, out _))
+                    {
+                        rejected++;
                         continue;
+                    }
 
-                    pythonEntries.Add(entryName);
+                    pythonEntries.Add(safeEntry);
                     capabilities.Add(new ProjectDiscoveredCapability(
                         Ecosystem: "python",
                         RunnerTool: "python",
-                        ActionName: entryName,
-                        FullCommandTemplate: entryName,
+                        ActionName: safeEntry,
+                        FullCommandTemplate: safeArg,
                         SourceManifestFile: "pyproject.toml",
                         Provenance: UnifiedKnowledgeProvenance.ProjectDerived));
                     count++;
@@ -781,6 +880,7 @@ public static class ProjectManifestDiscovery
         {
             // Ignore unreadable/malformed pyproject.toml
         }
+        return rejected;
     }
 
     private static void ParseDotnetMetadata(
@@ -803,6 +903,13 @@ public static class ProjectManifestDiscovery
                 return;
 
             ecosystems.Add("dotnet");
+            var xmlSettings = new System.Xml.XmlReaderSettings
+            {
+                DtdProcessing = System.Xml.DtdProcessing.Prohibit,
+                XmlResolver = null,
+                MaxCharactersFromEntities = 1024,
+                MaxCharactersInDocument = MaxManifestBytes
+            };
             foreach (string f in files)
             {
                 string fileName = Path.GetFileName(f);
@@ -814,7 +921,8 @@ public static class ProjectManifestDiscovery
                     {
                         try
                         {
-                            XDocument xdoc = XDocument.Load(f);
+                            using var reader = System.Xml.XmlReader.Create(f, xmlSettings);
+                            XDocument xdoc = XDocument.Load(reader);
                             string? tfm = xdoc.Descendants("TargetFramework").FirstOrDefault()?.Value?.Trim();
                             if (!string.IsNullOrWhiteSpace(tfm))
                                 dotnetProjects[^1] = $"{fileName} ({tfm})";
@@ -861,6 +969,7 @@ public static class ProjectManifestDiscovery
 public enum IntelligenceSnapshotStatus
 {
     Ready,
+    Initializing,
     Refreshing,
     Stale,
     Unavailable
@@ -887,8 +996,8 @@ public sealed record PreparedCompletionSnapshot(
 }
 
 /// <summary>
-/// Minimum multi-runtime context contract keeping workspace, component, project, file,
-/// CWD, runtime binding, dev service, and verification scope distinct without duplicating engines (Section 12).
+/// Minimum multi-runtime context contract keeping workspace, repository, component, project, file,
+/// CWD, runtime binding, dev service, and verification scope distinct without duplicating engines (Section 12 / Phase 2.1).
 /// </summary>
 public sealed record MultiRuntimeContextEnvelope(
     string? WorkspaceRoot,
@@ -899,7 +1008,10 @@ public sealed record MultiRuntimeContextEnvelope(
     string? TerminalCwd,
     SessionRuntimeBinding RuntimeBinding,
     string? DevelopmentService,
-    string? VerificationScope);
+    string? VerificationScope,
+    string? RepositoryRoot = null,
+    DiscoveredComponentDescriptor? ActiveComponent = null,
+    string? ComponentBadgeLabel = null);
 
 /// <summary>
 /// Minimal user-facing intelligence status (Ready / Refreshing / Unavailable) with

@@ -110,12 +110,15 @@ public sealed class AppServices : IDisposable
             TelemetryLogger);
         LearningStore = new LocalLearningStore(enabled: false, storagePath: explicitLearningPath);
         ProviderDiscovery = new ProviderKnowledgeDiscoveryService(Runner);
+        SessionIntelligence = new SessionIntelligenceRegistry();
         SharedWorkspaceContext.ChangedPathsObserved += changedPaths =>
         {
             foreach (string changedPath in changedPaths)
+            {
                 ProviderDiscovery.InvalidateForPathChange(changedPath);
+                SessionIntelligence.InvalidateManifestForPathChange(changedPath, ProviderDiscovery);
+            }
         };
-        SessionIntelligence = new SessionIntelligenceRegistry();
         StructuredCompletion = new StructuredCompletionService(
             LearningStore,
             isLearningEnabled: () => LearningStore.Enabled,

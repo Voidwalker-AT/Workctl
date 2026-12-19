@@ -68,12 +68,19 @@ public sealed class ProviderKnowledgeDiscoveryService
     private readonly ConcurrentDictionary<string, CacheEntry> _cache = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, CapabilityCacheEntry> _capabilityCache = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, Lazy<Task<DiscoveredProviderCapabilities>>> _inFlightCapabilityProbes = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, Lazy<Task<DiscoveredProviderCapabilities>>> _inFlightReverifies = new(StringComparer.OrdinalIgnoreCase);
     private readonly SemaphoreSlim _capabilityProbeGate = new(MaxConcurrentCapabilityProbes, MaxConcurrentCapabilityProbes);
+
+    internal int InFlightReverifyCount => _inFlightReverifies.Count;
     private readonly object _capabilityCacheEvictionLock = new();
+    private sealed record SharedDynamicOverlayState(
+        IReadOnlyDictionary<string, CommandToolSpec> Overlay,
+        DateTimeOffset ExpiresAtUtc);
+
     private readonly TimeSpan _probeTimeout;
     private readonly TimeSpan _cacheTtl;
-    private volatile IReadOnlyDictionary<string, CommandToolSpec>? _sharedDynamicOverlay;
-    private long _sharedDynamicOverlayExpiresTicks;
+    private volatile SharedDynamicOverlayState? _sharedDynamicOverlayState;
+    private long _invalidationEpoch;
     private int _activeCapabilityProbes;
     private int _maxObservedConcurrentProbes;
 
@@ -142,8 +149,8 @@ public sealed class ProviderKnowledgeDiscoveryService
 
     private void ResetSharedOverlayCache()
     {
-        _sharedDynamicOverlay = null;
-        Interlocked.Exchange(ref _sharedDynamicOverlayExpiresTicks, 0);
+        Interlocked.Increment(ref _invalidationEpoch);
+        _sharedDynamicOverlayState = null;
     }
 
     /// <summary>
@@ -471,7 +478,9 @@ public sealed class ProviderKnowledgeDiscoveryService
     public IReadOnlyDictionary<string, CommandToolSpec> BuildSessionScopedCatalogOverlay(
         string? sessionPath,
         string? pathExt = null,
-        string? userProfileOverride = null)
+        string? userProfileOverride = null,
+        IReadOnlyList<string>? untrustedRoots = null,
+        Func<IReadOnlyList<string>?>? untrustedRootsProvider = null)
     {
         var overlay = new Dictionary<string, CommandToolSpec>(StringComparer.OrdinalIgnoreCase);
         DateTimeOffset now = DateTimeOffset.UtcNow;
@@ -556,7 +565,13 @@ public sealed class ProviderKnowledgeDiscoveryService
             // Merge dynamically discovered capabilities for the exact resolved executable identity (B1/B2).
             if (sessionState == ProviderAvailabilityState.ResolvableInSession)
             {
-                CapabilityCacheEntry? matchedCap = FindMatchingCapabilityEntry(baseSpec.ToolId, realPath ?? exe, now);
+                CapabilityCacheEntry? matchedCap = FindMatchingCapabilityEntry(
+                    baseSpec.ToolId,
+                    realPath ?? exe,
+                    now,
+                    scheduleBackgroundReverifyOnMismatch: true,
+                    untrustedRoots: untrustedRoots,
+                    untrustedRootsProvider: untrustedRootsProvider);
                 if (matchedCap?.MergedSpec is { } capSpec)
                 {
                     updated = capSpec with
@@ -574,10 +589,13 @@ public sealed class ProviderKnowledgeDiscoveryService
                 overlay[alias] = updated;
         }
 
-        // Also surface non-catalog approved dynamic providers whose resolved executable is on sessionPath.
+        // Also surface non-catalog approved dynamic providers whose resolved executable is on sessionPath,
+        // strictly following actual session PATH directory precedence (Phase 2.0 H5) rather than arbitrary cache order.
         if (!string.IsNullOrWhiteSpace(sessionPath))
         {
             string[] pathDirs = sessionPath.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+            var bestNonCatalogByTool = new Dictionary<string, (CapabilityCacheEntry Entry, int DirRank)>(StringComparer.OrdinalIgnoreCase);
+
             foreach (KeyValuePair<string, CapabilityCacheEntry> kv in _capabilityCache)
             {
                 CapabilityCacheEntry capEntry = kv.Value;
@@ -589,13 +607,49 @@ public sealed class ProviderKnowledgeDiscoveryService
                 if (string.IsNullOrWhiteSpace(capExe))
                     continue;
                 string? capDir = Path.GetDirectoryName(capExe);
-                if (!string.IsNullOrWhiteSpace(capDir) &&
-                    pathDirs.Any(d => PathsMatch(d, capDir)))
+                if (string.IsNullOrWhiteSpace(capDir))
+                    continue;
+
+                int dirRank = -1;
+                for (int i = 0; i < pathDirs.Length; i++)
                 {
-                    overlay[capEntry.MergedSpec.ToolId] = capEntry.MergedSpec;
-                    foreach (string alias in capEntry.MergedSpec.Aliases)
-                        overlay[alias] = capEntry.MergedSpec;
+                    if (PathsMatch(pathDirs[i], capDir))
+                    {
+                        dirRank = i;
+                        break;
+                    }
                 }
+                if (dirRank < 0)
+                    continue;
+
+                // Verify executable identity matches cached stamp (H4) before surfacing; if replaced in place,
+                // skip stale entry and schedule bounded background re-verification.
+                string currentStamp = BuildFastFileIdentityStamp(capExe);
+                if (!string.Equals(currentStamp, capEntry.IdentityStamp, StringComparison.Ordinal))
+                {
+                    _ = ScheduleBackgroundCapabilityReverify(
+                        capEntry.Capabilities.ToolId,
+                        capExe,
+                        untrustedRoots,
+                        untrustedRootsProvider);
+                    continue;
+                }
+
+                string toolKey = capEntry.MergedSpec.ToolId;
+                if (!bestNonCatalogByTool.TryGetValue(toolKey, out var existingBest) ||
+                    dirRank < existingBest.DirRank ||
+                    (dirRank == existingBest.DirRank && capEntry.Capabilities.CapturedAtUtc > existingBest.Entry.Capabilities.CapturedAtUtc))
+                {
+                    bestNonCatalogByTool[toolKey] = (capEntry, dirRank);
+                }
+            }
+
+            foreach ((CapabilityCacheEntry winner, _) in bestNonCatalogByTool.Values)
+            {
+                CommandToolSpec spec = winner.MergedSpec!;
+                overlay[spec.ToolId] = spec;
+                foreach (string alias in spec.Aliases)
+                    overlay[alias] = spec;
             }
         }
 
@@ -1011,7 +1065,9 @@ public sealed class ProviderKnowledgeDiscoveryService
         string toolId,
         string? explicitAbsoluteExePath = null,
         bool forceRefresh = false,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        IReadOnlyList<string>? untrustedRoots = null,
+        Func<IReadOnlyList<string>?>? untrustedRootsProvider = null)
     {
         string normalized = CommandKnowledgeCatalog.NormalizeToolToken(toolId);
         if (string.IsNullOrWhiteSpace(normalized))
@@ -1048,17 +1104,19 @@ public sealed class ProviderKnowledgeDiscoveryService
                 RequiresApprovedContract: true));
         }
 
+        IReadOnlyList<string>? effectiveUntrustedRoots = MergeUntrustedRoots(untrustedRoots, untrustedRootsProvider?.Invoke());
         string? resolvedExe = null;
         if (!string.IsNullOrWhiteSpace(explicitAbsoluteExePath))
         {
-            if (IsSafeVerifiedAbsoluteExecutablePath(explicitAbsoluteExePath, contract.AllowNonExeShim))
-                resolvedExe = Path.GetFullPath(explicitAbsoluteExePath.Trim());
+            if (AuthorizeProviderProbeExecution(normalized, explicitAbsoluteExePath, contract.AllowNonExeShim, effectiveUntrustedRoots, out _))
+                resolvedExe = NormalizeExecutablePathForIdentity(explicitAbsoluteExePath);
         }
         else
         {
             (_, string? realPath, _) = ResolveExecutableAndShim(normalized);
-            if (!string.IsNullOrWhiteSpace(realPath) && IsSafeVerifiedAbsoluteExecutablePath(realPath, contract.AllowNonExeShim))
-                resolvedExe = Path.GetFullPath(realPath);
+            if (!string.IsNullOrWhiteSpace(realPath) &&
+                AuthorizeProviderProbeExecution(normalized, realPath, contract.AllowNonExeShim, effectiveUntrustedRoots, out _))
+                resolvedExe = NormalizeExecutablePathForIdentity(realPath);
         }
 
         if (string.IsNullOrWhiteSpace(resolvedExe))
@@ -1077,7 +1135,7 @@ public sealed class ProviderKnowledgeDiscoveryService
         }
 
         string identityStamp = BuildFastFileIdentityStamp(resolvedExe);
-        string cacheKey = $"{normalized}|{resolvedExe}|{identityStamp}|{contract.CapabilitySchemaVersion}";
+        string cacheKey = BuildNormalizedCapabilityIdentityKey(normalized, resolvedExe, identityStamp, contract.CapabilitySchemaVersion);
 
         if (!forceRefresh &&
             _capabilityCache.TryGetValue(cacheKey, out CapabilityCacheEntry? existing) &&
@@ -1089,10 +1147,18 @@ public sealed class ProviderKnowledgeDiscoveryService
         // True single-flight coalescing via Lazy<Task> (ExecutionAndPublication) so concurrent callers
         // for the exact same (tool, canonicalExePath, fileIdentityStamp, schemaVersion) launch at most
         // one probe, and individual caller cancellation never aborts the shared operation for others (B3).
+        // Caller-specific authorization already ran above before joining any shared cache or in-flight probe.
         Lazy<Task<DiscoveredProviderCapabilities>> lazy = _inFlightCapabilityProbes.GetOrAdd(
             cacheKey,
             _ => new Lazy<Task<DiscoveredProviderCapabilities>>(
-                () => ExecuteCoalescedCapabilityProbeAsync(normalized, contract, resolvedExe, identityStamp, cacheKey),
+                () => ExecuteCoalescedCapabilityProbeAsync(
+                    normalized,
+                    contract,
+                    resolvedExe,
+                    identityStamp,
+                    cacheKey,
+                    untrustedRoots,
+                    untrustedRootsProvider),
                 LazyThreadSafetyMode.ExecutionAndPublication));
 
         Task<DiscoveredProviderCapabilities> sharedTask = lazy.Value;
@@ -1113,16 +1179,43 @@ public sealed class ProviderKnowledgeDiscoveryService
         ApprovedProviderDiscoveryContract contract,
         string resolvedExe,
         string identityStamp,
-        string cacheKey)
+        string cacheKey,
+        IReadOnlyList<string>? untrustedRoots = null,
+        Func<IReadOnlyList<string>?>? untrustedRootsProvider = null)
     {
         bool gateAcquired = false;
-        // Dedicated shared operation lifetime decoupled from any single caller's CancellationToken.
-        using var sharedOpCts = new CancellationTokenSource(TimeSpan.FromMilliseconds(Math.Max(3000, _probeTimeout.TotalMilliseconds * 3 + 1500)));
-        CancellationToken opToken = sharedOpCts.Token;
+        long startInvalidationEpoch = Volatile.Read(ref _invalidationEpoch);
+
+        // R-03: Separate semaphore queue wait lifetime from probe execution timeout so queued probes
+        // do not burn their execution budget waiting on the concurrency semaphore.
+        using var queueWaitCts = new CancellationTokenSource(TimeSpan.FromMilliseconds(Math.Max(2000, _probeTimeout.TotalMilliseconds * 2 + 1000)));
         try
         {
-            await _capabilityProbeGate.WaitAsync(opToken).ConfigureAwait(false);
+            await _capabilityProbeGate.WaitAsync(queueWaitCts.Token).ConfigureAwait(false);
             gateAcquired = true;
+
+            // Re-enforce authorization right before launching any subprocess to account for project/context
+            // changes that occurred while this refresh was queued or pending.
+            IReadOnlyList<string>? preExecUntrustedRoots = MergeUntrustedRoots(untrustedRoots, untrustedRootsProvider?.Invoke());
+            if (!AuthorizeProviderProbeExecution(normalizedToolId, resolvedExe, contract.AllowNonExeShim, preExecUntrustedRoots, out _))
+            {
+                return new DiscoveredProviderCapabilities(
+                    ToolId: normalizedToolId,
+                    ResolvedExecutablePath: null,
+                    VerifiedVersion: null,
+                    CapabilitySchemaVersion: contract.CapabilitySchemaVersion,
+                    Mechanism: contract.Mechanism,
+                    Provenance: UnifiedKnowledgeProvenance.Unknown,
+                    Freshness: KnowledgeFreshnessState.Unavailable,
+                    Commands: [],
+                    CapturedAtUtc: DateTimeOffset.UtcNow,
+                    FromCache: false,
+                    Completeness: DiscoveryCompleteness.FailedDiscovery);
+            }
+
+            using var probeExecCts = new CancellationTokenSource(TimeSpan.FromMilliseconds(Math.Max(3000, _probeTimeout.TotalMilliseconds * 3 + 1000)));
+            CancellationToken opToken = probeExecCts.Token;
+
             int current = Interlocked.Increment(ref _activeCapabilityProbes);
             int observed;
             do
@@ -1139,6 +1232,8 @@ public sealed class ProviderKnowledgeDiscoveryService
             bool anyTruncated = false;
             int rejectedLines = 0;
             bool probeFailed = false;
+            bool capProbeReturnedNonZero = false;
+            bool jsonMalformed = false;
 
             if (contract.VersionArgs.Count > 0)
             {
@@ -1196,6 +1291,8 @@ public sealed class ProviderKnowledgeDiscoveryService
                         detectedVersion = parsed.DetectedVersion ?? detectedVersion;
                         rejectedLines += parsed.RejectedLines;
                         if (parsed.Truncated) anyTruncated = true;
+                        if (commands.Count == 0 && !string.IsNullOrWhiteSpace(combined))
+                            jsonMalformed = true;
                     }
                     else
                     {
@@ -1204,10 +1301,44 @@ public sealed class ProviderKnowledgeDiscoveryService
                         rejectedLines += parsed.RejectedLines;
                         if (parsed.Truncated) anyTruncated = true;
                     }
+
+                    if (capRes.ExitCode != 0)
+                    {
+                        capProbeReturnedNonZero = true;
+                        probeFailed = true;
+                    }
                 }
             }
 
+            if (jsonMalformed)
+                probeFailed = true;
+
             bool hasVerifiedOutput = !probeFailed && (commands.Count > 0 || !string.IsNullOrWhiteSpace(detectedVersion));
+
+            // H3: Strictly distinguish AuthoritativeComplete, PartialDiscovery, CuratedFallback, and FailedDiscovery.
+            // Truncated, nonzero-failed, malformed, or bounded-help output is NEVER treated as AuthoritativeComplete.
+            DiscoveryCompleteness completeness;
+            if (probeFailed || capProbeReturnedNonZero || jsonMalformed)
+            {
+                completeness = DiscoveryCompleteness.FailedDiscovery;
+            }
+            else if (!anyTruncated &&
+                     commands.Count > 0 &&
+                     (contract.ProducesAuthoritativeCompleteSchema ||
+                      (contract.ExpectsJsonMetadata &&
+                       contract.Mechanism is ProviderDiscoveryMechanism.MachineReadableMetadata or ProviderDiscoveryMechanism.StructuredCliMetadata)))
+            {
+                completeness = DiscoveryCompleteness.AuthoritativeComplete;
+            }
+            else if (hasVerifiedOutput)
+            {
+                completeness = DiscoveryCompleteness.PartialDiscovery;
+            }
+            else
+            {
+                completeness = DiscoveryCompleteness.CuratedFallback;
+            }
+
             var caps = new DiscoveredProviderCapabilities(
                 ToolId: normalizedToolId,
                 ResolvedExecutablePath: resolvedExe,
@@ -1223,10 +1354,16 @@ public sealed class ProviderKnowledgeDiscoveryService
                 FromCache: false,
                 OutputTruncated: anyTruncated,
                 RequiresApprovedContract: false,
-                RejectedHostileLines: rejectedLines);
+                RejectedHostileLines: rejectedLines,
+                Completeness: completeness);
 
-            // Never permanently poison the capability cache with failed/timed-out/cancelled probes (B3).
-            if (!probeFailed)
+            // Never permanently poison the capability cache with failed/timed-out/cancelled/malformed probes (B3),
+            // and never commit an in-flight probe whose executable identity changed, was invalidated, or became untrusted mid-flight!
+            bool invalidatedMidFlight = Volatile.Read(ref _invalidationEpoch) != startInvalidationEpoch;
+            bool identityStillMatches = string.Equals(BuildFastFileIdentityStamp(resolvedExe), identityStamp, StringComparison.Ordinal);
+            IReadOnlyList<string>? postProbeUntrustedRoots = MergeUntrustedRoots(untrustedRoots, untrustedRootsProvider?.Invoke());
+            bool stillAuthorized = AuthorizeProviderProbeExecution(normalizedToolId, resolvedExe, contract.AllowNonExeShim, postProbeUntrustedRoots, out _);
+            if (!probeFailed && !invalidatedMidFlight && identityStillMatches && stillAuthorized)
             {
                 CommandToolSpec? mergedSpec = BuildMergedToolSpecFromCapabilities(caps);
                 lock (_capabilityCacheEvictionLock)
@@ -1239,7 +1376,7 @@ public sealed class ProviderKnowledgeDiscoveryService
                         mergedSpec,
                         DateTimeOffset.UtcNow.Add(_cacheTtl));
                 }
-                ResetSharedOverlayCache();
+                _sharedDynamicOverlayState = null;
             }
 
             return caps;
@@ -1259,7 +1396,11 @@ public sealed class ProviderKnowledgeDiscoveryService
     /// Boundedly warms approved provider capability caches off the hot path for providers
     /// currently resolvable in the target session PATH (or current process PATH).
     /// </summary>
-    public async Task WarmApprovedProvidersAsync(string? sessionPath = null, CancellationToken cancellationToken = default)
+    public async Task WarmApprovedProvidersAsync(
+        string? sessionPath = null,
+        CancellationToken cancellationToken = default,
+        IReadOnlyList<string>? untrustedRoots = null,
+        Func<IReadOnlyList<string>?>? untrustedRootsProvider = null)
     {
         var tasks = new List<Task>();
         foreach (ApprovedProviderDiscoveryContract contract in ApprovedProviderDiscoveryContracts.All)
@@ -1281,10 +1422,18 @@ public sealed class ProviderKnowledgeDiscoveryService
                 resolvedExe = realPath;
             }
 
-            if (string.IsNullOrWhiteSpace(resolvedExe) || !IsSafeVerifiedAbsoluteExecutablePath(resolvedExe, contract.AllowNonExeShim))
+            IReadOnlyList<string>? effectiveUntrustedRoots = MergeUntrustedRoots(untrustedRoots, untrustedRootsProvider?.Invoke());
+            if (string.IsNullOrWhiteSpace(resolvedExe) ||
+                !AuthorizeProviderProbeExecution(contract.ToolId, resolvedExe, contract.AllowNonExeShim, effectiveUntrustedRoots, out _))
                 continue;
 
-            tasks.Add(DiscoverCapabilitiesAsync(contract.ToolId, explicitAbsoluteExePath: resolvedExe, forceRefresh: false, cancellationToken: cancellationToken));
+            tasks.Add(DiscoverCapabilitiesAsync(
+                contract.ToolId,
+                explicitAbsoluteExePath: resolvedExe,
+                forceRefresh: false,
+                cancellationToken: cancellationToken,
+                untrustedRoots: untrustedRoots,
+                untrustedRootsProvider: untrustedRootsProvider));
         }
 
         if (tasks.Count > 0)
@@ -1300,10 +1449,22 @@ public sealed class ProviderKnowledgeDiscoveryService
         }
     }
 
-    private CapabilityCacheEntry? FindMatchingCapabilityEntry(string toolId, string? resolvedExePath, DateTimeOffset now)
+    private CapabilityCacheEntry? FindMatchingCapabilityEntry(
+        string toolId,
+        string? resolvedExePath,
+        DateTimeOffset now,
+        bool scheduleBackgroundReverifyOnMismatch = true,
+        IReadOnlyList<string>? untrustedRoots = null,
+        Func<IReadOnlyList<string>?>? untrustedRootsProvider = null)
     {
         string normalized = CommandKnowledgeCatalog.NormalizeToolToken(toolId);
+        string? currentStamp = !string.IsNullOrWhiteSpace(resolvedExePath)
+            ? BuildFastFileIdentityStamp(resolvedExePath)
+            : null;
+
         CapabilityCacheEntry? best = null;
+        bool sawSamePathStaleIdentity = false;
+
         foreach (KeyValuePair<string, CapabilityCacheEntry> kv in _capabilityCache)
         {
             CapabilityCacheEntry entry = kv.Value;
@@ -1311,27 +1472,131 @@ public sealed class ProviderKnowledgeDiscoveryService
                 continue;
             if (!string.Equals(entry.Capabilities.ToolId, normalized, StringComparison.OrdinalIgnoreCase))
                 continue;
-            if (!string.IsNullOrWhiteSpace(resolvedExePath) &&
-                !PathsMatch(resolvedExePath, entry.Capabilities.ResolvedExecutablePath))
-                continue;
+            if (!string.IsNullOrWhiteSpace(resolvedExePath))
+            {
+                if (!PathsMatch(resolvedExePath, entry.Capabilities.ResolvedExecutablePath))
+                    continue;
+
+                // H4: Verify current executable identity stamp (lightweight stat metadata, zero hashing).
+                // If an executable was replaced in-place at the same path, reject the stale entry and
+                // schedule bounded background re-verification.
+                if (!string.Equals(currentStamp, entry.IdentityStamp, StringComparison.Ordinal))
+                {
+                    sawSamePathStaleIdentity = true;
+                    continue;
+                }
+            }
             if (best is null || entry.Capabilities.CapturedAtUtc > best.Capabilities.CapturedAtUtc)
                 best = entry;
         }
+
+        if (best is null && sawSamePathStaleIdentity && scheduleBackgroundReverifyOnMismatch && !string.IsNullOrWhiteSpace(resolvedExePath))
+        {
+            _ = ScheduleBackgroundCapabilityReverify(normalized, resolvedExePath, untrustedRoots, untrustedRootsProvider);
+        }
+
         return best;
+    }
+
+    internal Task<DiscoveredProviderCapabilities>? ScheduleBackgroundCapabilityReverify(
+        string toolId,
+        string resolvedExePath,
+        IReadOnlyList<string>? untrustedRoots = null,
+        Func<IReadOnlyList<string>?>? untrustedRootsProvider = null,
+        CancellationToken cancellationToken = default)
+    {
+        string normalizedTool = CommandKnowledgeCatalog.NormalizeToolToken(toolId);
+        if (string.IsNullOrWhiteSpace(normalizedTool) || string.IsNullOrWhiteSpace(resolvedExePath))
+            return null;
+
+        ApprovedProviderDiscoveryContract? contract = ApprovedProviderDiscoveryContracts.TryGet(normalizedTool);
+        if (contract is null)
+            return null;
+
+        IReadOnlyList<string>? effectiveUntrustedRoots = MergeUntrustedRoots(untrustedRoots, untrustedRootsProvider?.Invoke());
+        if (!AuthorizeProviderProbeExecution(normalizedTool, resolvedExePath, contract.AllowNonExeShim, effectiveUntrustedRoots, out _))
+            return null;
+
+        string canonicalExe = NormalizeExecutablePathForIdentity(resolvedExePath);
+        string identityStamp = BuildFastFileIdentityStamp(canonicalExe);
+        string reverifyKey = BuildNormalizedCapabilityIdentityKey(normalizedTool, canonicalExe, identityStamp, contract.CapabilitySchemaVersion);
+
+        Lazy<Task<DiscoveredProviderCapabilities>> lazy = _inFlightReverifies.GetOrAdd(
+            reverifyKey,
+            key => new Lazy<Task<DiscoveredProviderCapabilities>>(
+                () => Task.Run(async () =>
+                {
+                    try
+                    {
+                        return await DiscoverCapabilitiesAsync(
+                            normalizedTool,
+                            canonicalExe,
+                            forceRefresh: true,
+                            cancellationToken: cancellationToken,
+                            untrustedRoots: untrustedRoots,
+                            untrustedRootsProvider: untrustedRootsProvider).ConfigureAwait(false);
+                    }
+                    finally
+                    {
+                        _inFlightReverifies.TryRemove(key, out _);
+                    }
+                }),
+                LazyThreadSafetyMode.ExecutionAndPublication));
+
+        return lazy.Value;
+    }
+
+    internal static string NormalizeExecutablePathForIdentity(string path)
+    {
+        string full = Path.GetFullPath(path.Trim());
+        string? root = Path.GetPathRoot(full);
+        if (!string.IsNullOrEmpty(root) && string.Equals(full, root, StringComparison.OrdinalIgnoreCase))
+            return full;
+        return full.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+    }
+
+    internal static string BuildNormalizedCapabilityIdentityKey(
+        string normalizedToolId,
+        string canonicalExePath,
+        string identityStamp,
+        string capabilitySchemaVersion)
+        => $"{normalizedToolId}|{canonicalExePath}|{identityStamp}|{capabilitySchemaVersion}";
+
+    private static IReadOnlyList<string>? MergeUntrustedRoots(
+        IReadOnlyList<string>? staticRoots,
+        IReadOnlyList<string>? dynamicRoots)
+    {
+        bool hasStatic = staticRoots is { Count: > 0 };
+        bool hasDynamic = dynamicRoots is { Count: > 0 };
+        if (!hasStatic && !hasDynamic) return null;
+        if (hasStatic && !hasDynamic) return staticRoots;
+        if (!hasStatic && hasDynamic) return dynamicRoots;
+
+        var merged = new List<string>(staticRoots!.Count + dynamicRoots!.Count);
+        foreach (string r in staticRoots)
+        {
+            if (!string.IsNullOrWhiteSpace(r) && !merged.Contains(r, StringComparer.OrdinalIgnoreCase))
+                merged.Add(r);
+        }
+        foreach (string r in dynamicRoots!)
+        {
+            if (!string.IsNullOrWhiteSpace(r) && !merged.Contains(r, StringComparer.OrdinalIgnoreCase))
+                merged.Add(r);
+        }
+        return merged.Count > 0 ? merged : null;
     }
 
     /// <summary>
     /// Returns a shared immutable runtime catalog overlay merging cached provider availability
     /// and dynamically discovered provider capabilities (reused across sessions with matching identities).
-    /// Zero subprocesses, zero PATH scans — safe on hot completion paths. Rebuilds automatically on TTL expiry (B2).
+    /// Zero subprocesses, zero PATH scans — safe on hot completion paths. Rebuilds automatically on TTL expiry (B2/R-02).
     /// </summary>
     public IReadOnlyDictionary<string, CommandToolSpec> GetSharedDynamicProviderOverlay()
     {
         DateTimeOffset now = DateTimeOffset.UtcNow;
-        IReadOnlyDictionary<string, CommandToolSpec>? cachedView = _sharedDynamicOverlay;
-        long expiresTicks = Interlocked.Read(ref _sharedDynamicOverlayExpiresTicks);
-        if (cachedView is not null && now.UtcTicks < expiresTicks)
-            return cachedView;
+        SharedDynamicOverlayState? cachedState = _sharedDynamicOverlayState;
+        if (cachedState is not null && now < cachedState.ExpiresAtUtc)
+            return cachedState.Overlay;
 
         var overlay = new Dictionary<string, CommandToolSpec>(GetCachedRuntimeCatalogOverlay(), StringComparer.OrdinalIgnoreCase);
         DateTimeOffset earliestExpiry = now.Add(_cacheTtl);
@@ -1357,15 +1622,24 @@ public sealed class ProviderKnowledgeDiscoveryService
         }
 
         IReadOnlyDictionary<string, CommandToolSpec> immutableView = overlay;
-        Interlocked.Exchange(ref _sharedDynamicOverlayExpiresTicks, earliestExpiry.UtcTicks);
-        _sharedDynamicOverlay = immutableView;
+        _sharedDynamicOverlayState = new SharedDynamicOverlayState(immutableView, earliestExpiry);
         return immutableView;
     }
 
-    public DiscoveredProviderCapabilities? TryGetCachedCapabilities(string toolId, string? explicitAbsoluteExePath = null)
+    public DiscoveredProviderCapabilities? TryGetCachedCapabilities(
+        string toolId,
+        string? explicitAbsoluteExePath = null,
+        IReadOnlyList<string>? untrustedRoots = null,
+        Func<IReadOnlyList<string>?>? untrustedRootsProvider = null)
     {
         if (string.IsNullOrWhiteSpace(toolId)) return null;
-        CapabilityCacheEntry? match = FindMatchingCapabilityEntry(toolId, explicitAbsoluteExePath, DateTimeOffset.UtcNow);
+        CapabilityCacheEntry? match = FindMatchingCapabilityEntry(
+            toolId,
+            explicitAbsoluteExePath,
+            DateTimeOffset.UtcNow,
+            scheduleBackgroundReverifyOnMismatch: true,
+            untrustedRoots: untrustedRoots,
+            untrustedRootsProvider: untrustedRootsProvider);
         return match is not null ? match.Capabilities with { FromCache = true } : null;
     }
 
@@ -1460,13 +1734,41 @@ public sealed class ProviderKnowledgeDiscoveryService
                 ResolutionKind: $"DynamicDiscovery:{caps.Mechanism}");
         }
 
-        // Merge newly discovered subcommands onto curated baseline without duplicating existing paths
-        var mergedSubs = new List<CommandSubcommandSpec>(baseSpec.Subcommands);
-        var existingPaths = new HashSet<string>(baseSpec.Subcommands.Select(s => s.FullPath), StringComparer.OrdinalIgnoreCase);
-        foreach (CommandSubcommandSpec sub in discoveredSubs)
+        // H3: Only AuthoritativeComplete discovery may prune deprecated commands on a cataloged provider.
+        // PartialDiscovery, CuratedFallback, and FailedDiscovery NEVER remove valid baseline commands.
+        List<CommandSubcommandSpec> mergedSubs;
+        if (caps.Completeness == DiscoveryCompleteness.AuthoritativeComplete && discoveredSubs.Count > 0)
         {
-            if (existingPaths.Add(sub.FullPath))
-                mergedSubs.Add(sub);
+            var baseByPath = new Dictionary<string, CommandSubcommandSpec>(StringComparer.OrdinalIgnoreCase);
+            foreach (CommandSubcommandSpec b in baseSpec.Subcommands)
+                baseByPath[b.FullPath] = b;
+
+            mergedSubs = new List<CommandSubcommandSpec>(discoveredSubs.Count);
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (CommandSubcommandSpec sub in discoveredSubs)
+            {
+                if (!seen.Add(sub.FullPath))
+                    continue;
+                // Preserve richer curated descriptions/options for retained commands while updating provenance.
+                mergedSubs.Add(baseByPath.TryGetValue(sub.FullPath, out CommandSubcommandSpec? curated)
+                    ? curated with
+                    {
+                        Summary = string.IsNullOrWhiteSpace(curated.Summary) ? sub.Summary : curated.Summary,
+                        Provenance = CommandKnowledgeProvenance.VerifiedCliProbe
+                    }
+                    : sub);
+            }
+        }
+        else
+        {
+            // Merge newly discovered subcommands onto curated baseline without removing existing commands.
+            mergedSubs = new List<CommandSubcommandSpec>(baseSpec.Subcommands);
+            var existingPaths = new HashSet<string>(baseSpec.Subcommands.Select(s => s.FullPath), StringComparer.OrdinalIgnoreCase);
+            foreach (CommandSubcommandSpec sub in discoveredSubs)
+            {
+                if (existingPaths.Add(sub.FullPath))
+                    mergedSubs.Add(sub);
+            }
         }
 
         return baseSpec with
@@ -1475,7 +1777,7 @@ public sealed class ProviderKnowledgeDiscoveryService
             VerifiedVersion = caps.VerifiedVersion ?? baseSpec.VerifiedVersion,
             ExecutablePath = caps.ResolvedExecutablePath ?? baseSpec.ExecutablePath,
             ResolvedRealPath = caps.ResolvedExecutablePath ?? baseSpec.ResolvedRealPath,
-            ResolutionKind = $"DynamicDiscovery:{caps.Mechanism}",
+            ResolutionKind = $"DynamicDiscovery:{caps.Mechanism}:{caps.Completeness}",
             Provenance = caps.Commands.Count > 0 ? CommandKnowledgeProvenance.VerifiedCliProbe : baseSpec.Provenance,
             Subcommands = mergedSubs
         };
@@ -1504,30 +1806,147 @@ public sealed class ProviderKnowledgeDiscoveryService
         }
     }
 
-    public static bool IsSafeVerifiedAbsoluteExecutablePath(string? path, bool allowNonExeShim = false)
+    private static readonly string[] ScriptShimExtensions = [".cmd", ".bat", ".ps1", ".vbs", ".vbe", ".js", ".jse", ".wsf", ".wsh"];
+
+    /// <summary>
+    /// Explicitly separates descriptive discovery from probe execution authorization (Phase 2.0 H6).
+    /// Blocks repo-local shadow executables, unapproved identities, unexpected reparse-point targets,
+    /// untrusted script shims, and unexpected PATH-precedence replacements.
+    /// </summary>
+    public static bool AuthorizeProviderProbeExecution(
+        string toolId,
+        string? resolvedExePath,
+        bool allowNonExeShim,
+        IReadOnlyList<string>? untrustedRoots,
+        out string? denialReason)
     {
-        if (string.IsNullOrWhiteSpace(path))
+        denialReason = null;
+        if (string.IsNullOrWhiteSpace(toolId) || ApprovedProviderDiscoveryContracts.TryGet(toolId) is null)
+        {
+            denialReason = "unapproved_provider_contract";
             return false;
+        }
+
+        if (!IsSafeVerifiedAbsoluteExecutablePath(resolvedExePath, allowNonExeShim, untrustedRoots, out denialReason))
+            return false;
+
+        return true;
+    }
+
+    public static bool IsSafeVerifiedAbsoluteExecutablePath(
+        string? path,
+        bool allowNonExeShim = false,
+        IReadOnlyList<string>? untrustedRoots = null)
+        => IsSafeVerifiedAbsoluteExecutablePath(path, allowNonExeShim, untrustedRoots, out _);
+
+    public static bool IsSafeVerifiedAbsoluteExecutablePath(
+        string? path,
+        bool allowNonExeShim,
+        IReadOnlyList<string>? untrustedRoots,
+        out string? denialReason)
+    {
+        denialReason = null;
+        if (string.IsNullOrWhiteSpace(path))
+        {
+            denialReason = "empty_path";
+            return false;
+        }
 
         string trimmed = path.Trim();
         if (trimmed.Any(char.IsControl) || WorkspaceFactsCache.IsNetworkOrUncPath(trimmed))
+        {
+            denialReason = "control_or_unc_path";
             return false;
+        }
 
         if (!Path.IsPathRooted(trimmed))
+        {
+            denialReason = "non_absolute_path";
             return false;
+        }
 
-        if (!allowNonExeShim && !trimmed.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+        string ext = Path.GetExtension(trimmed);
+        bool isExe = string.Equals(ext, ".exe", StringComparison.OrdinalIgnoreCase);
+        bool isScriptShim = ScriptShimExtensions.Contains(ext, StringComparer.OrdinalIgnoreCase);
+
+        if (!isExe && (!allowNonExeShim || !isScriptShim))
+        {
+            denialReason = "untrusted_extension_or_shim";
             return false;
+        }
 
         try
         {
             string full = Path.GetFullPath(trimmed);
-            return File.Exists(full);
+            if (!File.Exists(full))
+            {
+                denialReason = "file_not_found";
+                return false;
+            }
+
+            // H6: Block repo-local / workspace-local / CWD-local shadow executables.
+            if (IsUnderAnyUntrustedRoot(full, untrustedRoots))
+            {
+                denialReason = "repo_local_shadow_executable";
+                return false;
+            }
+
+            // H6: Reject unexpected reparse-point targets (symlink/junction escape or UNC target).
+            var fi = new FileInfo(full);
+            if ((fi.Attributes & FileAttributes.ReparsePoint) != 0)
+            {
+                FileSystemInfo? target = fi.ResolveLinkTarget(returnFinalTarget: true);
+                if (target is null || !File.Exists(target.FullName) || WorkspaceFactsCache.IsNetworkOrUncPath(target.FullName))
+                {
+                    denialReason = "unexpected_reparse_point_target";
+                    return false;
+                }
+                string resolvedTarget = Path.GetFullPath(target.FullName);
+                if (IsUnderAnyUntrustedRoot(resolvedTarget, untrustedRoots))
+                {
+                    denialReason = "reparse_point_targets_untrusted_root";
+                    return false;
+                }
+                if (!allowNonExeShim && !resolvedTarget.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+                {
+                    denialReason = "reparse_point_targets_non_exe";
+                    return false;
+                }
+            }
+            else if (StructuredCompletionService.HasReparsePointInPath(Path.GetDirectoryName(full) ?? string.Empty))
+            {
+                // Reject executables reached through a directory junction/symlink escape.
+                denialReason = "directory_reparse_point_in_executable_path";
+                return false;
+            }
+
+            return true;
         }
         catch
         {
+            denialReason = "path_verification_exception";
             return false;
         }
+    }
+
+    private static bool IsUnderAnyUntrustedRoot(string fullPath, IReadOnlyList<string>? untrustedRoots)
+    {
+        if (untrustedRoots is null || untrustedRoots.Count == 0)
+            return false;
+
+        string normPath = PathNormalizer.NormalizeForCompare(fullPath);
+        foreach (string rawRoot in untrustedRoots)
+        {
+            if (string.IsNullOrWhiteSpace(rawRoot))
+                continue;
+            string normRoot = PathNormalizer.NormalizeForCompare(rawRoot);
+            if (string.IsNullOrEmpty(normRoot))
+                continue;
+            if (normPath.Equals(normRoot, StringComparison.OrdinalIgnoreCase) ||
+                normPath.StartsWith(normRoot + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
+                return true;
+        }
+        return false;
     }
 
     public static string EnsureNeutralIsolatedProbeDirectory()
