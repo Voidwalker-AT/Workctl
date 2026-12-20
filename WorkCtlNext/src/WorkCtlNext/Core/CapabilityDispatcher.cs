@@ -1,5 +1,8 @@
 using System.Diagnostics;
+using WorkCtlNext.Assistant;
+using WorkCtlNext.Intelligence;
 using WorkCtlNext.Providers;
+using WorkCtlNext.TerminalEngine;
 
 namespace WorkCtlNext.Core;
 
@@ -23,12 +26,18 @@ public sealed record ProjectsPayload(
     bool NormalizedFromSingleObject,
     IReadOnlyList<object> Items);
 
+public sealed record LiveWindowContextInfo(
+    bool Available,
+    string Scope,
+    string Reason);
+
 public sealed record ProjectContextPayload(
     object Project,
     IReadOnlyList<ProjectActionSummary> Actions,
     UlvoProjectInspection? Runtime,
     IReadOnlyList<ToolAvailability> Tools,
-    string Note);
+    string Note,
+    LiveWindowContextInfo? LiveWindowContext = null);
 
 public sealed record GeneralContextPayload(
     string CurrentDirectory,
@@ -38,7 +47,8 @@ public sealed record GeneralContextPayload(
     UlvoStatusSummary Ulvo,
     IReadOnlyList<ToolAvailability> Tools,
     IReadOnlyList<SuggestionItem> Suggestions,
-    ErrorDetail? WsctlError = null);
+    ErrorDetail? WsctlError = null,
+    LiveWindowContextInfo? LiveWindowContext = null);
 
 public sealed record HealthPayload(
     string OverallStatus,
@@ -67,10 +77,15 @@ public sealed class CapabilityDispatcher
     public ProcessTerminationService ProcessTermination { get; }
     public WsctlProvider Wsctl { get; }
     public UlvoProvider Ulvo { get; }
+    public UtavoProvider Utavo { get; }
+    public PackageProvider Packages { get; }
     public GitProvider Git { get; }
     public FileSystemService FileSystem { get; }
     public CapabilityRegistry Registry { get; }
     public ISuggestionRanker Suggestions { get; }
+    public StructuredCompletionService StructuredCompletion { get; }
+    public ProviderKnowledgeDiscoveryService ProviderDiscovery { get; }
+    public SharedIntelligenceService SharedIntelligence { get; }
 
     public CapabilityDispatcher(
         WorkctlPathsConfig config,
@@ -90,9 +105,14 @@ public sealed class CapabilityDispatcher
         ProcessTermination = new ProcessTerminationService(Telemetry);
         Wsctl = new WsctlProvider(runner, config);
         Ulvo = new UlvoProvider(runner, config);
+        Utavo = new UtavoProvider(runner);
+        Packages = new PackageProvider(runner, config);
         Git = gitProvider ?? new GitProvider(config, runner);
         FileSystem = fileSystem ?? new FileSystemService(config);
         Suggestions = suggestionRanker ?? new DeterministicSuggestionRanker();
+        StructuredCompletion = new StructuredCompletionService();
+        ProviderDiscovery = new ProviderKnowledgeDiscoveryService(runner);
+        SharedIntelligence = new SharedIntelligenceService(StructuredCompletion);
         Registry = BuildDefaultRegistry();
     }
 
@@ -110,7 +130,9 @@ public sealed class CapabilityDispatcher
             [],
             formats,
             "capabilities --json",
-            ExecuteCapabilitiesAsync));
+            ExecuteCapabilitiesAsync,
+            CanonicalCommand: "workctl capabilities [--compact] --json",
+            Aliases: ["capabilities"]));
 
         reg.Register(new RegisteredCapability(
             "workctl.context",
@@ -121,7 +143,9 @@ public sealed class CapabilityDispatcher
             [],
             formats,
             "context --json",
-            ExecuteContextAsync));
+            ExecuteContextAsync,
+            CanonicalCommand: "workctl context [--project <id>] [--compact] --json",
+            Aliases: ["context"]));
 
         reg.Register(new RegisteredCapability(
             "wsctl.projects",
@@ -132,7 +156,9 @@ public sealed class CapabilityDispatcher
             [],
             formats,
             "projects --json",
-            ExecuteProjectsAsync));
+            ExecuteProjectsAsync,
+            CanonicalCommand: "workctl project list [--compact] --json",
+            Aliases: ["projects", "project list"]));
 
         reg.Register(new RegisteredCapability(
             "wsctl.project.inspect",
@@ -142,8 +168,10 @@ public sealed class CapabilityDispatcher
             RiskClassification.ReadOnly,
             ["project"],
             formats,
-            "context --project <id> --json",
-            ExecuteProjectInspectAsync));
+            "project inspect <project> --json",
+            ExecuteProjectInspectAsync,
+            CanonicalCommand: "workctl project inspect <project> [--compact] --json",
+            Aliases: ["project-inspect", "project inspect"]));
 
         reg.Register(new RegisteredCapability(
             "ulvo.runtimes",
@@ -199,6 +227,39 @@ public sealed class CapabilityDispatcher
             formats,
             "suggest --query <text> --json",
             ExecuteSuggestAsync));
+
+        reg.Register(new RegisteredCapability(
+            "workspace.context",
+            "Workspace Knowledge Context",
+            "Compact read-only workspace knowledge lookup reusing the shared persistent index (project identity, repo, runtime, docs, audit evidence, ambiguity, freshness).",
+            "core",
+            RiskClassification.ReadOnly,
+            [],
+            formats,
+            "workspace-context [--path <path>] [--query <text>] [--limit <n>] --json",
+            ExecuteWorkspaceContextAsync));
+
+        reg.Register(new RegisteredCapability(
+            "workctl.complete",
+            "Structured Deterministic Completion",
+            "Compute structured, shell-aware, provenance-tagged deterministic completions for a command buffer.",
+            "core",
+            RiskClassification.ReadOnly,
+            [],
+            formats,
+            "complete --query <buffer> [--cursor <n>] [--shell <pwsh7|winps|cmd>] [--cwd <dir>] --json",
+            ExecuteCompleteAsync));
+
+        reg.Register(new RegisteredCapability(
+            "workctl.knowledge",
+            "Unified Command Knowledge",
+            "Inspect version-aware, provenance-tagged command knowledge and discovered provider availability.",
+            "core",
+            RiskClassification.ReadOnly,
+            [],
+            formats,
+            "knowledge [--query <term>] [--detailed] --json",
+            ExecuteKnowledgeAsync));
 
         // Phase 2 / 2.1 read-only machine, task-manager, Git, app, and filesystem inspection capabilities
         reg.Register(new RegisteredCapability(
@@ -321,6 +382,50 @@ public sealed class CapabilityDispatcher
             formats,
             "resolve --path <target> --json",
             ExecuteFsResolveAsync));
+
+        reg.Register(new RegisteredCapability(
+            "packages.list",
+            "List Installed Packages (WinGet & Scoop)",
+            "Inspect installed Scoop and WinGet packages with strict provider identity.",
+            "packages",
+            RiskClassification.ReadOnly,
+            [],
+            formats,
+            "packages [--query <text>] [--limit <n>] --json",
+            ExecutePackagesListAsync));
+
+        reg.Register(new RegisteredCapability(
+            "utavo.status",
+            "Inspect UTAVO Status",
+            "Inspect installed UTAVO version and runtime environment metadata.",
+            "utavo",
+            RiskClassification.ReadOnly,
+            [],
+            formats,
+            "utavo --json",
+            ExecuteUtavoStatusAsync));
+
+        reg.Register(new RegisteredCapability(
+            "workctl.guide",
+            "Search Unified Command Guide",
+            "Search verified workstation commands across WorkCtl, ULVO, UTAVO, WSCTL, WinGet, Scoop, PowerShell, CMD, Git, rg, and fd.",
+            "core",
+            RiskClassification.ReadOnly,
+            [],
+            formats,
+            "guide [--query <text>] [--category <provider>] [--limit <n>] --json",
+            ExecuteGuideAsync));
+
+        reg.Register(new RegisteredCapability(
+            "workctl.assist.context",
+            "Compact Grounded Assistant Context",
+            "Return bounded secret-free workstation context, optional deterministic file-run advice, and ranked command guides.",
+            "core",
+            RiskClassification.ReadOnly,
+            [],
+            formats,
+            "assist-context [--path <file>] [--query <text>] [--cwd <dir>] --json",
+            ExecuteAssistContextAsync));
 
         if (PolicyMode == DispatcherPolicyMode.InteractivePhase2)
         {
@@ -477,12 +582,38 @@ public sealed class CapabilityDispatcher
     private Task<object?> ExecuteCapabilitiesAsync(CapabilityInvocationRequest req, CancellationToken ct)
     {
         IReadOnlyList<CapabilityInfo> caps = Registry.DescribeAll(Config, Git.IsGitAvailable());
+        string mode = PolicyMode == DispatcherPolicyMode.InteractivePhase2 && req.Caller == CallerSurface.HumanTui
+            ? "interactive_guarded"
+            : "read_only";
+
+        if (req.Compact)
+        {
+            var compactCaps = caps.Select(c =>
+            {
+                Registry.TryGet(c.Id, out RegisteredCapability? reg);
+                return new
+                {
+                    id = c.Id,
+                    cmd = reg?.CanonicalCommand ?? c.CliCommand,
+                    risk = c.Risk,
+                    avail = c.Availability
+                };
+            }).ToList();
+
+            return Task.FromResult<object?>(new
+            {
+                phase = 2,
+                mode,
+                compact = true,
+                total = compactCaps.Count,
+                capabilities = compactCaps
+            });
+        }
+
         return Task.FromResult<object?>(new
         {
             phase = 2,
-            mode = PolicyMode == DispatcherPolicyMode.InteractivePhase2 && req.Caller == CallerSurface.HumanTui
-                ? "interactive_guarded"
-                : "read_only",
+            mode,
             total = caps.Count,
             capabilities = caps
         });
@@ -507,7 +638,18 @@ public sealed class CapabilityDispatcher
         var items = new List<object>(bounded.Count);
         foreach (ProjectSummary p in bounded)
         {
-            if (req.Detailed)
+            if (req.Compact)
+            {
+                items.Add(new
+                {
+                    id = p.Id,
+                    name = p.Name,
+                    category = p.Category,
+                    accessible = p.Accessible,
+                    env = p.Environment
+                });
+            }
+            else if (req.Detailed)
             {
                 items.Add(p);
             }
@@ -538,6 +680,21 @@ public sealed class CapabilityDispatcher
         if (proj is null)
             throw new DispatchFailureException(3, lookupErr!);
 
+        if (req.Compact)
+        {
+            return new
+            {
+                id = proj.Id,
+                name = proj.Name,
+                path = proj.FullPath,
+                category = proj.Category,
+                status = proj.Status,
+                accessible = proj.Accessible,
+                environment = proj.Environment,
+                actions = proj.Actions.Select(a => a.Name).ToList()
+            };
+        }
+
         return proj;
     }
 
@@ -551,6 +708,16 @@ public sealed class CapabilityDispatcher
 
     private async Task<object?> ExecuteContextAsync(CapabilityInvocationRequest req, CancellationToken ct)
     {
+        var liveWindowCtx = req.Caller == CallerSurface.AgentCli
+            ? new LiveWindowContextInfo(
+                Available: false,
+                Scope: "standalone_cli",
+                Reason: "Standalone CLI execution; live terminal window/pane IPC is deferred to R5.2.")
+            : new LiveWindowContextInfo(
+                Available: true,
+                Scope: "in_process_host",
+                Reason: "Invoked inside WorkCtl host session.");
+
         IReadOnlyList<ToolAvailability> tools = ProbeRelevantTools();
 
         if (!string.IsNullOrWhiteSpace(req.ProjectId))
@@ -590,6 +757,26 @@ public sealed class CapabilityDispatcher
                     new ErrorDetail("PROJECT_DIR_MISSING", $"Project directory '{proj.FullPath}' does not exist on disk.", "wsctl"));
             }
 
+            if (req.Compact)
+            {
+                return new
+                {
+                    compact = true,
+                    liveWindowContext = liveWindowCtx,
+                    project = new
+                    {
+                        id = proj.Id,
+                        name = proj.Name,
+                        path = proj.FullPath,
+                        category = proj.Category,
+                        accessible = proj.Accessible,
+                        environment = proj.Environment
+                    },
+                    ulvoStatus = runtime.Status.ToString(),
+                    actionCount = proj.Actions.Count
+                };
+            }
+
             object projectView = req.Detailed
                 ? proj
                 : new
@@ -610,7 +797,8 @@ public sealed class CapabilityDispatcher
                 Actions: proj.Actions,
                 Runtime: runtime,
                 Tools: tools,
-                Note: "Read-only Phase 1 context: registered action execution is disabled.");
+                Note: "Read-only context: registered action execution is disabled.",
+                LiveWindowContext: liveWindowCtx);
         }
 
         // General workstation context (no --project specified): probe machine + WSCTL + ULVO concurrently.
@@ -622,10 +810,23 @@ public sealed class CapabilityDispatcher
         WsctlProjectsResult wsRes = wsctlTask.Result;
         UlvoStatusSummary ulvoRes = ulvoTask.Result;
 
-        string cwd = Environment.CurrentDirectory;
+        string cwd = !string.IsNullOrWhiteSpace(req.WorkingDirectory) ? req.WorkingDirectory : Environment.CurrentDirectory;
         ProjectSummary? detected = wsRes.Status == ProviderStatus.Available
             ? wsRes.Projects.FirstOrDefault(p => PathNormalizer.IsSameOrSubdirectory(cwd, p.FullPath))
             : null;
+
+        if (req.Compact)
+        {
+            return new
+            {
+                compact = true,
+                currentDirectory = cwd,
+                liveWindowContext = liveWindowCtx,
+                wsctlStatus = wsRes.Status.ToString(),
+                ulvoStatus = ulvoRes.Status.ToString(),
+                detectedProject = detected is null ? null : new { id = detected.Id, name = detected.Name, path = detected.FullPath }
+            };
+        }
 
         var sugContext = new SuggestionContext(
             req.CurrentScreen ?? "Home",
@@ -642,7 +843,8 @@ public sealed class CapabilityDispatcher
             Ulvo: ulvoRes,
             Tools: tools,
             Suggestions: suggestions,
-            WsctlError: wsRes.Error);
+            WsctlError: wsRes.Error,
+            LiveWindowContext: liveWindowCtx);
     }
 
     private async Task<object?> ExecuteRuntimesAsync(CapabilityInvocationRequest req, CancellationToken ct)
@@ -858,8 +1060,27 @@ public sealed class CapabilityDispatcher
             _ => ProcessSortField.Cpu
         };
         int cap = Math.Clamp(req.Limit ?? 50, 1, 200);
-        ProcessListSnapshot snap = Telemetry.GetProcesses(limit: cap, sort: sort, filter: req.Query);
-        return new ProcessListSnapshot(snap.TopProcesses, snap.TotalProcessCount, snap.TotalWorkingSetBytes, snap.CapturedAtUtc);
+        ProcessListSnapshot snap = Telemetry.GetProcesses(limit: cap, sort: sort, filter: req.Query, resolveOwners: req.Detailed);
+        if (req.Detailed)
+        {
+            return new ProcessListSnapshot(snap.TopProcesses, snap.TotalProcessCount, snap.TotalWorkingSetBytes, snap.CapturedAtUtc);
+        }
+
+        // Compact default Agent CLI representation (pid, name, cpuPercent, workingSetMb) to minimize token cost.
+        return new
+        {
+            topProcesses = snap.TopProcesses.Select(p => new
+            {
+                pid = p.Pid,
+                name = p.Name,
+                cpuPercent = Math.Round(p.CpuPercentApprox, 2),
+                workingSetMb = Math.Round(p.WorkingSetBytes / (1024.0 * 1024.0), 1)
+            }).ToArray(),
+            totalProcessCount = snap.TotalProcessCount,
+            totalWorkingSetMb = Math.Round(snap.TotalWorkingSetBytes / (1024.0 * 1024.0), 1),
+            capturedAtUtc = snap.CapturedAtUtc,
+            mode = "compact"
+        };
     }
 
     private ProcessDetailedInspection ExecuteTaskInspect(CapabilityInvocationRequest req)
@@ -934,7 +1155,10 @@ public sealed class CapabilityDispatcher
         {
             ("wsctl", [Config.WsctlScriptPath]),
             ("ulvo", [Config.UlvoExecutable]),
+            ("utavo", [UtavoProvider.ResolveUtavoExecutable() ?? string.Empty]),
             ("pwsh", [Config.PwshExecutable]),
+            ("winget", [PackageProvider.ResolveWingetExecutable() ?? string.Empty]),
+            ("scoop", [PackageProvider.ResolveScoopScript() ?? string.Empty]),
             ("git", []),
             ("dotnet", []),
             ("python", []),
@@ -953,6 +1177,348 @@ public sealed class CapabilityDispatcher
             result.Add(new ToolAvailability(name, path is not null, path));
         }
         return result;
+    }
+
+    private async Task<object?> ExecutePackagesListAsync(CapabilityInvocationRequest req, CancellationToken ct)
+    {
+        int limit = req.Limit ?? 100;
+        return await Packages.ListInstalledAsync(req.Query, limit, ct).ConfigureAwait(false);
+    }
+
+    private async Task<object?> ExecuteUtavoStatusAsync(CapabilityInvocationRequest req, CancellationToken ct)
+    {
+        UtavoStatusResult res = await Utavo.GetStatusAsync(ct).ConfigureAwait(false);
+        if (res.Status == ProviderStatus.Unavailable)
+        {
+            throw new DispatchFailureException(4, new ErrorDetail("UTAVO_UNAVAILABLE", res.ErrorMessage ?? "UTAVO is unavailable.", "utavo"));
+        }
+        if (res.Status == ProviderStatus.Timeout)
+        {
+            throw new DispatchFailureException(5, new ErrorDetail("UTAVO_TIMEOUT", res.ErrorMessage ?? "UTAVO timed out.", "utavo", Retryable: true));
+        }
+        if (res.Status == ProviderStatus.Error)
+        {
+            throw new DispatchFailureException(1, new ErrorDetail("UTAVO_ERROR", res.ErrorMessage ?? "UTAVO returned an error.", "utavo"));
+        }
+        return res;
+    }
+
+    private static Task<object?> ExecuteGuideAsync(CapabilityInvocationRequest req, CancellationToken ct)
+    {
+        IReadOnlyList<GuideEntry> entries = GuideCatalog.Search(req.Query, req.Category, req.Limit ?? 50);
+        return Task.FromResult<object?>(new
+        {
+            query = req.Query,
+            provider = req.Category,
+            returned = entries.Count,
+            total = GuideCatalog.All.Count,
+            entries
+        });
+    }
+
+    private async Task<object?> ExecuteAssistContextAsync(CapabilityInvocationRequest req, CancellationToken ct)
+    {
+        string cwd = !string.IsNullOrWhiteSpace(req.WorkingDirectory) && Directory.Exists(req.WorkingDirectory)
+            ? req.WorkingDirectory
+            : Environment.CurrentDirectory;
+
+        TerminalShellProfile shellProfile = req.Tag?.Trim().ToLowerInvariant() switch
+        {
+            "cmd" => TerminalShellProfile.Cmd,
+            "winps" or "windowspowershell" => TerminalShellProfile.WindowsPowerShell,
+            _ => TerminalShellProfile.PowerShell
+        };
+
+        ProjectSummary? owningProject = req.ActiveProject;
+        string probeTarget = !string.IsNullOrWhiteSpace(req.TargetPath)
+            ? (Path.IsPathFullyQualified(req.TargetPath) ? req.TargetPath : Path.Combine(cwd, req.TargetPath))
+            : cwd;
+
+        if (owningProject is null)
+        {
+            try
+            {
+                WsctlProjectsResult wsRes = await Wsctl.GetProjectsAsync(ct).ConfigureAwait(false);
+                if (wsRes.Projects.Count > 0)
+                    owningProject = WorkstationContextBuilder.ResolveOwningProject(probeTarget, wsRes.Projects);
+            }
+            catch
+            {
+            }
+        }
+
+        UlvoProjectInspection? ulvoRuntime = null;
+        string? inspectDir = owningProject?.FullPath
+            ?? (File.Exists(probeTarget) ? Path.GetDirectoryName(probeTarget) : (Directory.Exists(probeTarget) ? probeTarget : null));
+        if (!string.IsNullOrWhiteSpace(inspectDir) &&
+            (File.Exists(Path.Combine(inspectDir, "ulvo.toml")) || owningProject is not null))
+        {
+            try
+            {
+                UlvoProjectInspection insp = await Ulvo.InspectProjectAsync(inspectDir, includeEnvStatus: false, ct).ConfigureAwait(false);
+                if (insp.HasConnector)
+                    ulvoRuntime = insp;
+            }
+            catch
+            {
+            }
+        }
+
+        WorkstationContextSnapshot snapshot = WorkstationContextBuilder.Build(
+            shellProfile,
+            cwd,
+            req.TargetPath,
+            owningProject,
+            ulvoRuntime: ulvoRuntime);
+
+        AssistantResponse? runAdvice = !string.IsNullOrWhiteSpace(req.TargetPath)
+            ? FileRunAdvisor.AdviseHowToRun(req.TargetPath, snapshot)
+            : null;
+
+        AssistantResponse? queryAdvice = !string.IsNullOrWhiteSpace(req.Query)
+            ? DeterministicWorkCtlAdvisor.Answer(req.Query, snapshot)
+            : null;
+
+        IReadOnlyList<GuideEntry> guides = GuideCatalog.SearchRanked(req.Query, req.Limit ?? 5);
+
+        return new
+        {
+            context = snapshot,
+            fileRunAdvice = runAdvice,
+            queryAdvice,
+            guides
+        };
+    }
+
+    private Task<object?> ExecuteWorkspaceContextAsync(CapabilityInvocationRequest req, CancellationToken cancellationToken)
+    {
+        if (req.Limit.HasValue && (req.Limit.Value <= 0 || req.Limit.Value > WorkspaceIntelligenceSettings.MaxAllowedResultLimit))
+        {
+            throw new DispatchFailureException(
+                2,
+                new ErrorDetail(
+                    "INVALID_ARGUMENTS",
+                    $"--limit must be between 1 and {WorkspaceIntelligenceSettings.MaxAllowedResultLimit} (got {req.Limit.Value}).",
+                    "core"));
+        }
+
+        string? settingsPathOverride = Environment.GetEnvironmentVariable(WorkCtlSettingsStore.SettingsPathEnvVar);
+        WorkspaceIntelligenceSettings? wsSettings = null;
+        if (!string.IsNullOrWhiteSpace(settingsPathOverride) && File.Exists(settingsPathOverride))
+        {
+            wsSettings = new WorkCtlSettingsStore(settingsPathOverride).Load().Settings.Workspace;
+        }
+        else
+        {
+            var defaultStore = new WorkCtlSettingsStore();
+            if (File.Exists(defaultStore.SettingsFilePath))
+                wsSettings = defaultStore.Load().Settings.Workspace;
+        }
+
+        string fallbackRoot = !string.IsNullOrWhiteSpace(Config.WorkspaceRoot) && Directory.Exists(Config.WorkspaceRoot)
+            ? Config.WorkspaceRoot
+            : Environment.CurrentDirectory;
+
+        if (wsSettings is null)
+        {
+            wsSettings = new WorkspaceIntelligenceSettings { ManagedRoots = [fallbackRoot] };
+        }
+        else if (wsSettings.ManagedRoots is null || wsSettings.ManagedRoots.Count == 0)
+        {
+            wsSettings.ManagedRoots = [fallbackRoot];
+        }
+
+        string? explicitIndexPath = Environment.GetEnvironmentVariable("WORKCTL_WORKSPACE_INDEX_PATH");
+        var indexStore = new WorkCtlNext.Workspace.WorkspaceKnowledgeIndexStore(
+            string.IsNullOrWhiteSpace(explicitIndexPath) ? null : explicitIndexPath);
+        var service = new WorkCtlNext.Workspace.WorkspaceKnowledgeService(indexStore);
+
+        string targetPath = !string.IsNullOrWhiteSpace(req.TargetPath)
+            ? req.TargetPath
+            : (!string.IsNullOrWhiteSpace(req.WorkingDirectory) ? req.WorkingDirectory : Environment.CurrentDirectory);
+
+        string? wsJson = File.Exists(Path.Combine(fallbackRoot, "workspace.json"))
+            ? Path.Combine(fallbackRoot, "workspace.json")
+            : null;
+
+        WorkCtlNext.Workspace.WorkspaceSnapshotResult snapRes = service.GetOrReconcileSnapshot(
+            wsSettings,
+            fallbackWorkspaceRoot: fallbackRoot,
+            wsctlWorkspaceJsonPath: wsJson,
+            targetPathForLiveCheck: targetPath,
+            allowStale: false,
+            forceRefresh: false,
+            cancellationToken: cancellationToken);
+
+        WorkCtlNext.Workspace.WorkspaceIndexSnapshot snap = snapRes.Snapshot;
+        WorkCtlNext.Workspace.WorkspaceContextResolution resolved = WorkCtlNext.Workspace.WorkspaceContextResolver.ResolvePath(snap, targetPath);
+
+        int effectiveMax = Math.Clamp(wsSettings.MaxResultLimit, 1, WorkspaceIntelligenceSettings.MaxAllowedResultLimit);
+        int limit = req.Limit ?? Math.Min(10, effectiveMax);
+
+        IReadOnlyList<WorkCtlNext.Workspace.WorkspaceSearchHit> allHits = !string.IsNullOrWhiteSpace(req.Query)
+            ? WorkCtlNext.Workspace.WorkspaceContextResolver.Search(snap, req.Query, scopeProjectId: resolved.Project?.ProjectId, limit: WorkspaceIntelligenceSettings.MaxAllowedResultLimit)
+            : [];
+
+        IReadOnlyList<WorkCtlNext.Workspace.WorkspaceKnowledgeRecord> allRuntimes = resolved.RuntimeBindings
+            ?? (resolved.RuntimeBinding is not null ? [resolved.RuntimeBinding] : []);
+        IReadOnlyList<WorkCtlNext.Workspace.WorkspaceKnowledgeRecord> allCandidates = resolved.IsAmbiguous
+            ? resolved.CandidateProjects
+            : [];
+
+        var declaredActions = resolved.DeclaredActions.Take(limit).Select(a => new { name = a.DisplayName, summary = a.Summary }).ToList();
+        var relevantDocs = resolved.RelevantDocs.Take(limit).Select(d => new { name = d.DisplayName, path = d.Path, summary = d.Summary }).ToList();
+        var auditEvidence = resolved.VerificationRecords.Take(limit).Select(v => new { name = v.DisplayName, path = v.Path, summary = v.Summary }).ToList();
+        var searchHits = allHits.Take(limit).Select(h => new { id = h.Record.StableId, type = h.Record.EntityType.ToString(), name = h.Record.DisplayName, path = h.Record.Path, layer = h.RetrievalLayer, score = h.Score }).ToList();
+        var runtimeBindings = allRuntimes.Take(limit).Select(r => new { provider = r.Provider, name = r.DisplayName, summary = r.Summary, source = r.Source, freshness = r.Freshness.ToString() }).ToList();
+        var ambiguousCandidates = allCandidates.Take(limit).Select(c => new { id = c.ProjectId, stableId = c.StableId, name = c.DisplayName, path = c.Path }).ToList();
+
+        bool truncated =
+            resolved.DeclaredActions.Count > limit ||
+            resolved.RelevantDocs.Count > limit ||
+            resolved.VerificationRecords.Count > limit ||
+            allHits.Count > limit ||
+            allRuntimes.Count > limit ||
+            allCandidates.Count > limit;
+
+        object payload = new
+        {
+            schemaVersion = snap.SchemaVersion,
+            generation = snap.Generation,
+            indexSource = snapRes.Source,
+            wasReusedFromDisk = snapRes.WasReusedFromDisk,
+            indexReadMs = snapRes.IndexReadMs,
+            discoveryMs = snapRes.DiscoveryMs,
+            indexState = snap.State.ToString(),
+            freshness = resolved.Freshness.ToString(),
+            lastReconciledUtc = snap.LastReconciledUtc,
+            workspaceRoot = resolved.WorkspaceRoot,
+            unavailableRoots = snapRes.UnavailableRoots,
+            project = resolved.Project is null ? null : new
+            {
+                id = resolved.Project.ProjectId,
+                stableId = resolved.Project.StableId,
+                name = resolved.Project.DisplayName,
+                path = resolved.Project.Path,
+                registrationStatus = resolved.RegistrationStatus.ToString(),
+                provider = resolved.Project.Provider
+            },
+            isAmbiguous = resolved.IsAmbiguous,
+            ambiguityReason = resolved.AmbiguityReason,
+            ambiguousCandidates,
+            repository = resolved.Repository is null ? null : new
+            {
+                branch = resolved.Repository.SourceRevision,
+                path = resolved.Repository.Path,
+                isWorktree = resolved.Repository.EntityType == WorkCtlNext.Workspace.WorkspaceEntityType.Worktree
+            },
+            runtimeBinding = resolved.RuntimeBinding is null ? null : new
+            {
+                provider = resolved.RuntimeBinding.Provider,
+                summary = resolved.RuntimeBinding.Summary,
+                source = resolved.RuntimeBinding.Source,
+                freshness = resolved.RuntimeBinding.Freshness.ToString()
+            },
+            runtimeBindings,
+            declaredActions,
+            relevantDocs,
+            auditEvidence,
+            searchHits,
+            counts = new
+            {
+                limitApplied = limit,
+                truncated,
+                totalDeclaredActions = resolved.DeclaredActions.Count,
+                totalRelevantDocs = resolved.RelevantDocs.Count,
+                totalAuditEvidence = resolved.VerificationRecords.Count,
+                totalSearchHits = allHits.Count,
+                totalRuntimeBindings = allRuntimes.Count,
+                totalAmbiguousCandidates = allCandidates.Count
+            },
+            warnings = snapRes.Warnings,
+            provenanceNote = resolved.ProvenanceNote
+        };
+
+        return Task.FromResult<object?>(payload);
+    }
+
+    /// <summary>
+    /// Optional settings override for deterministic testing or host-injected settings snapshots.
+    /// When null, ExecuteCompleteAsync loads persisted WorkCtlSettings safely (defaulting to safe defaults if absent).
+    /// </summary>
+    public WorkCtlSettings? SettingsOverride { get; set; }
+
+    private Task<object?> ExecuteCompleteAsync(CapabilityInvocationRequest req, CancellationToken ct)
+    {
+        WorkCtlSettings effectiveSettings = SettingsOverride ?? new WorkCtlSettingsStore().Load().Settings;
+        IntelligenceSettings intel = effectiveSettings.Intelligence ?? new IntelligenceSettings();
+
+        string buffer = req.Query ?? string.Empty;
+        int cursor = req.CursorPosition ?? buffer.Length;
+        CompletionShellKind shell = (req.ShellName ?? "pwsh7").Trim().ToLowerInvariant() switch
+        {
+            "winps" or "powershell51" or "powershell" => CompletionShellKind.WindowsPowerShell51,
+            "cmd" or "cmd.exe" => CompletionShellKind.Cmd,
+            "tui" or "workctl" => CompletionShellKind.WorkCtlTui,
+            _ => CompletionShellKind.PowerShell7
+        };
+
+        IReadOnlyDictionary<string, CommandToolSpec> cachedOverlay = ProviderDiscovery.GetCachedRuntimeCatalogOverlay();
+        var structuredReq = new StructuredCompletionRequest(
+            CommandBuffer: buffer,
+            CursorPosition: cursor,
+            Shell: shell,
+            TerminalCwd: req.WorkingDirectory ?? Environment.CurrentDirectory,
+            ActiveProjectId: req.ProjectId,
+            Mode: CompletionSurfaceMode.NativeShell,
+            MaxItems: req.Limit ?? 12,
+            RuntimeToolOverrides: cachedOverlay.Count > 0 ? cachedOverlay : null,
+            EnableCommandKnowledge: intel.EnableCommandKnowledge,
+            IncludeWorkspaceContext: intel.EnableWorkspaceContextIntelligence,
+            EnableContextualRanking: intel.EnableContextualRanking);
+
+        StructuredCompletionResult res = StructuredCompletion.Complete(structuredReq, intel);
+        return Task.FromResult<object?>(res);
+    }
+
+    private async Task<object?> ExecuteKnowledgeAsync(CapabilityInvocationRequest req, CancellationToken ct)
+    {
+        IReadOnlyList<CommandToolSpec> tools = CommandKnowledgeCatalog.Search(req.Query);
+        if (req.Detailed)
+        {
+            IReadOnlyDictionary<string, CommandToolSpec> overlay = await ProviderDiscovery
+                .BuildRuntimeCatalogOverlayAsync(tools.Select(t => t.ToolId), forceRefresh: false, cancellationToken: ct)
+                .ConfigureAwait(false);
+            tools = tools.Select(t => overlay.TryGetValue(t.ToolId, out CommandToolSpec? ov) ? ov : t).ToList();
+        }
+        else
+        {
+            IReadOnlyDictionary<string, CommandToolSpec> cachedOverlay = ProviderDiscovery.GetCachedRuntimeCatalogOverlay();
+            if (cachedOverlay.Count > 0)
+                tools = tools.Select(t => cachedOverlay.TryGetValue(t.ToolId, out CommandToolSpec? ov) ? ov : t).ToList();
+        }
+
+        int limit = Math.Clamp(req.Limit ?? 25, 1, 50);
+        return new
+        {
+            totalMatched = tools.Count,
+            shellCompatibilityMatrix = WorkCtlNext.ShellIntegration.PowerShellIntegrationScripts.ShellCompatibilityMatrix,
+            tools = tools.Take(limit).Select(t => new
+            {
+                toolId = t.ToolId,
+                displayName = t.DisplayName,
+                priority = t.Priority,
+                verifiedVersion = t.VerifiedVersion,
+                availability = t.Availability.ToString(),
+                provenance = t.Provenance.ToString(),
+                resolutionKind = t.ResolutionKind,
+                executablePath = t.ExecutablePath,
+                resolvedRealPath = t.ResolvedRealPath,
+                subcommandCount = t.Subcommands.Count,
+                globalOptionCount = t.GlobalOptions.Count,
+                summary = t.Summary
+            }).ToList()
+        };
     }
 
     private static DispatchOutcome MakeError(int exitCode, string capId, DateTimeOffset now, long durationMs, ErrorDetail err)

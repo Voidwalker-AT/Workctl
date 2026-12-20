@@ -148,7 +148,8 @@ public sealed class CapabilityAndCliTests : IDisposable
         fakeTty.Keys.Enqueue(new ConsoleKeyInfo('\u0011', ConsoleKey.Q, false, false, true)); // Ctrl+Q
 
         var app = new TuiApp(dispatcher, fakeTty);
-        int exitCode = await app.RunAsync(CancellationToken.None);
+        using var runCts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        int exitCode = await app.RunAsync(runCts.Token);
 
         Assert.Equal(0, exitCode);
         string vtOut = fakeTty.Output.ToString();

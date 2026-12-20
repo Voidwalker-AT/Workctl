@@ -497,9 +497,21 @@ public sealed class FileSystemService
         if (string.IsNullOrWhiteSpace(directoryNameOrPath))
             return Fail("mkdir", "INVALID_NAME", "Directory name cannot be empty.");
 
-        string candidate = Path.IsPathRooted(directoryNameOrPath.Trim())
-            ? directoryNameOrPath.Trim()
-            : Path.Combine(parentDirectory, directoryNameOrPath.Trim());
+        string trimmedInput = directoryNameOrPath.Trim();
+        string? rootPrefix = Path.IsPathRooted(trimmedInput) ? Path.GetPathRoot(trimmedInput) : null;
+        string segmentsPart = !string.IsNullOrEmpty(rootPrefix) ? trimmedInput[rootPrefix.Length..] : trimmedInput;
+        foreach (string seg in segmentsPart.Split([Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar], StringSplitOptions.RemoveEmptyEntries))
+        {
+            if (seg is "." or "..")
+                continue;
+            string? segError = ValidateNameSegment(seg);
+            if (segError is not null)
+                return Fail("mkdir", "INVALID_NAME", segError);
+        }
+
+        string candidate = Path.IsPathRooted(trimmedInput)
+            ? trimmedInput
+            : Path.Combine(parentDirectory, trimmedInput);
 
         string? leafError = ValidateNameSegment(Path.GetFileName(candidate.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)));
         if (leafError is not null)
@@ -883,6 +895,31 @@ public sealed class FileSystemService
         }
     }
 
+    public static bool ContainsReparseSubdirectory(string longSrc)
+    {
+        if (File.GetAttributes(longSrc).HasFlag(FileAttributes.ReparsePoint))
+            return true;
+
+        var stack = new Stack<string>();
+        stack.Push(longSrc);
+        while (stack.Count > 0)
+        {
+            string current = stack.Pop();
+            foreach (string file in Directory.EnumerateFiles(current))
+            {
+                if (File.GetAttributes(file).HasFlag(FileAttributes.ReparsePoint))
+                    return true;
+            }
+            foreach (string dir in Directory.EnumerateDirectories(current))
+            {
+                if (File.GetAttributes(dir).HasFlag(FileAttributes.ReparsePoint))
+                    return true;
+                stack.Push(dir);
+            }
+        }
+        return false;
+    }
+
     private static void CrossVolumeMoveVerified(string longSrc, string longDst, bool srcIsDir)
     {
         string dstParent = Path.GetDirectoryName(longDst) ?? throw new InvalidOperationException("Invalid destination parent.");
@@ -900,6 +937,9 @@ public sealed class FileSystemService
             }
             else
             {
+                if (ContainsReparseSubdirectory(longSrc))
+                    throw new InvalidOperationException("Refusing cross-volume directory move because source contains a junction or directory symbolic link that would be dropped.");
+
                 CopyDirectorySafe(longSrc, staging);
                 VerifyDirectoriesIdentical(longSrc, staging);
                 Directory.Move(staging, longDst);

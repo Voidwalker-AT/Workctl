@@ -4,9 +4,25 @@
     <TargetFramework>net10.0</TargetFramework>
     <AssemblyName>workctl-next</AssemblyName>
     <RootNamespace>WorkCtlNext</RootNamespace>
+    <Product>WorkCtl</Product>
+    <AssemblyTitle>WorkCtl CLI</AssemblyTitle>
+    <Description>Intelligent Developer Workstation</Description>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
   </PropertyGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="WorkCtlNext.Tests" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\WorkCtl.Predictor\WorkCtl.Predictor.csproj" ReferenceOutputAssembly="false" />
+    <Content Include="..\..\editor\neovim\**\*">
+      <Link>editor\neovim\%(RecursiveDir)%(Filename)%(Extension)</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </Content>
+  </ItemGroup>
+  <Target Name="CopyWorkCtlPredictorAssembly" AfterTargets="Build">
+    <Copy SourceFiles="..\WorkCtl.Predictor\bin\$(Configuration)\net10.0\WorkCtl.Predictor.dll" DestinationFolder="$(OutDir)" SkipUnchangedFiles="true" Condition="Exists('..\WorkCtl.Predictor\bin\$(Configuration)\net10.0\WorkCtl.Predictor.dll')" />
+  </Target>
 </Project>

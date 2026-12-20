@@ -17,12 +17,18 @@ public interface ISuggestionRanker
 }
 
 /// <summary>
-/// Purely deterministic suggestion ranker (prefix, fuzzy subsequence, context boosts).
-/// Never imports PowerShell history, stores ML state, or auto-executes suggestions.
-/// Designed behind ISuggestionRanker so a future offline-trained ranker can supplement ordering safely.
+/// Purely deterministic suggestion ranker (prefix, fuzzy subsequence, context boosts)
+/// with optional opt-in local frequency heuristic boost (disabled by default; never imports PS history).
 /// </summary>
 public sealed class DeterministicSuggestionRanker : ISuggestionRanker
 {
+    private readonly LocalLearningStore? _learningStore;
+
+    public DeterministicSuggestionRanker(LocalLearningStore? learningStore = null)
+    {
+        _learningStore = learningStore;
+    }
+
     private sealed record RawCandidate(
         string CapabilityId,
         string DisplayName,
@@ -54,10 +60,13 @@ public sealed class DeterministicSuggestionRanker : ISuggestionRanker
                 continue;
 
             double availAdjustment = cand.Available ? 10.0 : -40.0;
-            double total = matchScore + cand.ContextBonus + availAdjustment;
+            double learningBoost = _learningStore is not null
+                ? _learningStore.GetHeuristicFrequencyBoost(cand.Command, context.CurrentScreen)
+                : 0.0;
+            double total = matchScore + cand.ContextBonus + availAdjustment + learningBoost;
 
             string reason = cand.Available
-                ? cand.ContextReason
+                ? (learningBoost > 0 ? $"{cand.ContextReason}; opt-in heuristic +{learningBoost:F1}" : cand.ContextReason)
                 : $"{cand.ContextReason}; provider unavailable";
 
             scored.Add(new SuggestionItem(

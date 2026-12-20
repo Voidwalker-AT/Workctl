@@ -1,12 +1,13 @@
-# WorkCtl Next — Agent-First Structured CLI Contract (Phase 2.1)
+# WorkCtl Next — Agent-First Structured CLI Contract (R4.1)
 
-AI coding agents invoke `workctl-next.exe` directly without entering interactive TUI alt-screen. Agent CLI always initializes `CapabilityDispatcher` with `DispatcherPolicyMode.ReadOnly` and `CallerSurface.AgentCli`.
+AI coding agents invoke `workctl` (session-scoped shim inside WorkCtl terminals, or `workctl-next.exe` directly from `src\WorkCtlNext\bin\Release\net10.0\workctl-next.exe`) without entering interactive TUI alt-screen. Agent CLI always initializes `CapabilityDispatcher` with `DispatcherPolicyMode.ReadOnly` and `CallerSurface.AgentCli`. Live terminal window IPC is deferred to R5.2; standalone CLI invocations honestly report `liveWindowContext.available = false`.
 
 ## Commands
-- `workctl-next --help`
-- `workctl-next capabilities --json`
-- `workctl-next context [--project <id>] [--detailed] [--include-env-status] --json`
-- `workctl-next projects [--category <cat>] [--tag <tag>] [--detailed] [--limit <n>] --json`
+- `workctl --help`
+- `workctl capabilities [--compact] --json`
+- `workctl context [--project <id>] [--detailed] [--compact] [--include-env-status] --json`
+- `workctl project list [--category <cat>] [--tag <tag>] [--detailed] [--compact] [--limit <n>] --json` (legacy alias: `projects`)
+- `workctl project inspect <project> [--compact] --json` (legacy alias: `project-inspect`)
 - `workctl-next runtimes [--include-projects] [--limit <n>] --json`
 - `workctl-next health --json`
 - `workctl-next suggest [--query <text>] [--project <id>] [--limit <n>] --json`
@@ -20,6 +21,10 @@ AI coding agents invoke `workctl-next.exe` directly without entering interactive
 - `workctl-next storage --json`
 - `workctl-next network --json`
 - `workctl-next git [--path <dir>] --json`
+- `workctl-next packages [--query <text>] [--limit <n>] --json`
+- `workctl-next utavo --json`
+- `workctl-next guide [--query <text>] [--category <provider>] [--limit <n>] --json`
+- `workctl-next assist-context [--path <file>] [--query <text>] [--cwd <dir>] [--limit <n>] --json`
 
 ## Blocked Operations on Agent CLI
 - Filesystem mutating verbs (`rm`, `delete`, `del`, `mv`, `move`, `cp`, `copy`, `mkdir`, `rename`) exit immediately with **exit code `2`** and `error.code = "POLICY_BLOCKED"`.

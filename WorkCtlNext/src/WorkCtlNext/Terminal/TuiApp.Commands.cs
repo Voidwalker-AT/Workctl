@@ -706,11 +706,17 @@ public sealed partial class TuiApp
             var fgSw = Stopwatch.StartNew();
             string targetExe = cls.TargetExecutable ?? _dispatcher.Config.PwshExecutable;
             string targetArgs = cls.TargetArguments ?? string.Empty;
-            int exitCode;
+            int exitCode = 1;
+            string? launchError = null;
             try
             {
                 _activeSession?.SuspendForForegroundChild();
                 exitCode = await _backend.RunForegroundCommandAsync(targetExe, targetArgs, _session.ActiveDirectory, ct).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                launchError = ex.Message;
+                exitCode = 4;
             }
             finally
             {
@@ -718,12 +724,14 @@ public sealed partial class TuiApp
                 _renderer.Invalidate();
             }
             fgSw.Stop();
-            bool ok = exitCode == 0;
-            string fgMsg = $"Foreground '{targetExe}' exited with code {exitCode} ({fgSw.ElapsedMilliseconds}ms).";
+            bool ok = launchError is null && exitCode == 0;
+            string fgMsg = launchError is not null
+                ? $"Foreground '{targetExe}' failed to launch: {launchError}"
+                : $"Foreground '{targetExe}' exited with code {exitCode} ({fgSw.ElapsedMilliseconds}ms).";
             _paletteOutcome = null;
             _session.AppendTranscript(rawCommandLine, "TTY", ok, exitCode, fgSw.ElapsedMilliseconds, [fgMsg]);
             _session.TranscriptScroll = int.MaxValue;
-            SetToastResult(ok, rawCommandLine, fgMsg, [], ok ? null : "NONZERO_EXIT");
+            SetToastResult(ok, rawCommandLine, fgMsg, [], launchError is not null ? "LAUNCH_FAILED" : (ok ? null : "NONZERO_EXIT"));
             return;
         }
 

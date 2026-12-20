@@ -6,11 +6,15 @@ using Xunit;
 
 namespace WorkCtlNext.Tests;
 
+[CollectionDefinition("ConPtySerial", DisableParallelization = true)]
+public sealed class ConPtySerialCollection;
+
 /// <summary>
 /// Real Windows ConPTY (CreatePseudoConsole) terminal lifecycle integration harness.
 /// Verifies same-tab alt-screen entry/exit, cursor visibility reset, resize stability,
 /// Ctrl+C termination cleanup, unchanged parent CWD, and bitwise ConsoleMode preservation.
 /// </summary>
+[Collection("ConPtySerial")]
 public sealed class ConPtyHostTests
 {
     private const uint ExtendedStartupInfoPresent = 0x00080000;
@@ -190,15 +194,25 @@ public sealed class ConPtyHostTests
                 throw new Win32Exception(Marshal.GetLastWin32Error());
         }
 
-        public uint WaitForExit(int timeoutMs)
+        public bool TryWaitForExit(int timeoutMs, out uint exitCode)
         {
             uint wait = WaitForSingleObject(_processHandle, (uint)timeoutMs);
             if (wait != 0)
             {
+                exitCode = 0;
+                return false;
+            }
+            GetExitCodeProcess(_processHandle, out exitCode);
+            return true;
+        }
+
+        public uint WaitForExit(int timeoutMs)
+        {
+            if (!TryWaitForExit(timeoutMs, out uint code))
+            {
                 TerminateProcess(_processHandle, 199);
                 throw new TimeoutException($"ConPTY child PID={ProcessId} timed out after {timeoutMs}ms.");
             }
-            GetExitCodeProcess(_processHandle, out uint code);
             return code;
         }
 
@@ -327,13 +341,53 @@ public sealed class ConPtyHostTests
         bool entered = await acc.WaitForSubstringAsync("WorkCtl Next", TimeSpan.FromSeconds(8), ct);
         Assert.True(entered, $"Timed out waiting for WorkCtl Next UI. Captured len={acc.Snapshot().Length}: {acc.Snapshot()}");
 
+        // Allow TuiApp.RunAsync to finish entering the main key loop after initial frame paint before sending Ctrl+C.
+        await Task.Delay(150, ct);
         conpty.SendBytes([0x03]); // Send Ctrl+C over ConPTY input
 
-        uint exitCode = conpty.WaitForExit(8000);
+        if (!conpty.TryWaitForExit(2500, out uint exitCode))
+        {
+            // One bounded retry in case the first 0x03 arrived during Windows ConsoleCtrlHandler registration.
+            conpty.SendBytes([0x03]);
+            exitCode = conpty.WaitForExit(5500);
+        }
         conpty.CloseConsole();
         await drain.WaitAsync(TimeSpan.FromSeconds(3), ct);
         string captured = acc.Snapshot();
 
+        Assert.Equal(0u, exitCode);
+        Assert.Contains("\u001b[?1049h", captured, StringComparison.Ordinal);
+        Assert.Contains("\u001b[?1049l", captured, StringComparison.Ordinal);
+        Assert.Contains("\u001b[?25h", captured, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task ConPty_DirectTui_SingleCtrlC_ZeroRetry_RestoresAltScreenAndExitsCleanly()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string binary = FindReleaseOrDebugBinary();
+        using var conpty = new ConPtyRunner($"\"{binary}\" tui", Path.GetTempPath(), 90, 24);
+        var acc = new StreamAccumulator();
+        using var readCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        Task drain = StartDrainAsync(conpty.OutputRead, acc, readCts.Token);
+
+        bool entered = await acc.WaitForSubstringAsync("WorkCtl Next", TimeSpan.FromSeconds(8), ct);
+        Assert.True(entered, $"Timed out waiting for WorkCtl Next UI. Captured len={acc.Snapshot().Length}: {acc.Snapshot()}");
+        // Wait for full initial frame (including bottom status bar) before sending the single Ctrl+C byte.
+        bool frameReady = await acc.WaitForSubstringAsync("Ctrl+Q", TimeSpan.FromSeconds(4), ct);
+        Assert.True(frameReady, $"Timed out waiting for TUI ready footer. Captured len={acc.Snapshot().Length}");
+
+        // Strict single-press Ctrl+C experiment: send exactly one 0x03 byte, ZERO retries.
+        await Task.Delay(250, ct);
+        conpty.SendBytes([0x03]);
+
+        bool exited = conpty.TryWaitForExit(5000, out uint exitCode);
+        conpty.CloseConsole();
+        readCts.Cancel();
+        try { await drain.WaitAsync(TimeSpan.FromSeconds(3), ct); } catch (TimeoutException) { }
+        string captured = acc.Snapshot();
+
+        Assert.True(exited, "Single Ctrl+C (0 retries) did not exit within 5000ms.");
         Assert.Equal(0u, exitCode);
         Assert.Contains("\u001b[?1049h", captured, StringComparison.Ordinal);
         Assert.Contains("\u001b[?1049l", captured, StringComparison.Ordinal);
@@ -375,8 +429,12 @@ Write-Output ""PWSH_PROBE|childExit=$childExit|sameMode=$($before -eq $after)|be
 
         try
         {
+            string pwshExe = WorkCtlNext.Core.WorkctlPathsConfig.FromEnvironment().PwshExecutable;
+            if (string.IsNullOrWhiteSpace(pwshExe))
+                pwshExe = "powershell.exe";
+
             using var conpty = new ConPtyRunner(
-                $"pwsh.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File \"{scriptPath}\"",
+                $"\"{pwshExe}\" -NoLogo -NoProfile -ExecutionPolicy Bypass -File \"{scriptPath}\"",
                 tempWorkDir,
                 100,
                 28);

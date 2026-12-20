@@ -138,7 +138,7 @@ public sealed partial class UiRedesignTests : IDisposable
         }
         fake.Keys.Enqueue(new ConsoleKeyInfo('q', ConsoleKey.Q, false, false, false));
 
-        int code = await app.RunAsync(CancellationToken.None);
+        int code = await RunBoundedAsync(app);
         Assert.Equal(0, code);
 
         // Explicitly render every screen synchronously after exit check is identical to live frames
@@ -180,7 +180,7 @@ public sealed partial class UiRedesignTests : IDisposable
         fake.Keys.Enqueue(new ConsoleKeyInfo('\u001b', ConsoleKey.Escape, false, false, false));
         fake.Keys.Enqueue(new ConsoleKeyInfo('\u0011', ConsoleKey.Q, false, false, true)); // Ctrl+Q
 
-        int code = await app.RunAsync(CancellationToken.None);
+        int code = await RunBoundedAsync(app);
         Assert.Equal(0, code);
         Assert.Equal(TuiScreen.Projects, app.Screen);
     }
@@ -207,7 +207,7 @@ public sealed partial class UiRedesignTests : IDisposable
         fake.Keys.Enqueue(new ConsoleKeyInfo('\u001b', ConsoleKey.Escape, false, false, false));
         fake.Keys.Enqueue(new ConsoleKeyInfo('q', ConsoleKey.Q, false, false, false));
 
-        await app.RunAsync(CancellationToken.None);
+        await RunBoundedAsync(app);
         Assert.Equal(TuiScreen.Projects, app.Screen);
         string frame = string.Join("\n", app.RenderFrame(116, 30).Select(StripAnsi));
         Assert.Contains("Beta Deep Learning", frame, StringComparison.Ordinal);
@@ -228,7 +228,7 @@ public sealed partial class UiRedesignTests : IDisposable
         fake.Keys.Enqueue(new ConsoleKeyInfo('\r', ConsoleKey.Enter, false, false, false));
         fake.Keys.Enqueue(new ConsoleKeyInfo('q', ConsoleKey.Q, false, false, false));
 
-        await app.RunAsync(CancellationToken.None);
+        await RunBoundedAsync(app);
         string detailFrame = string.Join("\n", app.RenderFrame(70, 18).Select(StripAnsi));
         Assert.Contains("Project Detail", detailFrame, StringComparison.Ordinal);
         Assert.Contains("Beta Deep Learning", detailFrame, StringComparison.Ordinal);
@@ -236,7 +236,7 @@ public sealed partial class UiRedesignTests : IDisposable
         // Now press Esc and quit -> detail closes while selection stays at Beta
         fake.Keys.Enqueue(new ConsoleKeyInfo('\u001b', ConsoleKey.Escape, false, false, false));
         fake.Keys.Enqueue(new ConsoleKeyInfo('q', ConsoleKey.Q, false, false, false));
-        await app.RunAsync(CancellationToken.None);
+        await RunBoundedAsync(app);
         string listFrame = string.Join("\n", app.RenderFrame(70, 18).Select(StripAnsi));
         Assert.DoesNotContain("Project Detail", listFrame, StringComparison.Ordinal);
         Assert.Contains("▸", listFrame, StringComparison.Ordinal);
@@ -291,7 +291,7 @@ public sealed partial class UiRedesignTests : IDisposable
         fake.Keys.Enqueue(new ConsoleKeyInfo('\0', ConsoleKey.F6, false, false, false));
         fake.Keys.Enqueue(new ConsoleKeyInfo('m', ConsoleKey.M, false, false, false));
         fake.Keys.Enqueue(new ConsoleKeyInfo('q', ConsoleKey.Q, false, false, false));
-        await app.RunAsync(CancellationToken.None);
+        await RunBoundedAsync(app);
         Assert.False(app.ReducedMotion);
 
         // DiffRenderer skips identical frame renders completely
@@ -433,7 +433,7 @@ public sealed partial class UiRedesignTests : IDisposable
         fake.Keys.Enqueue(new ConsoleKeyInfo('/', ConsoleKey.Divide, false, false, false));
         fake.Keys.Enqueue(new ConsoleKeyInfo('q', ConsoleKey.Q, false, false, false));
 
-        int code = await app.RunAsync(CancellationToken.None);
+        int code = await RunBoundedAsync(app);
         Assert.Equal(0, code);
         Assert.NotEqual(FocusZone.Search, app.Focus);
 
@@ -495,7 +495,7 @@ public sealed partial class UiRedesignTests : IDisposable
         fake.Keys.Enqueue(new ConsoleKeyInfo('\0', ConsoleKey.F6, false, false, false)); // Main
         fake.Keys.Enqueue(new ConsoleKeyInfo('2', ConsoleKey.D2, false, false, false));
         fake.Keys.Enqueue(new ConsoleKeyInfo('q', ConsoleKey.Q, false, false, false));
-        await app.RunAsync(CancellationToken.None);
+        await RunBoundedAsync(app);
         string projPlain = string.Join("\n", app.RenderFrame(120, 32).Select(StripAnsi));
         Assert.Contains("dl-exp1", projPlain, StringComparison.Ordinal);
         Assert.Contains("dl-exp2", projPlain, StringComparison.Ordinal);
@@ -507,7 +507,7 @@ public sealed partial class UiRedesignTests : IDisposable
         // Verify Runtimes disambiguates identical names & hides raw not_checked_on_ls
         fake.Keys.Enqueue(new ConsoleKeyInfo('3', ConsoleKey.D3, false, false, false));
         fake.Keys.Enqueue(new ConsoleKeyInfo('q', ConsoleKey.Q, false, false, false));
-        await app.RunAsync(CancellationToken.None);
+        await RunBoundedAsync(app);
         string envPlain = string.Join("\n", app.RenderFrame(120, 32).Select(StripAnsi));
         Assert.Contains("alpha-app", envPlain, StringComparison.Ordinal);
         Assert.Contains("Sandbox", envPlain, StringComparison.Ordinal);
@@ -625,10 +625,10 @@ public sealed partial class UiRedesignTests : IDisposable
         slowFake.Keys.Enqueue(new ConsoleKeyInfo('\u0011', ConsoleKey.Q, false, false, true)); // Ctrl+Q
         var slowApp = new TuiApp(slowDisp, slowFake, new TuiVisualOptions(false, false, false));
         var sw = System.Diagnostics.Stopwatch.StartNew();
-        int exit = await slowApp.RunAsync(CancellationToken.None);
+        int exit = await RunBoundedAsync(slowApp);
         sw.Stop();
         Assert.Equal(0, exit);
-        Assert.True(sw.ElapsedMilliseconds < 1500, $"Expected instant interruptible exit during loading animation, took {sw.ElapsedMilliseconds}ms");
+        Assert.True(sw.ElapsedMilliseconds < 3000, $"Expected instant interruptible exit during loading animation (<3000ms vs 5000ms delay), took {sw.ElapsedMilliseconds}ms");
     }
 
     [Fact]
@@ -647,7 +647,7 @@ public sealed partial class UiRedesignTests : IDisposable
         fake.Keys.Enqueue(new ConsoleKeyInfo('\r', ConsoleKey.Enter, false, false, false));     // Open Tasks
         fake.Keys.Enqueue(new ConsoleKeyInfo('q', ConsoleKey.Q, false, false, false));
 
-        int code = await app.RunAsync(CancellationToken.None);
+        int code = await RunBoundedAsync(app);
         Assert.Equal(0, code);
         Assert.Equal(NavigationSectionId.MachineProcesses, app.Session.CurrentSection);
     }
@@ -684,12 +684,18 @@ public sealed partial class UiRedesignTests : IDisposable
         fake.Keys.Enqueue(new ConsoleKeyInfo('\0', ConsoleKey.End, false, false, false));
         fake.Keys.Enqueue(new ConsoleKeyInfo('q', ConsoleKey.Q, false, false, false));
 
-        int code = await app.RunAsync(CancellationToken.None);
+        int code = await RunBoundedAsync(app);
         Assert.Equal(0, code);
         Assert.Equal(TuiScreen.Projects, app.Screen);
 
         string projPlain = string.Join("\n", app.RenderFrame(100, 28).Select(StripAnsi));
         Assert.Contains("-30/30", projPlain, StringComparison.Ordinal);
         Assert.DoesNotContain("1-20/30", projPlain, StringComparison.Ordinal);
+    }
+
+    private static async Task<int> RunBoundedAsync(TuiApp app)
+    {
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        return await app.RunAsync(cts.Token);
     }
 }

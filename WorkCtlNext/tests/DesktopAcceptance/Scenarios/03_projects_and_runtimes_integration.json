@@ -1,0 +1,129 @@
+{
+  "schema_version": 1,
+  "id": "workctl_r3_projects_and_runtimes_integration",
+  "name": "workctl_r3_projects_and_runtimes_integration",
+  "description": "Open Projects & Runtimes (Ctrl+Shift+P), inspect project cards & providers, hand off to Files Explorer, and exit cleanly.",
+  "target": {
+    "product": "WorkCtl",
+    "kind": "desktop_application",
+    "executable": "E:\\Workspace\\Active\\WorkCtlNext\\src\\WorkCtlTerminal\\bin\\Release\\net10.0-windows\\workctl-terminal.exe",
+    "executable_sha256": "45887eb5cb7b321d683f766c82b310cce27d64bad80c939486b07c3742c3a4cc",
+    "args": [
+      "--cwd",
+      "E:\\Workspace\\Active\\WorkCtlNext",
+      "--settings-path",
+      "{disposable_dir}\\isolated_settings.json"
+    ]
+  },
+  "execution": {
+    "provider": "desktop",
+    "desktop_backend": "auto",
+    "session_mode": "qualification",
+    "step_timeout_seconds": 30.0,
+    "timeout_seconds": 120.0
+  },
+  "scope": {
+    "authority_level": "APPROVED_INTERACTION",
+    "disposable_state_required": true,
+    "network": "disabled",
+    "target_source_mutation": false
+  },
+  "steps": [
+    {
+      "id": "launch_app",
+      "action": "launch_application",
+      "params": {
+        "executable": "E:\\Workspace\\Active\\WorkCtlNext\\src\\WorkCtlTerminal\\bin\\Release\\net10.0-windows\\workctl-terminal.exe",
+        "args": [
+          "--cwd",
+          "E:\\Workspace\\Active\\WorkCtlNext",
+          "--settings-path",
+          "{disposable_dir}\\isolated_settings.json"
+        ],
+        "wait_seconds": 3.0
+      }
+    },
+    {
+      "id": "focus_app",
+      "action": "focus",
+      "params": {}
+    },
+    {
+      "id": "open_projects_drawer",
+      "action": "send_keys",
+      "params": {
+        "keys": "Ctrl+Shift+P"
+      }
+    },
+    {
+      "id": "wait_projects_drawer",
+      "action": "sleep",
+      "params": {
+        "seconds": 2.0
+      }
+    },
+    {
+      "id": "shot_projects_open",
+      "action": "capture_screenshot",
+      "params": {
+        "name": "03_projects_open"
+      }
+    },
+    {
+      "id": "handoff_open_in_files",
+      "action": "click",
+      "selector": {
+        "name": "Open Project in Files Explorer"
+      },
+      "params": {}
+    },
+    {
+      "id": "wait_handoff_files",
+      "action": "sleep",
+      "params": {
+        "seconds": 1.2
+      }
+    },
+    {
+      "id": "verify_files_after_handoff",
+      "action": "find_control",
+      "selector": {
+        "name": "Files Explorer Entries"
+      },
+      "params": {}
+    },
+    {
+      "id": "shot_handoff_files",
+      "action": "capture_screenshot",
+      "params": {
+        "name": "03_projects_to_files"
+      }
+    },
+    {
+      "id": "close_app",
+      "action": "close_application",
+      "params": {}
+    }
+  ],
+  "assertions": [
+    {
+      "id": "assert_shot_projects",
+      "type": "screenshot_valid",
+      "params": {
+        "step_id": "shot_projects_open"
+      }
+    },
+    {
+      "id": "assert_shot_handoff",
+      "type": "screenshot_valid",
+      "params": {
+        "step_id": "shot_handoff_files"
+      }
+    },
+    {
+      "id": "assert_exited",
+      "type": "process_exited",
+      "params": {}
+    }
+  ]
+}

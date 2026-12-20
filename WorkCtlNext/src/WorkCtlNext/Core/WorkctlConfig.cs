@@ -1,3 +1,5 @@
+using WorkCtlNext.TerminalEngine;
+
 namespace WorkCtlNext.Core;
 
 public sealed record WorkctlPathsConfig(
@@ -16,12 +18,26 @@ public sealed record WorkctlPathsConfig(
 
     public static WorkctlPathsConfig FromEnvironment()
     {
+        string userProfile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        string scoopPwsh = string.IsNullOrWhiteSpace(userProfile)
+            ? @"C:\Users\hp\scoop\shims\pwsh.exe"
+            : Path.Combine(userProfile, "scoop", "shims", "pwsh.exe");
+        string scoopUlvoShim = string.IsNullOrWhiteSpace(userProfile)
+            ? @"C:\Users\hp\scoop\shims\ulvo.exe"
+            : Path.Combine(userProfile, "scoop", "shims", "ulvo.exe");
+        string scoopUlvoCurrent = string.IsNullOrWhiteSpace(userProfile)
+            ? @"C:\Users\hp\scoop\apps\ulvo\current\ulvo.exe"
+            : Path.Combine(userProfile, "scoop", "apps", "ulvo", "current", "ulvo.exe");
+
         string workspaceRoot = EnvOrDefault("WORKCTL_NEXT_WORKSPACE_ROOT", DefaultWorkspaceRoot);
         string wsctlScript = EnvOrDefault("WORKCTL_NEXT_WSCTL_SCRIPT", Path.Combine(workspaceRoot, "wsctl.ps1"));
         string pwshExe = EnvOrDefault("WORKCTL_NEXT_PWSH_EXE",
-            ProcessRunner.FindExecutableOnPath("pwsh", [@"C:\Users\hp\scoop\shims\pwsh.exe"]) ?? string.Empty);
+            ProcessRunner.FindExecutableOnPath("pwsh", [scoopPwsh])
+            ?? ProcessRunner.FindExecutableOnPath("powershell", [@"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"])
+            ?? string.Empty);
+        pwshExe = ShellSessionStateEvaluator.ResolveScoopShimExecutable(pwshExe);
         string ulvoExe = EnvOrDefault("WORKCTL_NEXT_ULVO_EXE",
-            ProcessRunner.FindExecutableOnPath("ulvo", [DefaultUlvoFallbackExe]) ?? string.Empty);
+            ProcessRunner.FindExecutableOnPath("ulvo", [scoopUlvoShim, scoopUlvoCurrent, DefaultUlvoFallbackExe]) ?? string.Empty);
 
         return new WorkctlPathsConfig(
             WorkspaceRoot: workspaceRoot,

@@ -1,47 +1,52 @@
-# WorkCtl Next (Phase 2.1 — Command Shell, Navigation Repair & Task Manager)
+# WorkCtl — Native Windows ConPTY Terminal & Workstation CLI
 
-> **Status:** Interactive Workstation Command Shell, Task Manager & Structured Agent CLI (`E:\Workspace\Active\WorkCtlNext`).  
-> Preserves Phase 1/1.5 alt-screen stability, Read-Only Agent CLI JSON security guarantees, and existing `workctl`, `wsctl`, and `ulvo` installations untouched.
+> **Status:** `1.0.0-rc.2` (Pre-Release Candidate) — Standalone Native ConPTY Windows Terminal (`workctl-terminal.exe`) + Shared Read-Only Structured Agent CLI (`workctl-next.exe` / `wctl`).
+> Preserves native PowerShell 7, Windows PowerShell 5.1, and CMD sessions as the primary interaction surface, enhances them with non-blocking workstation management drawers and read-only development service observation, and leaves legacy `workctl`, `wsctl`, `ulvo`, `utavo`, and global PowerShell profiles untouched.
 
-## Build and Run (Exact Commands)
+## Installation (Windows 10/11 x64, .NET 10 Windows Desktop Runtime)
 
+### Scoop (Recommended)
 ```powershell
-# Offline-capable restore from local NuGet cache (only needed once for xUnit test dependencies)
-dotnet restore E:\Workspace\Active\WorkCtlNext\WorkCtlNext.slnx --source "$env:USERPROFILE\.nuget\packages"
-
-# Build Release binary (WorkCtlNext itself has zero external NuGet dependencies)
-dotnet build E:\Workspace\Active\WorkCtlNext\WorkCtlNext.slnx --no-restore -c Release
-
-# Launch Interactive Phase 2.1 Human Workstation Shell inside Windows Terminal / PowerShell
-E:\Workspace\Active\WorkCtlNext\src\WorkCtlNext\bin\Release\net10.0\workctl-next.exe
-# Optional visual flags: --no-anim | --reduced-motion | --no-color | --ascii (or env NO_COLOR=1, WORKCTL_NO_ANIM=1, WORKCTL_ASCII=1)
-
-# Run Read-Only Agent CLI structured JSON queries (valid from any working directory, zero ANSI)
-E:\Workspace\Active\WorkCtlNext\src\WorkCtlNext\bin\Release\net10.0\workctl-next.exe --help
-E:\Workspace\Active\WorkCtlNext\src\WorkCtlNext\bin\Release\net10.0\workctl-next.exe capabilities --json
-E:\Workspace\Active\WorkCtlNext\src\WorkCtlNext\bin\Release\net10.0\workctl-next.exe context --project dl-exp1 --json
-E:\Workspace\Active\WorkCtlNext\src\WorkCtlNext\bin\Release\net10.0\workctl-next.exe ls --path E:\Workspace --json
-E:\Workspace\Active\WorkCtlNext\src\WorkCtlNext\bin\Release\net10.0\workctl-next.exe stat --path E:\Workspace\Active\WorkCtlNext\README.md --json
-E:\Workspace\Active\WorkCtlNext\src\WorkCtlNext\bin\Release\net10.0\workctl-next.exe preview --path E:\Workspace\Active\WorkCtlNext\README.md --limit 25 --json
-E:\Workspace\Active\WorkCtlNext\src\WorkCtlNext\bin\Release\net10.0\workctl-next.exe resolve --path .\src --cwd E:\Workspace\Active\WorkCtlNext --json
-E:\Workspace\Active\WorkCtlNext\src\WorkCtlNext\bin\Release\net10.0\workctl-next.exe tasks --sort mem --limit 10 --json
-E:\Workspace\Active\WorkCtlNext\src\WorkCtlNext\bin\Release\net10.0\workctl-next.exe tasks inspect --pid $PID --json
-E:\Workspace\Active\WorkCtlNext\src\WorkCtlNext\bin\Release\net10.0\workctl-next.exe git --path E:\Workspace --json
-
-# Run full verification suite
-dotnet test E:\Workspace\Active\WorkCtlNext\tests\WorkCtlNext.Tests\WorkCtlNext.Tests.csproj -c Release --no-restore --verbosity normal
+scoop bucket add voidwalker-at https://github.com/Voidwalker-AT/scoop-bucket
+scoop install voidwalker-at/workctl-next
 ```
 
-## Phase 2.1 Architecture & Guardrails
-- **Command-First Workstation Shell**: Launches directly with the bottom Command Editor focused (`FocusRegion.CommandLine`), visible reverse-video cursor, inline ghost suggestion, `Tab` / `Shift+Tab` completion inside the editor, and a scrollable `[1] Console` Shell Transcript replacing idle whitespace. Region switching uses predictable, non-trapping shortcuts (`Ctrl+N` Navigation Tree, `Ctrl+Tab` / `F6` cycle regions, `Ctrl+L` / `Ctrl+K` / `Esc` return to Command Editor, `Ctrl+Q` / `exit` / `quit` exit cleanly).
-- **4-Way Shell Command Execution (`ShellCommandRouter`)**: Cleanly distinguishes **WorkCtl Native** commands (`open`, `tasks`, `kill`, `cd`, `ls`, `:...`), **Captured PowerShell** (`pwsh <cmd>`, `ps1 <cmd>`, `Verb-Noun`, `$var`, external dev tools), **Captured CMD** (`cmd <cmd>`, `ver`, `whoami`, `ipconfig`, `where`), and **Interactive Foreground TTY Handoff** (`!<cmd>`, `fg <cmd>`, `run <cmd>`, bare `pwsh`/`cmd`/`python`/`vim`) using raw command syntax without WorkCtl parser rejection.
-- **UTF-8 & Safe Glyph Rendering**: `TerminalSession` saves and configures UTF-8 console code pages (`CP 65001`) on entry and restores them on exit, while automatically falling back to clean 7-bit ASCII glyphs (`v`, `>`, `-`, `+`, `x`) whenever UTF-8 is unavailable or `--ascii` / `WORKCTL_ASCII=1` is set — preventing `?` and missing-glyph tofu boxes.
-- **Integrated Windows Task Manager & 10-Step Process Guard (`WindowsTelemetryProvider` + `ProcessTerminationService`)**: Collects live PID, causal Parent PID (rejecting PID-reuse parent links where parent creation timestamp exceeds child creation timestamp), owner SID lookup, CPU%, RAM, threads, executable path, window state, and Windows service associations (`OpenSCManagerW`/`EnumServicesStatusExW`). Supports sorting (`Cpu`, `Memory`, `Pid`, `Name`, `Tree`), causal tree hierarchy, `/` search, split/full inspection, and a human-only 2-step termination workflow (`Step 1` Impact Preview separating Verified/Possible/Unknown + graceful `WM_CLOSE` when windowed -> `Step 2` explicit `KILL <PID>` confirmation with TOCTOU handle revalidation prior to `TerminateProcess`).
-- **Filesystem Safety & Agent CLI Isolation**: `FileSystemService` + `ProtectedPathPolicy` enforce Win32 Recycle Bin deletion, junction/reparse safety, NTFS hardlink checks, zero silent overwrite, and strict protected-path blocking (`POLICY_BLOCKED`). Agent CLI remains strictly `ReadOnly`, enabling `tasks` and `tasks inspect` JSON queries while blocking `kill`, `pwsh`, `cmd`, and all mutating actions with exit code `2`.
+### Portable ZIP
+Download `WorkCtl-v1.0.0-rc.2-windows-x64-portable.zip` and `SHA256SUMS.txt` from GitHub Releases, verify the SHA-256 checksum, extract, and launch `workctl-terminal.exe` or `wctl.cmd`.
+
+## Build and Test from Source
+
+```powershell
+# Build Release solution (0 warnings, 0 errors; TreatWarningsAsErrors enabled)
+dotnet build WorkCtlNext\WorkCtlNext.slnx -c Release
+
+# Run full .NET regression suite (bounded parallelism)
+dotnet test WorkCtlNext\tests\WorkCtlNext.Tests\WorkCtlNext.Tests.csproj -c Release --no-build -- xUnit.MaxParallelThreads=4
+
+# Run Python evaluator unit suite
+python -m pytest WorkCtlNext\docs\eval\test_eval_scorer.py -v
+
+# Package reproducible portable ZIP + SHA256SUMS.txt
+python WorkCtlNext\packaging\build_portable_release.py --version 1.0.0-rc.2 --output-dir dist
+```
+
+## Settings Authority
+- Default user settings file: `%LOCALAPPDATA%\WorkCtl\settings.json`
+- Override for isolated sessions/CI: `WORKCTL_SETTINGS_PATH`
+
+## Key Capabilities
+- **Genuine Native ConPTY Terminal (`workctl-terminal.exe`)**: Hosts real PowerShell 7 (`pwsh.exe`), Windows PowerShell 5.1 (`powershell.exe`), and CMD (`cmd.exe`) sessions via Win32 `CreatePseudoConsole` with multi-tab workspaces, splits, VT100/TrueColor rendering, scrollback search, copy/paste, and font zoom.
+- **Non-Blocking Management Drawers**: Tasks (`Ctrl+Shift+T`), Projects & Runtimes (`Ctrl+Shift+P`), Files (`Ctrl+Shift+E`), Packages (`Ctrl+Shift+G`), Unified Guide (`Ctrl+Shift+H`), Command Palette (`Ctrl+Shift+K`), and Development Services observation.
+- **Fail-Closed Development Service Authority**: Read-only Win32 process-tree and TCP socket observation (zero HTTP probing, zero WebView2). Explicit user-triggered system browser launches require fresh `(PID, CreationTimeUtcTicks, LocalAddress, LocalPort, AddressFamily, Transport)` ownership revalidation, positive HTTP evidence, unshadowed loopback/wildcard verification, and pre-launch cancellation/context checks.
+- **Structured Read-Only Agent CLI (`wctl` / `workctl-next.exe`)**: Zero-ANSI JSON envelopes on `stdout`, diagnostics on `stderr`, strictly read-only.
 
 ## Documentation Index
-- [`docs/DESIGN_SYSTEM.md`](docs/DESIGN_SYSTEM.md)
+- [`docs/INSTALLATION_AND_PACKAGING.md`](docs/INSTALLATION_AND_PACKAGING.md)
 - [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)
+- [`docs/ARCHITECTURE_DEBT.md`](docs/ARCHITECTURE_DEBT.md)
 - [`docs/CAPABILITY_CONTRACTS.md`](docs/CAPABILITY_CONTRACTS.md)
 - [`docs/AGENT_CLI.md`](docs/AGENT_CLI.md)
-- [`docs/MANUAL_TERMINAL_ACCEPTANCE.md`](docs/MANUAL_TERMINAL_ACCEPTANCE.md)
+- [`docs/SETTINGS_ARCHITECTURE.md`](docs/SETTINGS_ARCHITECTURE.md)
+- [`docs/KEYBOARD_SHORTCUTS.md`](docs/KEYBOARD_SHORTCUTS.md)
+- [`docs/DESIGN_SYSTEM_V2.md`](docs/DESIGN_SYSTEM_V2.md)
+- [`AGENTS.md`](AGENTS.md)

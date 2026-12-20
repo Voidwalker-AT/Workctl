@@ -213,9 +213,21 @@ public sealed class WindowsTerminalBackend : ITerminalBackend
         catch { /* Best-effort */ }
     }
 
+    [System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool SetConsoleCtrlHandler(nint handlerRoutine, bool add);
+
     public void SetTreatControlCAsInput(bool treatAsInput)
     {
-        try { Console.TreatControlCAsInput = treatAsInput; }
+        try
+        {
+            if (OperatingSystem.IsWindows() && !treatAsInput)
+            {
+                // Clear any inherited IgnoreCtrlC PEB flag (set by Windows when an ancestor was launched
+                // with CREATE_NEW_PROCESS_GROUP) so ConPTY 0x03 reliably delivers CTRL_C_EVENT.
+                SetConsoleCtrlHandler(nint.Zero, add: false);
+            }
+            Console.TreatControlCAsInput = treatAsInput;
+        }
         catch { /* Best-effort */ }
     }
 
@@ -269,8 +281,10 @@ public sealed class TerminalSession : IDisposable
     private bool _entered;
     private bool _disposed;
     private volatile bool _cancelRequested;
+    private volatile bool _suspendedForForegroundChild;
 
     public bool CancelRequested => _cancelRequested;
+    public bool IsSuspendedForForegroundChild => _suspendedForForegroundChild;
     public int Width => _backend.WindowWidth;
     public int Height => _backend.WindowHeight;
     public TerminalRestorationReport LastReport { get; private set; }
@@ -311,6 +325,7 @@ public sealed class TerminalSession : IDisposable
     public void SuspendForForegroundChild()
     {
         if (!_entered || _disposed) return;
+        _suspendedForForegroundChild = true;
         _backend.Write(ExitAltScreenSeq);
         _backend.Flush();
         _backend.SetCursorVisible(_cursorCaptured ? _savedCursorVisible : true);
@@ -321,6 +336,7 @@ public sealed class TerminalSession : IDisposable
 
     public void ResumeAfterForegroundChild()
     {
+        _suspendedForForegroundChild = false;
         if (!_entered || _disposed) return;
         _backend.TryEnableVirtualTerminalProcessing();
         _backend.TryEnableUtf8();
@@ -334,6 +350,8 @@ public sealed class TerminalSession : IDisposable
     private void OnCancelKeyPress(object? sender, ConsoleCancelEventArgs e)
     {
         e.Cancel = true;
+        if (_suspendedForForegroundChild)
+            return;
         _cancelRequested = true;
     }
 

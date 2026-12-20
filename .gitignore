@@ -5,4 +5,7 @@ __pycache__/
 *.pyc
 .env
 *.user
-
+.pytest_cache/
+dist/
+publish/
+*.suo

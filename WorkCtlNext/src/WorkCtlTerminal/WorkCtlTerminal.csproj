@@ -1,0 +1,28 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <AssemblyName>workctl-terminal</AssemblyName>
+    <RootNamespace>WorkCtlTerminal</RootNamespace>
+    <Product>WorkCtl</Product>
+    <AssemblyTitle>WorkCtl</AssemblyTitle>
+    <Description>Intelligent Developer Workstation</Description>
+    <ApplicationIcon>Assets\workctl.ico</ApplicationIcon>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+  </PropertyGroup>
+  <ItemGroup>
+    <Resource Include="Assets\workctl.ico" />
+    <ProjectReference Include="..\WorkCtlNext\WorkCtlNext.csproj" />
+    <ProjectReference Include="..\WorkCtl.Predictor\WorkCtl.Predictor.csproj" ReferenceOutputAssembly="false" />
+    <Content Include="..\..\editor\neovim\**\*">
+      <Link>editor\neovim\%(RecursiveDir)%(Filename)%(Extension)</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </Content>
+  </ItemGroup>
+  <Target Name="CopyWorkCtlPredictorAssemblyToTerminal" AfterTargets="Build">
+    <Copy SourceFiles="..\WorkCtl.Predictor\bin\$(Configuration)\net10.0\WorkCtl.Predictor.dll" DestinationFolder="$(OutDir)" SkipUnchangedFiles="true" Condition="Exists('..\WorkCtl.Predictor\bin\$(Configuration)\net10.0\WorkCtl.Predictor.dll')" />
+  </Target>
+</Project>

@@ -28,7 +28,10 @@ public sealed record CapabilityInvocationRequest(
     CallerSurface Caller = CallerSurface.HumanTui,
     int? Pid = null,
     ProcessIdentityToken? ExpectedProcessIdentity = null,
-    bool ForceTerminate = false);
+    bool ForceTerminate = false,
+    bool Compact = false,
+    int? CursorPosition = null,
+    string? ShellName = null);
 
 public sealed record RegisteredCapability(
     string Id,
@@ -39,7 +42,9 @@ public sealed record RegisteredCapability(
     IReadOnlyList<string> RequiredArguments,
     IReadOnlyList<string> OutputFormats,
     string CliCommand,
-    CapabilityExecutorAsync Executor);
+    CapabilityExecutorAsync Executor,
+    string? CanonicalCommand = null,
+    IReadOnlyList<string>? Aliases = null);
 
 /// <summary>
 /// Single in-process capability catalog shared identically by both Human TUI and Agent CLI.
@@ -75,6 +80,9 @@ public sealed class CapabilityRegistry
             && (Path.IsPathRooted(config.UlvoExecutable)
                 ? File.Exists(config.UlvoExecutable)
                 : ProcessRunner.FindExecutableOnPath(config.UlvoExecutable) is not null);
+        bool utavoAvail = WorkCtlNext.Providers.UtavoProvider.ResolveUtavoExecutable() is not null;
+        bool pkgAvail = WorkCtlNext.Providers.PackageProvider.ResolveWingetExecutable() is not null
+            || WorkCtlNext.Providers.PackageProvider.ResolveScoopScript() is not null;
 
         var list = new List<CapabilityInfo>(_ordered.Count);
         foreach (RegisteredCapability cap in _ordered)
@@ -83,6 +91,8 @@ public sealed class CapabilityRegistry
             {
                 "wsctl" => wsctlAvail ? "available" : "unavailable",
                 "ulvo" => ulvoAvail ? "available" : "unavailable",
+                "utavo" => utavoAvail ? "available" : "unavailable",
+                "packages" => pkgAvail ? "available" : "unavailable",
                 "git" => gitAvailable ? "available" : "unavailable",
                 _ => "available"
             };
