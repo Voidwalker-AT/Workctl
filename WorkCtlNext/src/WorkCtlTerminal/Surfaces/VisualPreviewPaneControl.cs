@@ -31,6 +31,7 @@ public sealed class VisualPreviewPaneControl : UserControl
     private readonly Button _btnZoomIn;
     private readonly ISystemBrowserLauncher _browserLauncher = new ShellExecuteSystemBrowserLauncher();
     private ContextualServicePreviewModel? _currentServicePreview;
+    private LoopbackApiInspectorSession? _apiInspector;
 
     private string? _currentPath;
     private string? _projectId;
@@ -369,7 +370,199 @@ public sealed class VisualPreviewPaneControl : UserControl
         stack.Children.Add(feedbackText);
         card.Child = stack;
         _serviceEndpointPanel.Children.Add(card);
+
+        // Phase F1 / 4C: Compact contextual Loopback API Inspector (HTTP-only, explicit user action, zero auto-requests)
+        if (_currentServicePreview.TargetKind == PreviewTargetKind.ObservedOwnedEndpoint)
+        {
+            _serviceEndpointPanel.Children.Add(BuildLoopbackApiInspectorCard(
+                capturedModel,
+                revalidateEndpointAsync,
+                effectiveAuthority));
+        }
+
         _serviceEndpointScroller.Visibility = Visibility.Visible;
+    }
+
+    private Border BuildLoopbackApiInspectorCard(
+        ContextualServicePreviewModel capturedModel,
+        Func<ActionableEndpointIdentity, CancellationToken, Task<EndpointRevalidationContext>>? revalidateEndpointAsync,
+        IEndpointActionAuthority effectiveAuthority)
+    {
+        var inspectorCard = new Border
+        {
+            BorderThickness = new Thickness(1),
+            CornerRadius = new CornerRadius(5),
+            Padding = new Thickness(14, 12, 14, 12),
+            Margin = new Thickness(0, 10, 0, 0)
+        };
+        inspectorCard.SetResourceReference(Border.BackgroundProperty, "SurfaceControlBrush");
+        inspectorCard.SetResourceReference(Border.BorderBrushProperty, "BorderSubtleBrush");
+
+        var rootStack = new StackPanel();
+        var title = new TextBlock
+        {
+            Text = "Local API Inspector (Explicit Request Only)",
+            FontSize = 12,
+            FontWeight = FontWeights.SemiBold,
+            Margin = new Thickness(0, 0, 0, 6)
+        };
+        title.SetResourceReference(TextBlock.ForegroundProperty, "TextPrimaryBrush");
+        rootStack.Children.Add(title);
+
+        var requestRow = new Grid { Margin = new Thickness(0, 0, 0, 8) };
+        requestRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        requestRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        requestRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        requestRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+        var methodBox = new ComboBox
+        {
+            Width = 74,
+            FontSize = 11,
+            SelectedIndex = 0,
+            VerticalContentAlignment = VerticalAlignment.Center
+        };
+        methodBox.Items.Add("GET");
+        methodBox.Items.Add("HEAD");
+        Grid.SetColumn(methodBox, 0);
+        requestRow.Children.Add(methodBox);
+
+        var pathBox = new TextBox
+        {
+            Text = "/",
+            FontFamily = new FontFamily("Cascadia Mono, Consolas"),
+            FontSize = 11.5,
+            Margin = new Thickness(6, 0, 6, 0),
+            Padding = new Thickness(6, 3, 6, 3),
+            VerticalContentAlignment = VerticalAlignment.Center,
+            ToolTip = "Relative API path and optional query string (e.g. /health or /api/items?limit=10)"
+        };
+        pathBox.SetResourceReference(Control.BackgroundProperty, "SurfaceTerminalBrush");
+        pathBox.SetResourceReference(Control.ForegroundProperty, "TextPrimaryBrush");
+        pathBox.SetResourceReference(Control.BorderBrushProperty, "BorderSubtleBrush");
+        Grid.SetColumn(pathBox, 1);
+        requestRow.Children.Add(pathBox);
+
+        var statusLine = new TextBlock
+        {
+            Text = revalidateEndpointAsync is null
+                ? "Endpoint ownership verification is not available for this preview."
+                : "Ready. Select GET or HEAD and click Inspect to send a bounded local request.",
+            FontSize = 11,
+            TextWrapping = TextWrapping.Wrap,
+            Margin = new Thickness(0, 0, 0, 6)
+        };
+        statusLine.SetResourceReference(TextBlock.ForegroundProperty, "TextSecondaryBrush");
+
+        var headersBox = new TextBox
+        {
+            IsReadOnly = true,
+            AcceptsReturn = true,
+            FontFamily = new FontFamily("Cascadia Mono, Consolas"),
+            FontSize = 11,
+            MaxHeight = 110,
+            BorderThickness = new Thickness(1),
+            Padding = new Thickness(8, 6, 8, 6),
+            Margin = new Thickness(0, 0, 0, 6),
+            HorizontalScrollBarVisibility = ScrollBarVisibility.Auto,
+            VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+            Visibility = Visibility.Collapsed
+        };
+        headersBox.SetResourceReference(Control.BackgroundProperty, "SurfaceTerminalBrush");
+        headersBox.SetResourceReference(Control.ForegroundProperty, "TextSecondaryBrush");
+        headersBox.SetResourceReference(Control.BorderBrushProperty, "BorderSubtleBrush");
+
+        var bodyBox = new TextBox
+        {
+            IsReadOnly = true,
+            AcceptsReturn = true,
+            FontFamily = new FontFamily("Cascadia Mono, Consolas"),
+            FontSize = 11.5,
+            MaxHeight = 260,
+            BorderThickness = new Thickness(1),
+            Padding = new Thickness(8, 6, 8, 6),
+            HorizontalScrollBarVisibility = ScrollBarVisibility.Auto,
+            VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+            Visibility = Visibility.Collapsed
+        };
+        bodyBox.SetResourceReference(Control.BackgroundProperty, "SurfaceTerminalBrush");
+        bodyBox.SetResourceReference(Control.ForegroundProperty, "TextPrimaryBrush");
+        bodyBox.SetResourceReference(Control.BorderBrushProperty, "BorderSubtleBrush");
+
+        _apiInspector?.Dispose();
+        _apiInspector = new LoopbackApiInspectorSession(effectiveAuthority);
+        LoopbackApiInspectorSession capturedSession = _apiInspector;
+
+        Button btnCancel = MakeButton("Cancel", () =>
+        {
+            capturedSession.CancelActive();
+            statusLine.Text = "Cancelling request...";
+        });
+        btnCancel.IsEnabled = false;
+
+        Button btnInspect = MakeButton("Inspect", async () =>
+        {
+            if (!ReferenceEquals(_currentServicePreview, capturedModel) ||
+                !ReferenceEquals(_apiInspector, capturedSession))
+            {
+                statusLine.Text = "Endpoint preview is no longer active.";
+                headersBox.Visibility = Visibility.Collapsed;
+                bodyBox.Visibility = Visibility.Collapsed;
+                return;
+            }
+
+            LoopbackApiMethod method = string.Equals(methodBox.SelectedItem as string, "HEAD", StringComparison.OrdinalIgnoreCase)
+                ? LoopbackApiMethod.Head
+                : LoopbackApiMethod.Get;
+
+            btnCancel.IsEnabled = true;
+            statusLine.Text = $"Sending {method.ToString().ToUpperInvariant()} {pathBox.Text}...";
+            headersBox.Visibility = Visibility.Collapsed;
+            bodyBox.Visibility = Visibility.Collapsed;
+
+            LoopbackApiResponse resp = await capturedSession.ExecuteAsync(
+                new LoopbackApiRequest(
+                    Service: capturedModel.SourceService,
+                    Endpoint: capturedModel.SourceEndpoint,
+                    ExpectedIdentity: capturedModel.EndpointIdentity,
+                    Method: method,
+                    RelativeTarget: pathBox.Text,
+                    ExplicitUserGesture: true),
+                revalidateEndpointAsync).ConfigureAwait(true);
+
+            if (!ReferenceEquals(_currentServicePreview, capturedModel) ||
+                !ReferenceEquals(_apiInspector, capturedSession))
+            {
+                return;
+            }
+
+            btnCancel.IsEnabled = false;
+            statusLine.Text = $"{resp.UserMessage} ({resp.Timing.TotalMs:0.#} ms)";
+
+            if (resp.Headers.Count > 0)
+            {
+                headersBox.Text = string.Join("\n", resp.Headers.Select(h => $"{h.Name}: {h.Value}"));
+                headersBox.Visibility = Visibility.Visible;
+            }
+            if (!string.IsNullOrEmpty(resp.RenderedBodyText))
+            {
+                bodyBox.Text = resp.RenderedBodyText;
+                bodyBox.Visibility = Visibility.Visible;
+            }
+        });
+        btnInspect.IsEnabled = revalidateEndpointAsync is not null;
+
+        Grid.SetColumn(btnInspect, 2);
+        Grid.SetColumn(btnCancel, 3);
+        requestRow.Children.Add(btnInspect);
+        requestRow.Children.Add(btnCancel);
+
+        rootStack.Children.Add(requestRow);
+        rootStack.Children.Add(statusLine);
+        rootStack.Children.Add(headersBox);
+        rootStack.Children.Add(bodyBox);
+        inspectorCard.Child = rootStack;
+        return inspectorCard;
     }
 
     private static Button MakeButton(string text, Action onClick)
@@ -427,6 +620,8 @@ public sealed class VisualPreviewPaneControl : UserControl
     {
         CancellationTokenSource? prevAction = Interlocked.Exchange(ref _serviceActionCts, null);
         try { prevAction?.Cancel(); prevAction?.Dispose(); } catch { }
+        LoopbackApiInspectorSession? prevInspector = Interlocked.Exchange(ref _apiInspector, null);
+        try { prevInspector?.Dispose(); } catch { }
     }
 
     public Task LoadFileAsync(
