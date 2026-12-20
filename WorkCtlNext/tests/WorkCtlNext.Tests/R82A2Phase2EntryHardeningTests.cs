@@ -352,6 +352,7 @@ public sealed class R82A2Phase2EntryHardeningTests : IDisposable
     // H7 (R-01): Watcher-driven manifest invalidation, atomic save, delete/recreate, stale rejection
     // -------------------------------------------------------------------------
     [Fact]
+    [Trait("Tier", "T3_HostIntegration")]
     public async Task H7_WatcherManifestInvalidation_RefreshesInPlaceAtomicDeleteRecreate_AndRejectsStale()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;

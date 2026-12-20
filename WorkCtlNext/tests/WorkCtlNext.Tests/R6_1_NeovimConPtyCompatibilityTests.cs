@@ -138,6 +138,7 @@ public sealed class R6_1_NeovimConPtyCompatibilityTests
     }
 
     [Fact]
+    [Trait("Tier", "T3_HostIntegration")]
     public async Task LiveConPty_Neovim_UnsavedBufferProtection_BlocksPlainQuit_AllowsForceQuit()
     {
         if (!OperatingSystem.IsWindows()) return;
