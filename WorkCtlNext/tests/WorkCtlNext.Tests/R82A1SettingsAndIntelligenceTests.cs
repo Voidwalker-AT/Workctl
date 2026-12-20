@@ -256,6 +256,7 @@ public sealed class R82A1SettingsAndIntelligenceTests
     }
 
     [Fact]
+    [Trait("Tier", "T3_HostIntegration")]
     public async Task LiveConPtyPowerShell7_ActivatesPredictorAndNativeCompleterOverWarmIpc()
     {
         if (!OperatingSystem.IsWindows())

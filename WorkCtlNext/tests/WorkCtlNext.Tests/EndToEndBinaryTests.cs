@@ -157,6 +157,7 @@ public sealed class EndToEndBinaryTests : IDisposable
     }
 
     [Fact]
+    [Trait("Tier", "T3_HostIntegration")]
     public async Task Binary_LiveReadOnlyIntegration_RealWsctlAndRealUlvo()
     {
         var projCtx = await RunBinaryAsync(["context", "--project", "dl-exp1", "--json"], _spaceWorkDir);
@@ -180,6 +181,7 @@ public sealed class EndToEndBinaryTests : IDisposable
     }
 
     [Fact]
+    [Trait("Tier", "T3_HostIntegration")]
     public async Task Binary_AllAgentCommands_ReturnValidCompactJsonWithoutAnsiOrUncPrefixes()
     {
         string[][] cmds =

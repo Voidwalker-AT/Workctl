@@ -258,6 +258,7 @@ public sealed class R7_4_Option2ContractClosureTests
     }
 
     [Fact]
+    [Trait("Tier", "T3_HostIntegration")]
     public async Task Major02_LiveRuntimeInvalidationPath_WatcherToSharedContextToProviderDiscovery()
     {
         string tempRoot = Path.Combine(Path.GetTempPath(), $"wc-r74-watch-{Guid.NewGuid():N}");

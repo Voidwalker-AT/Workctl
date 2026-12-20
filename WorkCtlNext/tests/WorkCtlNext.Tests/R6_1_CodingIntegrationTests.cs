@@ -336,6 +336,7 @@ public sealed class R6_1_CodingIntegrationTests
     }
 
     [Fact]
+    [Trait("Tier", "T3_HostIntegration")]
     public void B04_NeovimEditorService_NegativeLaunchPaths_FailClosed()
     {
         string dir = MakeTempDir("b04");

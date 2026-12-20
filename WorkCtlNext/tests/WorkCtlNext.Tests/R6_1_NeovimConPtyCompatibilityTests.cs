@@ -27,6 +27,7 @@ public sealed class R6_1_NeovimConPtyCompatibilityTests
     }
 
     [Fact]
+    [Trait("Tier", "T3_HostIntegration")]
     public void NeovimLaunchPlan_ValidatesExactPaths_SupportsSpacesUnicode_AndBlocksUnc()
     {
         if (!OperatingSystem.IsWindows()) return;
@@ -58,6 +59,7 @@ public sealed class R6_1_NeovimConPtyCompatibilityTests
     }
 
     [Fact]
+    [Trait("Tier", "T3_HostIntegration")]
     public async Task LiveConPty_Neovim_EditUnicodeSave_AltScreen_Mouse_Resize_AndCleanExit()
     {
         if (!OperatingSystem.IsWindows()) return;

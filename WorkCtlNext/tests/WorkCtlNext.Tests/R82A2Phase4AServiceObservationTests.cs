@@ -382,6 +382,7 @@ public sealed class R82A2Phase4AServiceObservationTests : IDisposable
     // =========================================================================
 
     [Fact]
+    [Trait("Tier", "T3_HostIntegration")]
     public async Task I01_RealWindowsPythonListener_ObservedViaNativeGetExtendedTcpTable_ThenCleanlyTransitionsToStopped()
     {
         if (!OperatingSystem.IsWindows())

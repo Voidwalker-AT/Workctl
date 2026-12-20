@@ -25,6 +25,7 @@ public sealed class TerminalFoundationTests
     }
 
     [Fact]
+    [Trait("Tier", "T3_HostIntegration")]
     public async Task PowerShellSession_PreservesVariablesWorkingDirPipelinesQuotingExternalAndWorkCtlCli()
     {
         string tempDir = Path.Combine(Path.GetTempPath(), $"workctl-term-ps-{Guid.NewGuid():N}");

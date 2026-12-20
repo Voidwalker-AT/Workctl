@@ -75,7 +75,7 @@ public sealed record EndpointRevalidationContext(
     DateTimeOffset NowUtc,
     TimeSpan? MaxObservationAge = null,
     bool ObservationUnavailable = false,
-    bool WildcardMappingVerified = false)
+    bool? WildcardMappingVerified = null)
 {
     public static readonly TimeSpan DefaultMaxObservationAge = TimeSpan.FromSeconds(30);
 }
@@ -347,7 +347,7 @@ public sealed class DevelopmentServiceActionAuthority : IEndpointActionAuthority
                 RevalidateOwnership: _ => reval,
                 CandidateUrl: candidateUrl,
                 BrowserTargetHostOverride: browserTargetHostOverride,
-                WildcardMappingVerified: reval.WildcardMappingVerified,
+                WildcardMappingVerified: reval.WildcardMappingVerified ?? false,
                 RouteName: routeName);
 
             BrowserLaunchDecision decision = EvaluateWithRevalidation(req, expected, reval);
@@ -495,10 +495,11 @@ public sealed class DevelopmentServiceActionAuthority : IEndpointActionAuthority
         if (httpEvidence is not (HttpEvidenceKind.HttpDeclared or HttpEvidenceKind.HttpResponseObserved))
             return Deny("missing_positive_http_evidence", "Cannot open in browser: endpoint lacks positive HTTP evidence (arbitrary TCP sockets are not opened as web URLs).");
 
-        // P2: Wildcard loopback mapping MUST be proven by authoritative live listener observation
-        // (no conflicting specific loopback listener on the same port/family) or explicit revalidation context;
-        // unverified caller booleans never override live observation.
-        bool wildcardAllowed = currentEp.WildcardLoopbackVerified || reval.WildcardMappingVerified;
+        // Section 8 (RC.3): Single authoritative wildcard loopback result.
+        // If fresh revalidation explicitly supplies a boolean (true/false), it is authoritative
+        // and a fresh negative (false) CANNOT be overridden by an earlier positive snapshot flag.
+        // Otherwise defer to the fresh snapshot endpoint's live OS-wide unshadowed observation.
+        bool wildcardAllowed = reval.WildcardMappingVerified ?? currentEp.WildcardLoopbackVerified;
         if (!TryBuildVerifiedDestinationUri(
                 currentSvc,
                 currentEp,

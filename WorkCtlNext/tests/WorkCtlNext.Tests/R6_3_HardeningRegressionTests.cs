@@ -11,6 +11,7 @@ namespace WorkCtlNext.Tests;
 public sealed class R6_3_HardeningRegressionTests
 {
     [Fact]
+    [Trait("Tier", "T3_HostIntegration")]
     public void F01_NeovimWorkingDirectoryValidation_RejectsUnsafeOrMissing_AndPreservesSpacesUnicodeApostrophes()
     {
         // Reject UNC, device paths, reserved DOS names, control chars, relative paths, and missing dirs

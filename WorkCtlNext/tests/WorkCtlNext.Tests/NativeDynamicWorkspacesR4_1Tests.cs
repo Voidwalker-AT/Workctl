@@ -200,6 +200,7 @@ public sealed class NativeDynamicWorkspacesR4_1Tests
     }
 
     [Fact]
+    [Trait("Tier", "T3_HostIntegration")]
     public async Task NativeCommandFoundation_CompactCapabilities_ProjectAliases_AndHonestStandaloneContext()
     {
         WorkctlPathsConfig cfg = WorkctlPathsConfig.FromEnvironment();
@@ -333,6 +334,7 @@ public sealed class NativeDynamicWorkspacesR4_1Tests
     }
 
     [Fact]
+    [Trait("Tier", "T3_HostIntegration")]
     public async Task CommandFoundation_LegacyProjectInspectAlias_RoutesWithoutUnknownCommand()
     {
         WorkctlPathsConfig cfg = WorkctlPathsConfig.FromEnvironment();

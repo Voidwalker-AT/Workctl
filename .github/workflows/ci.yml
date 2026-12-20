@@ -26,10 +26,15 @@ jobs:
       - name: Restore & Build Release (0 warnings, 0 errors)
         run: dotnet build WorkCtlNext/WorkCtlNext.slnx -c Release
 
-      - name: Run .NET Regression Suite
-        run: dotnet test WorkCtlNext/tests/WorkCtlNext.Tests/WorkCtlNext.Tests.csproj -c Release --no-build -- xUnit.MaxParallelThreads=4
+      - name: Run Hosted-Safe .NET Regression Suite (T0/T1/T2; T3_HostIntegration runs on workstation)
+        run: dotnet test WorkCtlNext/tests/WorkCtlNext.Tests/WorkCtlNext.Tests.csproj -c Release --no-build --filter "Tier!=T3_HostIntegration" -- xUnit.MaxParallelThreads=4
 
       - name: Run Python Evaluator Unit Suite
         run: |
           python -m pip install --upgrade pytest
-          python -m pytest WorkCtlNext/docs/eval/test_eval_scorer.py -v
+          python -m pytest --rootdir=WorkCtlNext WorkCtlNext/docs/eval/test_eval_scorer.py -v
+
+      - name: Package Integrity & Provenance Qualification
+        run: |
+          python WorkCtlNext/packaging/build_portable_release.py --version 0.0.0-ci --output-dir ci_pkg_out
+          python -c "import json, zipfile; m=json.load(open('ci_pkg_out/package_manifest.json')); assert m['license_included'] and m['third_party_notices_included'] and m['bundled_host_sma_count']==0 and m['git_clean']; z=zipfile.ZipFile('ci_pkg_out/'+m['zip_name']); assert z.testzip() is None; print('CI_PKG_OK files=', m['file_count'], 'sha=', m['zip_sha256'])"
