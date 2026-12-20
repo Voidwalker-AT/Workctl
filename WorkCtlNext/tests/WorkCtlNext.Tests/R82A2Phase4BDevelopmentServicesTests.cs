@@ -142,14 +142,21 @@ public sealed class R82A2Phase4BDevelopmentServicesTests
     public void BR05_Allowed_LoopbackHttps_ExplicitCandidate_LaunchesOnce()
     {
         var launcher = new RecordingBrowserLauncher();
-        ObservedDevelopmentService svc = MakeObservedService(localAddr: "127.0.0.1", localPort: 5001);
+        ObservedDevelopmentService svc = MakeObservedService(
+            localAddr: "127.0.0.1",
+            localPort: 5001,
+            protocolNote: "https-tls-verified",
+            hints: new[]
+            {
+                new DeclaredServiceEndpointHint("kestrel-https", "launchSettings.json", @"E:\FakeProject\backend", 5001, "127.0.0.1", "dotnet", "https://127.0.0.1:5001")
+            });
         BrowserLaunchDecision dec = ServiceBrowserLaunchPolicy.TryLaunch(
-            new BrowserLaunchRequest(svc, svc.ObservedEndpoints[0], "https://localhost:5001/health", true, true, _ => true),
+            new BrowserLaunchRequest(svc, svc.ObservedEndpoints[0], "https://127.0.0.1:5001/", true, true, _ => true),
             launcher, out bool launched, out _);
 
         Assert.True(dec.Allowed);
         Assert.True(launched);
-        Assert.Equal("https://localhost:5001/health", launcher.LaunchedUris[0].AbsoluteUri);
+        Assert.Equal("https://127.0.0.1:5001/", launcher.LaunchedUris[0].AbsoluteUri);
     }
 
     [Theory]
@@ -158,9 +165,9 @@ public sealed class R82A2Phase4BDevelopmentServicesTests
     [InlineData("BR08_data_scheme", "data:text/html,<script>alert(1)</script>", "forbidden_uri_characters")]
     [InlineData("BR09_ms_msdt_scheme", "ms-msdt:/id", "disallowed_uri_scheme")]
     [InlineData("BR10_embedded_credentials", "http://admin:secret@127.0.0.1:5173/", "embedded_credentials_blocked")]
-    [InlineData("BR11_external_domain", "http://evil.example.com:5173/", "non_loopback_target_host")]
-    [InlineData("BR12_localhost_spoof_domain", "http://localhost.evil.com:5173/", "non_loopback_target_host")]
-    [InlineData("BR13_lan_ip_target", "http://192.168.1.50:5173/", "non_loopback_target_host")]
+    [InlineData("BR11_external_domain", "http://evil.example.com:5173/", "dns_host_disallowed")]
+    [InlineData("BR12_localhost_spoof_domain", "http://localhost.evil.com:5173/", "dns_host_disallowed")]
+    [InlineData("BR13_lan_ip_target", "http://192.168.1.50:5173/", "loopback_address_mismatch")]
     [InlineData("BR14_port_mismatch", "http://127.0.0.1:9999/", "port_mismatch")]
     [InlineData("BR15_shell_metachar_ampersand", "http://127.0.0.1:5173/?a=1&calc", "forbidden_uri_characters")]
     [InlineData("BR16_crlf_injection", "http://127.0.0.1:5173/\r\nX-Injected:1", "forbidden_uri_characters")]
@@ -185,7 +192,7 @@ public sealed class R82A2Phase4BDevelopmentServicesTests
         var launcher = new RecordingBrowserLauncher();
         ObservedDevelopmentService svc = MakeObservedService();
         BrowserLaunchDecision dec = ServiceBrowserLaunchPolicy.TryLaunch(
-            new BrowserLaunchRequest(svc, svc.ObservedEndpoints[0], null, ExplicitUserGesture: false, PositiveHttpEvidence: true),
+            new BrowserLaunchRequest(svc, svc.ObservedEndpoints[0], null, ExplicitUserGesture: false, PositiveHttpEvidence: true, RevalidateOwnership: _ => true),
             launcher, out bool launched, out _);
 
         Assert.False(dec.Allowed);
@@ -205,7 +212,7 @@ public sealed class R82A2Phase4BDevelopmentServicesTests
         Assert.False(ServiceBrowserLaunchPolicy.HasPositiveHttpEvidence(redisSvc, redisSvc.ObservedEndpoints[0]));
 
         BrowserLaunchDecision dec = ServiceBrowserLaunchPolicy.TryLaunch(
-            new BrowserLaunchRequest(redisSvc, redisSvc.ObservedEndpoints[0], null, true, PositiveHttpEvidence: false),
+            new BrowserLaunchRequest(redisSvc, redisSvc.ObservedEndpoints[0], null, true, PositiveHttpEvidence: false, RevalidateOwnership: _ => true),
             launcher, out bool launched, out _);
 
         Assert.False(dec.Allowed);
@@ -224,7 +231,7 @@ public sealed class R82A2Phase4BDevelopmentServicesTests
         var launcher = new RecordingBrowserLauncher();
         ObservedDevelopmentService svc = MakeObservedService(ownership: confidence);
         BrowserLaunchDecision dec = ServiceBrowserLaunchPolicy.TryLaunch(
-            new BrowserLaunchRequest(svc, svc.ObservedEndpoints[0], null, true, true),
+            new BrowserLaunchRequest(svc, svc.ObservedEndpoints[0], null, true, true, RevalidateOwnership: _ => true),
             launcher, out bool launched, out _);
 
         Assert.False(dec.Allowed);
@@ -243,7 +250,7 @@ public sealed class R82A2Phase4BDevelopmentServicesTests
         var launcher = new RecordingBrowserLauncher();
         ObservedDevelopmentService svc = MakeObservedService(state: state);
         BrowserLaunchDecision dec = ServiceBrowserLaunchPolicy.TryLaunch(
-            new BrowserLaunchRequest(svc, svc.ObservedEndpoints[0], null, true, true),
+            new BrowserLaunchRequest(svc, svc.ObservedEndpoints[0], null, true, true, RevalidateOwnership: _ => true),
             launcher, out bool launched, out _);
 
         Assert.False(dec.Allowed);
@@ -258,7 +265,7 @@ public sealed class R82A2Phase4BDevelopmentServicesTests
         var launcher = new RecordingBrowserLauncher();
         ObservedDevelopmentService svc = MakeObservedService(isStale: true);
         BrowserLaunchDecision dec = ServiceBrowserLaunchPolicy.TryLaunch(
-            new BrowserLaunchRequest(svc, svc.ObservedEndpoints[0], null, true, true),
+            new BrowserLaunchRequest(svc, svc.ObservedEndpoints[0], null, true, true, RevalidateOwnership: _ => true),
             launcher, out bool launched, out _);
 
         Assert.False(dec.Allowed);

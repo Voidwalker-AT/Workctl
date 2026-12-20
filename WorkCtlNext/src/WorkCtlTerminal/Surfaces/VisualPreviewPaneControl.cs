@@ -190,14 +190,17 @@ public sealed class VisualPreviewPaneControl : UserControl
     public ContextualServicePreviewModel? CurrentServicePreview => _currentServicePreview;
 
     /// <summary>
-    /// Phase 4B Stage B3: Displays a contextual service endpoint card inside the existing Preview pane.
+    /// Phase 4B.1: Displays a contextual service endpoint card inside the existing Preview pane.
     /// Zero WebView2, zero embedded browser, zero HTTP requests from WorkCtl.
-    /// Explicit user-triggered system browser launch is strictly gated by ServiceBrowserLaunchPolicy.
+    /// Explicit user-triggered system browser launch is strictly gated by the shared
+    /// <see cref="IEndpointActionAuthority"/> and fails closed if fresh revalidation is missing.
     /// </summary>
     public void ShowServiceEndpointPreview(
         ContextualServicePreviewModel model,
         ISystemBrowserLauncher? launcherOverride = null,
-        Func<ObservedDevelopmentService, bool>? revalidateOwnership = null)
+        Func<ObservedDevelopmentService, bool>? revalidateOwnership = null,
+        Func<ActionableEndpointIdentity, CancellationToken, Task<EndpointRevalidationContext>>? revalidateEndpointAsync = null,
+        IEndpointActionAuthority? actionAuthority = null)
     {
         CancelPendingLoad();
         _currentPath = null;
@@ -268,31 +271,73 @@ public sealed class VisualPreviewPaneControl : UserControl
 
         var actionRow = new WrapPanel { Orientation = Orientation.Horizontal };
         ISystemBrowserLauncher effectiveLauncher = launcherOverride ?? _browserLauncher;
+        IEndpointActionAuthority effectiveAuthority = actionAuthority ?? DevelopmentServiceActionAuthority.Shared;
+        ContextualServicePreviewModel capturedModel = _currentServicePreview;
 
-        Button btnOpenBrowser = MakeButton("Open in System Browser", () =>
+        Button btnOpenBrowser = MakeButton("Open in System Browser", async () =>
         {
-            bool hasHttp = _currentServicePreview.SourceService is not null &&
-                           _currentServicePreview.SourceEndpoint is not null &&
-                           ServiceBrowserLaunchPolicy.HasPositiveHttpEvidence(_currentServicePreview.SourceService, _currentServicePreview.SourceEndpoint);
-            BrowserLaunchDecision dec = ServiceBrowserLaunchPolicy.TryLaunch(
-                new BrowserLaunchRequest(
-                    Service: _currentServicePreview.SourceService,
-                    Endpoint: _currentServicePreview.SourceEndpoint,
-                    CandidateUrl: _currentServicePreview.ValidatedBrowserUri?.AbsoluteUri,
-                    ExplicitUserGesture: true,
-                    PositiveHttpEvidence: hasHttp,
-                    RevalidateOwnership: revalidateOwnership),
-                effectiveLauncher,
-                out bool launched,
-                out string? err);
+            BrowserLaunchDecision dec;
+            bool launched;
+            string? err;
+
+            if (revalidateEndpointAsync is not null)
+            {
+                (dec, launched, err) = await effectiveAuthority.TryExecuteBrowserLaunchAsync(
+                    service: capturedModel.SourceService,
+                    endpoint: capturedModel.SourceEndpoint,
+                    expectedIdentity: capturedModel.EndpointIdentity,
+                    explicitUserGesture: true,
+                    revalidateAsync: revalidateEndpointAsync,
+                    launcher: effectiveLauncher,
+                    wildcardMappingVerified: true,
+                    routeName: "preview_pane").ConfigureAwait(true);
+            }
+            else if (revalidateOwnership is not null)
+            {
+                bool hasHttp = capturedModel.SourceService is not null &&
+                               capturedModel.SourceEndpoint is not null &&
+                               ServiceBrowserLaunchPolicy.HasPositiveHttpEvidence(capturedModel.SourceService, capturedModel.SourceEndpoint);
+                dec = ServiceBrowserLaunchPolicy.TryLaunch(
+                    new BrowserLaunchRequest(
+                        Service: capturedModel.SourceService,
+                        Endpoint: capturedModel.SourceEndpoint,
+                        CandidateUrl: null,
+                        ExplicitUserGesture: true,
+                        PositiveHttpEvidence: hasHttp,
+                        RevalidateOwnership: revalidateOwnership),
+                    effectiveLauncher,
+                    out launched,
+                    out err);
+            }
+            else
+            {
+                // Fail closed through shared authority when no fresh revalidator was supplied
+                dec = effectiveAuthority.TryExecuteBrowserLaunch(
+                    new EndpointActionRequest(
+                        Service: capturedModel.SourceService,
+                        Endpoint: capturedModel.SourceEndpoint,
+                        ExpectedIdentity: capturedModel.EndpointIdentity,
+                        ExplicitUserGesture: true,
+                        RevalidateOwnership: null,
+                        RouteName: "preview_pane"),
+                    effectiveLauncher,
+                    out launched,
+                    out err);
+            }
+
             feedbackText.Text = launched && dec.Allowed
                 ? $"Opened in system browser: {dec.SanitizedUri?.AbsoluteUri}"
                 : (err ?? dec.UserMessage);
             feedbackText.Visibility = Visibility.Visible;
         });
-        btnOpenBrowser.IsEnabled = _currentServicePreview.CanOpenInBrowser;
-        if (!_currentServicePreview.CanOpenInBrowser && !string.IsNullOrWhiteSpace(_currentServicePreview.BrowserOpenDeniedReason))
-            btnOpenBrowser.ToolTip = _currentServicePreview.BrowserOpenDeniedReason;
+        bool hasRevalidator = revalidateEndpointAsync is not null || revalidateOwnership is not null;
+        btnOpenBrowser.IsEnabled = _currentServicePreview.CanOpenInBrowser && hasRevalidator;
+        if (!btnOpenBrowser.IsEnabled)
+        {
+            btnOpenBrowser.ToolTip = !hasRevalidator
+                ? "Fresh ownership revalidation is not configured for this preview."
+                : _currentServicePreview.BrowserOpenDeniedReason;
+        }
         actionRow.Children.Add(btnOpenBrowser);
 
         if (_currentServicePreview.TargetKind == PreviewTargetKind.ObservedOwnedEndpoint &&
@@ -393,10 +438,29 @@ public sealed class VisualPreviewPaneControl : UserControl
     /// F-01/F-02: Clears stale preview content when a FollowWorkspace preview pane's workspace switches
     /// to a different project so Project A artifacts are never displayed under Project B identity.
     /// </summary>
+    /// <summary>
+    /// Phase 4B.1: Immediately invalidates a contextual service endpoint preview when the
+    /// exact service or listening endpoint becomes unavailable, exits, or changes ownership.
+    /// </summary>
+    public void InvalidateServiceEndpointPreview(string reason)
+    {
+        if (_currentServicePreview is null)
+            return;
+
+        string title = _currentServicePreview.Title;
+        ObservedDevelopmentService? svc = _currentServicePreview.SourceService;
+        ObservedServiceEndpoint? ep = _currentServicePreview.SourceEndpoint;
+        ShowServiceEndpointPreview(
+            ContextualServicePreviewBuilder.BuildUnavailable(title, reason, svc, ep));
+    }
+
     public void ClearForProjectContextChange(string? newProjectId, string? newProjectRoot, long contextGeneration)
     {
         CancelPendingLoad();
         _currentPath = null;
+        _currentServicePreview = null;
+        _serviceEndpointPanel.Children.Clear();
+        _serviceEndpointScroller.Visibility = Visibility.Collapsed;
         _projectId = newProjectId;
         _projectRoot = newProjectRoot;
         _previewRunId = null;

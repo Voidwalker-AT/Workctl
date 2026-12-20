@@ -1191,6 +1191,14 @@ public enum IntelligenceSnapshotStatus
     Unavailable
 }
 
+public enum PreparedSnapshotReadinessStage
+{
+    None = 0,
+    ProviderReady = 1,
+    ComponentReady = 2,
+    WorkspaceEnriched = 3
+}
+
 /// <summary>
 /// Prepared immutable completion snapshot separating shared provider capability knowledge,
 /// session-specific executable availability, project/component manifest knowledge, and generation (Section 8).
@@ -1205,7 +1213,8 @@ public sealed record PreparedCompletionSnapshot(
     DateTimeOffset CapturedAtUtc,
     DateTimeOffset ExpiresAtUtc,
     DiscoveredComponentDescriptor? ActiveComponent = null,
-    SessionDevelopmentServiceSnapshot? DevelopmentServices = null)
+    SessionDevelopmentServiceSnapshot? DevelopmentServices = null,
+    PreparedSnapshotReadinessStage ReadinessStage = PreparedSnapshotReadinessStage.WorkspaceEnriched)
 {
     public bool IsFreshFor(long expectedGeneration, DateTimeOffset nowUtc)
         => Status == IntelligenceSnapshotStatus.Ready &&

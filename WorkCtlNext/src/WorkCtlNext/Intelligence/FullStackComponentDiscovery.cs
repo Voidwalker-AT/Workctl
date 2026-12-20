@@ -96,7 +96,9 @@ public sealed record FullStackWorkspaceTopology(
     string? RepositoryRoot,
     IReadOnlyList<DiscoveredComponentDescriptor> Components,
     bool IsMonorepo,
-    DateTimeOffset CapturedAtUtc)
+    DateTimeOffset CapturedAtUtc,
+    bool IsPartial = false,
+    string? TruncationReason = null)
 {
     public static readonly FullStackWorkspaceTopology Empty = new(
         WorkspaceRoot: string.Empty,
@@ -403,11 +405,22 @@ public static class FullStackComponentDiscovery
         int maxElapsedMs = DefaultMaxElapsedMs,
         CancellationToken cancellationToken = default)
     {
+        if (cancellationToken.IsCancellationRequested)
+        {
+            return new FullStackWorkspaceTopology(
+                WorkspaceRoot: string.IsNullOrWhiteSpace(workspaceRoot) ? string.Empty : PathNormalizer.NormalizeDisplayPath(workspaceRoot),
+                RepositoryRoot: null,
+                Components: [],
+                IsMonorepo: false,
+                CapturedAtUtc: DateTimeOffset.UtcNow,
+                IsPartial: true,
+                TruncationReason: "cancelled");
+        }
+
         if (string.IsNullOrWhiteSpace(workspaceRoot) ||
             WorkspaceFactsCache.IsNetworkOrUncPath(workspaceRoot) ||
             !Directory.Exists(workspaceRoot) ||
-            StructuredCompletionService.HasReparsePointInPath(workspaceRoot) ||
-            cancellationToken.IsCancellationRequested)
+            StructuredCompletionService.HasReparsePointInPath(workspaceRoot))
         {
             return FullStackWorkspaceTopology.Empty;
         }
@@ -420,13 +433,30 @@ public static class FullStackComponentDiscovery
 
         var sw = Stopwatch.StartNew();
         int visitedDirs = 0;
+        bool hitTimeBudget = false;
+        bool hitDirBudget = false;
+        bool hitComponentBudget = false;
 
-        while (queue.Count > 0 &&
-               components.Count < maxComponents &&
-               visitedDirs < maxDirectoriesVisited &&
-               !cancellationToken.IsCancellationRequested &&
-               sw.ElapsedMilliseconds < maxElapsedMs)
+        while (queue.Count > 0)
         {
+            if (cancellationToken.IsCancellationRequested)
+                break;
+            if (sw.ElapsedMilliseconds >= maxElapsedMs)
+            {
+                hitTimeBudget = true;
+                break;
+            }
+            if (components.Count >= maxComponents)
+            {
+                hitComponentBudget = true;
+                break;
+            }
+            if (visitedDirs >= maxDirectoriesVisited)
+            {
+                hitDirBudget = true;
+                break;
+            }
+
             (string currentDir, int depth) = queue.Dequeue();
             visitedDirs++;
 
@@ -443,8 +473,15 @@ public static class FullStackComponentDiscovery
             if (hasManifestOrService)
                 components.Add(desc);
 
-            if (depth >= maxDepth || cancellationToken.IsCancellationRequested || sw.ElapsedMilliseconds >= maxElapsedMs)
+            if (depth >= maxDepth)
                 continue;
+            if (cancellationToken.IsCancellationRequested)
+                break;
+            if (sw.ElapsedMilliseconds >= maxElapsedMs)
+            {
+                hitTimeBudget = true;
+                break;
+            }
 
             try
             {
@@ -455,8 +492,13 @@ public static class FullStackComponentDiscovery
                 int examined = 0;
                 foreach (string subDir in Directory.EnumerateDirectories(currentDir))
                 {
-                    if (cancellationToken.IsCancellationRequested || sw.ElapsedMilliseconds >= maxElapsedMs)
+                    if (cancellationToken.IsCancellationRequested)
                         break;
+                    if (sw.ElapsedMilliseconds >= maxElapsedMs)
+                    {
+                        hitTimeBudget = true;
+                        break;
+                    }
 
                     if (examined++ >= maxEntriesExaminedPerDir)
                         break;
@@ -498,6 +540,18 @@ public static class FullStackComponentDiscovery
         bool isMonorepo = components.Count > 1 ||
                           components.Any(c => c.Manifest.NpmWorkspaces.Count > 0);
 
+        string? truncationReason = null;
+        if (cancellationToken.IsCancellationRequested)
+            truncationReason = "cancelled";
+        else if (hitTimeBudget)
+            truncationReason = "time_budget_exceeded";
+        else if (hitComponentBudget)
+            truncationReason = "component_budget_exceeded";
+        else if (hitDirBudget)
+            truncationReason = "directory_budget_exceeded";
+
+        bool isPartial = truncationReason is not null;
+
         // E6: Static discovery never claims L4MultiPaneIsolated or L5VerificationOwned without live pane/verification authority.
 
         return new FullStackWorkspaceTopology(
@@ -505,7 +559,9 @@ public static class FullStackComponentDiscovery
             RepositoryRoot: repoRoot,
             Components: components,
             IsMonorepo: isMonorepo,
-            CapturedAtUtc: DateTimeOffset.UtcNow);
+            CapturedAtUtc: DateTimeOffset.UtcNow,
+            IsPartial: isPartial,
+            TruncationReason: truncationReason);
     }
 
     /// <summary>

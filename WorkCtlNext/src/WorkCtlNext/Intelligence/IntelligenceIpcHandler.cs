@@ -83,6 +83,13 @@ public sealed class IntelligenceIpcHandler : IWorkCtlLiveCommandHost
         _discovery = discovery;
         _learningStore = learningStore;
         _getSettings = getSettings ?? (() => new IntelligenceSettings());
+        if (_discovery is not null)
+        {
+            _registry.AttachDefaultDiscovery(_discovery);
+            // Warm static curated catalog and shared overlay at handler startup rather than
+            // paying cold static-constructor + JIT cost inside the 45ms first-keystroke deadline.
+            _ = _discovery.GetSharedDynamicProviderOverlay();
+        }
     }
 
     public static bool IsIntelligenceCommand(string? command)
@@ -256,23 +263,59 @@ public sealed class IntelligenceIpcHandler : IWorkCtlLiveCommandHost
             // with explicit SnapshotStatus = Initializing.
             IReadOnlyDictionary<string, CommandToolSpec>? runtimeOverrides = null;
             IntelligenceSnapshotStatus snapshotStatus = IntelligenceSnapshotStatus.Ready;
-            if (!_registry.TryGetPreparedSnapshot(snapshot.SessionId, snapshot.ContextGeneration, out PreparedCompletionSnapshot? prepared) &&
+            bool hasPrepared = _registry.TryGetPreparedSnapshot(snapshot.SessionId, snapshot.ContextGeneration, out PreparedCompletionSnapshot? prepared);
+            bool needsWorkspaceEnrichment = hasPrepared &&
+                prepared is not null &&
+                prepared.ReadinessStage < PreparedSnapshotReadinessStage.WorkspaceEnriched &&
+                RequiresWorkspaceEnrichment(buffer);
+
+            if ((!hasPrepared || needsWorkspaceEnrichment) &&
                 _discovery is not null &&
                 snapshot.EffectivePath is not null)
             {
+                PreparedCompletionSnapshot? fallbackStaged = prepared;
                 try
                 {
-                    (prepared, snapshotStatus) = await _registry.TryAwaitOrRefreshPreparedSnapshotAsync(
+                    (PreparedCompletionSnapshot? awaited, IntelligenceSnapshotStatus awaitedStatus) = await _registry.TryAwaitOrRefreshPreparedSnapshotAsync(
                         snapshot.SessionId,
                         _discovery,
                         TimeSpan.FromMilliseconds(Math.Min(35, Math.Max(10, IntelligenceIpcConstants.CompletionDeadlineMs - 10))),
-                        deadlineCts.Token).ConfigureAwait(false);
+                        deadlineCts.Token,
+                        minimumStage: needsWorkspaceEnrichment
+                            ? PreparedSnapshotReadinessStage.WorkspaceEnriched
+                            : PreparedSnapshotReadinessStage.ProviderReady).ConfigureAwait(false);
+                    if (awaited is not null)
+                    {
+                        prepared = awaited;
+                        snapshotStatus = awaitedStatus;
+                    }
+                    else if (fallbackStaged is not null)
+                    {
+                        prepared = fallbackStaged;
+                        snapshotStatus = IntelligenceSnapshotStatus.Ready;
+                    }
+                    else
+                    {
+                        prepared = null;
+                        snapshotStatus = awaitedStatus;
+                    }
                 }
                 catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
                 {
-                    prepared = null;
-                    snapshotStatus = IntelligenceSnapshotStatus.Initializing;
+                    prepared = fallbackStaged;
+                    snapshotStatus = fallbackStaged is not null
+                        ? IntelligenceSnapshotStatus.Ready
+                        : IntelligenceSnapshotStatus.Initializing;
                 }
+            }
+            else if (hasPrepared &&
+                     prepared is not null &&
+                     prepared.ReadinessStage < PreparedSnapshotReadinessStage.WorkspaceEnriched &&
+                     _discovery is not null &&
+                     snapshot.EffectivePath is not null)
+            {
+                // Keep Stage 2/3 workspace enrichment progressing off the hot path while consuming Stage 1 ProviderReady immediately.
+                _registry.RequestBackgroundPreparedSnapshotRefresh(snapshot.SessionId, _discovery, warmProviders: false);
             }
 
             if (prepared is not null)
@@ -479,6 +522,33 @@ public sealed class IntelligenceIpcHandler : IWorkCtlLiveCommandHost
             InstanceId: InstanceId,
             StateRevision: snapshot.ContextGeneration,
             Data: new { recorded, eventKind });
+    }
+
+    private static bool RequiresWorkspaceEnrichment(string? buffer)
+    {
+        if (string.IsNullOrWhiteSpace(buffer))
+            return false;
+        ReadOnlySpan<char> trimmed = buffer.AsSpan().TrimStart();
+        int ws = trimmed.IndexOfAny(' ', '\t');
+        ReadOnlySpan<char> head = ws >= 0 ? trimmed[..ws] : trimmed;
+        return head.Equals("npm", StringComparison.OrdinalIgnoreCase)
+            || head.Equals("pnpm", StringComparison.OrdinalIgnoreCase)
+            || head.Equals("yarn", StringComparison.OrdinalIgnoreCase)
+            || head.Equals("bun", StringComparison.OrdinalIgnoreCase)
+            || head.Equals("npx", StringComparison.OrdinalIgnoreCase)
+            || head.Equals("dotnet", StringComparison.OrdinalIgnoreCase)
+            || head.Equals("cargo", StringComparison.OrdinalIgnoreCase)
+            || head.Equals("python", StringComparison.OrdinalIgnoreCase)
+            || head.Equals("python3", StringComparison.OrdinalIgnoreCase)
+            || head.Equals("py", StringComparison.OrdinalIgnoreCase)
+            || head.Equals("pytest", StringComparison.OrdinalIgnoreCase)
+            || head.Equals("uv", StringComparison.OrdinalIgnoreCase)
+            || head.Equals("poetry", StringComparison.OrdinalIgnoreCase)
+            || head.Equals("make", StringComparison.OrdinalIgnoreCase)
+            || head.Equals("just", StringComparison.OrdinalIgnoreCase)
+            || head.Equals("docker", StringComparison.OrdinalIgnoreCase)
+            || head.Equals("docker-compose", StringComparison.OrdinalIgnoreCase)
+            || head.Equals("go", StringComparison.OrdinalIgnoreCase);
     }
 
     private IpcResponseEnvelope Error(IpcRequestEnvelope req, string code, string message) =>

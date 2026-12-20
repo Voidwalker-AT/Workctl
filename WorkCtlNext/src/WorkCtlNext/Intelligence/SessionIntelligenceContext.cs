@@ -1012,6 +1012,13 @@ public sealed class SessionIntelligenceRegistry
         IReadOnlyDictionary<string, CommandToolSpec> Overlay);
 
     private readonly ConcurrentDictionary<string, CachedSessionOverlay> _sessionOverlays = new(StringComparer.OrdinalIgnoreCase);
+    private volatile ProviderKnowledgeDiscoveryService? _defaultDiscovery;
+
+    internal void AttachDefaultDiscovery(ProviderKnowledgeDiscoveryService? discovery)
+    {
+        if (discovery is not null)
+            _defaultDiscovery = discovery;
+    }
 
     public bool UpdateSessionEffectivePath(string? sessionId, string? effectivePath)
     {
@@ -1022,6 +1029,8 @@ public sealed class SessionIntelligenceRegistry
         if (!_sessions.TryGetValue(key, out SessionEntry? entry))
             return false;
 
+        string? normalized;
+        SessionIntelligenceContextSnapshot? updatedSnapshot = null;
         lock (entry.OutcomeLock)
         {
             if (!entry.Snapshot.IsAlive)
@@ -1029,7 +1038,7 @@ public sealed class SessionIntelligenceRegistry
 
             // Preserve explicit empty string "" distinctly from null (uninitialized) so an
             // intentionally empty isolated PATH fails closed instead of falling back globally.
-            string? normalized = effectivePath is null ? null : effectivePath.Trim();
+            normalized = effectivePath is null ? null : effectivePath.Trim();
             if (string.Equals(entry.Snapshot.EffectivePath, normalized, StringComparison.Ordinal))
                 return true;
 
@@ -1040,9 +1049,21 @@ public sealed class SessionIntelligenceRegistry
                 UpdatedAtUtc = DateTimeOffset.UtcNow
             };
             entry.PreparedSnapshot = null; // Invalidate prepared snapshot on EffectivePath change (B2/M5)
+            updatedSnapshot = entry.Snapshot;
         }
 
         _sessionOverlays.TryRemove(key, out _);
+        if (normalized is not null && updatedSnapshot is not null && _defaultDiscovery is { } defaultDiscovery)
+        {
+            if (SingleFlightWorkerHookForTests is null)
+            {
+                // Stage 1 (Progressive Initialization): Publish verified ProviderReady snapshot immediately
+                // (zero subprocesses, bounded to session EffectivePath) so cold provider completions succeed
+                // immediately while Stage 2/3 component + manifest discovery runs asynchronously off the hot path.
+                TryPublishProviderReadySnapshot(entry, updatedSnapshot, defaultDiscovery, ttl: null);
+            }
+            RequestBackgroundPreparedSnapshotRefresh(key, defaultDiscovery, warmProviders: false);
+        }
         return true;
     }
 
@@ -1448,7 +1469,8 @@ public sealed class SessionIntelligenceRegistry
         string sessionId,
         ProviderKnowledgeDiscoveryService discovery,
         TimeSpan boundedWaitBudget,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        PreparedSnapshotReadinessStage minimumStage = PreparedSnapshotReadinessStage.ProviderReady)
     {
         ArgumentNullException.ThrowIfNull(discovery);
         if (string.IsNullOrWhiteSpace(sessionId) || !_sessions.TryGetValue(sessionId.Trim(), out SessionEntry? entry))
@@ -1458,8 +1480,12 @@ public sealed class SessionIntelligenceRegistry
         if (!live.IsAlive)
             return (null, IntelligenceSnapshotStatus.Unavailable);
 
-        if (TryGetPreparedSnapshot(live.SessionId, live.ContextGeneration, out PreparedCompletionSnapshot? existing) && existing is not null)
+        if (TryGetPreparedSnapshot(live.SessionId, live.ContextGeneration, out PreparedCompletionSnapshot? existing) &&
+            existing is not null &&
+            existing.ReadinessStage >= minimumStage)
+        {
             return (existing, IntelligenceSnapshotStatus.Ready);
+        }
 
         if (live.EffectivePath is null)
             return (null, IntelligenceSnapshotStatus.Unavailable);
@@ -1489,11 +1515,22 @@ public sealed class SessionIntelligenceRegistry
         }
         catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
         {
-            // Bounded wait budget elapsed; background refresh continues safely without blocking hot path.
+            // Bounded wait budget elapsed; if Stage 1 (ProviderReady) was already published for this
+            // generation, consume it while Stage 2/3 workspace enrichment continues in background.
+            if (TryGetPreparedSnapshot(live.SessionId, live.ContextGeneration, out PreparedCompletionSnapshot? staged) &&
+                staged is not null)
+            {
+                return (staged, IntelligenceSnapshotStatus.Ready);
+            }
             return (null, IntelligenceSnapshotStatus.Initializing);
         }
         catch (TimeoutException)
         {
+            if (TryGetPreparedSnapshot(live.SessionId, live.ContextGeneration, out PreparedCompletionSnapshot? staged) &&
+                staged is not null)
+            {
+                return (staged, IntelligenceSnapshotStatus.Ready);
+            }
             return (null, IntelligenceSnapshotStatus.Initializing);
         }
     }
@@ -1787,6 +1824,55 @@ public sealed class SessionIntelligenceRegistry
             cancellationToken).ConfigureAwait(false);
     }
 
+    private PreparedCompletionSnapshot? TryPublishProviderReadySnapshot(
+        SessionEntry expectedEntry,
+        SessionIntelligenceContextSnapshot captured,
+        ProviderKnowledgeDiscoveryService discovery,
+        TimeSpan? ttl)
+    {
+        if (!captured.IsAlive || captured.EffectivePath is null)
+            return null;
+
+        IReadOnlyDictionary<string, CommandToolSpec> scoped = GetOrComputeSessionToolOverlay(captured.SessionId, discovery);
+        var sessionAvail = new Dictionary<string, ProviderAvailabilityState>(StringComparer.OrdinalIgnoreCase);
+        foreach (KeyValuePair<string, CommandToolSpec> kv in scoped)
+        {
+            sessionAvail[kv.Key] = kv.Value.Availability is CommandAvailabilityState.Installed or CommandAvailabilityState.Available
+                ? ProviderAvailabilityState.ResolvableInSession
+                : ProviderAvailabilityState.Unavailable;
+        }
+
+        DateTimeOffset stage1Now = DateTimeOffset.UtcNow;
+        var providerOnly = new PreparedCompletionSnapshot(
+            SessionId: captured.SessionId,
+            ContextGeneration: captured.ContextGeneration,
+            Status: IntelligenceSnapshotStatus.Ready,
+            ProviderCapabilities: scoped,
+            SessionExecutableAvailability: sessionAvail,
+            ProjectManifest: ProjectManifestSnapshot.Empty,
+            CapturedAtUtc: stage1Now,
+            ExpiresAtUtc: stage1Now.Add(ttl ?? TimeSpan.FromMinutes(2)),
+            ActiveComponent: null,
+            ReadinessStage: PreparedSnapshotReadinessStage.ProviderReady);
+
+        lock (expectedEntry.OutcomeLock)
+        {
+            if (_sessions.TryGetValue(captured.SessionId, out SessionEntry? cur) &&
+                ReferenceEquals(cur, expectedEntry) &&
+                expectedEntry.Snapshot.IsAlive &&
+                expectedEntry.Snapshot.ContextGeneration == captured.ContextGeneration &&
+                (expectedEntry.PreparedSnapshot is null ||
+                 expectedEntry.PreparedSnapshot.ContextGeneration != captured.ContextGeneration ||
+                 expectedEntry.PreparedSnapshot.ReadinessStage < PreparedSnapshotReadinessStage.ProviderReady))
+            {
+                expectedEntry.PreparedSnapshot = providerOnly;
+                return providerOnly;
+            }
+        }
+
+        return null;
+    }
+
     private async Task<PreparedCompletionSnapshot?> RefreshPreparedSnapshotCoreAsync(
         string sessionId,
         SessionEntry expectedEntry,
@@ -1836,10 +1922,46 @@ public sealed class SessionIntelligenceRegistry
             }
         }
 
+        // Stage 1 (Progressive Initialization): Publish verified ProviderReady snapshot immediately
+        // before expensive component/manifest discovery so provider-only queries (e.g. utavo/wctl/ulvo/wsctl)
+        // succeed within the 35ms readiness wait without claiming component/manifest readiness.
+        if (captured.EffectivePath is not null &&
+            beforeCommitHookForTests is null &&
+            !cancellationToken.IsCancellationRequested)
+        {
+            DateTimeOffset stage1Now = DateTimeOffset.UtcNow;
+            var providerOnly = new PreparedCompletionSnapshot(
+                SessionId: captured.SessionId,
+                ContextGeneration: capturedGen,
+                Status: IntelligenceSnapshotStatus.Ready,
+                ProviderCapabilities: effectiveProviders,
+                SessionExecutableAvailability: sessionAvail,
+                ProjectManifest: ProjectManifestSnapshot.Empty,
+                CapturedAtUtc: stage1Now,
+                ExpiresAtUtc: stage1Now.Add(ttl ?? TimeSpan.FromMinutes(2)),
+                ActiveComponent: null,
+                ReadinessStage: PreparedSnapshotReadinessStage.ProviderReady);
+
+            lock (entry.OutcomeLock)
+            {
+                if (_sessions.TryGetValue(captured.SessionId, out SessionEntry? cur) &&
+                    ReferenceEquals(cur, expectedEntry) &&
+                    entry.Snapshot.IsAlive &&
+                    entry.Snapshot.ContextGeneration == capturedGen &&
+                    (entry.PreparedSnapshot is null ||
+                     entry.PreparedSnapshot.ContextGeneration != capturedGen ||
+                     entry.PreparedSnapshot.ReadinessStage < PreparedSnapshotReadinessStage.ProviderReady))
+                {
+                    entry.PreparedSnapshot = providerOnly;
+                }
+            }
+        }
+
         // Phase 4A A1.2: Resolve owning component root BEFORE scanning ProjectManifestSnapshot so nested CWDs
         // (e.g., frontend/src/components, backend/api/routes, backend/tests/unit) resolve authoritative component
         // manifests while preserving explicit RequiresComponentRootCwd metadata without silently changing CWD.
         DiscoveredComponentDescriptor? projectedActiveComponent = null;
+        bool topologyWasPartial = false;
         if (!string.IsNullOrWhiteSpace(capturedCwd) && !cancellationToken.IsCancellationRequested)
         {
             AuthoritativeProjectMapping mapping = ResolveAuthoritativeProjectMapping(
@@ -1855,6 +1977,7 @@ public sealed class SessionIntelligenceRegistry
                 Directory.Exists(discoveryRoot))
             {
                 FullStackWorkspaceTopology staticTopo = GetOrDiscoverStaticTopology(discoveryRoot, captured.ShellKind, cancellationToken);
+                topologyWasPartial = staticTopo.IsPartial;
                 DiscoveredComponentDescriptor? staticComp = FullStackComponentDiscovery.ResolveComponentForPath(staticTopo, capturedCwd);
                 if (staticComp is not null)
                     projectedActiveComponent = FullStackComponentDiscovery.ProjectDescriptorForSession(staticComp, sessionAvail, captured.RuntimeBinding);
@@ -1906,6 +2029,9 @@ public sealed class SessionIntelligenceRegistry
             return null;
 
         DateTimeOffset now = DateTimeOffset.UtcNow;
+        PreparedSnapshotReadinessStage finalStage = topologyWasPartial
+            ? PreparedSnapshotReadinessStage.ComponentReady
+            : PreparedSnapshotReadinessStage.WorkspaceEnriched;
         var built = new PreparedCompletionSnapshot(
             SessionId: captured.SessionId,
             ContextGeneration: capturedGen,
@@ -1915,7 +2041,8 @@ public sealed class SessionIntelligenceRegistry
             ProjectManifest: manifest,
             CapturedAtUtc: now,
             ExpiresAtUtc: now.Add(ttl ?? TimeSpan.FromMinutes(2)),
-            ActiveComponent: projectedActiveComponent);
+            ActiveComponent: projectedActiveComponent,
+            ReadinessStage: finalStage);
 
         bool committed = false;
         lock (entry.OutcomeLock)
@@ -1927,6 +2054,12 @@ public sealed class SessionIntelligenceRegistry
                 entry.Snapshot.ContextGeneration != capturedGen)
             {
                 return null;
+            }
+            if (entry.PreparedSnapshot is not null &&
+                entry.PreparedSnapshot.ContextGeneration == capturedGen &&
+                entry.PreparedSnapshot.ReadinessStage > finalStage)
+            {
+                return entry.PreparedSnapshot;
             }
 
             entry.PreparedSnapshot = built;

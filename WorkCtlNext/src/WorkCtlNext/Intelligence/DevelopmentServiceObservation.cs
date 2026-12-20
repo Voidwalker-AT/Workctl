@@ -74,6 +74,18 @@ public sealed record DeclaredServiceEndpointHint(
 }
 
 /// <summary>
+/// Explicit HTTP evidence provenance classification (Phase 4B.1).
+/// Never promotes TCP socket observation to HTTP response evidence.
+/// </summary>
+public enum HttpEvidenceKind
+{
+    TcpListenerObserved = 0,
+    HttpDeclared = 1,
+    HttpInferred = 2,
+    HttpResponseObserved = 3
+}
+
+/// <summary>
 /// Read-only observed listening TCP socket owned by a verified process identity.
 /// Never classifies arbitrary TCP sockets as HTTP APIs and never sends network requests.
 /// </summary>
@@ -86,7 +98,9 @@ public sealed record ObservedServiceEndpoint(
     long OwningProcessCreationUtcTicks,
     DateTimeOffset ObservedAtUtc,
     bool IsStale = false,
-    string ProtocolNote = "tcp-listener-unverified-protocol")
+    string ProtocolNote = "tcp-listener-unverified-protocol",
+    HttpEvidenceKind HttpEvidence = HttpEvidenceKind.TcpListenerObserved,
+    string Transport = "tcp")
 {
     public DevServiceEndpointOrigin Origin => DevServiceEndpointOrigin.ObservedListeningTcp;
 }
@@ -764,18 +778,19 @@ public static class DevelopmentServiceStateMachine
             }
         }
 
-        // Map previous tracked services by their primary owning (Pid, CreationTimeUtcTicks) AND by ServiceKey
+        // Map previous tracked services strictly by verified process-tree identity (Pid, CreationTimeUtcTicks).
+        // Phase 4B.1: NEVER use port equality alone to establish service continuity!
         var prevServices = input.PreviousSnapshot?.Services ?? Array.Empty<ObservedDevelopmentService>();
         var prevByProcessId = new Dictionary<(int Pid, long Created), ObservedDevelopmentService>();
-        var prevByPort = new Dictionary<int, ObservedDevelopmentService>();
+        var prevByTreeMemberId = new Dictionary<(int Pid, long Created), ObservedDevelopmentService>();
         foreach (var prev in prevServices)
         {
             if (prev.OwningProcess is { CreationTimeUtcTicks: > 0 } op)
                 prevByProcessId[(op.Pid, op.CreationTimeUtcTicks)] = prev;
-            foreach (var ep in prev.ObservedEndpoints)
+            foreach (var member in prev.ProcessTree)
             {
-                if (!ep.IsStale && !prevByPort.ContainsKey(ep.LocalPort))
-                    prevByPort[ep.LocalPort] = prev;
+                if (member.CreationTimeUtcTicks > 0 && !prevByTreeMemberId.ContainsKey((member.Pid, member.CreationTimeUtcTicks)))
+                    prevByTreeMemberId[(member.Pid, member.CreationTimeUtcTicks)] = prev;
             }
         }
 
@@ -834,27 +849,33 @@ public static class DevelopmentServiceStateMachine
                 }
             }
 
-            // Preserve original ComponentRoot for an already-tracked process identity (CWD change NEVER reassigns a running service!)
+            // Preserve original ComponentRoot ONLY for verified process-tree continuity
+            // (CWD change or project switch NEVER reassigns a running service; port equality alone NEVER establishes continuity).
             ObservedDevelopmentService? matchedPrev = null;
             if (primaryProcess.CreationTimeUtcTicks > 0 &&
-                prevByProcessId.TryGetValue((primaryProcess.Pid, primaryProcess.CreationTimeUtcTicks), out var exactPrev))
+                prevByProcessId.TryGetValue((primaryProcess.Pid, primaryProcess.CreationTimeUtcTicks), out var exactPrev) &&
+                !matchedPrevKeys.Contains(exactPrev.ServiceKey))
             {
                 matchedPrev = exactPrev;
             }
             else if (rootProc.CreationTimeUtcTicks > 0 &&
-                     prevByProcessId.TryGetValue((rootProc.Pid, rootProc.CreationTimeUtcTicks), out var rootPrev))
+                     prevByProcessId.TryGetValue((rootProc.Pid, rootProc.CreationTimeUtcTicks), out var rootPrev) &&
+                     !matchedPrevKeys.Contains(rootPrev.ServiceKey))
             {
                 matchedPrev = rootPrev;
             }
             else
             {
-                // Hot-reload replacement: new child worker bound the same port under the same session
-                foreach (var ep in liveEndpoints)
+                // Verified continuity via surviving process-tree member:
+                // handles wrapper exiting while an already-observed child stays alive,
+                // or a surviving wrapper/parent spawning a replacement worker in the same tree.
+                foreach (var member in subtree)
                 {
-                    if (prevByPort.TryGetValue(ep.LocalPort, out var portPrev) &&
-                        !matchedPrevKeys.Contains(portPrev.ServiceKey))
+                    if (member.CreationTimeUtcTicks > 0 &&
+                        prevByTreeMemberId.TryGetValue((member.Pid, member.CreationTimeUtcTicks), out var treePrev) &&
+                        !matchedPrevKeys.Contains(treePrev.ServiceKey))
                     {
-                        matchedPrev = portPrev;
+                        matchedPrev = treePrev;
                         break;
                     }
                 }

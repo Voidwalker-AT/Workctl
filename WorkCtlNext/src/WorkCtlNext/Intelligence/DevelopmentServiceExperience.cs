@@ -60,7 +60,9 @@ public sealed record DevelopmentServiceCardViewModel(
     IReadOnlyList<string> DetailLines,
     ObservedDevelopmentService? SourceService = null,
     ObservedServiceEndpoint? PrimaryEndpoint = null,
-    DeclaredServiceEndpointHint? SourceDeclaredHint = null);
+    DeclaredServiceEndpointHint? SourceDeclaredHint = null,
+    ActionableEndpointIdentity? EndpointIdentity = null,
+    HttpEvidenceKind HttpEvidence = HttpEvidenceKind.TcpListenerObserved);
 
 public sealed record DevelopmentServiceSurfaceModel(
     DevelopmentServiceSurfaceState State,
@@ -69,7 +71,9 @@ public sealed record DevelopmentServiceSurfaceModel(
     IReadOnlyList<DevelopmentServiceCardViewModel> LiveServices,
     IReadOnlyList<DevelopmentServiceCardViewModel> DeclaredHints,
     string? ErrorMessage = null,
-    DateTimeOffset? ObservedAtUtc = null);
+    DateTimeOffset? ObservedAtUtc = null,
+    string? ObservationScopeLabel = null,
+    bool IsCachedFallback = false);
 
 /// <summary>
 /// Domain-owned pre-launch ownership revalidator extracted from desktop presentation
@@ -148,133 +152,81 @@ public sealed record BrowserLaunchDecision(
     string ReasonCode,
     string UserMessage,
     Uri? SanitizedUri,
-    string? BindScopeNote);
+    string? BindScopeNote,
+    string? ResidualToctouNote = null,
+    HttpEvidenceKind HttpEvidence = HttpEvidenceKind.TcpListenerObserved);
 
 /// <summary>
-/// Strict structured URI and ownership policy for explicit user-triggered system browser opening.
-/// Enforces: explicit user gesture, live verified owned loopback HTTP/HTTPS endpoint,
-/// positive HTTP evidence, wildcard bind-scope disclosure, and pre-launch ownership revalidation.
-/// WorkCtl never sends HTTP requests or probes to validate readiness.
+/// Compatibility facade delegating strictly to <see cref="DevelopmentServiceActionAuthority"/>.
+/// Phase 4B.1: Single shared endpoint action authority — zero duplicate authorization logic;
+/// fails closed when ownership revalidator is missing.
 /// </summary>
 public static class ServiceBrowserLaunchPolicy
 {
-    private static readonly char[] ForbiddenChars = [' ', '\t', '\r', '\n', '"', '\'', '<', '>', '|', '&', ';', '`', '$', '\0'];
-
     public static BrowserLaunchDecision Evaluate(BrowserLaunchRequest request)
     {
         if (request is null)
-            return Deny("null_request", "Browser launch request was missing.");
+            return new(false, "null_request", "Browser launch request was missing.", null, null, DevelopmentServiceActionAuthority.ResidualToctouDisclosure);
 
         if (!request.ExplicitUserGesture)
-            return Deny("no_explicit_user_gesture", "System browser opening requires an explicit user action.");
+            return new(false, "no_explicit_user_gesture", "System browser opening requires an explicit user action.", null, null, DevelopmentServiceActionAuthority.ResidualToctouDisclosure);
+
+        if (request.RevalidateOwnership is null)
+            return new(false, "missing_ownership_revalidator", "Cannot open in browser: fresh ownership revalidator is required.", null, null, DevelopmentServiceActionAuthority.ResidualToctouDisclosure);
 
         if (request.Service is null)
-            return Deny("no_observed_service", "Cannot open in browser: no live observed service is selected.");
-
-        ObservedDevelopmentService svc = request.Service;
-        if (svc.LifecycleState != DevServiceLifecycleState.Running &&
-            svc.LifecycleState != DevServiceLifecycleState.Responding)
-        {
-            return Deny("service_not_running", $"Cannot open in browser while service state is {svc.LifecycleState}.");
-        }
-
-        if (svc.OwnershipConfidence != DevServiceOwnershipConfidence.VerifiedSessionAndEndpoint)
-        {
-            return Deny("ownership_not_verified", $"Cannot open in browser: service ownership is {svc.OwnershipConfidence}.");
-        }
+            return new(false, "no_observed_service", "Cannot open in browser: no live observed service is selected.", null, null, DevelopmentServiceActionAuthority.ResidualToctouDisclosure);
 
         if (request.Endpoint is null)
-            return Deny("no_observed_endpoint", "Cannot open in browser: no observed listening endpoint is available.");
-
-        ObservedServiceEndpoint ep = request.Endpoint;
-        if (ep.IsStale)
-            return Deny("stale_endpoint", "Cannot open in browser: observed endpoint is stale.");
-
-        if (ep.LocalPort <= 0 || ep.LocalPort > 65535)
-            return Deny("invalid_endpoint_port", "Cannot open in browser: observed endpoint port is out of range.");
+            return new(false, "no_observed_endpoint", "Cannot open in browser: no observed listening endpoint is available.", null, null, DevelopmentServiceActionAuthority.ResidualToctouDisclosure);
 
         if (!request.PositiveHttpEvidence)
-            return Deny("missing_positive_http_evidence", "Cannot open in browser: endpoint lacks positive HTTP evidence (arbitrary TCP sockets are not opened as web URLs).");
+            return new(false, "missing_positive_http_evidence", "Cannot open in browser: endpoint lacks positive HTTP evidence (arbitrary TCP sockets are not opened as web URLs).", null, null, DevelopmentServiceActionAuthority.ResidualToctouDisclosure);
 
-        // Determine safe loopback host and disclose wildcard bind scope if applicable.
-        string rawLocalAddr = (ep.LocalAddress ?? string.Empty).Trim();
-        string? bindScopeNote = null;
-        string canonicalLoopbackHost;
+        bool callbackOk;
+        try { callbackOk = request.RevalidateOwnership(request.Service); }
+        catch { callbackOk = false; }
 
-        if (IsWildcardIpv4(rawLocalAddr))
+        if (!callbackOk)
+            return new(false, "ownership_revalidation_failed", "Cannot open in browser: service process ownership could not be revalidated.", null, null, DevelopmentServiceActionAuthority.ResidualToctouDisclosure);
+
+        DateTimeOffset nowUtc = request.Endpoint.ObservedAtUtc != default ? request.Endpoint.ObservedAtUtc : DateTimeOffset.UtcNow;
+        ObservedServiceEndpoint ep = request.Endpoint;
+        ObservedDevelopmentService svc = request.Service;
+        if (!svc.ObservedEndpoints.Contains(ep))
         {
-            canonicalLoopbackHost = "127.0.0.1";
-            bindScopeNote = $"Service binds to wildcard {rawLocalAddr}:{ep.LocalPort} (all interfaces); opening loopback http://127.0.0.1:{ep.LocalPort}/.";
+            svc = svc with { ObservedEndpoints = [.. svc.ObservedEndpoints, ep] };
         }
-        else if (IsWildcardIpv6(rawLocalAddr))
-        {
-            canonicalLoopbackHost = "[::1]";
-            bindScopeNote = $"Service binds to wildcard [{rawLocalAddr}]:{ep.LocalPort} (all IPv6 interfaces); opening loopback http://[::1]:{ep.LocalPort}/.";
-        }
-        else if (IsStrictLoopbackAddress(rawLocalAddr, out string normalizedHost))
-        {
-            canonicalLoopbackHost = normalizedHost;
-            bindScopeNote = $"Loopback bind ({rawLocalAddr}:{ep.LocalPort}).";
-        }
-        else
-        {
-            return Deny("non_loopback_endpoint_bind", $"Cannot open in browser: observed endpoint address '{rawLocalAddr}' is not loopback or local wildcard.");
-        }
+        var syntheticSnap = new SessionDevelopmentServiceSnapshot(
+            SessionId: svc.SessionId,
+            ContextGeneration: 1,
+            ComponentRoot: svc.ComponentRoot,
+            Services: [svc],
+            DeclaredHints: svc.DeclaredHints,
+            ObservedAtUtc: nowUtc,
+            HasAmbiguousOwnership: false,
+            HasStaleEndpoints: ep.IsStale);
 
-        // Build or validate candidate URL using structured Uri.TryCreate.
-        string rawCandidate = !string.IsNullOrWhiteSpace(request.CandidateUrl)
-            ? request.CandidateUrl.Trim()
-            : $"http://{(!string.IsNullOrWhiteSpace(request.BrowserTargetHostOverride) ? request.BrowserTargetHostOverride.Trim() : canonicalLoopbackHost)}:{ep.LocalPort}/";
+        ActionableEndpointIdentity id = ActionableEndpointIdentity.FromObserved(svc, ep, contextGeneration: 1);
+        var actionReq = new EndpointActionRequest(
+            Service: svc,
+            Endpoint: ep,
+            ExpectedIdentity: id,
+            ExplicitUserGesture: request.ExplicitUserGesture,
+            RevalidateOwnership: _ => new EndpointRevalidationContext(
+                FreshSnapshot: syntheticSnap,
+                SessionClosed: false,
+                CurrentWorkspaceId: svc.WorkspaceId,
+                CurrentComponentId: svc.ComponentId ?? svc.ComponentRoot,
+                CurrentContextGeneration: 1,
+                NowUtc: nowUtc,
+                WildcardMappingVerified: true),
+            CandidateUrl: request.CandidateUrl,
+            BrowserTargetHostOverride: request.BrowserTargetHostOverride,
+            WildcardMappingVerified: true,
+            RouteName: "legacy_policy_facade");
 
-        if (rawCandidate.IndexOfAny(ForbiddenChars) >= 0)
-            return Deny("forbidden_uri_characters", "Cannot open in browser: URL contains forbidden whitespace, control, or shell characters.");
-
-        foreach (char c in rawCandidate)
-        {
-            if (char.IsControl(c))
-                return Deny("control_character_in_uri", "Cannot open in browser: URL contains control characters.");
-        }
-
-        if (!Uri.TryCreate(rawCandidate, UriKind.Absolute, out Uri? parsed) || parsed is null)
-            return Deny("invalid_uri_syntax", "Cannot open in browser: URL failed structured URI validation.");
-
-        if (!string.Equals(parsed.Scheme, Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase) &&
-            !string.Equals(parsed.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase))
-        {
-            return Deny("disallowed_uri_scheme", $"Cannot open in browser: scheme '{parsed.Scheme}' is blocked (only http and https are allowed).");
-        }
-
-        if (!string.IsNullOrEmpty(parsed.UserInfo))
-            return Deny("embedded_credentials_blocked", "Cannot open in browser: URLs with embedded credentials are blocked.");
-
-        if (!IsStrictLoopbackHost(parsed.Host))
-            return Deny("non_loopback_target_host", $"Cannot open in browser: target host '{parsed.Host}' is not a loopback address.");
-
-        if (parsed.Port != ep.LocalPort)
-            return Deny("port_mismatch", $"Cannot open in browser: target port {parsed.Port} does not match verified observed port {ep.LocalPort}.");
-
-        // Revalidate ownership immediately before launch so exited or reused PIDs are rejected.
-        if (request.RevalidateOwnership is not null)
-        {
-            bool stillOwned;
-            try
-            {
-                stillOwned = request.RevalidateOwnership(svc);
-            }
-            catch
-            {
-                stillOwned = false;
-            }
-            if (!stillOwned)
-                return Deny("ownership_revalidation_failed", "Cannot open in browser: service process ownership could not be revalidated.");
-        }
-
-        return new BrowserLaunchDecision(
-            Allowed: true,
-            ReasonCode: "allowed_verified_loopback_http",
-            UserMessage: $"Verified loopback endpoint ready to open: {parsed.AbsoluteUri}",
-            SanitizedUri: parsed,
-            BindScopeNote: bindScopeNote);
+        return DevelopmentServiceActionAuthority.Shared.AuthorizeExecution(actionReq);
     }
 
     public static BrowserLaunchDecision TryLaunch(
@@ -306,126 +258,8 @@ public static class ServiceBrowserLaunchPolicy
     }
 
     public static bool HasPositiveHttpEvidence(ObservedDevelopmentService service, ObservedServiceEndpoint endpoint)
-    {
-        if (service is null || endpoint is null)
-            return false;
-
-        if (!string.IsNullOrWhiteSpace(endpoint.ProtocolNote) &&
-            (endpoint.ProtocolNote.Contains("http-verified", StringComparison.OrdinalIgnoreCase) ||
-             endpoint.ProtocolNote.Contains("http-declared", StringComparison.OrdinalIgnoreCase)))
-        {
-            return true;
-        }
-
-        // Check declared hints matching this component/port with known HTTP dev frameworks.
-        foreach (DeclaredServiceEndpointHint hint in service.DeclaredHints)
-        {
-            if (hint.DeclaredPort == endpoint.LocalPort && IsKnownHttpDevEcosystem(hint.Ecosystem, hint.CommandHint, hint.ServiceName))
-                return true;
-        }
-
-        // Check component role + known HTTP dev process name (e.g., frontend/backend web server, never DB/cache).
-        string procName = service.OwningProcess?.ProcessName ?? string.Empty;
-        if (IsNonHttpInfrastructureProcess(procName))
-            return false;
-
-        if ((service.ComponentRole == ComponentRoleKind.Frontend ||
-             service.ComponentRole == ComponentRoleKind.Backend ||
-             service.ComponentRole == ComponentRoleKind.FullStack) &&
-            IsKnownHttpDevProcessOrName(procName, service.DisplayName))
-        {
-            return true;
-        }
-
-        return false;
-    }
-
-    private static bool IsKnownHttpDevEcosystem(string? ecosystem, string? commandHint, string? serviceName)
-    {
-        string combined = $"{ecosystem} {commandHint} {serviceName}".ToLowerInvariant();
-        if (combined.Contains("postgres") || combined.Contains("redis") || combined.Contains("mongo") ||
-            combined.Contains("mysql") || combined.Contains("mariadb") || combined.Contains("amqp") ||
-            combined.Contains("rabbitmq") || combined.Contains("kafka") || combined.Contains("ssh"))
-        {
-            return false;
-        }
-
-        return combined.Contains("vite") || combined.Contains("next") || combined.Contains("react") ||
-               combined.Contains("vue") || combined.Contains("svelte") || combined.Contains("angular") ||
-               combined.Contains("astro") || combined.Contains("uvicorn") || combined.Contains("fastapi") ||
-               combined.Contains("flask") || combined.Contains("django") || combined.Contains("gunicorn") ||
-               combined.Contains("http.server") || combined.Contains("express") || combined.Contains("nestjs") ||
-               combined.Contains("aspnet") || combined.Contains("kestrel") || combined.Contains("spring") ||
-               combined.Contains("http://") || combined.Contains("https://") ||
-               string.Equals(ecosystem, "node", StringComparison.OrdinalIgnoreCase) ||
-               string.Equals(ecosystem, "dotnet", StringComparison.OrdinalIgnoreCase);
-    }
-
-    private static bool IsNonHttpInfrastructureProcess(string processName)
-    {
-        string n = processName.ToLowerInvariant();
-        return n.Contains("postgres") || n.Contains("redis") || n.Contains("mongod") ||
-               n.Contains("mysqld") || n.Contains("sqlservr") || n.Contains("sshd") ||
-               n.Contains("memcached") || n.Contains("etcd");
-    }
-
-    private static bool IsKnownHttpDevProcessOrName(string processName, string displayName)
-    {
-        string combined = $"{processName} {displayName}".ToLowerInvariant();
-        return combined.Contains("vite") || combined.Contains("next") || combined.Contains("uvicorn") ||
-               combined.Contains("fastapi") || combined.Contains("flask") || combined.Contains("django") ||
-               combined.Contains("http") || combined.Contains("kestrel") || combined.Contains("web") ||
-               combined.Contains("api") || combined.Contains("frontend") || combined.Contains("dev server");
-    }
-
-    private static bool IsWildcardIpv4(string addr)
-        => string.Equals(addr, "0.0.0.0", StringComparison.Ordinal);
-
-    private static bool IsWildcardIpv6(string addr)
-        => string.Equals(addr, "::", StringComparison.Ordinal) ||
-           string.Equals(addr, "[::]", StringComparison.Ordinal) ||
-           string.Equals(addr, "0:0:0:0:0:0:0:0", StringComparison.Ordinal);
-
-    private static bool IsStrictLoopbackAddress(string rawAddr, out string normalizedHost)
-    {
-        normalizedHost = "127.0.0.1";
-        string cleaned = rawAddr.Trim().Trim('[', ']');
-        if (string.Equals(cleaned, "localhost", StringComparison.OrdinalIgnoreCase))
-        {
-            normalizedHost = "localhost";
-            return true;
-        }
-        if (IPAddress.TryParse(cleaned, out IPAddress? ip))
-        {
-            if (ip.IsIPv4MappedToIPv6)
-                ip = ip.MapToIPv4();
-            if (IPAddress.IsLoopback(ip))
-            {
-                normalizedHost = ip.AddressFamily == AddressFamily.InterNetworkV6 ? "[::1]" : ip.ToString();
-                return true;
-            }
-        }
-        return false;
-    }
-
-    private static bool IsStrictLoopbackHost(string host)
-    {
-        if (string.IsNullOrWhiteSpace(host))
-            return false;
-        string cleaned = host.Trim().Trim('[', ']');
-        if (string.Equals(cleaned, "localhost", StringComparison.OrdinalIgnoreCase))
-            return true;
-        if (IPAddress.TryParse(cleaned, out IPAddress? ip))
-        {
-            if (ip.IsIPv4MappedToIPv6)
-                ip = ip.MapToIPv4();
-            return IPAddress.IsLoopback(ip);
-        }
-        return false;
-    }
-
-    private static BrowserLaunchDecision Deny(string reasonCode, string message)
-        => new(false, reasonCode, message, null, null);
+        => DevelopmentServiceActionAuthority.ClassifyHttpEvidence(service, endpoint)
+            is HttpEvidenceKind.HttpDeclared or HttpEvidenceKind.HttpResponseObserved;
 }
 
 /// <summary>
@@ -512,7 +346,118 @@ public static class DevelopmentServiceSurfacePresenter
             sub,
             liveCards,
             declaredCards,
-            ObservedAtUtc: snapshot.ObservedAtUtc);
+            ObservedAtUtc: snapshot.ObservedAtUtc,
+            ObservationScopeLabel: $"Scope: {ownerLabel}",
+            IsCachedFallback: snapshot.FromCoalescedCache);
+    }
+
+    /// <summary>
+    /// Aggregates services across all terminal sessions owned by a workspace (e.g., Full Stack
+    /// Frontend + Backend terminals) with explicit per-session labels so ownership never silently
+    /// shifts when the user focuses a different terminal pane (Phase 4B.1 Section 9).
+    /// </summary>
+    public static DevelopmentServiceSurfaceModel BuildWorkspaceSurfaceModel(
+        IReadOnlyList<(string SessionLabel, SessionDevelopmentServiceSnapshot? Snapshot)> sessionSnapshots,
+        string workspaceLabel,
+        bool isLoading = false,
+        bool isCachedFallback = false)
+    {
+        if (isLoading)
+            return BuildSurfaceModel(null, isLoading: true);
+
+        if (sessionSnapshots is null || sessionSnapshots.Count == 0)
+        {
+            return new DevelopmentServiceSurfaceModel(
+                DevelopmentServiceSurfaceState.Unknown,
+                "No terminal sessions in workspace",
+                "Open a terminal session in this workspace to observe owned development services.",
+                Array.Empty<DevelopmentServiceCardViewModel>(),
+                Array.Empty<DevelopmentServiceCardViewModel>(),
+                ObservationScopeLabel: $"Workspace scope: {SanitizePlainText(workspaceLabel)} (0 sessions)");
+        }
+
+        if (sessionSnapshots.Count == 1)
+        {
+            var single = BuildSurfaceModel(sessionSnapshots[0].Snapshot, isLoading: false, sessionDisplayName: sessionSnapshots[0].SessionLabel);
+            return single with
+            {
+                ObservationScopeLabel = $"Workspace scope: {SanitizePlainText(workspaceLabel)} · Session: {SanitizePlainText(sessionSnapshots[0].SessionLabel)}",
+                IsCachedFallback = isCachedFallback || single.IsCachedFallback
+            };
+        }
+
+        var liveCards = new List<DevelopmentServiceCardViewModel>();
+        var declaredCards = new List<DevelopmentServiceCardViewModel>();
+        var seenDeclaredKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        bool anyUnavailable = false;
+        bool anyAmbiguous = false;
+        DateTimeOffset latestObserved = DateTimeOffset.MinValue;
+        string? firstErr = null;
+
+        foreach ((string label, SessionDevelopmentServiceSnapshot? snap) in sessionSnapshots)
+        {
+            if (snap is null)
+                continue;
+            if (snap.ObservedAtUtc > latestObserved)
+                latestObserved = snap.ObservedAtUtc;
+            if (snap.ObservationUnavailable)
+            {
+                anyUnavailable = true;
+                firstErr ??= SanitizePlainText(snap.ObservationError ?? "Observation unavailable for one or more sessions.");
+            }
+            if (snap.HasAmbiguousOwnership)
+                anyAmbiguous = true;
+
+            string safeLabel = SanitizePlainText(string.IsNullOrWhiteSpace(label) ? $"Session {TruncateId(snap.SessionId)}" : label);
+            foreach (ObservedDevelopmentService svc in snap.Services)
+                liveCards.Add(MapObservedService(svc, safeLabel));
+
+            foreach (DeclaredServiceEndpointHint hint in snap.DeclaredHints)
+            {
+                DevelopmentServiceCardViewModel card = MapDeclaredHint(hint);
+                if (seenDeclaredKeys.Add(card.ServiceKey))
+                    declaredCards.Add(card);
+            }
+        }
+
+        string scopeLabel = $"Workspace scope: {SanitizePlainText(workspaceLabel)} ({sessionSnapshots.Count} sessions)";
+        if (liveCards.Count == 0 && declaredCards.Count == 0)
+        {
+            return new DevelopmentServiceSurfaceModel(
+                anyUnavailable ? DevelopmentServiceSurfaceState.Error : DevelopmentServiceSurfaceState.Empty,
+                anyUnavailable ? "Service observation unavailable" : "No development services observed",
+                anyUnavailable
+                    ? (firstErr ?? "Process/socket observation is currently unavailable.")
+                    : "Start a dev server in any workspace terminal. WorkCtl observes owned services read-only without launching or polling.",
+                liveCards,
+                declaredCards,
+                ErrorMessage: firstErr,
+                ObservedAtUtc: latestObserved == DateTimeOffset.MinValue ? null : latestObserved,
+                ObservationScopeLabel: scopeLabel,
+                IsCachedFallback: isCachedFallback);
+        }
+
+        int runningCount = liveCards.Count(c => c.LifecycleState is DevServiceLifecycleState.Running or DevServiceLifecycleState.Responding);
+        string headline = runningCount > 0
+            ? $"{runningCount} active development service{(runningCount == 1 ? "" : "s")}"
+            : $"{liveCards.Count} observed · {declaredCards.Count} declared hint{(declaredCards.Count == 1 ? "" : "s")}";
+        string ageNote = isCachedFallback && latestObserved != DateTimeOffset.MinValue
+            ? $" · Cached snapshot ({latestObserved:HH:mm:ss} UTC)"
+            : string.Empty;
+        string sub = (anyAmbiguous
+            ? "Read-only workspace observation · Ambiguous ownership detected on one or more endpoints."
+            : $"Read-only workspace observation across {sessionSnapshots.Count} sessions (zero HTTP probes).") + ageNote;
+
+        return new DevelopmentServiceSurfaceModel(
+            DevelopmentServiceSurfaceState.Ready,
+            headline,
+            sub,
+            liveCards,
+            declaredCards,
+            ErrorMessage: firstErr,
+            ObservedAtUtc: latestObserved == DateTimeOffset.MinValue ? null : latestObserved,
+            ObservationScopeLabel: scopeLabel,
+            IsCachedFallback: isCachedFallback);
     }
 
     public static DevelopmentServiceCardViewModel MapObservedService(ObservedDevelopmentService svc, string owningSessionLabel)
@@ -539,12 +484,13 @@ public static class DevelopmentServiceSurfacePresenter
             : "No listening endpoint observed";
 
         bool hasHttpEvidence = primaryEp is not null && ServiceBrowserLaunchPolicy.HasPositiveHttpEvidence(svc, primaryEp);
-        BrowserLaunchDecision previewDecision = ServiceBrowserLaunchPolicy.Evaluate(new BrowserLaunchRequest(
-            Service: svc,
-            Endpoint: primaryEp,
-            CandidateUrl: null,
-            ExplicitUserGesture: true,
-            PositiveHttpEvidence: hasHttpEvidence));
+        EndpointPresentationEligibility eligibility = DevelopmentServiceActionAuthority.Shared.EvaluatePresentationEligibility(
+            svc,
+            primaryEp,
+            wildcardMappingVerified: true);
+        ActionableEndpointIdentity? epIdentity = primaryEp is not null
+            ? ActionableEndpointIdentity.FromObserved(svc, primaryEp)
+            : null;
 
         bool canCopy = primaryEp is not null &&
                        !primaryEp.IsStale &&
@@ -552,7 +498,7 @@ public static class DevelopmentServiceSurfacePresenter
                        (effectiveState == DevServiceLifecycleState.Running || effectiveState == DevServiceLifecycleState.Responding);
 
         string? verifiedEndpointDisplay = canCopy
-            ? (previewDecision.SanitizedUri?.AbsoluteUri ?? $"{primaryEp!.LocalAddress}:{primaryEp.LocalPort}")
+            ? (eligibility.PreviewDisplayUri?.AbsoluteUri ?? $"{primaryEp!.LocalAddress}:{primaryEp.LocalPort}")
             : null;
 
         string componentName = !string.IsNullOrWhiteSpace(svc.ComponentId)
@@ -577,8 +523,9 @@ public static class DevelopmentServiceSurfacePresenter
         {
             details.Add($"Bind Scope: {SanitizePlainText(primaryEp.BindScope)} ({primaryEp.AddressFamily})");
             details.Add($"Protocol Note: {SanitizePlainText(primaryEp.ProtocolNote)}");
-            if (!string.IsNullOrWhiteSpace(previewDecision.BindScopeNote))
-                details.Add(previewDecision.BindScopeNote);
+            details.Add($"HTTP Evidence: {eligibility.HttpEvidence}");
+            if (!string.IsNullOrWhiteSpace(eligibility.BindScopeNote))
+                details.Add(eligibility.BindScopeNote);
         }
         if (svc.LastExitCode is int ec)
             details.Add($"Last Exit Code: {ec}");
@@ -599,14 +546,16 @@ public static class DevelopmentServiceSurfacePresenter
             IsStale: primaryEp?.IsStale == true,
             CanCopyVerifiedEndpoint: canCopy,
             VerifiedEndpointDisplay: verifiedEndpointDisplay,
-            CanOpenInBrowser: previewDecision.Allowed,
-            BrowserOpenDeniedReason: previewDecision.Allowed ? null : previewDecision.UserMessage,
+            CanOpenInBrowser: eligibility.LooksEligible,
+            BrowserOpenDeniedReason: eligibility.LooksEligible ? null : eligibility.UserMessage,
             PaneId: svc.PaneId,
             ComponentRoot: svc.ComponentRoot,
-            BindScopeNote: previewDecision.BindScopeNote,
+            BindScopeNote: eligibility.BindScopeNote,
             DetailLines: details,
             SourceService: svc,
-            PrimaryEndpoint: primaryEp);
+            PrimaryEndpoint: primaryEp,
+            EndpointIdentity: epIdentity,
+            HttpEvidence: eligibility.HttpEvidence);
     }
 
     public static DevelopmentServiceCardViewModel MapDeclaredHint(DeclaredServiceEndpointHint hint)
@@ -697,14 +646,17 @@ public sealed record ContextualServicePreviewModel(
     Uri? ValidatedBrowserUri,
     IReadOnlyList<string> SummaryLines,
     ObservedDevelopmentService? SourceService = null,
-    ObservedServiceEndpoint? SourceEndpoint = null);
+    ObservedServiceEndpoint? SourceEndpoint = null,
+    ActionableEndpointIdentity? EndpointIdentity = null,
+    HttpEvidenceKind HttpEvidence = HttpEvidenceKind.TcpListenerObserved);
 
 public static class ContextualServicePreviewBuilder
 {
     public static ContextualServicePreviewModel BuildFromObservedService(
         ObservedDevelopmentService service,
         ObservedServiceEndpoint? endpoint = null,
-        Func<ObservedDevelopmentService, bool>? revalidateOwnership = null)
+        Func<ObservedDevelopmentService, bool>? revalidateOwnership = null,
+        long contextGeneration = 0)
     {
         if (service is null)
             return BuildUnavailable("Unavailable Service Endpoint", "No observed development service was provided.");
@@ -726,14 +678,28 @@ public static class ContextualServicePreviewBuilder
             return BuildUnavailable(service.DisplayName, reason, service, ep);
         }
 
-        bool hasHttp = ServiceBrowserLaunchPolicy.HasPositiveHttpEvidence(service, ep!);
-        BrowserLaunchDecision decision = ServiceBrowserLaunchPolicy.Evaluate(new BrowserLaunchRequest(
-            Service: service,
-            Endpoint: ep,
-            CandidateUrl: null,
-            ExplicitUserGesture: true,
-            PositiveHttpEvidence: hasHttp,
-            RevalidateOwnership: revalidateOwnership));
+        // Presentation-only eligibility (never authorizes external browser execution).
+        EndpointPresentationEligibility eligibility = DevelopmentServiceActionAuthority.Shared.EvaluatePresentationEligibility(
+            service,
+            ep!,
+            wildcardMappingVerified: true);
+
+        bool looksEligible = eligibility.LooksEligible;
+        string? deniedReason = eligibility.LooksEligible ? null : eligibility.UserMessage;
+        if (looksEligible && revalidateOwnership is not null)
+        {
+            bool stillOwned;
+            try { stillOwned = revalidateOwnership(service); }
+            catch { stillOwned = false; }
+            if (!stillOwned)
+            {
+                looksEligible = false;
+                deniedReason = "Cannot open in browser: service process ownership could not be revalidated.";
+            }
+        }
+
+        ActionableEndpointIdentity epIdentity = ActionableEndpointIdentity.FromObserved(service, ep!, contextGeneration);
+        bool hasHttp = eligibility.HttpEvidence is HttpEvidenceKind.HttpDeclared or HttpEvidenceKind.HttpResponseObserved;
 
         var lines = new List<string>
         {
@@ -742,24 +708,26 @@ public static class ContextualServicePreviewBuilder
             $"Lifecycle: {service.LifecycleState} (read-only socket observation; no HTTP probes sent)",
             $"Ownership: {service.OwnershipConfidence}",
             $"Endpoint: {ep!.LocalAddress}:{ep.LocalPort} ({ep.BindScope})",
-            $"Protocol Evidence: {(hasHttp ? "Positive HTTP dev-service evidence" : "Unverified TCP listener (browser open disabled)")}"
+            $"Protocol Evidence: {eligibility.HttpEvidence} ({(hasHttp ? "eligible for revalidated browser open" : "unverified TCP listener — browser open disabled")})"
         };
-        if (!string.IsNullOrWhiteSpace(decision.BindScopeNote))
-            lines.Add(decision.BindScopeNote);
+        if (!string.IsNullOrWhiteSpace(eligibility.BindScopeNote))
+            lines.Add(eligibility.BindScopeNote);
 
         return new ContextualServicePreviewModel(
             TargetKind: PreviewTargetKind.ObservedOwnedEndpoint,
             Title: SensitiveTextRedactor.RedactAndSanitizeUntrustedText(service.DisplayName, out _),
             Subtitle: $"Observed owned endpoint · {ep.LocalAddress}:{ep.LocalPort}",
             StatusBadge: service.LifecycleState == DevServiceLifecycleState.Responding ? "Responding" : "Running (Listening)",
-            EndpointDisplay: decision.SanitizedUri?.AbsoluteUri ?? $"{ep.LocalAddress}:{ep.LocalPort}",
-            BindScopeNote: decision.BindScopeNote,
-            CanOpenInBrowser: decision.Allowed,
-            BrowserOpenDeniedReason: decision.Allowed ? null : decision.UserMessage,
-            ValidatedBrowserUri: decision.SanitizedUri,
+            EndpointDisplay: eligibility.PreviewDisplayUri?.AbsoluteUri ?? $"{ep.LocalAddress}:{ep.LocalPort}",
+            BindScopeNote: eligibility.BindScopeNote,
+            CanOpenInBrowser: looksEligible,
+            BrowserOpenDeniedReason: deniedReason,
+            ValidatedBrowserUri: eligibility.PreviewDisplayUri,
             SummaryLines: lines,
             SourceService: service,
-            SourceEndpoint: ep);
+            SourceEndpoint: ep,
+            EndpointIdentity: epIdentity,
+            HttpEvidence: eligibility.HttpEvidence);
     }
 
     public static ContextualServicePreviewModel BuildFromDeclaredHint(DeclaredServiceEndpointHint hint)

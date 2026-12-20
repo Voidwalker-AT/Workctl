@@ -19,9 +19,12 @@ public sealed class DevelopmentServicesPaneControl : UserControl
     private readonly TextBlock _statusBanner;
     private readonly StackPanel _listHost;
     private readonly ISystemBrowserLauncher _browserLauncher;
+    private readonly IEndpointActionAuthority _actionAuthority;
 
     private DevelopmentServiceSurfaceModel _currentModel = DevelopmentServiceSurfacePresenter.BuildSurfaceModel(null);
     private Func<ObservedDevelopmentService, bool>? _revalidateOwnership;
+    private Func<ActionableEndpointIdentity, CancellationToken, Task<EndpointRevalidationContext>>? _revalidateEndpointAsync;
+    private CancellationTokenSource? _actionCts;
 
     public event Action? RefreshRequested;
     public event Action<string>? FocusTerminalPaneRequested;
@@ -31,9 +34,12 @@ public sealed class DevelopmentServicesPaneControl : UserControl
 
     public DevelopmentServiceSurfaceModel CurrentModel => _currentModel;
 
-    public DevelopmentServicesPaneControl(ISystemBrowserLauncher? browserLauncher = null)
+    public DevelopmentServicesPaneControl(
+        ISystemBrowserLauncher? browserLauncher = null,
+        IEndpointActionAuthority? actionAuthority = null)
     {
         _browserLauncher = browserLauncher ?? new ShellExecuteSystemBrowserLauncher();
+        _actionAuthority = actionAuthority ?? DevelopmentServiceActionAuthority.Shared;
 
         var root = new Grid();
         root.SetResourceReference(Panel.BackgroundProperty, "SurfacePanelBrush");
@@ -123,6 +129,20 @@ public sealed class DevelopmentServicesPaneControl : UserControl
         _revalidateOwnership = revalidator;
     }
 
+    public void ConfigureEndpointRevalidator(
+        Func<ActionableEndpointIdentity, CancellationToken, Task<EndpointRevalidationContext>>? revalidatorAsync)
+    {
+        _revalidateEndpointAsync = revalidatorAsync;
+    }
+
+    public void DisposeLifecycle()
+    {
+        CancellationTokenSource? cts = Interlocked.Exchange(ref _actionCts, null);
+        try { cts?.Cancel(); cts?.Dispose(); } catch { }
+        _revalidateEndpointAsync = null;
+        _revalidateOwnership = null;
+    }
+
     public void ShowLoading()
     {
         RenderModel(DevelopmentServiceSurfacePresenter.BuildSurfaceModel(null, isLoading: true));
@@ -133,11 +153,25 @@ public sealed class DevelopmentServicesPaneControl : UserControl
         RenderModel(DevelopmentServiceSurfacePresenter.BuildSurfaceModel(snapshot, isLoading: false, sessionDisplayName: sessionDisplayName));
     }
 
+    public void UpdateWorkspaceSnapshots(
+        IReadOnlyList<(string SessionLabel, SessionDevelopmentServiceSnapshot? Snapshot)> sessionSnapshots,
+        string workspaceLabel,
+        bool isCachedFallback = false)
+    {
+        RenderModel(DevelopmentServiceSurfacePresenter.BuildWorkspaceSurfaceModel(
+            sessionSnapshots,
+            workspaceLabel,
+            isLoading: false,
+            isCachedFallback: isCachedFallback));
+    }
+
     public void RenderModel(DevelopmentServiceSurfaceModel model)
     {
         _currentModel = model ?? DevelopmentServiceSurfacePresenter.BuildSurfaceModel(null);
         _headlineText.Text = _currentModel.Headline;
-        _subheadlineText.Text = _currentModel.Subheadline;
+        _subheadlineText.Text = string.IsNullOrWhiteSpace(_currentModel.ObservationScopeLabel)
+            ? _currentModel.Subheadline
+            : $"{_currentModel.ObservationScopeLabel} · {_currentModel.Subheadline}";
         _listHost.Children.Clear();
 
         if (_currentModel.State is DevelopmentServiceSurfaceState.Empty or DevelopmentServiceSurfaceState.Loading or DevelopmentServiceSurfaceState.Unknown)
@@ -362,19 +396,41 @@ public sealed class DevelopmentServicesPaneControl : UserControl
         return border;
     }
 
-    private void TryOpenInSystemBrowser(DevelopmentServiceCardViewModel card)
+    private async void TryOpenInSystemBrowser(DevelopmentServiceCardViewModel card)
     {
-        BrowserLaunchDecision decision = ServiceBrowserLaunchPolicy.TryLaunch(
-            new BrowserLaunchRequest(
-                Service: card.SourceService,
-                Endpoint: card.PrimaryEndpoint,
-                CandidateUrl: null,
-                ExplicitUserGesture: true,
-                PositiveHttpEvidence: card.HasPositiveHttpEvidence,
-                RevalidateOwnership: _revalidateOwnership),
-            _browserLauncher,
-            out bool launched,
-            out string? launchError);
+        if (_revalidateEndpointAsync is null)
+        {
+            // Fail closed through shared authority (zero launches when revalidator is missing)
+            BrowserLaunchDecision denied = _actionAuthority.TryExecuteBrowserLaunch(
+                new EndpointActionRequest(
+                    Service: card.SourceService,
+                    Endpoint: card.PrimaryEndpoint,
+                    ExpectedIdentity: card.EndpointIdentity,
+                    ExplicitUserGesture: true,
+                    RevalidateOwnership: null,
+                    RouteName: "services_pane"),
+                _browserLauncher,
+                out _,
+                out _);
+            PublishStatus(denied.UserMessage);
+            return;
+        }
+
+        CancellationTokenSource nextCts = new();
+        CancellationTokenSource? prevCts = Interlocked.Exchange(ref _actionCts, nextCts);
+        try { prevCts?.Cancel(); prevCts?.Dispose(); } catch { }
+
+        (BrowserLaunchDecision decision, bool launched, string? launchError) =
+            await _actionAuthority.TryExecuteBrowserLaunchAsync(
+                service: card.SourceService,
+                endpoint: card.PrimaryEndpoint,
+                expectedIdentity: card.EndpointIdentity,
+                explicitUserGesture: true,
+                revalidateAsync: _revalidateEndpointAsync,
+                launcher: _browserLauncher,
+                wildcardMappingVerified: true,
+                routeName: "services_pane",
+                cancellationToken: nextCts.Token).ConfigureAwait(true);
 
         if (launched && decision.Allowed)
         {

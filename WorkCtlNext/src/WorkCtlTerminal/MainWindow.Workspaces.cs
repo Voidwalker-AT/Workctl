@@ -855,33 +855,208 @@ public partial class MainWindow
     private SurfacePaneRuntime CreateDevelopmentServicesPaneRuntime(WorkspaceTabState ws, WorkspacePaneDescriptor pane)
     {
         string capturedWorkspaceId = ws.WorkspaceId;
-        var servicesControl = new DevelopmentServicesPaneControl();
+        var servicesControl = new DevelopmentServicesPaneControl(actionAuthority: DevelopmentServiceActionAuthority.Shared);
+        CancellationTokenSource? refreshCts = null;
+        int disposedFlag = 0;
 
-        void RefreshObservedServices()
+        WorkspaceTabState? ResolveWorkspace() =>
+            _workspaceEngine.Workspaces.FirstOrDefault(w => string.Equals(w.WorkspaceId, capturedWorkspaceId, StringComparison.OrdinalIgnoreCase));
+
+        long ResolveContextGeneration()
         {
-            TerminalPaneRuntime? preferredTerm = GetPreferredTerminalForWorkspace(capturedWorkspaceId);
-            if (preferredTerm is null)
-            {
-                servicesControl.UpdateSnapshot(null);
-                return;
-            }
-            SessionDevelopmentServiceSnapshot? snap = _services.DevelopmentServiceObserver.TryGetCached(preferredTerm.SessionId);
-            servicesControl.UpdateSnapshot(snap, preferredTerm.Label);
+            WorkspaceTabState? currentWs = ResolveWorkspace();
+            return currentWs is not null && currentWs.ContextGeneration > 0 ? currentWs.ContextGeneration : 1;
         }
 
-        servicesControl.ConfigureOwnershipRevalidator(svc =>
+        Task<SessionDevelopmentServiceSnapshot> ObserveTerminalLiveAsync(TerminalPaneRuntime term, bool forceRefresh, CancellationToken ct)
         {
-            TerminalPaneRuntime? preferredTerm = GetPreferredTerminalForWorkspace(capturedWorkspaceId);
-            if (preferredTerm is null)
-                return false;
-            SessionDevelopmentServiceSnapshot? latest = _services.DevelopmentServiceObserver.TryGetCached(preferredTerm.SessionId);
-            return DevelopmentServiceOwnershipRevalidator.IsStillOwned(svc, latest, preferredTerm.Session.HasExited);
-        });
+            long ctxGen = ResolveContextGeneration();
+            string? cwd = term.CurrentWorkingDirectory;
+            int launcherPid = term.Session.ProcessId;
+            long launcherTicks = term.Session.ProcessCreationTimeUtcTicks;
+            bool exited = term.Session.HasExited;
+            return Task.Run(() =>
+            {
+                ct.ThrowIfCancellationRequested();
+                return _services.DevelopmentServiceObserver.ObserveSession(
+                    sessionId: term.SessionId,
+                    paneId: term.PaneId,
+                    workspaceId: term.WorkspaceId,
+                    contextGeneration: ctxGen,
+                    activeComponentId: null,
+                    activeComponentRoot: cwd,
+                    activeComponentRole: ComponentRoleKind.Unknown,
+                    launcherPid: launcherPid,
+                    launcherCreationTimeUtcTicks: launcherTicks,
+                    shellPid: null,
+                    shellCreationTimeUtcTicks: 0,
+                    sessionExited: exited,
+                    declaredHints: null,
+                    forceRefresh: forceRefresh);
+            }, ct);
+        }
 
-        servicesControl.RefreshRequested += RefreshObservedServices;
-        servicesControl.FocusTerminalPaneRequested += targetPaneId =>
+        async Task<EndpointRevalidationContext> RevalidateEndpointAsync(ActionableEndpointIdentity endpoint, CancellationToken ct)
         {
-            WorkspaceTabState? targetWs = _workspaceEngine.Workspaces.FirstOrDefault(w => string.Equals(w.WorkspaceId, capturedWorkspaceId, StringComparison.OrdinalIgnoreCase));
+            long currentGen = ResolveContextGeneration();
+            if (Volatile.Read(ref disposedFlag) != 0)
+            {
+                return new EndpointRevalidationContext(
+                    FreshSnapshot: null,
+                    SessionClosed: true,
+                    CurrentWorkspaceId: capturedWorkspaceId,
+                    CurrentComponentId: endpoint.ComponentId,
+                    CurrentContextGeneration: currentGen,
+                    NowUtc: DateTimeOffset.UtcNow,
+                    ObservationUnavailable: true);
+            }
+
+            IReadOnlyList<TerminalPaneRuntime> wsTerminals = _paneRegistry.GetTerminalsInWorkspace(capturedWorkspaceId);
+            TerminalPaneRuntime? owningTerm = wsTerminals.FirstOrDefault(t =>
+                string.Equals(t.SessionId, endpoint.SessionId, StringComparison.OrdinalIgnoreCase));
+
+            if (owningTerm is null || owningTerm.Session.HasExited)
+            {
+                return new EndpointRevalidationContext(
+                    FreshSnapshot: null,
+                    SessionClosed: true,
+                    CurrentWorkspaceId: capturedWorkspaceId,
+                    CurrentComponentId: endpoint.ComponentId,
+                    CurrentContextGeneration: currentGen,
+                    NowUtc: DateTimeOffset.UtcNow,
+                    ObservationUnavailable: false);
+            }
+
+            using var boundedCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            boundedCts.CancelAfter(TimeSpan.FromSeconds(4));
+            try
+            {
+                SessionDevelopmentServiceSnapshot fresh = await ObserveTerminalLiveAsync(owningTerm, forceRefresh: true, boundedCts.Token).ConfigureAwait(false);
+                return new EndpointRevalidationContext(
+                    FreshSnapshot: fresh,
+                    SessionClosed: owningTerm.Session.HasExited,
+                    CurrentWorkspaceId: capturedWorkspaceId,
+                    CurrentComponentId: owningTerm.CurrentWorkingDirectory ?? endpoint.ComponentId,
+                    CurrentContextGeneration: ResolveContextGeneration(),
+                    NowUtc: DateTimeOffset.UtcNow,
+                    ObservationUnavailable: false,
+                    WildcardMappingVerified: true);
+            }
+            catch
+            {
+                return new EndpointRevalidationContext(
+                    FreshSnapshot: null,
+                    SessionClosed: owningTerm.Session.HasExited,
+                    CurrentWorkspaceId: capturedWorkspaceId,
+                    CurrentComponentId: owningTerm.CurrentWorkingDirectory ?? endpoint.ComponentId,
+                    CurrentContextGeneration: ResolveContextGeneration(),
+                    NowUtc: DateTimeOffset.UtcNow,
+                    ObservationUnavailable: true);
+            }
+        }
+
+        void InvalidateStaleServicePreviews(IReadOnlyList<(string SessionLabel, SessionDevelopmentServiceSnapshot? Snapshot)> freshSnapshots)
+        {
+            WorkspaceTabState? targetWs = ResolveWorkspace();
+            if (targetWs is null) return;
+            foreach (WorkspacePaneDescriptor tab in DynamicWorkspaceEngine.EnumerateGroups(targetWs.Root).SelectMany(g => g.Tabs))
+            {
+                if (tab.PaneType != WorkspacePaneType.VisualPreview) continue;
+                if (!_paneRegistry.TryGet(tab.PaneId, out IPaneRuntime? rt) ||
+                    rt is not SurfacePaneRuntime { PreviewControl: { } previewCtrl })
+                    continue;
+                ContextualServicePreviewModel? currentPreview = previewCtrl.CurrentServicePreview;
+                if (currentPreview is null) continue;
+                ActionableEndpointIdentity? id = currentPreview.EndpointIdentity;
+                if (id is null)
+                {
+                    previewCtrl.InvalidateServiceEndpointPreview("Preview endpoint identity unavailable after refresh.");
+                    continue;
+                }
+                bool stillOwned = freshSnapshots.Any(s =>
+                    s.Snapshot is not null &&
+                    string.Equals(s.Snapshot.SessionId, id.SessionId, StringComparison.OrdinalIgnoreCase) &&
+                    s.Snapshot.Services.Any(svc =>
+                        svc.LifecycleState is DevServiceLifecycleState.Running or DevServiceLifecycleState.Starting &&
+                        svc.ObservedEndpoints.Any(ep =>
+                            ep.LocalPort == id.LocalPort &&
+                            ep.OwningPid == id.ProcessPid &&
+                            ep.OwningProcessCreationUtcTicks == id.ProcessCreationUtcTicks)));
+                if (!stillOwned)
+                {
+                    previewCtrl.InvalidateServiceEndpointPreview("Observed service stopped or is no longer owned by this workspace session.");
+                }
+            }
+        }
+
+        async void RefreshObservedServicesAsync(bool forceRefresh)
+        {
+            if (Volatile.Read(ref disposedFlag) != 0) return;
+
+            CancellationTokenSource? prior = Interlocked.Exchange(ref refreshCts, new CancellationTokenSource(TimeSpan.FromSeconds(5)));
+            if (prior is not null)
+            {
+                try { prior.Cancel(); } catch { }
+                prior.Dispose();
+            }
+            CancellationToken ct = refreshCts!.Token;
+
+            List<TerminalPaneRuntime> terminals = _paneRegistry.GetTerminalsInWorkspace(capturedWorkspaceId).ToList();
+            if (terminals.Count == 0)
+            {
+                var empty = Array.Empty<(string SessionLabel, SessionDevelopmentServiceSnapshot? Snapshot)>();
+                servicesControl.UpdateWorkspaceSnapshots(
+                    empty,
+                    workspaceLabel: $"Workspace {capturedWorkspaceId} (0 terminal sessions)",
+                    isCachedFallback: false);
+                InvalidateStaleServicePreviews(empty);
+                return;
+            }
+
+            try
+            {
+                var results = new List<(string SessionLabel, SessionDevelopmentServiceSnapshot? Snapshot)>(terminals.Count);
+                foreach (TerminalPaneRuntime term in terminals)
+                {
+                    if (ct.IsCancellationRequested || Volatile.Read(ref disposedFlag) != 0) return;
+                    SessionDevelopmentServiceSnapshot snap = await ObserveTerminalLiveAsync(term, forceRefresh, ct).ConfigureAwait(true);
+                    results.Add((term.Label, snap));
+                }
+
+                if (ct.IsCancellationRequested || Volatile.Read(ref disposedFlag) != 0) return;
+                string workspaceLabel = terminals.Count == 1
+                    ? $"Workspace scope · 1 session ({terminals[0].Label})"
+                    : $"Workspace scope · {terminals.Count} sessions";
+                servicesControl.UpdateWorkspaceSnapshots(results, workspaceLabel, isCachedFallback: false);
+                InvalidateStaleServicePreviews(results);
+            }
+            catch (OperationCanceledException)
+            {
+                // Superseded by newer refresh or pane disposal.
+            }
+            catch (Exception ex)
+            {
+                if (Volatile.Read(ref disposedFlag) != 0) return;
+                var cached = new List<(string SessionLabel, SessionDevelopmentServiceSnapshot? Snapshot)>();
+                foreach (TerminalPaneRuntime term in terminals)
+                {
+                    SessionDevelopmentServiceSnapshot? c = _services.DevelopmentServiceObserver.TryGetCached(term.SessionId);
+                    if (c is not null) cached.Add((term.Label, c));
+                }
+                servicesControl.UpdateWorkspaceSnapshots(
+                    cached,
+                    workspaceLabel: $"Workspace scope · cached fallback ({terminals.Count} sessions)",
+                    isCachedFallback: true);
+                StatusText.Text = $"Service observation refresh degraded: {ex.Message}";
+            }
+        }
+
+        servicesControl.ConfigureEndpointRevalidator(RevalidateEndpointAsync);
+
+        Action onRefresh = () => RefreshObservedServicesAsync(forceRefresh: true);
+        Action<string> onFocusPane = targetPaneId =>
+        {
+            WorkspaceTabState? targetWs = ResolveWorkspace();
             if (targetWs is null) return;
             (PaneTabGroup? grp, _) = _workspaceEngine.FindPaneById(targetWs, targetPaneId);
             if (grp is not null)
@@ -890,39 +1065,117 @@ public partial class MainWindow
                 FocusPaneGroup(grp.GroupId);
             }
         };
-        servicesControl.RevealComponentRootRequested += componentRoot =>
+        Action<string> onRevealRoot = componentRoot =>
         {
-            if (Directory.Exists(componentRoot))
+            if (string.IsNullOrWhiteSpace(componentRoot) || !Directory.Exists(componentRoot))
             {
-                ToggleFilesOverlay();
-                StatusText.Text = $"Revealed component root: {componentRoot}";
+                StatusText.Text = $"Reveal unavailable: component root does not exist ({componentRoot}).";
+                return;
             }
+            if (_activeModule != _filesSurface.SurfaceId || ModuleOverlay.Visibility != Visibility.Visible)
+            {
+                BeginSurfaceHost(_filesSurface, "Project-aware Explorer · ProtectedPathPolicy · Recycle Bin delete");
+            }
+            string authorityRoot = Directory.Exists(_config.WorkspaceRoot) ? _config.WorkspaceRoot : componentRoot;
+            _ = _sharedWorkspaceContext.EnsureAuthorityReadyAsync(_effectiveSettings.Workspace, authorityRoot);
+            _currentFileBrowserDir = componentRoot;
+            _filesSurface.NavigateTo(componentRoot, pushHistory: true);
+            _filesSurface.FocusFilter();
+            StatusText.Text = $"Revealed component root in Files Explorer: {componentRoot}";
         };
-        servicesControl.PreviewServiceRequested += previewModel =>
+        Action<ContextualServicePreviewModel> onPreviewService = previewModel =>
         {
-            WorkspaceTabState? targetWs = _workspaceEngine.Workspaces.FirstOrDefault(w => string.Equals(w.WorkspaceId, capturedWorkspaceId, StringComparison.OrdinalIgnoreCase));
-            if (targetWs is null) return;
-            WorkspacePaneDescriptor? existingPreview = DynamicWorkspaceEngine.EnumerateGroups(targetWs.Root)
+            WorkspaceTabState? targetWs = ResolveWorkspace();
+            if (targetWs is null)
+            {
+                StatusText.Text = "Preview unavailable: workspace no longer exists.";
+                return;
+            }
+
+            WorkspacePaneDescriptor? targetPreviewPane = DynamicWorkspaceEngine.EnumerateGroups(targetWs.Root)
                 .SelectMany(g => g.Tabs)
                 .FirstOrDefault(t => t.PaneType == WorkspacePaneType.VisualPreview);
-            if (existingPreview is not null &&
-                _paneRegistry.TryGet(existingPreview.PaneId, out IPaneRuntime? rt) &&
-                rt is SurfacePaneRuntime { PreviewControl: not null } previewSurface)
+
+            if (targetPreviewPane is null)
             {
-                previewSurface.PreviewControl.ShowServiceEndpointPreview(previewModel);
-                (PaneTabGroup? pGrp, _) = _workspaceEngine.FindPaneById(targetWs, existingPreview.PaneId);
+                string? sourceRoot = previewModel.SourceService?.ComponentRoot;
+                string? workingDir = !string.IsNullOrWhiteSpace(sourceRoot) && Directory.Exists(sourceRoot)
+                    ? sourceRoot
+                    : ResolveWorkspaceRootForPane(capturedWorkspaceId);
+                WorkspaceOperationResult splitRes = _workspaceEngine.SplitActiveGroup(
+                    targetWs,
+                    SplitOrientation.Vertical,
+                    WorkspacePaneType.VisualPreview,
+                    workingDirectory: workingDir);
+                if (!splitRes.Succeeded || string.IsNullOrWhiteSpace(splitRes.AffectedPaneId))
+                {
+                    splitRes = _workspaceEngine.AddInternalTab(
+                        targetWs,
+                        targetWs.ActiveGroupId,
+                        WorkspacePaneType.VisualPreview,
+                        title: "Preview",
+                        workingDirectory: workingDir);
+                }
+                if (!splitRes.Succeeded || string.IsNullOrWhiteSpace(splitRes.AffectedPaneId))
+                {
+                    StatusText.Text = $"Preview unavailable: {splitRes.Message ?? "could not open Visual Preview pane."}";
+                    return;
+                }
+                SyncActiveWorkspaceView(focusActivePane: false);
+                (_, targetPreviewPane) = _workspaceEngine.FindPaneById(targetWs, splitRes.AffectedPaneId);
+            }
+
+            if (targetPreviewPane is not null &&
+                _paneRegistry.TryGet(targetPreviewPane.PaneId, out IPaneRuntime? rt) &&
+                rt is SurfacePaneRuntime { PreviewControl: { } previewCtrl })
+            {
+                previewCtrl.ShowServiceEndpointPreview(
+                    previewModel,
+                    revalidateEndpointAsync: RevalidateEndpointAsync,
+                    actionAuthority: DevelopmentServiceActionAuthority.Shared);
+                (PaneTabGroup? pGrp, _) = _workspaceEngine.FindPaneById(targetWs, targetPreviewPane.PaneId);
                 if (pGrp is not null)
-                    SelectInternalTab(pGrp.GroupId, existingPreview.PaneId);
+                {
+                    SelectInternalTab(pGrp.GroupId, targetPreviewPane.PaneId);
+                    FocusPaneGroup(pGrp.GroupId);
+                }
+                StatusText.Text = $"Opened Preview pane for {previewModel.Title} ({previewModel.EndpointDisplay}).";
             }
             else
             {
-                StatusText.Text = $"{previewModel.Title}: {previewModel.EndpointDisplay} ({previewModel.StatusBadge})";
+                StatusText.Text = "Preview unavailable: Visual Preview pane runtime could not be attached.";
             }
         };
-        servicesControl.StatusMessagePublished += msg => StatusText.Text = msg;
+        Action<string> onStatus = msg => StatusText.Text = msg;
 
-        RefreshObservedServices();
-        var runtime = new SurfacePaneRuntime(pane.PaneId, ws.WorkspaceId, WorkspacePaneType.DevelopmentServices, servicesControl);
+        servicesControl.RefreshRequested += onRefresh;
+        servicesControl.FocusTerminalPaneRequested += onFocusPane;
+        servicesControl.RevealComponentRootRequested += onRevealRoot;
+        servicesControl.PreviewServiceRequested += onPreviewService;
+        servicesControl.StatusMessagePublished += onStatus;
+
+        RefreshObservedServicesAsync(forceRefresh: false);
+        var runtime = new SurfacePaneRuntime(
+            pane.PaneId,
+            ws.WorkspaceId,
+            WorkspacePaneType.DevelopmentServices,
+            servicesControl,
+            onDispose: () =>
+            {
+                Interlocked.Exchange(ref disposedFlag, 1);
+                CancellationTokenSource? cts = Interlocked.Exchange(ref refreshCts, null);
+                if (cts is not null)
+                {
+                    try { cts.Cancel(); } catch { }
+                    cts.Dispose();
+                }
+                servicesControl.RefreshRequested -= onRefresh;
+                servicesControl.FocusTerminalPaneRequested -= onFocusPane;
+                servicesControl.RevealComponentRootRequested -= onRevealRoot;
+                servicesControl.PreviewServiceRequested -= onPreviewService;
+                servicesControl.StatusMessagePublished -= onStatus;
+                servicesControl.DisposeLifecycle();
+            });
         _paneRegistry.Register(runtime);
         return runtime;
     }
