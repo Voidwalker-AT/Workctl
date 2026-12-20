@@ -47,7 +47,7 @@ public sealed class R82A2Phase4BDevelopmentServicesTests
     {
         var proc = new ProcessIdentityKey(4242, 638900000000000000L, processName, $@"C:\tools\{processName}.exe", 1000);
         IReadOnlyList<ObservedServiceEndpoint> eps = includeEndpoint
-            ? [new ObservedServiceEndpoint(localAddr, localPort, localAddr.Contains(':') ? "IPv6" : "IPv4", localAddr is "0.0.0.0" or "::" ? "Wildcard" : "Loopback", 4242, proc.CreationTimeUtcTicks, DateTimeOffset.UtcNow, isStale, protocolNote)]
+            ? [new ObservedServiceEndpoint(localAddr, localPort, localAddr.Contains(':') ? "IPv6" : "IPv4", localAddr is "0.0.0.0" or "::" ? "Wildcard" : "Loopback", 4242, proc.CreationTimeUtcTicks, DateTimeOffset.UtcNow, isStale, protocolNote, WildcardLoopbackVerified: localAddr is "0.0.0.0" or "::")]
             : Array.Empty<ObservedServiceEndpoint>();
 
         return new ObservedDevelopmentService(
@@ -72,6 +72,36 @@ public sealed class R82A2Phase4BDevelopmentServicesTests
             StatusSummary: $"{displayName} ({state})");
     }
 
+    private static Func<ActionableEndpointIdentity, EndpointRevalidationContext> MakeFreshReval(
+        ObservedDevelopmentService svc,
+        ObservedServiceEndpoint? epOverride = null,
+        bool sessionClosed = false)
+    {
+        return _ =>
+        {
+            ObservedDevelopmentService effectiveSvc = epOverride is not null && !svc.ObservedEndpoints.Contains(epOverride)
+                ? svc with { ObservedEndpoints = [epOverride] }
+                : svc;
+            DateTimeOffset now = DateTimeOffset.UtcNow;
+            var snap = new SessionDevelopmentServiceSnapshot(
+                SessionId: effectiveSvc.SessionId,
+                ContextGeneration: 1,
+                ComponentRoot: effectiveSvc.ComponentRoot,
+                Services: [effectiveSvc],
+                DeclaredHints: effectiveSvc.DeclaredHints,
+                ObservedAtUtc: now,
+                HasAmbiguousOwnership: false,
+                HasStaleEndpoints: effectiveSvc.ObservedEndpoints.Any(e => e.IsStale));
+            return new EndpointRevalidationContext(
+                FreshSnapshot: snap,
+                SessionClosed: sessionClosed,
+                CurrentWorkspaceId: effectiveSvc.WorkspaceId,
+                CurrentComponentId: effectiveSvc.ComponentId ?? effectiveSvc.ComponentRoot,
+                CurrentContextGeneration: 1,
+                NowUtc: now);
+        };
+    }
+
     // =========================================================================
     // BR01 - BR22: Controlled System Browser Launch Policy & Seam Verification
     // =========================================================================
@@ -82,7 +112,7 @@ public sealed class R82A2Phase4BDevelopmentServicesTests
         var launcher = new RecordingBrowserLauncher();
         ObservedDevelopmentService svc = MakeObservedService(localAddr: "127.0.0.1", localPort: 5173);
         BrowserLaunchDecision dec = ServiceBrowserLaunchPolicy.TryLaunch(
-            new BrowserLaunchRequest(svc, svc.ObservedEndpoints[0], null, ExplicitUserGesture: true, PositiveHttpEvidence: true, RevalidateOwnership: _ => true),
+            new BrowserLaunchRequest(svc, svc.ObservedEndpoints[0], null, ExplicitUserGesture: true, PositiveHttpEvidence: true, RevalidateOwnership: _ => true, RevalidateContext: MakeFreshReval(svc)),
             launcher, out bool launched, out string? err);
 
         Assert.True(dec.Allowed);
@@ -98,7 +128,7 @@ public sealed class R82A2Phase4BDevelopmentServicesTests
         var launcher = new RecordingBrowserLauncher();
         ObservedDevelopmentService svc = MakeObservedService(localAddr: "::1", localPort: 8000);
         BrowserLaunchDecision dec = ServiceBrowserLaunchPolicy.TryLaunch(
-            new BrowserLaunchRequest(svc, svc.ObservedEndpoints[0], null, true, true, _ => true),
+            new BrowserLaunchRequest(svc, svc.ObservedEndpoints[0], null, true, true, _ => true, RevalidateContext: MakeFreshReval(svc)),
             launcher, out bool launched, out _);
 
         Assert.True(dec.Allowed);
@@ -113,7 +143,7 @@ public sealed class R82A2Phase4BDevelopmentServicesTests
         var launcher = new RecordingBrowserLauncher();
         ObservedDevelopmentService svc = MakeObservedService(localAddr: "0.0.0.0", localPort: 3000);
         BrowserLaunchDecision dec = ServiceBrowserLaunchPolicy.TryLaunch(
-            new BrowserLaunchRequest(svc, svc.ObservedEndpoints[0], null, true, true, _ => true),
+            new BrowserLaunchRequest(svc, svc.ObservedEndpoints[0], null, true, true, _ => true, RevalidateContext: MakeFreshReval(svc)),
             launcher, out bool launched, out _);
 
         Assert.True(dec.Allowed);
@@ -129,7 +159,7 @@ public sealed class R82A2Phase4BDevelopmentServicesTests
         var launcher = new RecordingBrowserLauncher();
         ObservedDevelopmentService svc = MakeObservedService(localAddr: "::", localPort: 8080);
         BrowserLaunchDecision dec = ServiceBrowserLaunchPolicy.TryLaunch(
-            new BrowserLaunchRequest(svc, svc.ObservedEndpoints[0], null, true, true, _ => true),
+            new BrowserLaunchRequest(svc, svc.ObservedEndpoints[0], null, true, true, _ => true, RevalidateContext: MakeFreshReval(svc)),
             launcher, out bool launched, out _);
 
         Assert.True(dec.Allowed);
@@ -151,7 +181,7 @@ public sealed class R82A2Phase4BDevelopmentServicesTests
                 new DeclaredServiceEndpointHint("kestrel-https", "launchSettings.json", @"E:\FakeProject\backend", 5001, "127.0.0.1", "dotnet", "https://127.0.0.1:5001")
             });
         BrowserLaunchDecision dec = ServiceBrowserLaunchPolicy.TryLaunch(
-            new BrowserLaunchRequest(svc, svc.ObservedEndpoints[0], "https://127.0.0.1:5001/", true, true, _ => true),
+            new BrowserLaunchRequest(svc, svc.ObservedEndpoints[0], "https://127.0.0.1:5001/", true, true, _ => true, RevalidateContext: MakeFreshReval(svc)),
             launcher, out bool launched, out _);
 
         Assert.True(dec.Allowed);
@@ -177,7 +207,7 @@ public sealed class R82A2Phase4BDevelopmentServicesTests
         var launcher = new RecordingBrowserLauncher();
         ObservedDevelopmentService svc = MakeObservedService(localAddr: "127.0.0.1", localPort: 5173);
         BrowserLaunchDecision dec = ServiceBrowserLaunchPolicy.TryLaunch(
-            new BrowserLaunchRequest(svc, svc.ObservedEndpoints[0], badUrl, true, true, _ => true),
+            new BrowserLaunchRequest(svc, svc.ObservedEndpoints[0], badUrl, true, true, _ => true, RevalidateContext: MakeFreshReval(svc)),
             launcher, out bool launched, out _);
 
         Assert.False(dec.Allowed);
@@ -231,7 +261,7 @@ public sealed class R82A2Phase4BDevelopmentServicesTests
         var launcher = new RecordingBrowserLauncher();
         ObservedDevelopmentService svc = MakeObservedService(ownership: confidence);
         BrowserLaunchDecision dec = ServiceBrowserLaunchPolicy.TryLaunch(
-            new BrowserLaunchRequest(svc, svc.ObservedEndpoints[0], null, true, true, RevalidateOwnership: _ => true),
+            new BrowserLaunchRequest(svc, svc.ObservedEndpoints[0], null, true, true, RevalidateOwnership: _ => true, RevalidateContext: MakeFreshReval(svc)),
             launcher, out bool launched, out _);
 
         Assert.False(dec.Allowed);
@@ -250,7 +280,7 @@ public sealed class R82A2Phase4BDevelopmentServicesTests
         var launcher = new RecordingBrowserLauncher();
         ObservedDevelopmentService svc = MakeObservedService(state: state);
         BrowserLaunchDecision dec = ServiceBrowserLaunchPolicy.TryLaunch(
-            new BrowserLaunchRequest(svc, svc.ObservedEndpoints[0], null, true, true, RevalidateOwnership: _ => true),
+            new BrowserLaunchRequest(svc, svc.ObservedEndpoints[0], null, true, true, RevalidateOwnership: _ => true, RevalidateContext: MakeFreshReval(svc)),
             launcher, out bool launched, out _);
 
         Assert.False(dec.Allowed);
@@ -265,7 +295,7 @@ public sealed class R82A2Phase4BDevelopmentServicesTests
         var launcher = new RecordingBrowserLauncher();
         ObservedDevelopmentService svc = MakeObservedService(isStale: true);
         BrowserLaunchDecision dec = ServiceBrowserLaunchPolicy.TryLaunch(
-            new BrowserLaunchRequest(svc, svc.ObservedEndpoints[0], null, true, true, RevalidateOwnership: _ => true),
+            new BrowserLaunchRequest(svc, svc.ObservedEndpoints[0], null, true, true, RevalidateOwnership: _ => true, RevalidateContext: MakeFreshReval(svc)),
             launcher, out bool launched, out _);
 
         Assert.False(dec.Allowed);
@@ -280,7 +310,7 @@ public sealed class R82A2Phase4BDevelopmentServicesTests
         var launcher = new RecordingBrowserLauncher();
         ObservedDevelopmentService svc = MakeObservedService();
         BrowserLaunchDecision dec = ServiceBrowserLaunchPolicy.TryLaunch(
-            new BrowserLaunchRequest(svc, svc.ObservedEndpoints[0], null, true, true, RevalidateOwnership: _ => false),
+            new BrowserLaunchRequest(svc, svc.ObservedEndpoints[0], null, true, true, RevalidateOwnership: _ => false, RevalidateContext: MakeFreshReval(svc)),
             launcher, out bool launched, out _);
 
         Assert.False(dec.Allowed);
@@ -486,7 +516,7 @@ public sealed class R82A2Phase4BDevelopmentServicesTests
 
             var launcher = new RecordingBrowserLauncher();
             BrowserLaunchDecision dec = ServiceBrowserLaunchPolicy.TryLaunch(
-                new BrowserLaunchRequest(svc, svc.ObservedEndpoints[0], null, gesture, positiveHttp, _ => revalidate),
+                new BrowserLaunchRequest(svc, svc.ObservedEndpoints[0], null, gesture, positiveHttp, _ => revalidate, RevalidateContext: MakeFreshReval(svc)),
                 launcher, out bool launched, out _);
 
             bool shouldAllow =
@@ -527,30 +557,34 @@ public sealed class R82A2Phase4BDevelopmentServicesTests
         ObservedServiceEndpoint ep = valid.ObservedEndpoints[0];
 
         // Baseline valid
-        Assert.True(ServiceBrowserLaunchPolicy.Evaluate(new BrowserLaunchRequest(valid, ep, null, true, true, _ => true)).Allowed);
+        Assert.True(ServiceBrowserLaunchPolicy.Evaluate(new BrowserLaunchRequest(valid, ep, null, true, true, _ => true, RevalidateContext: MakeFreshReval(valid))).Allowed);
 
         // N01: mutate gesture -> false
-        Assert.False(ServiceBrowserLaunchPolicy.Evaluate(new BrowserLaunchRequest(valid, ep, null, false, true, _ => true)).Allowed);
+        Assert.False(ServiceBrowserLaunchPolicy.Evaluate(new BrowserLaunchRequest(valid, ep, null, false, true, _ => true, RevalidateContext: MakeFreshReval(valid))).Allowed);
         // N02: mutate positiveHttp -> false
-        Assert.False(ServiceBrowserLaunchPolicy.Evaluate(new BrowserLaunchRequest(valid, ep, null, true, false, _ => true)).Allowed);
+        Assert.False(ServiceBrowserLaunchPolicy.Evaluate(new BrowserLaunchRequest(valid, ep, null, true, false, _ => true, RevalidateContext: MakeFreshReval(valid))).Allowed);
         // N03: mutate revalidation -> false
-        Assert.False(ServiceBrowserLaunchPolicy.Evaluate(new BrowserLaunchRequest(valid, ep, null, true, true, _ => false)).Allowed);
+        Assert.False(ServiceBrowserLaunchPolicy.Evaluate(new BrowserLaunchRequest(valid, ep, null, true, true, _ => false, RevalidateContext: MakeFreshReval(valid))).Allowed);
         // N04: mutate stale -> true
-        Assert.False(ServiceBrowserLaunchPolicy.Evaluate(new BrowserLaunchRequest(valid, ep with { IsStale = true }, null, true, true, _ => true)).Allowed);
+        ObservedServiceEndpoint staleEp = ep with { IsStale = true };
+        Assert.False(ServiceBrowserLaunchPolicy.Evaluate(new BrowserLaunchRequest(valid, staleEp, null, true, true, _ => true, RevalidateContext: MakeFreshReval(valid, staleEp))).Allowed);
         // N05: mutate lifecycle -> Stopped
-        Assert.False(ServiceBrowserLaunchPolicy.Evaluate(new BrowserLaunchRequest(valid with { LifecycleState = DevServiceLifecycleState.Stopped }, ep, null, true, true, _ => true)).Allowed);
+        ObservedDevelopmentService stoppedSvc = valid with { LifecycleState = DevServiceLifecycleState.Stopped };
+        Assert.False(ServiceBrowserLaunchPolicy.Evaluate(new BrowserLaunchRequest(stoppedSvc, ep, null, true, true, _ => true, RevalidateContext: MakeFreshReval(stoppedSvc))).Allowed);
         // N06: mutate ownership -> Ambiguous
-        Assert.False(ServiceBrowserLaunchPolicy.Evaluate(new BrowserLaunchRequest(valid with { OwnershipConfidence = DevServiceOwnershipConfidence.Ambiguous }, ep, null, true, true, _ => true)).Allowed);
+        ObservedDevelopmentService ambigSvc = valid with { OwnershipConfidence = DevServiceOwnershipConfidence.Ambiguous };
+        Assert.False(ServiceBrowserLaunchPolicy.Evaluate(new BrowserLaunchRequest(ambigSvc, ep, null, true, true, _ => true, RevalidateContext: MakeFreshReval(ambigSvc))).Allowed);
         // N07: mutate scheme -> file
-        Assert.False(ServiceBrowserLaunchPolicy.Evaluate(new BrowserLaunchRequest(valid, ep, "file:///C:/test.html", true, true, _ => true)).Allowed);
+        Assert.False(ServiceBrowserLaunchPolicy.Evaluate(new BrowserLaunchRequest(valid, ep, "file:///C:/test.html", true, true, _ => true, RevalidateContext: MakeFreshReval(valid))).Allowed);
         // N08: mutate host -> external
-        Assert.False(ServiceBrowserLaunchPolicy.Evaluate(new BrowserLaunchRequest(valid, ep, "http://example.com:5173/", true, true, _ => true)).Allowed);
+        Assert.False(ServiceBrowserLaunchPolicy.Evaluate(new BrowserLaunchRequest(valid, ep, "http://example.com:5173/", true, true, _ => true, RevalidateContext: MakeFreshReval(valid))).Allowed);
         // N09: mutate port -> mismatch
-        Assert.False(ServiceBrowserLaunchPolicy.Evaluate(new BrowserLaunchRequest(valid, ep, "http://127.0.0.1:5174/", true, true, _ => true)).Allowed);
+        Assert.False(ServiceBrowserLaunchPolicy.Evaluate(new BrowserLaunchRequest(valid, ep, "http://127.0.0.1:5174/", true, true, _ => true, RevalidateContext: MakeFreshReval(valid))).Allowed);
         // N10: mutate credentials -> userinfo
-        Assert.False(ServiceBrowserLaunchPolicy.Evaluate(new BrowserLaunchRequest(valid, ep, "http://u:p@127.0.0.1:5173/", true, true, _ => true)).Allowed);
+        Assert.False(ServiceBrowserLaunchPolicy.Evaluate(new BrowserLaunchRequest(valid, ep, "http://u:p@127.0.0.1:5173/", true, true, _ => true, RevalidateContext: MakeFreshReval(valid))).Allowed);
         // N11: mutate bind address -> LAN IP
-        Assert.False(ServiceBrowserLaunchPolicy.Evaluate(new BrowserLaunchRequest(valid, ep with { LocalAddress = "192.168.1.5" }, null, true, true, _ => true)).Allowed);
+        ObservedServiceEndpoint lanEp = ep with { LocalAddress = "192.168.1.5" };
+        Assert.False(ServiceBrowserLaunchPolicy.Evaluate(new BrowserLaunchRequest(valid, lanEp, null, true, true, _ => true, RevalidateContext: MakeFreshReval(valid, lanEp))).Allowed);
         // N12: mutate declared hint -> cannot open
         Assert.False(ContextualServicePreviewBuilder.BuildFromDeclaredHint(valid.DeclaredHints[0]).CanOpenInBrowser);
     }
@@ -689,7 +723,7 @@ public sealed class R82A2Phase4BDevelopmentServicesTests
 
             var launcher = new RecordingBrowserLauncher();
             BrowserLaunchDecision launchDec = ServiceBrowserLaunchPolicy.TryLaunch(
-                new BrowserLaunchRequest(nodeSvc, nodeSvc.ObservedEndpoints[0], null, true, ServiceBrowserLaunchPolicy.HasPositiveHttpEvidence(nodeSvc, nodeSvc.ObservedEndpoints[0]), _ => !nodeProc!.HasExited),
+                new BrowserLaunchRequest(nodeSvc, nodeSvc.ObservedEndpoints[0], null, true, ServiceBrowserLaunchPolicy.HasPositiveHttpEvidence(nodeSvc, nodeSvc.ObservedEndpoints[0]), _ => !nodeProc!.HasExited, RevalidateContext: MakeFreshReval(nodeSvc)),
                 launcher, out bool launched, out _);
             Assert.True(launchDec.Allowed);
             Assert.True(launched);
@@ -713,7 +747,7 @@ public sealed class R82A2Phase4BDevelopmentServicesTests
             pyProc.WaitForExit(3000);
 
             BrowserLaunchDecision postStopDec = ServiceBrowserLaunchPolicy.TryLaunch(
-                new BrowserLaunchRequest(nodeSvc, nodeSvc.ObservedEndpoints[0], null, true, true, _ => !nodeProc.HasExited),
+                new BrowserLaunchRequest(nodeSvc, nodeSvc.ObservedEndpoints[0], null, true, true, _ => !nodeProc.HasExited, RevalidateContext: MakeFreshReval(nodeSvc)),
                 launcher, out bool launchedAfterStop, out _);
             Assert.False(postStopDec.Allowed);
             Assert.False(launchedAfterStop);

@@ -40,6 +40,7 @@ public sealed class VisualPreviewPaneControl : UserControl
     private long _contextGeneration;
     private long _activeSeq;
     private CancellationTokenSource? _loadCts;
+    private CancellationTokenSource? _serviceActionCts;
     private bool _fitMode = true;
     private double _zoom = 1.0;
 
@@ -280,8 +281,20 @@ public sealed class VisualPreviewPaneControl : UserControl
             bool launched;
             string? err;
 
+            if (!ReferenceEquals(_currentServicePreview, capturedModel) ||
+                capturedModel.TargetKind != PreviewTargetKind.ObservedOwnedEndpoint)
+            {
+                feedbackText.Text = "Cannot open in browser: preview is no longer active.";
+                feedbackText.Visibility = Visibility.Visible;
+                return;
+            }
+
             if (revalidateEndpointAsync is not null)
             {
+                var actionCts = new CancellationTokenSource();
+                CancellationTokenSource? prevActionCts = Interlocked.Exchange(ref _serviceActionCts, actionCts);
+                try { prevActionCts?.Cancel(); prevActionCts?.Dispose(); } catch { }
+
                 (dec, launched, err) = await effectiveAuthority.TryExecuteBrowserLaunchAsync(
                     service: capturedModel.SourceService,
                     endpoint: capturedModel.SourceEndpoint,
@@ -289,29 +302,22 @@ public sealed class VisualPreviewPaneControl : UserControl
                     explicitUserGesture: true,
                     revalidateAsync: revalidateEndpointAsync,
                     launcher: effectiveLauncher,
-                    wildcardMappingVerified: true,
-                    routeName: "preview_pane").ConfigureAwait(true);
-            }
-            else if (revalidateOwnership is not null)
-            {
-                bool hasHttp = capturedModel.SourceService is not null &&
-                               capturedModel.SourceEndpoint is not null &&
-                               ServiceBrowserLaunchPolicy.HasPositiveHttpEvidence(capturedModel.SourceService, capturedModel.SourceEndpoint);
-                dec = ServiceBrowserLaunchPolicy.TryLaunch(
-                    new BrowserLaunchRequest(
-                        Service: capturedModel.SourceService,
-                        Endpoint: capturedModel.SourceEndpoint,
-                        CandidateUrl: null,
-                        ExplicitUserGesture: true,
-                        PositiveHttpEvidence: hasHttp,
-                        RevalidateOwnership: revalidateOwnership),
-                    effectiveLauncher,
-                    out launched,
-                    out err);
+                    wildcardMappingVerified: false,
+                    routeName: "preview_pane",
+                    cancellationToken: actionCts.Token,
+                    isContextStillValid: () =>
+                        !actionCts.IsCancellationRequested &&
+                        ReferenceEquals(_serviceActionCts, actionCts) &&
+                        ReferenceEquals(_currentServicePreview, capturedModel) &&
+                        _currentServicePreview?.TargetKind == PreviewTargetKind.ObservedOwnedEndpoint).ConfigureAwait(true);
+
+                if (!ReferenceEquals(_currentServicePreview, capturedModel))
+                    return;
             }
             else
             {
-                // Fail closed through shared authority when no fresh revalidator was supplied
+                // P1: Fail closed through shared authority when no fresh authoritative async revalidator
+                // was supplied (legacy boolean revalidateOwnership is presentation-only and never launches).
                 dec = effectiveAuthority.TryExecuteBrowserLaunch(
                     new EndpointActionRequest(
                         Service: capturedModel.SourceService,
@@ -330,7 +336,7 @@ public sealed class VisualPreviewPaneControl : UserControl
                 : (err ?? dec.UserMessage);
             feedbackText.Visibility = Visibility.Visible;
         });
-        bool hasRevalidator = revalidateEndpointAsync is not null || revalidateOwnership is not null;
+        bool hasRevalidator = revalidateEndpointAsync is not null;
         btnOpenBrowser.IsEnabled = _currentServicePreview.CanOpenInBrowser && hasRevalidator;
         if (!btnOpenBrowser.IsEnabled)
         {
@@ -412,8 +418,15 @@ public sealed class VisualPreviewPaneControl : UserControl
         Interlocked.Increment(ref _activeSeq);
         CancellationTokenSource? prevCts = Interlocked.Exchange(ref _loadCts, null);
         try { prevCts?.Cancel(); prevCts?.Dispose(); } catch { }
+        CancelPendingServiceAction();
         if (State is PreviewLifecycleState.Requested or PreviewLifecycleState.Validating or PreviewLifecycleState.Loading)
             State = PreviewLifecycleState.Cancelled;
+    }
+
+    private void CancelPendingServiceAction()
+    {
+        CancellationTokenSource? prevAction = Interlocked.Exchange(ref _serviceActionCts, null);
+        try { prevAction?.Cancel(); prevAction?.Dispose(); } catch { }
     }
 
     public Task LoadFileAsync(
@@ -444,6 +457,7 @@ public sealed class VisualPreviewPaneControl : UserControl
     /// </summary>
     public void InvalidateServiceEndpointPreview(string reason)
     {
+        CancelPendingServiceAction();
         if (_currentServicePreview is null)
             return;
 

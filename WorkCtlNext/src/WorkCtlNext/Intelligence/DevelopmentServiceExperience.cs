@@ -145,7 +145,8 @@ public sealed record BrowserLaunchRequest(
     bool ExplicitUserGesture,
     bool PositiveHttpEvidence,
     Func<ObservedDevelopmentService, bool>? RevalidateOwnership = null,
-    string? BrowserTargetHostOverride = null);
+    string? BrowserTargetHostOverride = null,
+    Func<ActionableEndpointIdentity, EndpointRevalidationContext>? RevalidateContext = null);
 
 public sealed record BrowserLaunchDecision(
     bool Allowed,
@@ -171,7 +172,7 @@ public static class ServiceBrowserLaunchPolicy
         if (!request.ExplicitUserGesture)
             return new(false, "no_explicit_user_gesture", "System browser opening requires an explicit user action.", null, null, DevelopmentServiceActionAuthority.ResidualToctouDisclosure);
 
-        if (request.RevalidateOwnership is null)
+        if (request.RevalidateOwnership is null && request.RevalidateContext is null)
             return new(false, "missing_ownership_revalidator", "Cannot open in browser: fresh ownership revalidator is required.", null, null, DevelopmentServiceActionAuthority.ResidualToctouDisclosure);
 
         if (request.Service is null)
@@ -183,47 +184,40 @@ public static class ServiceBrowserLaunchPolicy
         if (!request.PositiveHttpEvidence)
             return new(false, "missing_positive_http_evidence", "Cannot open in browser: endpoint lacks positive HTTP evidence (arbitrary TCP sockets are not opened as web URLs).", null, null, DevelopmentServiceActionAuthority.ResidualToctouDisclosure);
 
-        bool callbackOk;
-        try { callbackOk = request.RevalidateOwnership(request.Service); }
-        catch { callbackOk = false; }
-
-        if (!callbackOk)
-            return new(false, "ownership_revalidation_failed", "Cannot open in browser: service process ownership could not be revalidated.", null, null, DevelopmentServiceActionAuthority.ResidualToctouDisclosure);
-
-        DateTimeOffset nowUtc = request.Endpoint.ObservedAtUtc != default ? request.Endpoint.ObservedAtUtc : DateTimeOffset.UtcNow;
-        ObservedServiceEndpoint ep = request.Endpoint;
-        ObservedDevelopmentService svc = request.Service;
-        if (!svc.ObservedEndpoints.Contains(ep))
+        // P1: Never synthesize a fake snapshot, ObservedAtUtc, endpoint injection, or WildcardMappingVerified.
+        // A legacy boolean ownership callback alone cannot authorize browser launch; require authoritative
+        // EndpointRevalidationContext revalidation and fail closed otherwise.
+        if (request.RevalidateContext is null)
         {
-            svc = svc with { ObservedEndpoints = [.. svc.ObservedEndpoints, ep] };
+            return new(
+                false,
+                "legacy_boolean_revalidator_unsupported",
+                "Cannot open in browser: fresh authoritative snapshot revalidation is required (legacy boolean ownership callback is presentation-only).",
+                null,
+                null,
+                DevelopmentServiceActionAuthority.ResidualToctouDisclosure);
         }
-        var syntheticSnap = new SessionDevelopmentServiceSnapshot(
-            SessionId: svc.SessionId,
-            ContextGeneration: 1,
-            ComponentRoot: svc.ComponentRoot,
-            Services: [svc],
-            DeclaredHints: svc.DeclaredHints,
-            ObservedAtUtc: nowUtc,
-            HasAmbiguousOwnership: false,
-            HasStaleEndpoints: ep.IsStale);
 
-        ActionableEndpointIdentity id = ActionableEndpointIdentity.FromObserved(svc, ep, contextGeneration: 1);
+        if (request.RevalidateOwnership is not null)
+        {
+            bool callbackOk;
+            try { callbackOk = request.RevalidateOwnership(request.Service); }
+            catch { callbackOk = false; }
+
+            if (!callbackOk)
+                return new(false, "ownership_revalidation_failed", "Cannot open in browser: service process ownership could not be revalidated.", null, null, DevelopmentServiceActionAuthority.ResidualToctouDisclosure);
+        }
+
+        ActionableEndpointIdentity id = ActionableEndpointIdentity.FromObserved(request.Service, request.Endpoint);
         var actionReq = new EndpointActionRequest(
-            Service: svc,
-            Endpoint: ep,
+            Service: request.Service,
+            Endpoint: request.Endpoint,
             ExpectedIdentity: id,
             ExplicitUserGesture: request.ExplicitUserGesture,
-            RevalidateOwnership: _ => new EndpointRevalidationContext(
-                FreshSnapshot: syntheticSnap,
-                SessionClosed: false,
-                CurrentWorkspaceId: svc.WorkspaceId,
-                CurrentComponentId: svc.ComponentId ?? svc.ComponentRoot,
-                CurrentContextGeneration: 1,
-                NowUtc: nowUtc,
-                WildcardMappingVerified: true),
+            RevalidateOwnership: request.RevalidateContext,
             CandidateUrl: request.CandidateUrl,
             BrowserTargetHostOverride: request.BrowserTargetHostOverride,
-            WildcardMappingVerified: true,
+            WildcardMappingVerified: false,
             RouteName: "legacy_policy_facade");
 
         return DevelopmentServiceActionAuthority.Shared.AuthorizeExecution(actionReq);
@@ -487,7 +481,7 @@ public static class DevelopmentServiceSurfacePresenter
         EndpointPresentationEligibility eligibility = DevelopmentServiceActionAuthority.Shared.EvaluatePresentationEligibility(
             svc,
             primaryEp,
-            wildcardMappingVerified: true);
+            wildcardMappingVerified: primaryEp?.WildcardLoopbackVerified ?? false);
         ActionableEndpointIdentity? epIdentity = primaryEp is not null
             ? ActionableEndpointIdentity.FromObserved(svc, primaryEp)
             : null;
@@ -682,7 +676,7 @@ public static class ContextualServicePreviewBuilder
         EndpointPresentationEligibility eligibility = DevelopmentServiceActionAuthority.Shared.EvaluatePresentationEligibility(
             service,
             ep!,
-            wildcardMappingVerified: true);
+            wildcardMappingVerified: ep!.WildcardLoopbackVerified);
 
         bool looksEligible = eligibility.LooksEligible;
         string? deniedReason = eligibility.LooksEligible ? null : eligibility.UserMessage;

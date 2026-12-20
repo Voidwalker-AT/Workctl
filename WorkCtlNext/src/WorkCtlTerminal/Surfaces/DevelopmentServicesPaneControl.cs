@@ -428,9 +428,10 @@ public sealed class DevelopmentServicesPaneControl : UserControl
                 explicitUserGesture: true,
                 revalidateAsync: _revalidateEndpointAsync,
                 launcher: _browserLauncher,
-                wildcardMappingVerified: true,
+                wildcardMappingVerified: false,
                 routeName: "services_pane",
-                cancellationToken: nextCts.Token).ConfigureAwait(true);
+                cancellationToken: nextCts.Token,
+                isContextStillValid: () => !nextCts.IsCancellationRequested && ReferenceEquals(_actionCts, nextCts)).ConfigureAwait(true);
 
         if (launched && decision.Allowed)
         {

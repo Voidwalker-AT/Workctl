@@ -1347,13 +1347,18 @@ public sealed class R82A2Phase1DynamicIntelligenceTests
             // Live Node.js manifest mutation through production IPC pipeline (no restart)
             string nodePath = Environment.GetEnvironmentVariable("PATH") ?? string.Empty;
             registry.UpdateSessionEffectivePath("sess-alpha", alphaBin + Path.PathSeparator + nodePath);
-            await registry.RefreshPreparedSnapshotAsync("sess-alpha", discovery, cancellationToken: ct);
+            await registry.TryAwaitOrRefreshPreparedSnapshotAsync("sess-alpha", discovery, TimeSpan.FromSeconds(3), ct, minimumStage: PreparedSnapshotReadinessStage.WorkspaceEnriched);
 
             var beforeCheck = await ipc.HandleAsync(new IpcRequestEnvelope(ProtocolVersion: 1, RequestId: "m1", Command: "intelligence.complete", TargetSessionId: "sess-alpha", Arguments: new Dictionary<string, string> { ["sessionToken"] = tokA, ["buffer"] = "npm run ch", ["cursor"] = "10" }), ct);
             Assert.DoesNotContain("check", JsonSerializer.Serialize(beforeCheck.Data));
 
-            // Add "check" script to package.json
-            File.WriteAllText(Path.Combine(projNode, "package.json"), """{"scripts":{"dev":"vite","test":"vitest","check":"tsc --noEmit"}}""");
+            // Add "check" script to package.json (wait briefly if any background scan just touched the file)
+            string pkgPath = Path.Combine(projNode, "package.json");
+            for (int attempt = 0; attempt < 5; attempt++)
+            {
+                try { File.WriteAllText(pkgPath, """{"scripts":{"dev":"vite","test":"vitest","check":"tsc --noEmit"}}"""); break; }
+                catch (IOException) when (attempt < 4) { await Task.Delay(50, ct); }
+            }
             registry.FactsCache.Invalidate(projNode);
             await registry.RefreshPreparedSnapshotAsync("sess-alpha", discovery, cancellationToken: ct);
             var afterAdd = await ipc.HandleAsync(new IpcRequestEnvelope(ProtocolVersion: 1, RequestId: "m2", Command: "intelligence.complete", TargetSessionId: "sess-alpha", Arguments: new Dictionary<string, string> { ["sessionToken"] = tokA, ["buffer"] = "npm run ch", ["cursor"] = "10" }), ct);

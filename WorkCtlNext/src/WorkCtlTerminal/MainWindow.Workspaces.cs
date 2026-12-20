@@ -939,8 +939,7 @@ public partial class MainWindow
                     CurrentComponentId: owningTerm.CurrentWorkingDirectory ?? endpoint.ComponentId,
                     CurrentContextGeneration: ResolveContextGeneration(),
                     NowUtc: DateTimeOffset.UtcNow,
-                    ObservationUnavailable: false,
-                    WildcardMappingVerified: true);
+                    ObservationUnavailable: false);
             }
             catch
             {
@@ -973,15 +972,11 @@ public partial class MainWindow
                     previewCtrl.InvalidateServiceEndpointPreview("Preview endpoint identity unavailable after refresh.");
                     continue;
                 }
-                bool stillOwned = freshSnapshots.Any(s =>
-                    s.Snapshot is not null &&
-                    string.Equals(s.Snapshot.SessionId, id.SessionId, StringComparison.OrdinalIgnoreCase) &&
-                    s.Snapshot.Services.Any(svc =>
-                        svc.LifecycleState is DevServiceLifecycleState.Running or DevServiceLifecycleState.Starting &&
-                        svc.ObservedEndpoints.Any(ep =>
-                            ep.LocalPort == id.LocalPort &&
-                            ep.OwningPid == id.ProcessPid &&
-                            ep.OwningProcessCreationUtcTicks == id.ProcessCreationUtcTicks)));
+                bool stillOwned = DevelopmentServiceActionAuthority.IsEndpointIdentityStillActive(
+                    id,
+                    freshSnapshots.Select(s => s.Snapshot),
+                    expectedWorkspaceId: capturedWorkspaceId,
+                    currentContextGeneration: ResolveContextGeneration());
                 if (!stillOwned)
                 {
                     previewCtrl.InvalidateServiceEndpointPreview("Observed service stopped or is no longer owned by this workspace session.");

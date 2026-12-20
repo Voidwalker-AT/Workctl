@@ -136,7 +136,8 @@ public interface IEndpointActionAuthority
         string? browserTargetHostOverride = null,
         bool wildcardMappingVerified = false,
         string routeName = "unknown",
-        CancellationToken cancellationToken = default);
+        CancellationToken cancellationToken = default,
+        Func<bool>? isContextStillValid = null);
 }
 
 /// <summary>
@@ -195,7 +196,7 @@ public sealed class DevelopmentServiceActionAuthority : IEndpointActionAuthority
                 endpoint,
                 candidateUrl: null,
                 hostOverride: null,
-                wildcardMappingVerified: wildcardMappingVerified,
+                wildcardMappingVerified: endpoint.WildcardLoopbackVerified || wildcardMappingVerified,
                 out Uri? uri,
                 out string? bindScopeNote,
                 out string? denyCode,
@@ -295,7 +296,8 @@ public sealed class DevelopmentServiceActionAuthority : IEndpointActionAuthority
         string? browserTargetHostOverride = null,
         bool wildcardMappingVerified = false,
         string routeName = "unknown",
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        Func<bool>? isContextStillValid = null)
     {
         if (launcher is null)
             throw new ArgumentNullException(nameof(launcher));
@@ -307,6 +309,9 @@ public sealed class DevelopmentServiceActionAuthority : IEndpointActionAuthority
             return (Deny("no_observed_service", "Cannot open in browser: no live observed service is selected."), false, null);
         if (endpoint is null)
             return (Deny("no_observed_endpoint", "Cannot open in browser: no observed listening endpoint is available."), false, null);
+
+        if (cancellationToken.IsCancellationRequested || (isContextStillValid is not null && !isContextStillValid()))
+            return (Deny("revalidation_cancelled", "Browser launch cancelled before ownership revalidation."), false, null);
 
         ActionableEndpointIdentity expected = expectedIdentity
             ?? ActionableEndpointIdentity.FromObserved(service, endpoint);
@@ -331,6 +336,9 @@ public sealed class DevelopmentServiceActionAuthority : IEndpointActionAuthority
                 return (Deny("ownership_revalidation_failed", "Cannot open in browser: live ownership revalidation failed."), false, null);
             }
 
+            if (cancellationToken.IsCancellationRequested || (isContextStillValid is not null && !isContextStillValid()))
+                return (Deny("revalidation_cancelled", "Browser launch cancelled after ownership revalidation."), false, null);
+
             var req = new EndpointActionRequest(
                 Service: service,
                 Endpoint: endpoint,
@@ -339,12 +347,16 @@ public sealed class DevelopmentServiceActionAuthority : IEndpointActionAuthority
                 RevalidateOwnership: _ => reval,
                 CandidateUrl: candidateUrl,
                 BrowserTargetHostOverride: browserTargetHostOverride,
-                WildcardMappingVerified: wildcardMappingVerified || reval.WildcardMappingVerified,
+                WildcardMappingVerified: reval.WildcardMappingVerified,
                 RouteName: routeName);
 
             BrowserLaunchDecision decision = EvaluateWithRevalidation(req, expected, reval);
             if (!decision.Allowed || decision.SanitizedUri is null)
                 return (decision, false, null);
+
+            // Final pre-launch cancellation and UI/session context gate immediately before ShellExecute.
+            if (cancellationToken.IsCancellationRequested || (isContextStillValid is not null && !isContextStillValid()))
+                return (Deny("launch_cancelled_before_execution", "Browser launch cancelled immediately before external execution."), false, null);
 
             bool launched = launcher.Launch(decision.SanitizedUri, out string? launchError);
             if (!launched)
@@ -483,7 +495,10 @@ public sealed class DevelopmentServiceActionAuthority : IEndpointActionAuthority
         if (httpEvidence is not (HttpEvidenceKind.HttpDeclared or HttpEvidenceKind.HttpResponseObserved))
             return Deny("missing_positive_http_evidence", "Cannot open in browser: endpoint lacks positive HTTP evidence (arbitrary TCP sockets are not opened as web URLs).");
 
-        bool wildcardAllowed = request.WildcardMappingVerified || reval.WildcardMappingVerified;
+        // P2: Wildcard loopback mapping MUST be proven by authoritative live listener observation
+        // (no conflicting specific loopback listener on the same port/family) or explicit revalidation context;
+        // unverified caller booleans never override live observation.
+        bool wildcardAllowed = currentEp.WildcardLoopbackVerified || reval.WildcardMappingVerified;
         if (!TryBuildVerifiedDestinationUri(
                 currentSvc,
                 currentEp,
@@ -832,6 +847,98 @@ public sealed class DevelopmentServiceActionAuthority : IEndpointActionAuthority
 
     private static IPAddress NormalizeForComparison(IPAddress ip)
         => ip.IsIPv4MappedToIPv6 ? ip.MapToIPv4() : ip;
+
+    /// <summary>
+    /// Section 8 authoritative identity check for preview invalidation: verifies full endpoint identity
+    /// (workspace, session, component, service key, lifecycle Running/Responding, VerifiedSessionAndEndpoint,
+    /// PID + CreationTicks, exact normalized LocalAddress, AddressFamily, Transport, LocalPort, !IsStale,
+    /// and context generation when supplied).
+    /// </summary>
+    public static bool IsEndpointIdentityStillActive(
+        ActionableEndpointIdentity? expected,
+        IEnumerable<SessionDevelopmentServiceSnapshot?> freshSnapshots,
+        string? expectedWorkspaceId = null,
+        long? currentContextGeneration = null)
+    {
+        if (expected is null || freshSnapshots is null)
+            return false;
+
+        if (expected.ProcessPid <= 0 || expected.ProcessCreationUtcTicks <= 0 || expected.LocalPort <= 0)
+            return false;
+
+        if (!string.IsNullOrWhiteSpace(expectedWorkspaceId) &&
+            !string.IsNullOrWhiteSpace(expected.WorkspaceId) &&
+            !string.Equals(expected.WorkspaceId, expectedWorkspaceId, StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        if (currentContextGeneration is > 0 &&
+            expected.ContextGeneration > 0 &&
+            expected.ContextGeneration != currentContextGeneration.Value)
+        {
+            return false;
+        }
+
+        foreach (SessionDevelopmentServiceSnapshot? snap in freshSnapshots)
+        {
+            if (snap is null || snap.ObservationUnavailable)
+                continue;
+
+            if (!string.IsNullOrWhiteSpace(expected.SessionId) &&
+                !string.Equals(snap.SessionId, expected.SessionId, StringComparison.OrdinalIgnoreCase))
+                continue;
+
+            foreach (ObservedDevelopmentService svc in snap.Services)
+            {
+                if (!string.Equals(svc.ServiceKey, expected.ServiceKey, StringComparison.OrdinalIgnoreCase))
+                    continue;
+                if (!string.IsNullOrWhiteSpace(expected.SessionId) &&
+                    !string.Equals(svc.SessionId, expected.SessionId, StringComparison.OrdinalIgnoreCase))
+                    continue;
+                if (!string.IsNullOrWhiteSpace(expected.WorkspaceId) &&
+                    !string.IsNullOrWhiteSpace(svc.WorkspaceId) &&
+                    !string.Equals(svc.WorkspaceId, expected.WorkspaceId, StringComparison.OrdinalIgnoreCase))
+                    continue;
+
+                string svcComp = svc.ComponentId ?? svc.ComponentRoot ?? string.Empty;
+                if (!string.IsNullOrWhiteSpace(expected.ComponentId) &&
+                    !string.IsNullOrWhiteSpace(svcComp) &&
+                    !string.Equals(svcComp, expected.ComponentId, StringComparison.OrdinalIgnoreCase))
+                    continue;
+
+                if (svc.LifecycleState is not (DevServiceLifecycleState.Running or DevServiceLifecycleState.Responding))
+                    continue;
+                if (svc.OwnershipConfidence != DevServiceOwnershipConfidence.VerifiedSessionAndEndpoint)
+                    continue;
+
+                foreach (ObservedServiceEndpoint ep in svc.ObservedEndpoints)
+                {
+                    if (ep.IsStale)
+                        continue;
+                    if (ep.LocalPort != expected.LocalPort)
+                        continue;
+                    if (ep.OwningPid != expected.ProcessPid ||
+                        ep.OwningProcessCreationUtcTicks != expected.ProcessCreationUtcTicks)
+                        continue;
+                    if (!AddressesMatchExact(ep.LocalAddress, expected.LocalAddress))
+                        continue;
+                    if (!string.Equals(
+                            ActionableEndpointIdentity.NormalizeAddressFamily(ep.AddressFamily, ep.LocalAddress),
+                            expected.AddressFamily,
+                            StringComparison.OrdinalIgnoreCase))
+                        continue;
+                    string epTransport = string.IsNullOrWhiteSpace(ep.Transport) ? "tcp" : ep.Transport.Trim();
+                    if (!string.Equals(epTransport, expected.Transport, StringComparison.OrdinalIgnoreCase))
+                        continue;
+
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
 
     private static bool AddressesMatchExact(string? a, string? b)
     {

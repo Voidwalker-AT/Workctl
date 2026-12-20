@@ -1055,13 +1055,9 @@ public sealed class SessionIntelligenceRegistry
         _sessionOverlays.TryRemove(key, out _);
         if (normalized is not null && updatedSnapshot is not null && _defaultDiscovery is { } defaultDiscovery)
         {
-            if (SingleFlightWorkerHookForTests is null)
-            {
-                // Stage 1 (Progressive Initialization): Publish verified ProviderReady snapshot immediately
-                // (zero subprocesses, bounded to session EffectivePath) so cold provider completions succeed
-                // immediately while Stage 2/3 component + manifest discovery runs asynchronously off the hot path.
-                TryPublishProviderReadySnapshot(entry, updatedSnapshot, defaultDiscovery, ttl: null);
-            }
+            // Section 9: Never perform synchronous filesystem PATH scanning on the caller/WPF UI thread.
+            // Dispatch progressive Stage 1 (ProviderReady) + Stage 2/3 (WorkspaceEnriched) off-thread via
+            // the single-flight background refresh queue.
             RequestBackgroundPreparedSnapshotRefresh(key, defaultDiscovery, warmProviders: false);
         }
         return true;
@@ -1507,7 +1503,8 @@ public sealed class SessionIntelligenceRegistry
             PreparedCompletionSnapshot? built = await refreshTask.WaitAsync(waitCts.Token).ConfigureAwait(false);
             if (built is not null &&
                 TryGetPreparedSnapshot(live.SessionId, live.ContextGeneration, out PreparedCompletionSnapshot? verified) &&
-                verified is not null)
+                verified is not null &&
+                verified.ReadinessStage >= minimumStage)
             {
                 return (verified, IntelligenceSnapshotStatus.Ready);
             }
@@ -1515,10 +1512,11 @@ public sealed class SessionIntelligenceRegistry
         }
         catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
         {
-            // Bounded wait budget elapsed; if Stage 1 (ProviderReady) was already published for this
-            // generation, consume it while Stage 2/3 workspace enrichment continues in background.
+            // Bounded wait budget elapsed; only consume a staged snapshot if it satisfies the requested minimumStage.
+            // Manifest-dependent requests (WorkspaceEnriched) must NEVER report Ready from a ProviderReady-only snapshot.
             if (TryGetPreparedSnapshot(live.SessionId, live.ContextGeneration, out PreparedCompletionSnapshot? staged) &&
-                staged is not null)
+                staged is not null &&
+                staged.ReadinessStage >= minimumStage)
             {
                 return (staged, IntelligenceSnapshotStatus.Ready);
             }
@@ -1527,7 +1525,8 @@ public sealed class SessionIntelligenceRegistry
         catch (TimeoutException)
         {
             if (TryGetPreparedSnapshot(live.SessionId, live.ContextGeneration, out PreparedCompletionSnapshot? staged) &&
-                staged is not null)
+                staged is not null &&
+                staged.ReadinessStage >= minimumStage)
             {
                 return (staged, IntelligenceSnapshotStatus.Ready);
             }
@@ -1568,6 +1567,19 @@ public sealed class SessionIntelligenceRegistry
             Func<string, long, CancellationToken, Task>? hook = SingleFlightWorkerHookForTests;
             if (hook is not null)
                 await hook(sessionId, expectedGeneration, workerCts.Token).ConfigureAwait(false);
+
+            // Section 9: Stage 1 (ProviderReady) runs asynchronously off the caller/UI thread before
+            // Stage 2/3 manifest discovery so cold provider completions become ready quickly with zero
+            // synchronous filesystem work on the UI dispatcher.
+            if (hook is null &&
+                _sessions.TryGetValue(sessionId, out SessionEntry? stage1Entry) &&
+                ReferenceEquals(stage1Entry, expectedEntry) &&
+                stage1Entry.Snapshot.IsAlive &&
+                stage1Entry.Snapshot.ContextGeneration == expectedGeneration &&
+                stage1Entry.Snapshot.EffectivePath is not null)
+            {
+                TryPublishProviderReadySnapshot(stage1Entry, stage1Entry.Snapshot, discovery, ttl: null);
+            }
 
             if (warmProviders &&
                 _sessions.TryGetValue(sessionId, out SessionEntry? entry) &&
@@ -1822,6 +1834,13 @@ public sealed class SessionIntelligenceRegistry
             beforeCommitHookForTests,
             ttl,
             cancellationToken).ConfigureAwait(false);
+    }
+
+    internal bool TryPublishProviderReadySnapshotForTests(string sessionId, ProviderKnowledgeDiscoveryService discovery)
+    {
+        if (string.IsNullOrWhiteSpace(sessionId) || !_sessions.TryGetValue(sessionId.Trim(), out SessionEntry? entry))
+            return false;
+        return TryPublishProviderReadySnapshot(entry, entry.Snapshot, discovery, ttl: null) is not null;
     }
 
     private PreparedCompletionSnapshot? TryPublishProviderReadySnapshot(

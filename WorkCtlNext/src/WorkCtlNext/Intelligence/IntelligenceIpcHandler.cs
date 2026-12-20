@@ -289,7 +289,23 @@ public sealed class IntelligenceIpcHandler : IWorkCtlLiveCommandHost
                         prepared = awaited;
                         snapshotStatus = awaitedStatus;
                     }
-                    else if (fallbackStaged is not null)
+                    else if (!needsWorkspaceEnrichment && fallbackStaged is not null)
+                    {
+                        prepared = fallbackStaged;
+                        snapshotStatus = IntelligenceSnapshotStatus.Ready;
+                    }
+                    else
+                    {
+                        // Section 10: Never report Ready for manifest-dependent requests when only ProviderReady is available.
+                        prepared = null;
+                        snapshotStatus = awaitedStatus == IntelligenceSnapshotStatus.Ready
+                            ? IntelligenceSnapshotStatus.Initializing
+                            : awaitedStatus;
+                    }
+                }
+                catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+                {
+                    if (!needsWorkspaceEnrichment && fallbackStaged is not null)
                     {
                         prepared = fallbackStaged;
                         snapshotStatus = IntelligenceSnapshotStatus.Ready;
@@ -297,15 +313,8 @@ public sealed class IntelligenceIpcHandler : IWorkCtlLiveCommandHost
                     else
                     {
                         prepared = null;
-                        snapshotStatus = awaitedStatus;
+                        snapshotStatus = IntelligenceSnapshotStatus.Initializing;
                     }
-                }
-                catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
-                {
-                    prepared = fallbackStaged;
-                    snapshotStatus = fallbackStaged is not null
-                        ? IntelligenceSnapshotStatus.Ready
-                        : IntelligenceSnapshotStatus.Initializing;
                 }
             }
             else if (hasPrepared &&

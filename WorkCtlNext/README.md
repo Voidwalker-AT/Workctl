@@ -1,64 +1,52 @@
-# WorkCtl — Native Intelligent Windows Terminal
+# WorkCtl — Native Windows ConPTY Terminal & Workstation CLI
 
-> **Status:** Standalone Native ConPTY Windows Terminal (`workctl-terminal.exe`) + Shared Read-Only Structured Agent CLI (`workctl-next.exe`).
-> Preserves native PowerShell 7 / Windows PowerShell 5.1 / CMD sessions as the primary interaction surface, enhances them with non-blocking workstation management drawers, and leaves legacy `workctl`, `wsctl`, `ulvo`, `utavo`, and global PowerShell profiles untouched.
+> **Status:** `1.0.0-rc.2` (Pre-Release Candidate) — Standalone Native ConPTY Windows Terminal (`workctl-terminal.exe`) + Shared Read-Only Structured Agent CLI (`workctl-next.exe` / `wctl`).
+> Preserves native PowerShell 7, Windows PowerShell 5.1, and CMD sessions as the primary interaction surface, enhances them with non-blocking workstation management drawers and read-only development service observation, and leaves legacy `workctl`, `wsctl`, `ulvo`, `utavo`, and global PowerShell profiles untouched.
 
-## Build and Run (Exact Commands)
+## Installation (Windows 10/11 x64, .NET 10 Windows Desktop Runtime)
 
+### Scoop (Recommended)
 ```powershell
-# Offline-capable restore from local NuGet cache (only needed once for xUnit test dependencies)
-dotnet restore E:\Workspace\Active\WorkCtlNext\WorkCtlNext.slnx --source "$env:USERPROFILE\.nuget\packages"
-
-# Build Release binaries (WorkCtlTerminal + WorkCtlNext have zero external NuGet dependencies)
-dotnet build E:\Workspace\Active\WorkCtlNext\WorkCtlNext.slnx --no-restore -c Release
-
-# Launch Standalone Native Windows Terminal (PowerShell 7 default, multi-tab ConPTY)
-E:\Workspace\Active\WorkCtlNext\src\WorkCtlTerminal\bin\Release\net10.0-windows\workctl-terminal.exe
-# Optional profile flags: --shell pwsh | --shell winps | --shell cmd | --cwd <path>
-
-# Launch legacy in-console TUI (if desired inside an existing terminal tab)
-E:\Workspace\Active\WorkCtlNext\src\WorkCtlNext\bin\Release\net10.0\workctl-next.exe
-
-# Run Read-Only Agent CLI structured JSON queries (valid from any working directory, zero ANSI)
-E:\Workspace\Active\WorkCtlNext\src\WorkCtlNext\bin\Release\net10.0\workctl-next.exe --help
-E:\Workspace\Active\WorkCtlNext\src\WorkCtlNext\bin\Release\net10.0\workctl-next.exe capabilities --compact --json
-E:\Workspace\Active\WorkCtlNext\src\WorkCtlNext\bin\Release\net10.0\workctl-next.exe context --json
-E:\Workspace\Active\WorkCtlNext\src\WorkCtlNext\bin\Release\net10.0\workctl-next.exe project list --json
-E:\Workspace\Active\WorkCtlNext\src\WorkCtlNext\bin\Release\net10.0\workctl-next.exe project inspect WorkCtlNext --json
-E:\Workspace\Active\WorkCtlNext\src\WorkCtlNext\bin\Release\net10.0\workctl-next.exe projects --json
-E:\Workspace\Active\WorkCtlNext\src\WorkCtlNext\bin\Release\net10.0\workctl-next.exe runtimes --json
-E:\Workspace\Active\WorkCtlNext\src\WorkCtlNext\bin\Release\net10.0\workctl-next.exe utavo --json
-E:\Workspace\Active\WorkCtlNext\src\WorkCtlNext\bin\Release\net10.0\workctl-next.exe packages --query git --limit 15 --json
-E:\Workspace\Active\WorkCtlNext\src\WorkCtlNext\bin\Release\net10.0\workctl-next.exe guide --query ulvo --json
-E:\Workspace\Active\WorkCtlNext\src\WorkCtlNext\bin\Release\net10.0\workctl-next.exe tasks --sort mem --limit 10 --json
-E:\Workspace\Active\WorkCtlNext\src\WorkCtlNext\bin\Release\net10.0\workctl-next.exe tasks inspect --pid $PID --json
-E:\Workspace\Active\WorkCtlNext\src\WorkCtlNext\bin\Release\net10.0\workctl-next.exe storage --json
-E:\Workspace\Active\WorkCtlNext\src\WorkCtlNext\bin\Release\net10.0\workctl-next.exe network --json
-E:\Workspace\Active\WorkCtlNext\src\WorkCtlNext\bin\Release\net10.0\workctl-next.exe git --path E:\Workspace --json
-
-# Run full verification suite (both parallel and deterministic sequential execution)
-E:\Workspace\Active\WorkCtlNext\tests\WorkCtlNext.Tests\bin\Release\net10.0\WorkCtlNext.Tests.exe
-E:\Workspace\Active\WorkCtlNext\tests\WorkCtlNext.Tests\bin\Release\net10.0\WorkCtlNext.Tests.exe -parallel none
+scoop bucket add voidwalker-at https://github.com/Voidwalker-AT/scoop-bucket
+scoop install voidwalker-at/workctl-next
 ```
 
-## Architecture & Capabilities
-- **Genuine Native ConPTY Terminal (`ConPtyTerminalSession` + `VtTerminalBuffer` + `TerminalCanvasControl`)**:
-  - Hosts real interactive PowerShell 7 (`pwsh.exe`), Windows PowerShell 5.1 (`powershell.exe`), and CMD (`cmd.exe`) sessions via Win32 `CreatePseudoConsole` with persistent variables, working directory, native quoting/pipelines, dynamic resizing, and per-tab lifecycle isolation.
-  - Full VT100/ANSI screen buffer supporting 16/256/TrueColor SGR, reverse video (`7`/`27`), alternate screen (`?1049h`/`?1049l`), DECSTBM scroll regions (`CSI r`), IL/DL/ICH/DCH line/char editing, charset designator parsing (`ESC ( B`), `OSC 0/2` window titles, and `OSC 9;9` / `OSC 7` live CWD tracking.
-  - Interactive ergonomics: multi-tab bar (`+ PS`, `+ WinPS`, `+ CMD`, `Ctrl+Shift+N`, `Ctrl+Shift+W`), mouse-drag cell selection + `Ctrl+Shift+C`/`Ctrl+Shift+V` copy/paste, `Ctrl+Shift+F` in-terminal scrollback search with highlight, `Ctrl+=`/`Ctrl+-`/`Ctrl+0` font zoom, and `Shift+PageUp`/`Shift+PageDown` / wheel scrollback.
-- **Non-Blocking Management Drawers (Shell Always Preserved)**:
-  - **Tasks (`Ctrl+Shift+T`)**: Searchable live Windows process list via `WindowsTelemetryProvider`, click-to-inspect **Impact Preview** (`ProcessTerminationService`), graceful `WM_CLOSE`, and two-step identity-verified Force Kill.
-  - **Projects & Runtimes (`Ctrl+Shift+P`)**: Live WSCTL project registry + ULVO & UTAVO status; double-click navigates active shell (`Set-Location` / `cd /d`) without auto-running project scripts.
-  - **Files (`Ctrl+Shift+E`)**: Directory browser backed by `FileSystemService` + `ProtectedPathPolicy` with protection badges, folder navigation, "CD in Shell", and path copy.
-  - **Packages (`Ctrl+Shift+G`)**: Read-only WinGet and Scoop inventory via `PackageProvider` with strict `[Scoop]` / `[WinGet]` separation and confirmation-gated command previews (inserts into shell without executing).
-  - **Unified Guide (`Ctrl+Shift+H` / `F1`)**: Searchable `GuideCatalog` across WorkCtl, ULVO, UTAVO, WSCTL, WinGet, Scoop, PowerShell, CMD, Git, `rg`, and `fd`; double-click inserts example into shell without executing.
-  - **Command Palette (`Ctrl+Shift+K`)**: Keyboard-first launcher for tabs, drawers, search, font zoom, and clipboard actions.
-- **Structured Agent CLI (`AgentCli` + `CapabilityDispatcher`)**:
-  - Compact zero-ANSI JSON envelopes on `stdout`, diagnostics on `stderr`, strictly `ReadOnly` (mutating and shell-execution verbs blocked with exit code `2`).
+### Portable ZIP
+Download `WorkCtl-v1.0.0-rc.2-windows-x64-portable.zip` and `SHA256SUMS.txt` from GitHub Releases, verify the SHA-256 checksum, extract, and launch `workctl-terminal.exe` or `wctl.cmd`.
+
+## Build and Test from Source
+
+```powershell
+# Build Release solution (0 warnings, 0 errors; TreatWarningsAsErrors enabled)
+dotnet build WorkCtlNext\WorkCtlNext.slnx -c Release
+
+# Run full .NET regression suite (bounded parallelism)
+dotnet test WorkCtlNext\tests\WorkCtlNext.Tests\WorkCtlNext.Tests.csproj -c Release --no-build -- xUnit.MaxParallelThreads=4
+
+# Run Python evaluator unit suite
+python -m pytest WorkCtlNext\docs\eval\test_eval_scorer.py -v
+
+# Package reproducible portable ZIP + SHA256SUMS.txt
+python WorkCtlNext\packaging\build_portable_release.py --version 1.0.0-rc.2 --output-dir dist
+```
+
+## Settings Authority
+- Default user settings file: `%LOCALAPPDATA%\WorkCtl\settings.json`
+- Override for isolated sessions/CI: `WORKCTL_SETTINGS_PATH`
+
+## Key Capabilities
+- **Genuine Native ConPTY Terminal (`workctl-terminal.exe`)**: Hosts real PowerShell 7 (`pwsh.exe`), Windows PowerShell 5.1 (`powershell.exe`), and CMD (`cmd.exe`) sessions via Win32 `CreatePseudoConsole` with multi-tab workspaces, splits, VT100/TrueColor rendering, scrollback search, copy/paste, and font zoom.
+- **Non-Blocking Management Drawers**: Tasks (`Ctrl+Shift+T`), Projects & Runtimes (`Ctrl+Shift+P`), Files (`Ctrl+Shift+E`), Packages (`Ctrl+Shift+G`), Unified Guide (`Ctrl+Shift+H`), Command Palette (`Ctrl+Shift+K`), and Development Services observation.
+- **Fail-Closed Development Service Authority**: Read-only Win32 process-tree and TCP socket observation (zero HTTP probing, zero WebView2). Explicit user-triggered system browser launches require fresh `(PID, CreationTimeUtcTicks, LocalAddress, LocalPort, AddressFamily, Transport)` ownership revalidation, positive HTTP evidence, unshadowed loopback/wildcard verification, and pre-launch cancellation/context checks.
+- **Structured Read-Only Agent CLI (`wctl` / `workctl-next.exe`)**: Zero-ANSI JSON envelopes on `stdout`, diagnostics on `stderr`, strictly read-only.
 
 ## Documentation Index
-- [`docs/DESIGN_SYSTEM.md`](docs/DESIGN_SYSTEM.md)
+- [`docs/INSTALLATION_AND_PACKAGING.md`](docs/INSTALLATION_AND_PACKAGING.md)
 - [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)
+- [`docs/ARCHITECTURE_DEBT.md`](docs/ARCHITECTURE_DEBT.md)
 - [`docs/CAPABILITY_CONTRACTS.md`](docs/CAPABILITY_CONTRACTS.md)
 - [`docs/AGENT_CLI.md`](docs/AGENT_CLI.md)
-- [`docs/MANUAL_TERMINAL_ACCEPTANCE.md`](docs/MANUAL_TERMINAL_ACCEPTANCE.md)
+- [`docs/SETTINGS_ARCHITECTURE.md`](docs/SETTINGS_ARCHITECTURE.md)
+- [`docs/KEYBOARD_SHORTCUTS.md`](docs/KEYBOARD_SHORTCUTS.md)
+- [`docs/DESIGN_SYSTEM_V2.md`](docs/DESIGN_SYSTEM_V2.md)
+- [`AGENTS.md`](AGENTS.md)

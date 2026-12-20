@@ -100,7 +100,8 @@ public sealed record ObservedServiceEndpoint(
     bool IsStale = false,
     string ProtocolNote = "tcp-listener-unverified-protocol",
     HttpEvidenceKind HttpEvidence = HttpEvidenceKind.TcpListenerObserved,
-    string Transport = "tcp")
+    string Transport = "tcp",
+    bool WildcardLoopbackVerified = false)
 {
     public DevServiceEndpointOrigin Origin => DevServiceEndpointOrigin.ObservedListeningTcp;
 }
@@ -837,6 +838,7 @@ public static class DevelopmentServiceStateMachine
                 foreach (var ep in eps)
                 {
                     if (liveEndpoints.Count >= MaxEndpointsPerService) break;
+                    bool wildcardVerified = IsWildcardLoopbackUnshadowed(ep, p.Pid, input.ListeningEndpoints);
                     liveEndpoints.Add(new ObservedServiceEndpoint(
                         LocalAddress: ep.LocalAddress,
                         LocalPort: ep.LocalPort,
@@ -845,7 +847,8 @@ public static class DevelopmentServiceStateMachine
                         OwningPid: p.Pid,
                         OwningProcessCreationUtcTicks: p.CreationTimeUtcTicks,
                         ObservedAtUtc: input.NowUtc,
-                        IsStale: false));
+                        IsStale: false,
+                        WildcardLoopbackVerified: wildcardVerified));
                 }
             }
 
@@ -1045,6 +1048,56 @@ public static class DevelopmentServiceStateMachine
             HasAmbiguousOwnership: hasAmbiguous,
             HasStaleEndpoints: hasStale,
             FromCoalescedCache: false);
+    }
+
+    private static bool IsWildcardLoopbackUnshadowed(
+        ListeningTcpEndpointSnapshot candidate,
+        int owningPid,
+        IReadOnlyList<ListeningTcpEndpointSnapshot> allListeners)
+    {
+        if (candidate.LocalPort <= 0 || candidate.LocalPort > 65535 || owningPid <= 0)
+            return false;
+
+        string cleaned = (candidate.LocalAddress ?? string.Empty).Trim().Trim('[', ']');
+        if (!System.Net.IPAddress.TryParse(cleaned, out System.Net.IPAddress? ip))
+            return false;
+        if (ip.IsIPv4MappedToIPv6)
+            ip = ip.MapToIPv4();
+
+        bool isV4Wildcard = ip.Equals(System.Net.IPAddress.Any);
+        bool isV6Wildcard = ip.Equals(System.Net.IPAddress.IPv6Any);
+        if (!isV4Wildcard && !isV6Wildcard)
+            return false;
+
+        foreach (ListeningTcpEndpointSnapshot other in allListeners)
+        {
+            if (other.LocalPort != candidate.LocalPort)
+                continue;
+            if (other.OwningPid == owningPid)
+                continue;
+
+            string otherCleaned = (other.LocalAddress ?? string.Empty).Trim().Trim('[', ']');
+            if (!System.Net.IPAddress.TryParse(otherCleaned, out System.Net.IPAddress? otherIp))
+                continue;
+            if (otherIp.IsIPv4MappedToIPv6)
+                otherIp = otherIp.MapToIPv4();
+
+            if (isV4Wildcard &&
+                otherIp.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork &&
+                (System.Net.IPAddress.IsLoopback(otherIp) || otherIp.Equals(System.Net.IPAddress.Any)))
+            {
+                return false;
+            }
+
+            if (isV6Wildcard &&
+                otherIp.AddressFamily == System.Net.Sockets.AddressFamily.InterNetworkV6 &&
+                (System.Net.IPAddress.IsLoopback(otherIp) || otherIp.Equals(System.Net.IPAddress.IPv6Any)))
+            {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     private static List<ProcessIdentityKey> CollectSubtree(

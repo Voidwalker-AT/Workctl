@@ -101,15 +101,19 @@ public sealed class R82A2Phase4B1ProgressiveInitTests : IDisposable
     public async Task PI01_PI05_Stage1ProviderReady_SucceedsImmediatelyForCoreProviders_ZeroSubprocesses()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
-        var (handler, registry, _, runner, fakeBin) = CreateStack("utavo.exe", "wctl.exe", "ulvo.exe", "wsctl.exe");
+        var (handler, registry, discovery, runner, fakeBin) = CreateStack("utavo.exe", "wctl.exe", "ulvo.exe", "wsctl.exe");
         (string token, _) = registry.RegisterSession("w1", "ws1", "p1", "sess-pi01", CompletionShellKind.PowerShell7, _tempRoot);
         registry.UpdateSessionEffectivePath("sess-pi01", fakeBin);
 
         // PI01: Deadlines unchanged
         Assert.Equal(45, IntelligenceIpcConstants.CompletionDeadlineMs);
 
-        // PI02: Stage 1 ProviderReady published immediately upon EffectivePath
-        Assert.True(registry.TryGetPreparedSnapshot("sess-pi01", out PreparedCompletionSnapshot? snap));
+        // PI02: Stage 1 ProviderReady published asynchronously off caller/UI thread upon EffectivePath
+        (PreparedCompletionSnapshot? snap, IntelligenceSnapshotStatus snapStatus) =
+            await registry.TryAwaitOrRefreshPreparedSnapshotAsync(
+                "sess-pi01", discovery, TimeSpan.FromSeconds(2), ct,
+                minimumStage: PreparedSnapshotReadinessStage.ProviderReady);
+        Assert.Equal(IntelligenceSnapshotStatus.Ready, snapStatus);
         Assert.NotNull(snap);
         Assert.True(snap!.ReadinessStage >= PreparedSnapshotReadinessStage.ProviderReady);
 
@@ -205,7 +209,11 @@ public sealed class R82A2Phase4B1ProgressiveInitTests : IDisposable
         Directory.CreateDirectory(emptyBin);
         registry.UpdateSessionEffectivePath("sess-mono", emptyBin);
 
-        Assert.True(registry.TryGetPreparedSnapshot("sess-mono", out PreparedCompletionSnapshot? afterPathChange));
+        (PreparedCompletionSnapshot? afterPathChange, IntelligenceSnapshotStatus afterStatus) =
+            await registry.TryAwaitOrRefreshPreparedSnapshotAsync(
+                "sess-mono", discovery, TimeSpan.FromSeconds(2), ct,
+                minimumStage: PreparedSnapshotReadinessStage.ProviderReady);
+        Assert.Equal(IntelligenceSnapshotStatus.Ready, afterStatus);
         Assert.NotNull(afterPathChange);
         Assert.True(afterPathChange!.ContextGeneration > genBefore);
 
