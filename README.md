@@ -5,8 +5,6 @@
 > **Current Status:** `1.0.0-rc.2` (Pre-Release Candidate — Windows 10/11 x64, .NET 10 Windows Desktop Runtime).
 > Preserves native PowerShell 7, Windows PowerShell 5.1, and CMD sessions as the primary workspace while adding non-blocking workstation management drawers, read-only development service observation, and fail-closed loopback browser launch authorization.
 
-![WorkCtl Native Terminal](WorkCtlNext/docs/images/workctl-terminal-main.png)
-
 ## Quick Install (Windows)
 
 ### Scoop (Recommended)
