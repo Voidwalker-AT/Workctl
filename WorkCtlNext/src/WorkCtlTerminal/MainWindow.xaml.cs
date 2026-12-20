@@ -2398,8 +2398,12 @@ public partial class MainWindow : Window
         OverlaySubtitle.Text = guideCtx.SubtitleText;
         ApplyModuleCategoryHeader("REFERENCE", "AccentNeutralBrush", guideCtx.HeaderContextText);
 
+        // Phase 4A A1.1: Strictly non-blocking UI projection (zero filesystem scans on UI thread).
         MultiRuntimeContextEnvelope? runtimeEnvelope = _activeTerminalRuntime is not null
-            ? _services.SessionIntelligence.GetMultiRuntimeContextEnvelope(_activeTerminalRuntime.SessionId)
+            ? _services.SessionIntelligence.GetMultiRuntimeContextEnvelope(
+                _activeTerminalRuntime.SessionId,
+                allowSynchronousScan: false,
+                discoveryForBackgroundRefresh: _services.ProviderDiscovery)
             : null;
         PreparedCompletionSnapshot? overlayPreparedSnap = null;
         if (_activeTerminalRuntime is not null)
@@ -2424,7 +2428,9 @@ public partial class MainWindow : Window
         IntelligenceStatusSummary intelStatus = _services.ProviderDiscovery.BuildIntelligenceStatusSummary();
         string componentSegment = runtimeEnvelope?.ActiveComponent is { CompatibilityLevel: >= ComponentCompatibilityLevel.L1StaticManifest } activeComp
             ? $" \u00B7 {activeComp.ShortBadgeLabel}"
-            : string.Empty;
+            : (!string.IsNullOrWhiteSpace(runtimeEnvelope?.ComponentDiscoveryStatus)
+                ? $" \u00B7 {runtimeEnvelope.ComponentDiscoveryStatus}"
+                : string.Empty);
         OverlaySubtitle.Text = $"{guideCtx.SubtitleText}{componentSegment} \u00B7 Intelligence: {intelStatus.StatusLabel}";
         var tooltipLines = new List<string>(intelStatus.DetailLines);
         if (activeRuntimeSet.Count > 0)
@@ -2437,6 +2443,11 @@ public partial class MainWindow : Window
             tooltipLines.Add($"Details: {compDetails.ProvenanceSummary}");
         if (!string.IsNullOrWhiteSpace(runtimeEnvelope?.DevelopmentService))
             tooltipLines.Add($"Dev service (declared static): {runtimeEnvelope.DevelopmentService}");
+        if (runtimeEnvelope?.DevelopmentServices is { } devSvcSnap)
+        {
+            foreach (string line in _services.SharedIntelligence.BuildDevelopmentServiceDiagnosticsSummary(devSvcSnap).Take(6))
+                tooltipLines.Add(line);
+        }
         OverlaySubtitle.ToolTip = string.Join(Environment.NewLine, tooltipLines);
 
         var contextualHits = GuideCatalog.SearchContextual(

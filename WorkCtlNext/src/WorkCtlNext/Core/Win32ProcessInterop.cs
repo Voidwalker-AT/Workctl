@@ -2,6 +2,21 @@ using System.Runtime.InteropServices;
 
 namespace WorkCtlNext.Core;
 
+public sealed record ListeningTcpEndpointSnapshot(
+    int OwningPid,
+    string LocalAddress,
+    int LocalPort,
+    string AddressFamily,
+    string BindScope);
+
+public sealed record TcpTableEnumerationResult(
+    bool Succeeded,
+    IReadOnlyList<ListeningTcpEndpointSnapshot> Endpoints,
+    uint? NativeErrorCode = null,
+    string? ErrorMessage = null,
+    int RetryCount = 0,
+    bool Truncated = false);
+
 internal static class Win32ProcessInterop
 {
     private const uint Th32csSnapProcess = 0x00000002;
@@ -433,5 +448,312 @@ internal static class Win32ProcessInterop
     {
         long raw = unchecked((long)ft.ToUInt64());
         return raw > 0 ? DateTime.FromFileTimeUtc(raw).Ticks : 0;
+    }
+
+    // =========================================================================
+    // Phase 4A: Read-only Native Windows Listening TCP Endpoint Observation
+    // (iphlpapi.dll GetExtendedTcpTable — zero netstat/pwsh subprocess spawning)
+    // =========================================================================
+
+    private const int AfInet = 2;
+    private const int AfInet6 = 23;
+    private const int TcpTableOwnerPidListener = 3;
+    private const uint ErrorInsufficientBuffer = 122;
+    private const int MaxTcpTableBufferBytes = 8 * 1024 * 1024;
+    private const int MaxListeningEndpointsReturned = 4096;
+    public const int DefaultMaxTcpTableRetries = 4;
+
+    internal delegate uint GetExtendedTcpTableDelegate(
+        nint pTcpTable,
+        ref int pdwSize,
+        bool bOrder,
+        int ulAf,
+        int tableClass,
+        uint reserved);
+
+    [DllImport("iphlpapi.dll", SetLastError = true)]
+    private static extern uint GetExtendedTcpTable(
+        nint pTcpTable,
+        ref int pdwSize,
+        [MarshalAs(UnmanagedType.Bool)] bool bOrder,
+        int ulAf,
+        int tableClass,
+        uint reserved = 0);
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct MIB_TCPROW_OWNER_PID
+    {
+        public uint State;
+        public uint LocalAddr;
+        public uint LocalPort;
+        public uint RemoteAddr;
+        public uint RemotePort;
+        public uint OwningPid;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct MIB_TCP6ROW_OWNER_PID
+    {
+        [MarshalAs(UnmanagedType.ByValArray, SizeConst = 16)]
+        public byte[] LocalAddr;
+        public uint LocalScopeId;
+        public uint LocalPort;
+        [MarshalAs(UnmanagedType.ByValArray, SizeConst = 16)]
+        public byte[] RemoteAddr;
+        public uint RemoteScopeId;
+        public uint RemotePort;
+        public uint State;
+        public uint OwningPid;
+    }
+
+    /// <summary>
+    /// Enumerates local TCP listening sockets (IPv4 + IPv6) with owning PID via native Windows
+    /// iphlpapi.dll GetExtendedTcpTable. Strictly read-only: sends ZERO network packets and spawns
+    /// ZERO subprocesses. Never classifies arbitrary TCP sockets as HTTP APIs.
+    /// </summary>
+    public static IReadOnlyList<ListeningTcpEndpointSnapshot> EnumerateListeningTcpEndpoints()
+        => EnumerateListeningTcpEndpointsDetailed().Endpoints;
+
+    /// <summary>
+    /// Bounded, cancellable, fail-closed enumeration of local TCP listening sockets (IPv4 + IPv6).
+    /// Preserves native error codes and NEVER fabricates a successful empty table when native
+    /// observation fails, exceeds safe caps, is truncated, or is cancelled.
+    /// </summary>
+    public static TcpTableEnumerationResult EnumerateListeningTcpEndpointsDetailed(
+        CancellationToken cancellationToken = default,
+        TimeSpan? elapsedBudget = null,
+        int maxRetries = DefaultMaxTcpTableRetries)
+    {
+        if (!OperatingSystem.IsWindows())
+            return new TcpTableEnumerationResult(false, Array.Empty<ListeningTcpEndpointSnapshot>(), null, "unsupported_platform");
+
+        return EnumerateListeningTcpEndpointsCore(
+            (nint buf, ref int size, bool order, int af, int cls, uint res) =>
+                GetExtendedTcpTable(buf, ref size, order, af, cls, res),
+            cancellationToken,
+            elapsedBudget,
+            maxRetries);
+    }
+
+    internal static TcpTableEnumerationResult EnumerateListeningTcpEndpointsCore(
+        GetExtendedTcpTableDelegate nativeCall,
+        CancellationToken cancellationToken = default,
+        TimeSpan? elapsedBudget = null,
+        int maxRetries = DefaultMaxTcpTableRetries,
+        int maxBufferBytes = MaxTcpTableBufferBytes,
+        int maxEndpoints = MaxListeningEndpointsReturned)
+    {
+        ArgumentNullException.ThrowIfNull(nativeCall);
+        int boundedRetries = Math.Clamp(maxRetries, 1, 16);
+        int boundedBufferCap = Math.Clamp(maxBufferBytes, 64, MaxTcpTableBufferBytes);
+        int boundedEndpointCap = Math.Clamp(maxEndpoints, 1, MaxListeningEndpointsReturned);
+        TimeSpan budget = elapsedBudget ?? TimeSpan.FromSeconds(2);
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+
+        var results = new List<ListeningTcpEndpointSnapshot>(64);
+        int totalRetries = 0;
+        bool truncated = false;
+
+        TcpTableEnumerationResult v4 = CollectTcpListenersForFamily(
+            nativeCall, AfInet, results, cancellationToken, sw, budget, boundedRetries, boundedBufferCap, boundedEndpointCap);
+        totalRetries += v4.RetryCount;
+        truncated |= v4.Truncated;
+        if (!v4.Succeeded)
+            return new TcpTableEnumerationResult(false, Array.Empty<ListeningTcpEndpointSnapshot>(), v4.NativeErrorCode, v4.ErrorMessage, totalRetries, truncated);
+
+        TcpTableEnumerationResult v6 = CollectTcpListenersForFamily(
+            nativeCall, AfInet6, results, cancellationToken, sw, budget, boundedRetries, boundedBufferCap, boundedEndpointCap);
+        totalRetries += v6.RetryCount;
+        truncated |= v6.Truncated;
+        if (!v6.Succeeded)
+            return new TcpTableEnumerationResult(false, Array.Empty<ListeningTcpEndpointSnapshot>(), v6.NativeErrorCode, v6.ErrorMessage, totalRetries, truncated);
+
+        return new TcpTableEnumerationResult(true, results, 0, null, totalRetries, truncated);
+    }
+
+    private static TcpTableEnumerationResult CollectTcpListenersForFamily(
+        GetExtendedTcpTableDelegate nativeCall,
+        int addressFamily,
+        List<ListeningTcpEndpointSnapshot> results,
+        CancellationToken cancellationToken,
+        System.Diagnostics.Stopwatch sw,
+        TimeSpan budget,
+        int maxRetries,
+        int maxBufferBytes,
+        int maxEndpoints)
+    {
+        if (cancellationToken.IsCancellationRequested)
+            return new TcpTableEnumerationResult(false, Array.Empty<ListeningTcpEndpointSnapshot>(), null, "cancelled");
+
+        int bufferSize = 0;
+        uint queryRet = nativeCall(nint.Zero, ref bufferSize, true, addressFamily, TcpTableOwnerPidListener, 0);
+        if (queryRet != ErrorInsufficientBuffer && queryRet != 0)
+            return new TcpTableEnumerationResult(false, Array.Empty<ListeningTcpEndpointSnapshot>(), queryRet, $"native_size_query_failed:{queryRet}");
+
+        if (bufferSize == 0 && queryRet == 0)
+            return new TcpTableEnumerationResult(true, Array.Empty<ListeningTcpEndpointSnapshot>(), 0, null, 0, false);
+
+        if (bufferSize < 4 || bufferSize > maxBufferBytes)
+            return new TcpTableEnumerationResult(false, Array.Empty<ListeningTcpEndpointSnapshot>(), queryRet, $"invalid_or_oversized_buffer:{bufferSize}");
+
+        nint buffer = nint.Zero;
+        int retries = 0;
+        try
+        {
+            uint ret = ErrorInsufficientBuffer;
+            int allocatedSize = 0;
+            for (int attempt = 0; attempt <= maxRetries; attempt++)
+            {
+                if (cancellationToken.IsCancellationRequested)
+                    return new TcpTableEnumerationResult(false, Array.Empty<ListeningTcpEndpointSnapshot>(), null, "cancelled", retries);
+                if (sw.Elapsed > budget)
+                    return new TcpTableEnumerationResult(false, Array.Empty<ListeningTcpEndpointSnapshot>(), null, "elapsed_budget_exceeded", retries);
+
+                if (bufferSize < 4 || bufferSize > maxBufferBytes)
+                    return new TcpTableEnumerationResult(false, Array.Empty<ListeningTcpEndpointSnapshot>(), ret, $"invalid_or_oversized_buffer:{bufferSize}", retries);
+
+                if (buffer != nint.Zero)
+                {
+                    Marshal.FreeHGlobal(buffer);
+                    buffer = nint.Zero;
+                }
+
+                allocatedSize = bufferSize;
+                buffer = Marshal.AllocHGlobal(allocatedSize);
+                ret = nativeCall(buffer, ref bufferSize, true, addressFamily, TcpTableOwnerPidListener, 0);
+                if (ret == 0)
+                    break;
+                if (ret == ErrorInsufficientBuffer)
+                {
+                    retries++;
+                    if (attempt == maxRetries)
+                        return new TcpTableEnumerationResult(false, Array.Empty<ListeningTcpEndpointSnapshot>(), ret, $"retry_limit_exceeded:{retries}", retries);
+                    // Ensure growth if native returned same or smaller size under oscillation
+                    if (bufferSize <= allocatedSize)
+                        bufferSize = allocatedSize <= maxBufferBytes / 2 ? allocatedSize * 2 : maxBufferBytes + 1;
+                    continue;
+                }
+
+                return new TcpTableEnumerationResult(false, Array.Empty<ListeningTcpEndpointSnapshot>(), ret, $"native_query_failed:{ret}", retries);
+            }
+
+            if (ret != 0 || buffer == nint.Zero)
+                return new TcpTableEnumerationResult(false, Array.Empty<ListeningTcpEndpointSnapshot>(), ret, $"native_query_failed:{ret}", retries);
+
+            int entryCount = Marshal.ReadInt32(buffer);
+            if (entryCount < 0)
+                return new TcpTableEnumerationResult(false, Array.Empty<ListeningTcpEndpointSnapshot>(), ret, $"malformed_negative_entry_count:{entryCount}", retries);
+            if (entryCount == 0)
+                return new TcpTableEnumerationResult(true, Array.Empty<ListeningTcpEndpointSnapshot>(), 0, null, retries, false);
+
+            int rowSize = addressFamily == AfInet
+                ? Marshal.SizeOf<MIB_TCPROW_OWNER_PID>()
+                : Marshal.SizeOf<MIB_TCP6ROW_OWNER_PID>();
+
+            long requiredPayloadBytes = 4L + ((long)entryCount * rowSize);
+            if (requiredPayloadBytes > allocatedSize)
+            {
+                return new TcpTableEnumerationResult(
+                    false,
+                    Array.Empty<ListeningTcpEndpointSnapshot>(),
+                    ret,
+                    $"malformed_or_truncated_native_table:entries={entryCount},rowSize={rowSize},allocated={allocatedSize}",
+                    retries);
+            }
+
+            int remainingCap = Math.Max(0, maxEndpoints - results.Count);
+            bool truncated = entryCount > remainingCap;
+            int countToRead = Math.Min(entryCount, remainingCap);
+            nint rowPtr = nint.Add(buffer, 4);
+
+            if (addressFamily == AfInet)
+            {
+                for (int i = 0; i < countToRead; i++)
+                {
+                    var row = Marshal.PtrToStructure<MIB_TCPROW_OWNER_PID>(rowPtr);
+                    rowPtr = nint.Add(rowPtr, rowSize);
+
+                    int port = NetworkOrderToHostPort(row.LocalPort);
+                    if (port <= 0 || port > 65535)
+                        continue;
+
+                    var ip = new System.Net.IPAddress(row.LocalAddr);
+                    string addrStr = ip.ToString();
+                    string scope = ClassifyBindScope(ip);
+                    results.Add(new ListeningTcpEndpointSnapshot(
+                        OwningPid: unchecked((int)row.OwningPid),
+                        LocalAddress: addrStr,
+                        LocalPort: port,
+                        AddressFamily: "IPv4",
+                        BindScope: scope));
+                }
+            }
+            else if (addressFamily == AfInet6)
+            {
+                for (int i = 0; i < countToRead; i++)
+                {
+                    var row = Marshal.PtrToStructure<MIB_TCP6ROW_OWNER_PID>(rowPtr);
+                    rowPtr = nint.Add(rowPtr, rowSize);
+
+                    int port = NetworkOrderToHostPort(row.LocalPort);
+                    if (port <= 0 || port > 65535 || row.LocalAddr is null || row.LocalAddr.Length != 16)
+                        continue;
+
+                    var ip = new System.Net.IPAddress(row.LocalAddr, row.LocalScopeId);
+                    string addrStr = ip.ToString();
+                    string scope = ClassifyBindScope(ip);
+                    results.Add(new ListeningTcpEndpointSnapshot(
+                        OwningPid: unchecked((int)row.OwningPid),
+                        LocalAddress: addrStr,
+                        LocalPort: port,
+                        AddressFamily: "IPv6",
+                        BindScope: scope));
+                }
+            }
+
+            return new TcpTableEnumerationResult(true, results, 0, null, retries, truncated);
+        }
+        catch (OperationCanceledException)
+        {
+            return new TcpTableEnumerationResult(false, Array.Empty<ListeningTcpEndpointSnapshot>(), null, "cancelled", retries);
+        }
+        catch (Exception ex)
+        {
+            return new TcpTableEnumerationResult(false, Array.Empty<ListeningTcpEndpointSnapshot>(), null, $"interop_exception:{ex.GetType().Name}", retries);
+        }
+        finally
+        {
+            if (buffer != nint.Zero)
+                Marshal.FreeHGlobal(buffer);
+        }
+    }
+
+    public static int NetworkOrderToHostPort(uint rawPort)
+    {
+        uint low16 = rawPort & 0xFFFFu;
+        return (int)(((low16 & 0xFFu) << 8) | ((low16 >> 8) & 0xFFu));
+    }
+
+    public static string ClassifyBindScope(System.Net.IPAddress ip)
+    {
+        ArgumentNullException.ThrowIfNull(ip);
+
+        // Unwrap IPv4-mapped IPv6 addresses (e.g., ::ffff:127.0.0.1, ::ffff:0.0.0.0, ::ffff:192.168.1.10)
+        // so dual-stack sockets are classified by their actual semantic address rather than raw IPv6 prefix.
+        System.Net.IPAddress effective = ip.IsIPv4MappedToIPv6 ? ip.MapToIPv4() : ip;
+
+        if (System.Net.IPAddress.IsLoopback(effective))
+            return "Loopback";
+        if (effective.Equals(System.Net.IPAddress.Any) || effective.Equals(System.Net.IPAddress.IPv6Any))
+            return "Wildcard";
+        if (effective.AddressFamily == System.Net.Sockets.AddressFamily.InterNetworkV6 && effective.IsIPv6LinkLocal)
+            return "LinkLocal";
+        if (effective.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork)
+        {
+            byte[] bytes = effective.GetAddressBytes();
+            if (bytes.Length == 4 && bytes[0] == 169 && bytes[1] == 254)
+                return "LinkLocal";
+        }
+        return "Lan";
     }
 }

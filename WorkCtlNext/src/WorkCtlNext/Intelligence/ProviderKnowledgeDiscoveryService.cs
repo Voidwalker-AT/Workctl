@@ -1027,12 +1027,24 @@ public sealed class ProviderKnowledgeDiscoveryService
         if (!exePath.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
             return null;
 
+        // F1.1: Enforce full provider provenance authorization right before subprocess launch.
+        if (!AuthorizeProviderProbeExecution(
+                toolId,
+                exePath,
+                allowNonExeShim: false,
+                untrustedRoots: null,
+                explicitlyApprovedRoots: _explicitlyApprovedProbeRoots,
+                out _))
+        {
+            return null;
+        }
+
         try
         {
             SubprocessResult res = await _runner.RunAsync(
                 exePath,
                 args,
-                workingDirectory: null,
+                workingDirectory: EnsureNeutralIsolatedProbeDirectory(),
                 timeout: _probeTimeout,
                 cancellationToken: cancellationToken).ConfigureAwait(false);
 
@@ -1197,10 +1209,12 @@ public sealed class ProviderKnowledgeDiscoveryService
             await _capabilityProbeGate.WaitAsync(queueWaitCts.Token).ConfigureAwait(false);
             gateAcquired = true;
 
-            // Re-enforce authorization right before launching any subprocess to account for project/context
-            // changes that occurred while this refresh was queued or pending.
+            // Re-enforce authorization and file identity right before launching any subprocess to account for
+            // project/context or executable-replacement changes that occurred while this refresh was queued (T15).
             IReadOnlyList<string>? preExecUntrustedRoots = MergeUntrustedRoots(untrustedRoots, untrustedRootsProvider?.Invoke());
-            if (!AuthorizeProviderProbeExecution(normalizedToolId, resolvedExe, contract.AllowNonExeShim, preExecUntrustedRoots, _explicitlyApprovedProbeRoots, out _))
+            string liveStamp = BuildFastFileIdentityStamp(resolvedExe);
+            if (!string.Equals(liveStamp, identityStamp, StringComparison.Ordinal) ||
+                !AuthorizeProviderProbeExecution(normalizedToolId, resolvedExe, contract.AllowNonExeShim, preExecUntrustedRoots, _explicitlyApprovedProbeRoots, out _))
             {
                 return new DiscoveredProviderCapabilities(
                     ToolId: normalizedToolId,
@@ -1812,21 +1826,37 @@ public sealed class ProviderKnowledgeDiscoveryService
     private static readonly string[] ScriptShimExtensions = [".cmd", ".bat", ".ps1", ".vbs", ".vbe", ".js", ".jse", ".wsf", ".wsh"];
 
     /// <summary>
-    /// E2: Explicit trust level separating passive discovery from probe execution authorization.
+    /// E2 + Phase 4A A1.3: Explicit trust levels separating passive discovery, session resolution,
+    /// recognized install locations, verified positive provider identity, and automatic probe authorization.
     /// </summary>
     public enum ProviderExecutableTrustLevel
     {
         Untrusted = 0,
         Discovered = 1,
         SessionResolvable = 2,
-        TrustedForProbe = 3,
-        VerifiedCapability = 4
+        RecognizedInstallLocation = 3,
+        VerifiedProviderIdentity = 4,
+        TrustedForProbe = 5,
+        VerifiedCapability = 6
     }
 
+    public sealed record ProviderExecutableProvenanceResult(
+        string ToolId,
+        string? ResolvedPath,
+        string? CanonicalPath,
+        ProviderExecutableTrustLevel TrustLevel,
+        bool IsDiscovered,
+        bool IsResolvable,
+        bool IsRecognizedInstallLocation,
+        bool HasVerifiedProviderIdentity,
+        bool IsTrustedForAutomaticProbe,
+        string ProvenanceSource,
+        string? DenialReason);
+
     /// <summary>
-    /// Explicitly separates descriptive discovery from probe execution authorization (Phase 2.0 H6 + Phase 3.0 E2).
+    /// Explicitly separates descriptive discovery from probe execution authorization (Phase 2.0 H6 + Phase 3.0 E2 + Phase 4A A1.3).
     /// Blocks repo-local shadow executables, unapproved identities, unexpected reparse-point targets,
-    /// untrusted script shims, unverified install provenance locations, and unexpected PATH-precedence replacements.
+    /// untrusted script shims, unverified install provenance locations, spoofed filenames, and unexpected PATH-precedence replacements.
     /// </summary>
     public static bool AuthorizeProviderProbeExecution(
         string toolId,
@@ -1857,51 +1887,498 @@ public sealed class ProviderKnowledgeDiscoveryService
         IReadOnlyList<string>? explicitlyApprovedRoots,
         out string? denialReason)
     {
-        denialReason = null;
+        ProviderExecutableProvenanceResult result = EvaluateProviderExecutableProvenance(
+            toolId,
+            resolvedExePath,
+            allowNonExeShim,
+            untrustedRoots,
+            explicitlyApprovedRoots,
+            verifiedUlvoBindingPath: null);
+        denialReason = result.DenialReason;
+        return result.TrustLevel;
+    }
+
+    public static ProviderExecutableProvenanceResult EvaluateProviderExecutableProvenance(
+        string toolId,
+        string? resolvedExePath,
+        bool allowNonExeShim,
+        IReadOnlyList<string>? untrustedRoots,
+        IReadOnlyList<string>? explicitlyApprovedRoots = null,
+        string? verifiedUlvoBindingPath = null)
+    {
         if (string.IsNullOrWhiteSpace(toolId) || ApprovedProviderDiscoveryContracts.TryGet(toolId) is null)
         {
-            denialReason = "unapproved_provider_contract";
-            return ProviderExecutableTrustLevel.Untrusted;
+            return new ProviderExecutableProvenanceResult(
+                toolId ?? string.Empty, resolvedExePath, null,
+                ProviderExecutableTrustLevel.Untrusted,
+                IsDiscovered: !string.IsNullOrWhiteSpace(resolvedExePath),
+                IsResolvable: false,
+                IsRecognizedInstallLocation: false,
+                HasVerifiedProviderIdentity: false,
+                IsTrustedForAutomaticProbe: false,
+                ProvenanceSource: "none",
+                DenialReason: "unapproved_provider_contract");
         }
 
-        if (!IsSafeVerifiedAbsoluteExecutablePath(resolvedExePath, allowNonExeShim, untrustedRoots, out denialReason))
-            return ProviderExecutableTrustLevel.Untrusted;
+        if (!IsSafeVerifiedAbsoluteExecutablePath(resolvedExePath, allowNonExeShim, untrustedRoots, out string? safeDenial))
+        {
+            return new ProviderExecutableProvenanceResult(
+                toolId, resolvedExePath, null,
+                ProviderExecutableTrustLevel.Untrusted,
+                IsDiscovered: !string.IsNullOrWhiteSpace(resolvedExePath),
+                IsResolvable: false,
+                IsRecognizedInstallLocation: false,
+                HasVerifiedProviderIdentity: false,
+                IsTrustedForAutomaticProbe: false,
+                ProvenanceSource: "rejected_path",
+                DenialReason: safeDenial);
+        }
 
-        // E2 + Phase 3.1 Sec 14: Enforce verified installation provenance on BOTH the lexical path
-        // AND the canonical resolved final target path (symlink/junction target + opened-handle final path),
-        // rejecting any symlink/junction that escapes trusted installation roots or enters untrusted roots.
         string full = Path.GetFullPath(resolvedExePath!.Trim());
-        if (!IsVerifiedInstallProvenancePath(full, explicitlyApprovedRoots))
+        string? canonicalTarget = null;
+        if (ProjectManifestDiscovery.TryResolveCanonicalPathForFile(full, out string resolvedCanonical))
         {
-            denialReason = "unverified_install_provenance";
-            return ProviderExecutableTrustLevel.SessionResolvable;
-        }
-
-        if (ProjectManifestDiscovery.TryResolveCanonicalPathForFile(full, out string canonicalTarget))
-        {
+            canonicalTarget = resolvedCanonical;
             if (WorkspaceFactsCache.IsNetworkOrUncPath(canonicalTarget))
             {
-                denialReason = "canonical_target_unc_path";
-                return ProviderExecutableTrustLevel.Untrusted;
+                return new ProviderExecutableProvenanceResult(
+                    toolId, full, canonicalTarget,
+                    ProviderExecutableTrustLevel.Untrusted,
+                    true, true, false, false, false, "unc_canonical_target", "canonical_target_unc_path");
             }
             if (IsUnderAnyUntrustedRoot(canonicalTarget, untrustedRoots))
             {
-                denialReason = "canonical_target_untrusted_root";
-                return ProviderExecutableTrustLevel.Untrusted;
-            }
-            if (!IsVerifiedInstallProvenancePath(canonicalTarget, explicitlyApprovedRoots))
-            {
-                denialReason = "canonical_target_unverified_install_provenance";
-                return ProviderExecutableTrustLevel.SessionResolvable;
+                return new ProviderExecutableProvenanceResult(
+                    toolId, full, canonicalTarget,
+                    ProviderExecutableTrustLevel.Untrusted,
+                    true, true, false, false, false, "untrusted_canonical_target", "canonical_target_untrusted_root");
             }
         }
         else if (OperatingSystem.IsWindows())
         {
-            denialReason = "canonical_target_unresolvable";
-            return ProviderExecutableTrustLevel.Untrusted;
+            return new ProviderExecutableProvenanceResult(
+                toolId, full, null,
+                ProviderExecutableTrustLevel.Untrusted,
+                true, true, false, false, false, "unresolvable_canonical", "canonical_target_unresolvable");
         }
 
-        return ProviderExecutableTrustLevel.TrustedForProbe;
+        bool lexicalInRecognizedLocation = IsVerifiedInstallProvenancePath(full, explicitlyApprovedRoots);
+        bool canonicalInRecognizedLocation = canonicalTarget is null || IsVerifiedInstallProvenancePath(canonicalTarget, explicitlyApprovedRoots);
+        if (!lexicalInRecognizedLocation)
+        {
+            return new ProviderExecutableProvenanceResult(
+                toolId, full, canonicalTarget,
+                ProviderExecutableTrustLevel.SessionResolvable,
+                true, true, false, false, false, "session_path_only", "unverified_install_provenance");
+        }
+
+        if (!canonicalInRecognizedLocation)
+        {
+            return new ProviderExecutableProvenanceResult(
+                toolId, full, canonicalTarget,
+                ProviderExecutableTrustLevel.SessionResolvable,
+                true, true, false, false, false, "canonical_outside_install_roots", "canonical_target_unverified_install_provenance");
+        }
+
+        // Phase 4A A1.3 + C1 F1.1: Recognized install location alone is NOT sufficient; require positive provider identity evidence
+        // (explicitly approved config/test root, verified ULVO runtime binding, Scoop manifest/shim metadata, or PE/known executable identity).
+        bool hasPositiveIdentity = TryVerifyPositiveProviderIdentity(
+            toolId,
+            full,
+            canonicalTarget ?? full,
+            untrustedRoots,
+            explicitlyApprovedRoots,
+            verifiedUlvoBindingPath,
+            out string provenanceSource,
+            out string? identityDenial);
+
+        if (!hasPositiveIdentity)
+        {
+            return new ProviderExecutableProvenanceResult(
+                toolId, full, canonicalTarget,
+                ProviderExecutableTrustLevel.RecognizedInstallLocation,
+                IsDiscovered: true,
+                IsResolvable: true,
+                IsRecognizedInstallLocation: true,
+                HasVerifiedProviderIdentity: false,
+                IsTrustedForAutomaticProbe: false,
+                ProvenanceSource: provenanceSource,
+                DenialReason: identityDenial ?? "unverified_provider_identity");
+        }
+
+        return new ProviderExecutableProvenanceResult(
+            toolId, full, canonicalTarget,
+            ProviderExecutableTrustLevel.TrustedForProbe,
+            IsDiscovered: true,
+            IsResolvable: true,
+            IsRecognizedInstallLocation: true,
+            HasVerifiedProviderIdentity: true,
+            IsTrustedForAutomaticProbe: true,
+            ProvenanceSource: provenanceSource,
+            DenialReason: null);
+    }
+
+    private static bool TryVerifyPositiveProviderIdentity(
+        string toolId,
+        string lexicalPath,
+        string canonicalPath,
+        IReadOnlyList<string>? untrustedRoots,
+        IReadOnlyList<string>? explicitlyApprovedRoots,
+        string? verifiedUlvoBindingPath,
+        out string provenanceSource,
+        out string? denialReason)
+    {
+        provenanceSource = "recognized_location_unverified_identity";
+        denialReason = null;
+
+        string normalizedCanonical = PathNormalizer.NormalizeForCompare(canonicalPath);
+        string normalizedLexical = PathNormalizer.NormalizeForCompare(lexicalPath);
+        string fileName = Path.GetFileNameWithoutExtension(canonicalPath);
+        string lexicalFileName = Path.GetFileNameWithoutExtension(lexicalPath);
+
+        // 1. Filename must match an expected executable stem for the approved contract (prevents spoofed/arbitrary binaries).
+        if (!IsExpectedExecutableStemForTool(toolId, fileName) && !IsExpectedExecutableStemForTool(toolId, lexicalFileName))
+        {
+            denialReason = "unexpected_executable_identity_stem";
+            return false;
+        }
+
+        // 2. If a Scoop .shim sidecar exists next to the lexical executable, it MUST resolve cleanly to a safe,
+        //    canonical, recognized/approved target matching the expected tool stem (even inside an approved root).
+        string? shimSidecar = Path.ChangeExtension(lexicalPath, ".shim");
+        if (!string.IsNullOrWhiteSpace(shimSidecar) && File.Exists(shimSidecar))
+        {
+            if (HasVerifiedScoopShimSidecar(toolId, shimSidecar, untrustedRoots, explicitlyApprovedRoots, out string? shimDenial))
+            {
+                provenanceSource = "scoop_shim_verified_target";
+                return true;
+            }
+            denialReason = shimDenial ?? "malformed_or_untrusted_scoop_shim";
+            return false;
+        }
+
+        // 3. Explicitly approved trusted config / isolated test root (requires matching executable stem above;
+        //    never reachable from unauthenticated IPC).
+        if (explicitlyApprovedRoots is not null &&
+            (IsUnderAnyRootList(normalizedCanonical, explicitlyApprovedRoots) || IsUnderAnyRootList(normalizedLexical, explicitlyApprovedRoots)))
+        {
+            provenanceSource = "trusted_config_root";
+            return true;
+        }
+
+        // 4. Verified ULVO runtime binding exact match.
+        if (!string.IsNullOrWhiteSpace(verifiedUlvoBindingPath))
+        {
+            string normBinding = PathNormalizer.NormalizeForCompare(verifiedUlvoBindingPath);
+            if (!string.IsNullOrEmpty(normBinding) &&
+                (normalizedCanonical.Equals(normBinding, StringComparison.OrdinalIgnoreCase) ||
+                 normalizedLexical.Equals(normBinding, StringComparison.OrdinalIgnoreCase)))
+            {
+                provenanceSource = "ulvo_runtime_binding";
+                return true;
+            }
+        }
+
+        // 5. Scoop installation metadata: Scoop apps/<app>/current/... with valid manifest.json/install.json.
+        if (HasVerifiedScoopAppTreeMetadata(canonicalPath))
+        {
+            provenanceSource = "scoop_manifest_metadata";
+            return true;
+        }
+
+        // 6. Native Windows PE / FileVersionInfo identity or system/ProgramFiles verified binary.
+        if (HasVerifiedSystemOrPeIdentity(toolId, canonicalPath))
+        {
+            provenanceSource = "pe_version_identity";
+            return true;
+        }
+
+        // 7. Script shim (.cmd/.bat) in a recognized install root whose sidecar/parent directory matches the tool ecosystem (e.g. npm.cmd next to node.exe).
+        string ext = Path.GetExtension(canonicalPath);
+        if (ext.Equals(".cmd", StringComparison.OrdinalIgnoreCase) || ext.Equals(".bat", StringComparison.OrdinalIgnoreCase))
+        {
+            string? dir = Path.GetDirectoryName(canonicalPath);
+            if (!string.IsNullOrWhiteSpace(dir) &&
+                (File.Exists(Path.Combine(dir, "node.exe")) ||
+                 File.Exists(Path.Combine(dir, "npm-cli.js")) ||
+                 File.Exists(Path.Combine(dir, "node_modules", "npm", "package.json")) ||
+                 File.Exists(Path.Combine(dir, "package.json"))))
+            {
+                provenanceSource = "recognized_shim_ecosystem";
+                return true;
+            }
+        }
+
+        denialReason = "unverified_provider_identity";
+        return false;
+    }
+
+    private static bool IsExpectedExecutableStemForTool(string toolId, string stem)
+    {
+        if (string.IsNullOrWhiteSpace(stem))
+            return false;
+
+        string t = toolId.Trim().ToLowerInvariant();
+        string s = stem.Trim().ToLowerInvariant();
+        if (s == t || s.StartsWith(t + "_", StringComparison.Ordinal) || s.StartsWith(t + "-", StringComparison.Ordinal))
+            return true;
+
+        return t switch
+        {
+            "python" or "python3" => s is "python" or "python3" or "py" or "pythonw",
+            "pip" or "pip3" => s is "pip" or "pip3",
+            "node" or "nodejs" => s is "node" or "nodejs",
+            "npm" => s is "npm" or "npm-cli",
+            "npx" => s is "npx" or "npx-cli",
+            "pnpm" => s is "pnpm" or "pnpx",
+            "yarn" => s is "yarn" or "yarnpkg",
+            "pwsh" or "powershell" => s is "pwsh" or "powershell",
+            "dotnet" => s is "dotnet",
+            "git" => s is "git" or "git-cmd",
+            "docker" => s is "docker" or "docker-compose",
+            "ulvo" => s is "ulvo",
+            "utavo" => s is "utavo",
+            "wsctl" => s is "wsctl",
+            "uv" => s is "uv" or "uvx",
+            "cargo" => s is "cargo",
+            "rustc" => s is "rustc",
+            "go" => s is "go",
+            "java" => s is "java" or "javaw",
+            "mvn" or "maven" => s is "mvn" or "mvnw",
+            "gradle" => s is "gradle" or "gradlew",
+            "nvim" or "neovim" => s is "nvim",
+            "winget" => s is "winget",
+            "scoop" => s is "scoop",
+            "choco" => s is "choco",
+            _ => s == t
+        };
+    }
+
+    private static bool HasBasicExecutableFormat(string canonicalPath)
+    {
+        try
+        {
+            if (!File.Exists(canonicalPath))
+                return false;
+            string ext = Path.GetExtension(canonicalPath);
+            if (ext.Equals(".exe", StringComparison.OrdinalIgnoreCase))
+            {
+                Span<byte> header = stackalloc byte[2];
+                using var fs = new FileStream(canonicalPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+                return fs.Read(header) == 2 && header[0] == (byte)'M' && header[1] == (byte)'Z';
+            }
+            var fi = new FileInfo(canonicalPath);
+            return fi.Length > 0 && fi.Length <= 1024 * 1024;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static bool HasVerifiedScoopShimSidecar(
+        string toolId,
+        string shimSidecarPath,
+        IReadOnlyList<string>? untrustedRoots,
+        IReadOnlyList<string>? explicitlyApprovedRoots,
+        out string? denialReason)
+    {
+        denialReason = null;
+        try
+        {
+            var fi = new FileInfo(shimSidecarPath);
+            if (!fi.Exists || fi.Length <= 0 || fi.Length > 16 * 1024 ||
+                StructuredCompletionService.HasReparsePointInPath(shimSidecarPath))
+            {
+                denialReason = "malformed_or_reparse_scoop_shim";
+                return false;
+            }
+
+            string? targetRaw = null;
+            foreach (string line in File.ReadLines(shimSidecarPath).Take(16))
+            {
+                string trimmed = line.Trim();
+                if (trimmed.StartsWith("path", StringComparison.OrdinalIgnoreCase))
+                {
+                    int eq = trimmed.IndexOf('=');
+                    if (eq > 0 && eq + 1 < trimmed.Length)
+                    {
+                        string rhs = trimmed[(eq + 1)..].Trim();
+                        if (rhs.StartsWith('"'))
+                        {
+                            int endQuote = rhs.IndexOf('"', 1);
+                            targetRaw = endQuote > 1 ? rhs[1..endQuote].Trim() : rhs.Trim('"');
+                        }
+                        else
+                        {
+                            int commentIdx = rhs.IndexOf('#');
+                            if (commentIdx >= 0) rhs = rhs[..commentIdx];
+                            targetRaw = rhs.Trim().Trim('"');
+                        }
+                        break;
+                    }
+                }
+            }
+
+            if (string.IsNullOrWhiteSpace(targetRaw) || !Path.IsPathRooted(targetRaw) ||
+                WorkspaceFactsCache.IsNetworkOrUncPath(targetRaw))
+            {
+                denialReason = "malformed_scoop_shim_target";
+                return false;
+            }
+
+            string fullTarget = Path.GetFullPath(targetRaw);
+            if (!File.Exists(fullTarget))
+            {
+                denialReason = "scoop_shim_target_missing";
+                return false;
+            }
+
+            // Reject directory junctions or leaf symlinks escaping trusted roots
+            if (StructuredCompletionService.HasReparsePointInPath(fullTarget))
+            {
+                denialReason = "scoop_shim_target_reparse_point";
+                return false;
+            }
+
+            string canonicalTarget = fullTarget;
+            if (OperatingSystem.IsWindows())
+            {
+                if (!ProjectManifestDiscovery.TryResolveCanonicalPathForFile(fullTarget, out string resolved))
+                {
+                    denialReason = "scoop_shim_target_unresolvable";
+                    return false;
+                }
+                canonicalTarget = resolved;
+            }
+
+            if (WorkspaceFactsCache.IsNetworkOrUncPath(canonicalTarget) ||
+                IsUnderAnyUntrustedRoot(canonicalTarget, untrustedRoots))
+            {
+                denialReason = "scoop_shim_target_untrusted";
+                return false;
+            }
+
+            if (!IsVerifiedInstallProvenancePath(canonicalTarget, explicitlyApprovedRoots))
+            {
+                denialReason = "scoop_shim_target_outside_trusted_roots";
+                return false;
+            }
+
+            string targetStem = Path.GetFileNameWithoutExtension(canonicalTarget);
+            if (!IsExpectedExecutableStemForTool(toolId, targetStem))
+            {
+                denialReason = "scoop_shim_target_unexpected_stem";
+                return false;
+            }
+
+            if (!HasBasicExecutableFormat(canonicalTarget))
+            {
+                denialReason = "scoop_shim_target_invalid_format";
+                return false;
+            }
+
+            return true;
+        }
+        catch
+        {
+            denialReason = "scoop_shim_verification_exception";
+            return false;
+        }
+    }
+
+    private static bool HasVerifiedScoopAppTreeMetadata(string canonicalPath)
+    {
+        try
+        {
+            string norm = PathNormalizer.NormalizeForCompare(canonicalPath);
+            if (!norm.Contains($"{Path.DirectorySeparatorChar}scoop{Path.DirectorySeparatorChar}apps{Path.DirectorySeparatorChar}", StringComparison.OrdinalIgnoreCase))
+                return false;
+
+            string? dir = Path.GetDirectoryName(canonicalPath);
+            for (int depth = 0; depth < 5 && !string.IsNullOrWhiteSpace(dir); depth++)
+            {
+                string manifest = Path.Combine(dir, "manifest.json");
+                string install = Path.Combine(dir, "install.json");
+                if (File.Exists(manifest) || File.Exists(install))
+                {
+                    string chosen = File.Exists(manifest) ? manifest : install;
+                    var fi = new FileInfo(chosen);
+                    if (fi.Length > 2 && fi.Length <= 256 * 1024 && !StructuredCompletionService.HasReparsePointInPath(chosen))
+                    {
+                        using var doc = System.Text.Json.JsonDocument.Parse(File.ReadAllText(chosen));
+                        if (doc.RootElement.ValueKind == System.Text.Json.JsonValueKind.Object)
+                            return HasBasicExecutableFormat(canonicalPath);
+                    }
+                }
+                dir = Path.GetDirectoryName(dir);
+            }
+        }
+        catch
+        {
+            // Fall through conservatively.
+        }
+        return false;
+    }
+
+    private static bool HasVerifiedSystemOrPeIdentity(string toolId, string canonicalPath)
+    {
+        try
+        {
+            if (!File.Exists(canonicalPath))
+                return false;
+
+            // Verify real PE MZ header for .exe binaries (rejects empty/text dummy files dropped into user-writable install paths).
+            string ext = Path.GetExtension(canonicalPath);
+            if (ext.Equals(".exe", StringComparison.OrdinalIgnoreCase))
+            {
+                Span<byte> header = stackalloc byte[2];
+                using var fs = new FileStream(canonicalPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+                if (fs.Read(header) < 2 || header[0] != (byte)'M' || header[1] != (byte)'Z')
+                    return false;
+
+                // In admin-protected Windows / Program Files roots, a real PE executable matching the tool stem is verified.
+                string norm = PathNormalizer.NormalizeForCompare(canonicalPath);
+                string winDir = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
+                string pf = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
+                string pf86 = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86);
+                bool inSystemProtectedRoot =
+                    (!string.IsNullOrEmpty(winDir) && IsUnderAnyRootList(norm, [winDir])) ||
+                    (!string.IsNullOrEmpty(pf) && IsUnderAnyRootList(norm, [pf])) ||
+                    (!string.IsNullOrEmpty(pf86) && IsUnderAnyRootList(norm, [pf86]));
+
+                if (inSystemProtectedRoot)
+                    return true;
+
+                // Outside system-protected roots, require FileVersionInfo metadata to positively match the tool identity
+                // (prevents an unrelated binary renamed to e.g. python.exe from passing on arbitrary metadata).
+                var fvi = System.Diagnostics.FileVersionInfo.GetVersionInfo(canonicalPath);
+                string combined = $"{fvi.OriginalFilename} {fvi.InternalName} {fvi.ProductName} {fvi.FileDescription}".ToLowerInvariant();
+                if (string.IsNullOrWhiteSpace(combined))
+                    return false;
+
+                string t = toolId.Trim().ToLowerInvariant();
+                if (combined.Contains(t, StringComparison.Ordinal))
+                    return true;
+
+                return t switch
+                {
+                    "python" or "python3" => combined.Contains("python", StringComparison.Ordinal),
+                    "node" or "nodejs" => combined.Contains("node", StringComparison.Ordinal),
+                    "pwsh" or "powershell" => combined.Contains("powershell", StringComparison.Ordinal) || combined.Contains("pwsh", StringComparison.Ordinal),
+                    "dotnet" => combined.Contains(".net", StringComparison.Ordinal) || combined.Contains("dotnet", StringComparison.Ordinal),
+                    "nvim" or "neovim" => combined.Contains("neovim", StringComparison.Ordinal) || combined.Contains("nvim", StringComparison.Ordinal),
+                    "rg" => combined.Contains("ripgrep", StringComparison.Ordinal),
+                    "fd" => combined.Contains("fd", StringComparison.Ordinal),
+                    _ => false
+                };
+            }
+        }
+        catch
+        {
+            // Fall through conservatively.
+        }
+        return false;
     }
 
     public static bool IsVerifiedInstallProvenancePath(

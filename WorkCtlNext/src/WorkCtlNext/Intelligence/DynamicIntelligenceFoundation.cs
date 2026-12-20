@@ -556,7 +556,9 @@ public sealed record ProjectManifestSnapshot(
     IReadOnlyList<string> DetectedEcosystems,
     string ManifestIdentityStamp,
     DateTimeOffset CapturedAtUtc,
-    int RejectedManifestEntries = 0)
+    int RejectedManifestEntries = 0,
+    bool RequiresComponentRootCwd = false,
+    string? ResolvedFromCwd = null)
 {
     public static readonly ProjectManifestSnapshot Empty = new(
         RootDirectory: null,
@@ -567,7 +569,9 @@ public sealed record ProjectManifestSnapshot(
         DetectedEcosystems: [],
         ManifestIdentityStamp: "empty",
         CapturedAtUtc: DateTimeOffset.MinValue,
-        RejectedManifestEntries: 0);
+        RejectedManifestEntries: 0,
+        RequiresComponentRootCwd: false,
+        ResolvedFromCwd: null);
 }
 
 /// <summary>
@@ -1225,7 +1229,8 @@ public sealed record MultiRuntimeContextEnvelope(
     string? RepositoryRoot = null,
     DiscoveredComponentDescriptor? ActiveComponent = null,
     string? ComponentBadgeLabel = null,
-    string? ComponentDiscoveryStatus = null);
+    string? ComponentDiscoveryStatus = null,
+    SessionDevelopmentServiceSnapshot? DevelopmentServices = null);
 
 /// <summary>
 /// Minimal user-facing intelligence status (Ready / Refreshing / Unavailable) with

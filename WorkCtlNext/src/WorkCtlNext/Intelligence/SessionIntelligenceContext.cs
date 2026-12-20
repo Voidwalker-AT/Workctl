@@ -125,16 +125,25 @@ public sealed class WorkspaceFactsCache
     private const int MaxDeclaredActions = 32;
     private const int MaxProjectProbeEntries = 32;
     private const long MaxPackageJsonBytes = 64 * 1024;
+    public const int MaxCacheEntries = 128;
 
-    private sealed record CacheItem(SessionWorkspaceFacts Facts, DateTimeOffset ExpiresAtUtc);
+    private sealed record CacheItem(SessionWorkspaceFacts Facts, DateTimeOffset ExpiresAtUtc, long Epoch);
 
     private readonly ConcurrentDictionary<string, CacheItem> _cache = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, long> _keyEpochs = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, Lazy<Task<SessionWorkspaceFacts>>> _inFlightSyncScans = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, byte> _inFlightBackgroundScans = new(StringComparer.OrdinalIgnoreCase);
     private readonly TimeSpan _ttl;
     private long _backgroundScansCompleted;
+    private long _scanInvocations;
 
     public int InFlightBackgroundScanCount => _inFlightBackgroundScans.Count;
     public long BackgroundScansCompleted => Interlocked.Read(ref _backgroundScansCompleted);
+    public long ScanInvocationCount => Interlocked.Read(ref _scanInvocations);
+    public int CachedEntryCount => _cache.Count;
+
+    /// <summary>Optional deterministic test hook invoked inside a scan before cache publication.</summary>
+    internal Action<string>? ScanHookForTests { get; set; }
 
     public WorkspaceFactsCache(TimeSpan? ttl = null)
     {
@@ -145,20 +154,28 @@ public sealed class WorkspaceFactsCache
     {
         if (string.IsNullOrWhiteSpace(directory))
         {
+            foreach (string existingKey in _cache.Keys)
+                _keyEpochs.AddOrUpdate(existingKey, 1, static (_, v) => v + 1);
             _cache.Clear();
             return;
         }
-        _cache.TryRemove(NormalizeKey(directory), out _);
+        string key = NormalizeKey(directory);
+        _keyEpochs.AddOrUpdate(key, 1, static (_, v) => v + 1);
+        _cache.TryRemove(key, out _);
     }
 
     public SessionWorkspaceFacts GetOrScan(string? directory, CancellationToken cancellationToken = default)
     {
-        if (string.IsNullOrWhiteSpace(directory) || IsNetworkOrUncPath(directory))
+        if (string.IsNullOrWhiteSpace(directory) || IsNetworkOrUncPath(directory) || cancellationToken.IsCancellationRequested)
             return SessionWorkspaceFacts.Empty;
 
         string key = NormalizeKey(directory);
         DateTimeOffset now = DateTimeOffset.UtcNow;
-        if (_cache.TryGetValue(key, out CacheItem? existing) && now < existing.ExpiresAtUtc)
+        long currentEpoch = _keyEpochs.GetOrAdd(key, 0);
+
+        if (_cache.TryGetValue(key, out CacheItem? existing) &&
+            existing.Epoch == currentEpoch &&
+            now < existing.ExpiresAtUtc)
         {
             string currentStamp = ProjectManifestDiscovery.ComputeManifestStamp(key);
             string cachedStamp = existing.Facts.ManifestSnapshot?.ManifestIdentityStamp ?? "missing";
@@ -166,9 +183,54 @@ public sealed class WorkspaceFactsCache
                 return existing.Facts;
         }
 
-        SessionWorkspaceFacts scanned = ScanDirectoryBounded(key, cancellationToken);
-        _cache[key] = new CacheItem(scanned, now.Add(_ttl));
-        return scanned;
+        // Single-flight coalescing keyed by (normalized directory, invalidation epoch) so concurrent
+        // readers share one scan while respecting individual caller cancellation and preventing stale writes.
+        string flightKey = $"{key}|{currentEpoch}";
+        Lazy<Task<SessionWorkspaceFacts>> lazyTask = _inFlightSyncScans.GetOrAdd(
+            flightKey,
+            _flightKey => new Lazy<Task<SessionWorkspaceFacts>>(() => Task.Run(() =>
+            {
+                try
+                {
+                    Interlocked.Increment(ref _scanInvocations);
+                    ScanHookForTests?.Invoke(key);
+                    SessionWorkspaceFacts scanned = ScanDirectoryBounded(key, CancellationToken.None);
+                    // Only publish if invalidation epoch did not advance while scanning.
+                    if (_keyEpochs.GetOrAdd(key, 0) == currentEpoch)
+                    {
+                        EnforceCacheCap(key);
+                        _cache[key] = new CacheItem(scanned, DateTimeOffset.UtcNow.Add(_ttl), currentEpoch);
+                    }
+                    return scanned;
+                }
+                finally
+                {
+                    _inFlightSyncScans.TryRemove(_flightKey, out _);
+                }
+            }), LazyThreadSafetyMode.ExecutionAndPublication));
+
+        Task<SessionWorkspaceFacts> task = lazyTask.Value;
+        try
+        {
+            return task.WaitAsync(cancellationToken).GetAwaiter().GetResult();
+        }
+        catch (OperationCanceledException)
+        {
+            return SessionWorkspaceFacts.Empty;
+        }
+    }
+
+    private void EnforceCacheCap(string incomingKey)
+    {
+        if (_cache.Count < MaxCacheEntries || _cache.ContainsKey(incomingKey))
+            return;
+
+        string? oldest = _cache
+            .OrderBy(kv => kv.Value.ExpiresAtUtc)
+            .Select(kv => kv.Key)
+            .FirstOrDefault();
+        if (oldest is not null)
+            _cache.TryRemove(oldest, out _);
     }
 
     public SessionWorkspaceFacts? TryGetCached(string? directory)
@@ -268,12 +330,15 @@ public sealed class WorkspaceFactsCache
 
                 try
                 {
+                    long epochAtStart = _keyEpochs.GetOrAdd(key, 0);
+                    Interlocked.Increment(ref _scanInvocations);
                     SessionWorkspaceFacts scanned = ScanDirectoryBounded(key, linked.Token);
-                    if (!linked.Token.IsCancellationRequested)
+                    if (!linked.Token.IsCancellationRequested && _keyEpochs.GetOrAdd(key, 0) == epochAtStart)
                     {
                         _failedBackgroundScans.TryRemove(key, out _);
                         Interlocked.Increment(ref _backgroundScansCompleted);
-                        _cache[key] = new CacheItem(scanned, DateTimeOffset.UtcNow.Add(_ttl));
+                        EnforceCacheCap(key);
+                        _cache[key] = new CacheItem(scanned, DateTimeOffset.UtcNow.Add(_ttl), epochAtStart);
                         onCompleted?.Invoke(key, scanned);
                     }
                 }
@@ -602,10 +667,12 @@ public sealed class SessionIntelligenceRegistry
 
     private sealed class SessionEntry
     {
+        public long InstanceNonce { get; } = Interlocked.Increment(ref _nextSessionInstanceNonce);
         public required byte[] TokenBytes { get; init; }
         public required string TokenString { get; init; }
         public volatile SessionIntelligenceContextSnapshot Snapshot = null!;
         public volatile PreparedCompletionSnapshot? PreparedSnapshot;
+        public volatile SessionDevelopmentServiceSnapshot? DevelopmentServices;
         public object OutcomeLock { get; } = new();
         public LinkedList<CommandOutcomeAssessment> RecentOutcomes { get; } = new();
         public CommandExecutionStartContext? ActiveCommandStart;
@@ -613,6 +680,29 @@ public sealed class SessionIntelligenceRegistry
         public volatile bool PredictorRegistered;
         public volatile bool LiveQueryVerified;
         public long LastLiveQueryUtcTicks;
+    }
+
+    private static long _nextSessionInstanceNonce;
+    private int _activeSingleFlightWorkers;
+    private int _peakSingleFlightWorkers;
+
+    /// <summary>
+    /// Phase 4A A1.4: Deterministic test synchronization hook invoked inside the active single-flight
+    /// refresh worker (null in production). Never alters production single-flight semantics.
+    /// </summary>
+    public Func<string, long, CancellationToken, Task>? SingleFlightWorkerHookForTests { get; set; }
+
+    /// <summary>
+    /// Phase 4A A1.5: Test observation hook invoked during watcher manifest scan outside entry.OutcomeLock.
+    /// </summary>
+    public Action<string>? WatcherScanHookForTests { get; set; }
+
+    public int ActiveSingleFlightWorkerCount => Volatile.Read(ref _activeSingleFlightWorkers);
+    public int PeakSingleFlightWorkerCount => Volatile.Read(ref _peakSingleFlightWorkers);
+
+    public void ResetSingleFlightMetricsForTests()
+    {
+        Volatile.Write(ref _peakSingleFlightWorkers, Volatile.Read(ref _activeSingleFlightWorkers));
     }
 
     private readonly ConcurrentDictionary<string, SessionEntry> _sessions = new(StringComparer.OrdinalIgnoreCase);
@@ -1080,7 +1170,7 @@ public sealed class SessionIntelligenceRegistry
             return false;
 
         SessionIntelligenceContextSnapshot live = entry.Snapshot;
-        string flightKey = $"{live.SessionId}|{live.ContextGeneration}";
+        string flightKey = BuildSingleFlightKey(live.SessionId, entry.InstanceNonce, live.ContextGeneration);
         bool createdNew = false;
 
         Lazy<Task<PreparedCompletionSnapshot?>> lazy = _inFlightPreparedRefreshes.GetOrAdd(
@@ -1088,13 +1178,16 @@ public sealed class SessionIntelligenceRegistry
             _ =>
             {
                 createdNew = true;
-                return CreateCoalescedRefreshLazy(flightKey, live.SessionId, discovery, warmProviders);
+                return CreateCoalescedRefreshLazy(flightKey, entry, live.SessionId, live.ContextGeneration, discovery, warmProviders);
             });
 
         // Materialize the single-flight task on the thread pool without blocking the caller.
         _ = lazy.Value;
         return createdNew;
     }
+
+    private static string BuildSingleFlightKey(string sessionId, long instanceNonce, long contextGeneration)
+        => $"{sessionId}|{instanceNonce}|{contextGeneration}";
 
     /// <summary>
     /// Pre-warms the session-PATH-scoped catalog overlay and immutable PreparedCompletionSnapshot
@@ -1274,6 +1367,36 @@ public sealed class SessionIntelligenceRegistry
         }
     }
 
+    /// <summary>
+    /// Phase 4A Stage A3: Publishes an immutable read-only development service observation snapshot
+    /// for a live session without blocking the UI thread or mutating process state.
+    /// </summary>
+    public bool UpdateSessionDevelopmentServices(string? sessionId, SessionDevelopmentServiceSnapshot snapshot)
+    {
+        ArgumentNullException.ThrowIfNull(snapshot);
+        if (string.IsNullOrWhiteSpace(sessionId) || !_sessions.TryGetValue(sessionId.Trim(), out SessionEntry? entry))
+            return false;
+
+        lock (entry.OutcomeLock)
+        {
+            if (!entry.Snapshot.IsAlive)
+                return false;
+            entry.DevelopmentServices = snapshot;
+            return true;
+        }
+    }
+
+    public bool TryGetSessionDevelopmentServices(string? sessionId, out SessionDevelopmentServiceSnapshot? snapshot)
+    {
+        snapshot = null;
+        if (string.IsNullOrWhiteSpace(sessionId) || !_sessions.TryGetValue(sessionId.Trim(), out SessionEntry? entry))
+            return false;
+        if (!entry.Snapshot.IsAlive || entry.DevelopmentServices is null)
+            return false;
+        snapshot = entry.DevelopmentServices;
+        return true;
+    }
+
     public int ActiveSessionCount => _sessions.Count;
 
     /// <summary>
@@ -1341,10 +1464,10 @@ public sealed class SessionIntelligenceRegistry
         if (live.EffectivePath is null)
             return (null, IntelligenceSnapshotStatus.Unavailable);
 
-        string key = $"{live.SessionId}|{live.ContextGeneration}";
+        string key = BuildSingleFlightKey(live.SessionId, entry.InstanceNonce, live.ContextGeneration);
         Lazy<Task<PreparedCompletionSnapshot?>> lazyRefresh = _inFlightPreparedRefreshes.GetOrAdd(
             key,
-            _ => CreateCoalescedRefreshLazy(key, live.SessionId, discovery, warmProviders: false));
+            _ => CreateCoalescedRefreshLazy(key, entry, live.SessionId, live.ContextGeneration, discovery, warmProviders: false));
 
         Task<PreparedCompletionSnapshot?> refreshTask = lazyRefresh.Value;
 
@@ -1377,13 +1500,15 @@ public sealed class SessionIntelligenceRegistry
 
     private Lazy<Task<PreparedCompletionSnapshot?>> CreateCoalescedRefreshLazy(
         string flightKey,
+        SessionEntry expectedEntry,
         string sessionId,
+        long expectedGeneration,
         ProviderKnowledgeDiscoveryService discovery,
         bool warmProviders)
     {
         Lazy<Task<PreparedCompletionSnapshot?>>? holder = null;
         holder = new Lazy<Task<PreparedCompletionSnapshot?>>(
-            () => Task.Run(() => RunCoalescedPreparedRefreshAsync(flightKey, holder!, sessionId, discovery, warmProviders)),
+            () => Task.Run(() => RunCoalescedPreparedRefreshAsync(flightKey, holder!, expectedEntry, sessionId, expectedGeneration, discovery, warmProviders)),
             LazyThreadSafetyMode.ExecutionAndPublication);
         return holder;
     }
@@ -1391,15 +1516,27 @@ public sealed class SessionIntelligenceRegistry
     private async Task<PreparedCompletionSnapshot?> RunCoalescedPreparedRefreshAsync(
         string key,
         Lazy<Task<PreparedCompletionSnapshot?>> selfLazy,
+        SessionEntry expectedEntry,
         string sessionId,
+        long expectedGeneration,
         ProviderKnowledgeDiscoveryService discovery,
         bool warmProviders)
     {
         Interlocked.Increment(ref _preparedRefreshInvocationCount);
+        int currentActive = Interlocked.Increment(ref _activeSingleFlightWorkers);
+        UpdatePeakWorkerCount(currentActive);
         using var workerCts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
         try
         {
-            if (warmProviders && _sessions.TryGetValue(sessionId, out SessionEntry? entry) && entry.Snapshot.IsAlive)
+            Func<string, long, CancellationToken, Task>? hook = SingleFlightWorkerHookForTests;
+            if (hook is not null)
+                await hook(sessionId, expectedGeneration, workerCts.Token).ConfigureAwait(false);
+
+            if (warmProviders &&
+                _sessions.TryGetValue(sessionId, out SessionEntry? entry) &&
+                ReferenceEquals(entry, expectedEntry) &&
+                entry.Snapshot.IsAlive &&
+                entry.Snapshot.ContextGeneration == expectedGeneration)
             {
                 string? sessionPath = entry.Snapshot.EffectivePath;
                 IReadOnlyList<string> untrustedRoots = GetSessionUntrustedRoots(sessionId);
@@ -1410,7 +1547,14 @@ public sealed class SessionIntelligenceRegistry
                     () => GetSessionUntrustedRoots(sessionId)).ConfigureAwait(false);
             }
 
-            return await RefreshPreparedSnapshotAsync(sessionId, discovery, cancellationToken: workerCts.Token).ConfigureAwait(false);
+            return await RefreshPreparedSnapshotCoreAsync(
+                sessionId,
+                expectedEntry,
+                expectedGeneration,
+                discovery,
+                beforeCommitHookForTests: null,
+                ttl: null,
+                cancellationToken: workerCts.Token).ConfigureAwait(false);
         }
         catch
         {
@@ -1418,9 +1562,22 @@ public sealed class SessionIntelligenceRegistry
         }
         finally
         {
+            Interlocked.Decrement(ref _activeSingleFlightWorkers);
             // Exact-entry removal ensures a failed/cancelled flight never poisons future refreshes
             // and never evicts a newer flight entry.
             _inFlightPreparedRefreshes.TryRemove(new KeyValuePair<string, Lazy<Task<PreparedCompletionSnapshot?>>>(key, selfLazy));
+        }
+    }
+
+    private void UpdatePeakWorkerCount(int observed)
+    {
+        while (true)
+        {
+            int prior = Volatile.Read(ref _peakSingleFlightWorkers);
+            if (observed <= prior)
+                return;
+            if (Interlocked.CompareExchange(ref _peakSingleFlightWorkers, observed, prior) == prior)
+                return;
         }
     }
 
@@ -1473,11 +1630,10 @@ public sealed class SessionIntelligenceRegistry
         InvalidateTopologyCacheForDirectory(normManifestDir);
 
         int invalidatedSessions = 0;
+        var affectedEntries = new List<(SessionEntry Entry, string SessionId, string? TerminalCwd, long InvalidatedGeneration)>();
         foreach (KeyValuePair<string, SessionEntry> kv in _sessions)
         {
             SessionEntry entry = kv.Value;
-            bool affected = false;
-            string? sid = null;
             lock (entry.OutcomeLock)
             {
                 SessionIntelligenceContextSnapshot snap = entry.Snapshot;
@@ -1494,25 +1650,45 @@ public sealed class SessionIntelligenceRegistry
                 if (!string.IsNullOrWhiteSpace(snap.OwningProjectRoot))
                     _factsCache.Invalidate(snap.OwningProjectRoot);
 
-                SessionWorkspaceFacts refreshedFacts = !string.IsNullOrWhiteSpace(snap.TerminalCwd)
-                    ? _factsCache.GetOrScan(snap.TerminalCwd)
-                    : SessionWorkspaceFacts.Empty;
-
+                // Phase 4A A1.5: Invalidate and bump generation under entry.OutcomeLock ONLY;
+                // perform filesystem scan OUTSIDE the lock, then publish only if generation still matches.
+                long nextGen = snap.ContextGeneration + 1;
                 entry.Snapshot = snap with
                 {
-                    WorkspaceFacts = refreshedFacts,
-                    ContextGeneration = snap.ContextGeneration + 1,
+                    ContextGeneration = nextGen,
                     UpdatedAtUtc = DateTimeOffset.UtcNow
                 };
                 entry.PreparedSnapshot = null;
-                affected = true;
-                sid = snap.SessionId;
+                affectedEntries.Add((entry, snap.SessionId, snap.TerminalCwd, nextGen));
                 invalidatedSessions++;
             }
+        }
 
-            if (affected && discovery is not null && !string.IsNullOrWhiteSpace(sid))
+        foreach (var item in affectedEntries)
+        {
+            WatcherScanHookForTests?.Invoke(item.SessionId);
+            SessionWorkspaceFacts refreshedFacts = !string.IsNullOrWhiteSpace(item.TerminalCwd)
+                ? _factsCache.GetOrScan(item.TerminalCwd)
+                : SessionWorkspaceFacts.Empty;
+
+            lock (item.Entry.OutcomeLock)
             {
-                RequestBackgroundPreparedSnapshotRefresh(sid, discovery, warmProviders: false);
+                if (_sessions.TryGetValue(item.SessionId, out SessionEntry? currentEntry) &&
+                    ReferenceEquals(currentEntry, item.Entry) &&
+                    item.Entry.Snapshot.IsAlive &&
+                    item.Entry.Snapshot.ContextGeneration == item.InvalidatedGeneration)
+                {
+                    item.Entry.Snapshot = item.Entry.Snapshot with
+                    {
+                        WorkspaceFacts = refreshedFacts,
+                        UpdatedAtUtc = DateTimeOffset.UtcNow
+                    };
+                }
+            }
+
+            if (discovery is not null && !string.IsNullOrWhiteSpace(item.SessionId))
+            {
+                RequestBackgroundPreparedSnapshotRefresh(item.SessionId, discovery, warmProviders: false);
             }
         }
 
@@ -1601,6 +1777,32 @@ public sealed class SessionIntelligenceRegistry
         if (!captured.IsAlive)
             return null;
 
+        return await RefreshPreparedSnapshotCoreAsync(
+            captured.SessionId,
+            entry,
+            captured.ContextGeneration,
+            discovery,
+            beforeCommitHookForTests,
+            ttl,
+            cancellationToken).ConfigureAwait(false);
+    }
+
+    private async Task<PreparedCompletionSnapshot?> RefreshPreparedSnapshotCoreAsync(
+        string sessionId,
+        SessionEntry expectedEntry,
+        long expectedGeneration,
+        ProviderKnowledgeDiscoveryService discovery,
+        Func<CancellationToken, Task>? beforeCommitHookForTests,
+        TimeSpan? ttl,
+        CancellationToken cancellationToken)
+    {
+        if (!_sessions.TryGetValue(sessionId, out SessionEntry? entry) || !ReferenceEquals(entry, expectedEntry))
+            return null;
+
+        SessionIntelligenceContextSnapshot captured = entry.Snapshot;
+        if (!captured.IsAlive || captured.ContextGeneration != expectedGeneration)
+            return null;
+
         long capturedGen = captured.ContextGeneration;
         string? capturedCwd = captured.TerminalCwd;
 
@@ -1634,16 +1836,9 @@ public sealed class SessionIntelligenceRegistry
             }
         }
 
-        // Dynamic project/component manifest snapshot (static, zero-execution)
-        ProjectManifestSnapshot manifest = !string.IsNullOrWhiteSpace(capturedCwd)
-            ? ProjectManifestDiscovery.ScanDirectory(capturedCwd, captured.ShellKind)
-            : ProjectManifestSnapshot.Empty;
-
-        // Phase 3.1 Sec 10 & 11: Warm shared static topology cache off the UI thread and project
-        // this session's independent runtime availability and ULVO binding onto the active component.
-        // Registered project ownership remains authoritative; unregistered repos may fall back to a
-        // verified local Git/manifest root strictly for static discovery (never registering in WSCTL
-        // and never implying a verified runtime or UTAVO identity).
+        // Phase 4A A1.2: Resolve owning component root BEFORE scanning ProjectManifestSnapshot so nested CWDs
+        // (e.g., frontend/src/components, backend/api/routes, backend/tests/unit) resolve authoritative component
+        // manifests while preserving explicit RequiresComponentRootCwd metadata without silently changing CWD.
         DiscoveredComponentDescriptor? projectedActiveComponent = null;
         if (!string.IsNullOrWhiteSpace(capturedCwd) && !cancellationToken.IsCancellationRequested)
         {
@@ -1677,6 +1872,33 @@ public sealed class SessionIntelligenceRegistry
             }
         }
 
+        // Scan the authoritative component root when resolved (falling back to capturedCwd only when no component root exists).
+        string? manifestScanRoot = !string.IsNullOrWhiteSpace(projectedActiveComponent?.ComponentRoot) &&
+                                   Directory.Exists(projectedActiveComponent.ComponentRoot)
+            ? projectedActiveComponent.ComponentRoot
+            : capturedCwd;
+
+        ProjectManifestSnapshot manifest = !string.IsNullOrWhiteSpace(manifestScanRoot)
+            ? ProjectManifestDiscovery.ScanDirectory(manifestScanRoot, captured.ShellKind)
+            : ProjectManifestSnapshot.Empty;
+
+        if (!string.IsNullOrWhiteSpace(capturedCwd) && !string.IsNullOrWhiteSpace(manifest.RootDirectory))
+        {
+            string normCwd = PathNormalizer.NormalizeForCompare(capturedCwd);
+            string normManifestRoot = PathNormalizer.NormalizeForCompare(manifest.RootDirectory);
+            bool requiresRootCwd = !string.IsNullOrEmpty(normCwd) &&
+                                   !string.IsNullOrEmpty(normManifestRoot) &&
+                                   !normCwd.Equals(normManifestRoot, StringComparison.OrdinalIgnoreCase);
+            if (requiresRootCwd || manifest.ResolvedFromCwd is null)
+            {
+                manifest = manifest with
+                {
+                    RequiresComponentRootCwd = requiresRootCwd,
+                    ResolvedFromCwd = capturedCwd
+                };
+            }
+        }
+
         if (beforeCommitHookForTests is not null)
             await beforeCommitHookForTests(cancellationToken).ConfigureAwait(false);
 
@@ -1698,9 +1920,14 @@ public sealed class SessionIntelligenceRegistry
         bool committed = false;
         lock (entry.OutcomeLock)
         {
-            // Reject late background results if session closed or generation advanced while refreshing!
-            if (!entry.Snapshot.IsAlive || entry.Snapshot.ContextGeneration != capturedGen)
+            // Reject late background results if session closed, re-registered, or generation advanced while refreshing!
+            if (!_sessions.TryGetValue(captured.SessionId, out SessionEntry? currentEntry) ||
+                !ReferenceEquals(currentEntry, expectedEntry) ||
+                !entry.Snapshot.IsAlive ||
+                entry.Snapshot.ContextGeneration != capturedGen)
+            {
                 return null;
+            }
 
             entry.PreparedSnapshot = built;
             committed = true;
@@ -1785,7 +2012,7 @@ public sealed class SessionIntelligenceRegistry
                 }
                 else
                 {
-                    string flightKey = $"{snap.SessionId}|{snap.ContextGeneration}";
+                    string flightKey = BuildSingleFlightKey(snap.SessionId, entry.InstanceNonce, snap.ContextGeneration);
                     bool alreadyInFlight = _inFlightPreparedRefreshes.ContainsKey(flightKey);
                     if (discoveryForBackgroundRefresh is not null)
                         RequestBackgroundPreparedSnapshotRefresh(snap.SessionId, discoveryForBackgroundRefresh, warmProviders: false);
@@ -1847,7 +2074,8 @@ public sealed class SessionIntelligenceRegistry
             RepositoryRoot: activeComp?.RepositoryRoot,
             ActiveComponent: activeComp,
             ComponentBadgeLabel: activeComp?.ShortBadgeLabel ?? discoveryStatus,
-            ComponentDiscoveryStatus: discoveryStatus);
+            ComponentDiscoveryStatus: discoveryStatus,
+            DevelopmentServices: entry.DevelopmentServices);
     }
 
     private FullStackWorkspaceTopology? TryGetCachedStaticTopology(string workspaceRoot, CompletionShellKind shell)

@@ -57,6 +57,28 @@ public sealed class SharedIntelligenceService
     public CommandOutcomeAssessment AssessCommandOutcome(CommandOutcomeClassificationInput input)
         => CommandOutcomeIntelligence.Assess(input);
 
+    /// <summary>
+    /// Phase 4A Stage A3: Read-only projection of observed development services vs static declared hints.
+    /// Strictly distinguishes observed listening TCP endpoints from static declarations and never claims HTTP readiness.
+    /// </summary>
+    public IReadOnlyList<string> BuildDevelopmentServiceDiagnosticsSummary(SessionDevelopmentServiceSnapshot? snapshot)
+    {
+        if (snapshot is null)
+            return Array.Empty<string>();
+
+        var lines = new List<string>(8);
+        foreach (ObservedDevelopmentService svc in snapshot.Services)
+        {
+            lines.Add($"Observed service: {svc.StatusSummary}");
+        }
+        foreach (DeclaredServiceEndpointHint hint in snapshot.DeclaredHints.Take(4))
+        {
+            string portLabel = hint.DeclaredPort is int p ? $":{p}" : string.Empty;
+            lines.Add($"Declared static hint ({hint.SourceFile}): {hint.ServiceName}{portLabel} (not live verified)");
+        }
+        return lines;
+    }
+
     public FileIntelligenceAdvice InspectFileAdvice(
         string filePath,
         IReadOnlyList<ProjectSummary>? knownProjects = null,

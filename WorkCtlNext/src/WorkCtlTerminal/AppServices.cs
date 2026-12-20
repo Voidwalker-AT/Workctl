@@ -53,6 +53,7 @@ public sealed class AppServices : IDisposable
     public SessionIntelligenceRegistry SessionIntelligence { get; }
     public StructuredCompletionService StructuredCompletion { get; }
     public SharedIntelligenceService SharedIntelligence { get; }
+    public DevelopmentServiceObservationService DevelopmentServiceObserver { get; }
     public IntelligenceIpcHandler IntelligenceIpcHandler { get; }
     private volatile IntelligenceSettings _activeIntelligenceSettings = new();
 
@@ -124,6 +125,7 @@ public sealed class AppServices : IDisposable
             isLearningEnabled: () => LearningStore.Enabled,
             workspaceFactsCache: SessionIntelligence.FactsCache);
         SharedIntelligence = new SharedIntelligenceService(StructuredCompletion);
+        DevelopmentServiceObserver = new DevelopmentServiceObservationService();
         IntelligenceIpcHandler = new IntelligenceIpcHandler(
             instanceId: InstanceId,
             registry: SessionIntelligence,
