@@ -139,7 +139,17 @@ public sealed class R82A2Phase2FullStackComponentTests : IDisposable
         };
 
         FullStackWorkspaceTopology topo = FullStackComponentDiscovery.DiscoverWorkspaceComponents(
-            mono, maxDepth: 2, maxComponents: 24, sessionToolAvailability: sessionAvail);
+            mono,
+            maxDepth: 2,
+            maxComponents: 24,
+            shell: CompletionShellKind.PowerShell7,
+            sessionToolAvailability: sessionAvail,
+            verifiedRuntimeBinding: null,
+            maxDirectoriesVisited: FullStackComponentDiscovery.DefaultMaxDirectoriesVisited,
+            maxEntriesExaminedPerDir: FullStackComponentDiscovery.DefaultMaxEntriesExaminedPerDir,
+            maxSelectedSubdirsPerDir: FullStackComponentDiscovery.DefaultMaxSelectedSubdirsPerDir,
+            maxElapsedMs: 5000,
+            cancellationToken: CancellationToken.None);
 
         Assert.True(topo.IsMonorepo);
         Assert.Equal(PathNormalizer.NormalizeDisplayPath(mono), topo.RepositoryRoot);

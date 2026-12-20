@@ -14,7 +14,8 @@ public enum WorkspacePaneType
     Output,
     Verification,
     VisualPreview,
-    Diagnostics
+    Diagnostics,
+    DevelopmentServices
 }
 
 [JsonConverter(typeof(JsonStringEnumConverter))]

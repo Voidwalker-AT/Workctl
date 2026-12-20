@@ -1204,7 +1204,8 @@ public sealed record PreparedCompletionSnapshot(
     ProjectManifestSnapshot ProjectManifest,
     DateTimeOffset CapturedAtUtc,
     DateTimeOffset ExpiresAtUtc,
-    DiscoveredComponentDescriptor? ActiveComponent = null)
+    DiscoveredComponentDescriptor? ActiveComponent = null,
+    SessionDevelopmentServiceSnapshot? DevelopmentServices = null)
 {
     public bool IsFreshFor(long expectedGeneration, DateTimeOffset nowUtc)
         => Status == IntelligenceSnapshotStatus.Ready &&

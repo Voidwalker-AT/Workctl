@@ -3,6 +3,7 @@ using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
+using WorkCtlNext.Intelligence;
 using WorkCtlNext.Workspaces;
 
 namespace WorkCtlTerminal.Surfaces;
@@ -22,10 +23,14 @@ public sealed class VisualPreviewPaneControl : UserControl
     private readonly Image _imageControl;
     private readonly ScaleTransform _imageScale = new(1.0, 1.0);
     private readonly TextBox _textPreview;
+    private readonly ScrollViewer _serviceEndpointScroller;
+    private readonly StackPanel _serviceEndpointPanel;
     private readonly Button _btnFit;
     private readonly Button _btnActual;
     private readonly Button _btnZoomOut;
     private readonly Button _btnZoomIn;
+    private readonly ISystemBrowserLauncher _browserLauncher = new ShellExecuteSystemBrowserLauncher();
+    private ContextualServicePreviewModel? _currentServicePreview;
 
     private string? _currentPath;
     private string? _projectId;
@@ -158,13 +163,162 @@ public sealed class VisualPreviewPaneControl : UserControl
         _textPreview.SetResourceReference(Control.BackgroundProperty, "SurfaceTerminalBrush");
         _textPreview.SetResourceReference(Control.ForegroundProperty, "TextPrimaryBrush");
 
+        _serviceEndpointPanel = new StackPanel
+        {
+            Orientation = Orientation.Vertical,
+            Margin = new Thickness(14, 12, 14, 12)
+        };
+        _serviceEndpointScroller = new ScrollViewer
+        {
+            VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+            HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
+            Visibility = Visibility.Collapsed,
+            Content = _serviceEndpointPanel
+        };
+
         contentHost.Children.Add(_imageScroller);
         contentHost.Children.Add(_textPreview);
+        contentHost.Children.Add(_serviceEndpointScroller);
         contentHost.Children.Add(_stateText);
         root.Children.Add(contentHost);
 
         Content = root;
         SetImageControlsEnabled(false);
+    }
+
+    public PreviewTargetKind CurrentTargetKind { get; private set; } = PreviewTargetKind.StaticDocument;
+    public ContextualServicePreviewModel? CurrentServicePreview => _currentServicePreview;
+
+    /// <summary>
+    /// Phase 4B Stage B3: Displays a contextual service endpoint card inside the existing Preview pane.
+    /// Zero WebView2, zero embedded browser, zero HTTP requests from WorkCtl.
+    /// Explicit user-triggered system browser launch is strictly gated by ServiceBrowserLaunchPolicy.
+    /// </summary>
+    public void ShowServiceEndpointPreview(
+        ContextualServicePreviewModel model,
+        ISystemBrowserLauncher? launcherOverride = null,
+        Func<ObservedDevelopmentService, bool>? revalidateOwnership = null)
+    {
+        CancelPendingLoad();
+        _currentPath = null;
+        _currentServicePreview = model ?? ContextualServicePreviewBuilder.BuildUnavailable("Unavailable Endpoint", "No service preview provided.");
+        CurrentTargetKind = _currentServicePreview.TargetKind;
+        State = PreviewLifecycleState.Rendered;
+        LastError = null;
+
+        _titleText.Text = _currentServicePreview.Title;
+        _metaText.Text = $"{_currentServicePreview.StatusBadge} · {_currentServicePreview.Subtitle}";
+        SetImageControlsEnabled(false);
+
+        _imageScroller.Visibility = Visibility.Collapsed;
+        _textPreview.Visibility = Visibility.Collapsed;
+        _stateText.Visibility = Visibility.Collapsed;
+        _serviceEndpointPanel.Children.Clear();
+
+        var card = new Border
+        {
+            BorderThickness = new Thickness(1),
+            CornerRadius = new CornerRadius(5),
+            Padding = new Thickness(14, 12, 14, 12)
+        };
+        card.SetResourceReference(Border.BackgroundProperty, "SurfaceControlBrush");
+        card.SetResourceReference(Border.BorderBrushProperty, "BorderSubtleBrush");
+
+        var stack = new StackPanel();
+        var heading = new TextBlock
+        {
+            Text = $"{_currentServicePreview.Title} — {_currentServicePreview.StatusBadge}",
+            FontSize = 13,
+            FontWeight = FontWeights.SemiBold,
+            TextWrapping = TextWrapping.Wrap,
+            Margin = new Thickness(0, 0, 0, 6)
+        };
+        heading.SetResourceReference(TextBlock.ForegroundProperty, "TextPrimaryBrush");
+        stack.Children.Add(heading);
+
+        var epText = new TextBlock
+        {
+            Text = _currentServicePreview.EndpointDisplay,
+            FontFamily = new FontFamily("Cascadia Mono, Consolas"),
+            FontSize = 12,
+            TextWrapping = TextWrapping.Wrap,
+            Margin = new Thickness(0, 0, 0, 8)
+        };
+        epText.SetResourceReference(TextBlock.ForegroundProperty, "AccentInfoBrush");
+        stack.Children.Add(epText);
+
+        var summaryBlock = new TextBlock
+        {
+            Text = string.Join("\n", _currentServicePreview.SummaryLines),
+            FontSize = 11.5,
+            TextWrapping = TextWrapping.Wrap,
+            Margin = new Thickness(0, 0, 0, 10)
+        };
+        summaryBlock.SetResourceReference(TextBlock.ForegroundProperty, "TextSecondaryBrush");
+        stack.Children.Add(summaryBlock);
+
+        var feedbackText = new TextBlock
+        {
+            Visibility = Visibility.Collapsed,
+            FontSize = 11,
+            TextWrapping = TextWrapping.Wrap,
+            Margin = new Thickness(0, 6, 0, 0)
+        };
+        feedbackText.SetResourceReference(TextBlock.ForegroundProperty, "TextMutedBrush");
+
+        var actionRow = new WrapPanel { Orientation = Orientation.Horizontal };
+        ISystemBrowserLauncher effectiveLauncher = launcherOverride ?? _browserLauncher;
+
+        Button btnOpenBrowser = MakeButton("Open in System Browser", () =>
+        {
+            bool hasHttp = _currentServicePreview.SourceService is not null &&
+                           _currentServicePreview.SourceEndpoint is not null &&
+                           ServiceBrowserLaunchPolicy.HasPositiveHttpEvidence(_currentServicePreview.SourceService, _currentServicePreview.SourceEndpoint);
+            BrowserLaunchDecision dec = ServiceBrowserLaunchPolicy.TryLaunch(
+                new BrowserLaunchRequest(
+                    Service: _currentServicePreview.SourceService,
+                    Endpoint: _currentServicePreview.SourceEndpoint,
+                    CandidateUrl: _currentServicePreview.ValidatedBrowserUri?.AbsoluteUri,
+                    ExplicitUserGesture: true,
+                    PositiveHttpEvidence: hasHttp,
+                    RevalidateOwnership: revalidateOwnership),
+                effectiveLauncher,
+                out bool launched,
+                out string? err);
+            feedbackText.Text = launched && dec.Allowed
+                ? $"Opened in system browser: {dec.SanitizedUri?.AbsoluteUri}"
+                : (err ?? dec.UserMessage);
+            feedbackText.Visibility = Visibility.Visible;
+        });
+        btnOpenBrowser.IsEnabled = _currentServicePreview.CanOpenInBrowser;
+        if (!_currentServicePreview.CanOpenInBrowser && !string.IsNullOrWhiteSpace(_currentServicePreview.BrowserOpenDeniedReason))
+            btnOpenBrowser.ToolTip = _currentServicePreview.BrowserOpenDeniedReason;
+        actionRow.Children.Add(btnOpenBrowser);
+
+        if (_currentServicePreview.TargetKind == PreviewTargetKind.ObservedOwnedEndpoint &&
+            !string.IsNullOrWhiteSpace(_currentServicePreview.EndpointDisplay))
+        {
+            actionRow.Children.Add(MakeButton("Copy Verified Endpoint", () =>
+            {
+                try
+                {
+                    Clipboard.SetText(_currentServicePreview.EndpointDisplay);
+                    feedbackText.Text = $"Copied verified endpoint: {_currentServicePreview.EndpointDisplay}";
+                    feedbackText.Visibility = Visibility.Visible;
+                }
+                catch
+                {
+                    feedbackText.Text = "Could not copy endpoint to clipboard.";
+                    feedbackText.Visibility = Visibility.Visible;
+                }
+            }));
+        }
+
+        stack.Children.Add(actionRow);
+        stack.Children.Add(feedbackText);
+        card.Child = stack;
+        _serviceEndpointPanel.Children.Add(card);
+        _serviceEndpointScroller.Visibility = Visibility.Visible;
     }
 
     private static Button MakeButton(string text, Action onClick)
@@ -260,6 +414,9 @@ public sealed class VisualPreviewPaneControl : UserControl
         _stateText.Visibility = Visibility.Visible;
         _imageScroller.Visibility = Visibility.Collapsed;
         _textPreview.Visibility = Visibility.Collapsed;
+        _serviceEndpointScroller.Visibility = Visibility.Collapsed;
+        _currentServicePreview = null;
+        CurrentTargetKind = PreviewTargetKind.StaticDocument;
         SetImageControlsEnabled(false);
     }
 
@@ -273,6 +430,9 @@ public sealed class VisualPreviewPaneControl : UserControl
         long contextGeneration)
     {
         _currentPath = filePath;
+        _currentServicePreview = null;
+        _serviceEndpointScroller.Visibility = Visibility.Collapsed;
+        CurrentTargetKind = VisualPreviewService.ClassifyFileTargetKind(filePath, runId);
         _projectId = string.IsNullOrWhiteSpace(projectId) ? null : projectId.Trim();
         _projectRoot = string.IsNullOrWhiteSpace(projectRoot) ? null : projectRoot.Trim();
         _previewRunId = string.IsNullOrWhiteSpace(runId) ? null : runId.Trim();

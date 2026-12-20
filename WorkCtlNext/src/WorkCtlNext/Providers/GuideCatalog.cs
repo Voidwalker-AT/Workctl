@@ -213,6 +213,69 @@ public static class GuideCatalog
     /// and explicit tool availability/freshness classification.
     /// </summary>
     /// <summary>
+    /// Phase 4B Stage B5: Synchronous, non-blocking service-aware contextual Guide search.
+    /// Boosts entries relevant to active observed development services (e.g. ports, processes,
+    /// runtimes, verification) without blocking Guide opening or leaking secrets.
+    /// </summary>
+    public static IReadOnlyList<ContextualGuideHit> SearchContextualWithServices(
+        string? query,
+        IReadOnlyCollection<string>? runtimeFamilies,
+        IReadOnlyDictionary<string, GuideToolStatus>? toolStatuses,
+        IReadOnlyDictionary<string, Intelligence.CommandToolSpec>? dynamicProviders,
+        Intelligence.SessionDevelopmentServiceSnapshot? activeServices,
+        int limit = 12)
+    {
+        var hits = SearchContextual(query, runtimeFamilies, toolStatuses, dynamicProviders, Math.Max(limit, 16)).ToList();
+        if (activeServices is null || activeServices.ObservationUnavailable ||
+            (activeServices.Services.Count == 0 && activeServices.DeclaredHints.Count == 0))
+        {
+            return hits.Take(limit).ToList();
+        }
+
+        var activeRuntimeTokens = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        bool hasLiveService = activeServices.Services.Any(s =>
+            s.LifecycleState is Intelligence.DevServiceLifecycleState.Running or Intelligence.DevServiceLifecycleState.Responding);
+        foreach (Intelligence.ObservedDevelopmentService svc in activeServices.Services)
+        {
+            string proc = svc.OwningProcess?.ProcessName ?? string.Empty;
+            if (proc.Contains("python", StringComparison.OrdinalIgnoreCase)) activeRuntimeTokens.Add("python");
+            if (proc.Contains("node", StringComparison.OrdinalIgnoreCase)) activeRuntimeTokens.Add("node");
+            if (proc.Contains("dotnet", StringComparison.OrdinalIgnoreCase)) activeRuntimeTokens.Add("dotnet");
+        }
+        foreach (Intelligence.DeclaredServiceEndpointHint hint in activeServices.DeclaredHints)
+        {
+            if (!string.IsNullOrWhiteSpace(hint.Ecosystem))
+                activeRuntimeTokens.Add(hint.Ecosystem);
+        }
+
+        var reranked = new List<ContextualGuideHit>(hits.Count);
+        foreach (ContextualGuideHit h in hits)
+        {
+            double boost = 0;
+            string reason = h.MatchReason;
+            if (hasLiveService &&
+                (h.Entry.Tags.Any(t => t.Equals("ports", StringComparison.OrdinalIgnoreCase) || t.Equals("processes", StringComparison.OrdinalIgnoreCase) || t.Equals("qualification", StringComparison.OrdinalIgnoreCase))))
+            {
+                boost += 4.5;
+                reason = string.IsNullOrWhiteSpace(reason) ? "Active development service context" : $"{reason}; active service context";
+            }
+            if (activeRuntimeTokens.Count > 0 &&
+                (activeRuntimeTokens.Contains(h.Entry.Provider) || h.Entry.Tags.Any(t => activeRuntimeTokens.Contains(t))))
+            {
+                boost += 5.0;
+                reason = string.IsNullOrWhiteSpace(reason) ? "Matches observed service runtime" : $"{reason}; service runtime match";
+            }
+            reranked.Add(boost > 0 ? h with { Score = h.Score + boost, MatchReason = reason } : h);
+        }
+
+        return reranked
+            .OrderByDescending(h => h.Score)
+            .ThenBy(h => h.Entry.Command, StringComparer.OrdinalIgnoreCase)
+            .Take(limit)
+            .ToList();
+    }
+
+    /// <summary>
     /// Contextual Guide search merging curated GuideCatalog entries with dynamically discovered
     /// provider capabilities from ProviderKnowledgeDiscoveryService (R8.2A.2 Phase 1 Scenario G).
     /// </summary>

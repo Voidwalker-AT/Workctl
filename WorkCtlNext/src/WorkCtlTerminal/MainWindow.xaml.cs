@@ -2559,6 +2559,7 @@ public partial class MainWindow : Window
             new("TOOLS", "Task Manager Drawer", Chord("open.tasks"), "machine processes cpu memory", ToggleTasksOverlay),
             new("TOOLS", "Files Explorer Drawer", Chord("open.files"), "filesystem browse directory", ToggleFilesOverlay),
             new("TOOLS", "Projects & Runtimes (WSCTL / ULVO / UTAVO)", Chord("open.projects"), "development repos", ToggleProjectsOverlay),
+            new("TOOLS", "Development Services (Read-Only)", Chord("open.services"), "services ports endpoints dev server", OpenDevelopmentServicesSurface),
             new("TOOLS", "Packages Drawer (WinGet & Scoop)", Chord("open.packages"), "install upgrade packages", TogglePackagesOverlay),
             new("TOOLS", "Local AI Assistant", Chord("open.assistant"), "intelligence help explain", () => ToggleAssistantOverlay()),
             new("TOOLS", $"Local Learning Heuristic: {(learnStats.Enabled ? "ON — Disable" : "OFF — Enable")}", string.Empty, "intelligence frequency", ToggleLocalLearning),

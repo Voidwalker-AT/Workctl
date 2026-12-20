@@ -80,14 +80,6 @@ public static class AssistantTokenEstimator
 /// </summary>
 public static class AssistantPromptSanitizer
 {
-    private static readonly Regex[] SecretPatterns =
-    [
-        new(@"(?i)(?:api[_-]?key|secret[_-]?key|access[_-]?token|auth[_-]?token|password|passwd|pwd|client[_-]?secret)\s*[:=]\s*['""]?([^\s'""`,;]{6,})['""]?", RegexOptions.Compiled),
-        new(@"\b(?:sk-[A-Za-z0-9_-]{16,}|ghp_[A-Za-z0-9]{20,}|gho_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AIza[0-9A-Za-z\-_]{20,}|AKIA[0-9A-Z]{16})\b", RegexOptions.Compiled),
-        new(@"(?i)\bBearer\s+[A-Za-z0-9\-._~+/]+=*", RegexOptions.Compiled),
-        new(@"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----", RegexOptions.Compiled)
-    ];
-
     /// <summary>
     /// Delegates to the single authoritative WorkstationContextBuilder.IsSensitiveFilePath policy
     /// so sensitive files are excluded uniformly before retrieval and before model serialization.
@@ -96,43 +88,7 @@ public static class AssistantPromptSanitizer
         => WorkstationContextBuilder.IsSensitiveFilePath(path);
 
     public static string RedactAndSanitizeUntrustedText(string? input, out int redactionCount)
-    {
-        redactionCount = 0;
-        if (string.IsNullOrEmpty(input))
-            return string.Empty;
-
-        // Strip BiDi / Unicode format overrides and dangerous control characters (preserve \n and \t).
-        var cleanSb = new StringBuilder(input.Length);
-        foreach (char c in input)
-        {
-            if (c == '\r')
-                continue;
-            if (c != '\n' && c != '\t' && char.IsControl(c))
-                continue;
-            if (CharUnicodeInfo.GetUnicodeCategory(c) == UnicodeCategory.Format)
-                continue;
-            cleanSb.Append(c);
-        }
-
-        string text = cleanSb.ToString();
-
-        // Neutralize closing trust-boundary tags inside untrusted content.
-        text = text.Replace("</untrusted_workspace_data>", "[/untrusted_workspace_data]", StringComparison.OrdinalIgnoreCase)
-                   .Replace("<untrusted_workspace_data", "[untrusted_workspace_data", StringComparison.OrdinalIgnoreCase);
-
-        int count = 0;
-        foreach (Regex rx in SecretPatterns)
-        {
-            text = rx.Replace(text, m =>
-            {
-                count++;
-                return "[REDACTED_SECRET]";
-            });
-        }
-
-        redactionCount = count;
-        return text;
-    }
+        => SensitiveTextRedactor.RedactAndSanitizeUntrustedText(input, out redactionCount);
 
     public static string WrapUntrustedData(string sourceLabel, string sanitizedContent)
     {
@@ -456,7 +412,8 @@ public static class AssistantContextPacketBuilder
         string? rawFileExcerpt = null,
         IEnumerable<RagDocumentChunk>? extraProjectChunks = null,
         AssistantIntent? intentOverride = null,
-        bool useLegacyR81BRetrieval = false)
+        bool useLegacyR81BRetrieval = false,
+        SessionDevelopmentServiceSnapshot? developmentServices = null)
     {
         int clampedBudget = Math.Clamp(budgetChars, 500, 8000);
         int totalRedactions = 0;
@@ -510,6 +467,27 @@ public static class AssistantContextPacketBuilder
             symptom = AssistantTokenEstimator.TruncateToChars(symptom, 240, out bool sTrunc);
             if (sTrunc) truncations.Add("outcome_symptom");
             facts.Add($"LatestOutcome ({scopeTag}): success={latestOutcome.Outcome.ObservedSuccess}, category={latestOutcome.Outcome.ErrorCategory}, certainty={latestOutcome.Outcome.Certainty}, summary={symptom}");
+        }
+
+        if (developmentServices is not null && !developmentServices.ObservationUnavailable)
+        {
+            DevelopmentServiceSurfaceModel svcSurface = DevelopmentServiceSurfacePresenter.BuildSurfaceModel(developmentServices);
+            foreach (DevelopmentServiceCardViewModel svc in svcSurface.LiveServices.Take(4))
+            {
+                string safeLine = AssistantPromptSanitizer.RedactAndSanitizeUntrustedText(
+                    $"ObservedService: {svc.DisplayName} [{svc.LifecycleBadgeText}] component={svc.ComponentName} runtime={svc.RuntimeLabel} endpoint={svc.ObservedEndpointLabel} ownership={svc.OwnershipConfidence}",
+                    out int svcRed);
+                totalRedactions += svcRed;
+                facts.Add(safeLine);
+            }
+            foreach (DevelopmentServiceCardViewModel hint in svcSurface.DeclaredHints.Take(2))
+            {
+                string safeHint = AssistantPromptSanitizer.RedactAndSanitizeUntrustedText(
+                    $"DeclaredServiceHint: {hint.DisplayName} [StaticOnly] runtime={hint.RuntimeLabel} endpoint={hint.ObservedEndpointLabel}",
+                    out int hintRed);
+                totalRedactions += hintRed;
+                facts.Add(safeHint);
+            }
         }
 
         int usedChars = facts.Sum(f => f.Length + 2);

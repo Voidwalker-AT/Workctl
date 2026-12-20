@@ -324,6 +324,7 @@ public partial class MainWindow
         if (vis.Contains("Machine")) AddTool("Machine", "Task Manager", "open.tasks", ToggleTasksOverlay);
         if (vis.Contains("Filesystem")) AddTool("Files", "Files Explorer", "open.files", ToggleFilesOverlay);
         if (vis.Contains("Development")) AddTool("Development", "Projects & Runtimes (WSCTL / ULVO / UTAVO)", "open.projects", ToggleProjectsOverlay);
+        if (vis.Contains("Development")) AddTool("Development", "Development Services (Read-Only)", "open.services", OpenDevelopmentServicesSurface);
         if (vis.Contains("Packages")) AddTool("Packages", "Packages (WinGet & Scoop)", "open.packages", TogglePackagesOverlay);
         if (vis.Contains("Intelligence")) AddTool("Intelligence", "Local AI Assistant", "open.assistant", () => ToggleAssistantOverlay());
         if (vis.Contains("Reference")) AddTool("Reference", "Unified Command Guide", "open.guide", ToggleGuideOverlay);

@@ -79,6 +79,29 @@ public sealed class SharedIntelligenceService
         return lines;
     }
 
+    /// <summary>
+    /// Phase 4B Stage B5: Structured, redacted, read-only service facts for Unified Command Guide,
+    /// Command Palette, contextual component badge, Assistant evidence, Verification, and Preview.
+    /// Never exposes raw command lines, environment variables, or secrets, and never triggers model inference.
+    /// </summary>
+    public IReadOnlyList<string> BuildServiceAwareContextFacts(SessionDevelopmentServiceSnapshot? snapshot)
+    {
+        if (snapshot is null || snapshot.ObservationUnavailable)
+            return Array.Empty<string>();
+
+        DevelopmentServiceSurfaceModel surface = DevelopmentServiceSurfacePresenter.BuildSurfaceModel(snapshot);
+        var facts = new List<string>(8);
+        foreach (DevelopmentServiceCardViewModel svc in surface.LiveServices.Take(6))
+        {
+            facts.Add($"DevService [{svc.LifecycleBadgeText}] {svc.DisplayName} ({svc.ComponentName}, {svc.RuntimeLabel}) -> {svc.ObservedEndpointLabel} [ownership={svc.OwnershipConfidence}]");
+        }
+        foreach (DevelopmentServiceCardViewModel hint in surface.DeclaredHints.Take(4))
+        {
+            facts.Add($"DeclaredService [StaticOnly] {hint.DisplayName} ({hint.ComponentName}, {hint.RuntimeLabel}) -> {hint.ObservedEndpointLabel}");
+        }
+        return facts;
+    }
+
     public FileIntelligenceAdvice InspectFileAdvice(
         string filePath,
         IReadOnlyList<ProjectSummary>? knownProjects = null,

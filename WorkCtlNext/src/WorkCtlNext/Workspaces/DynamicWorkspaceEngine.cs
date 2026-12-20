@@ -943,7 +943,10 @@ public sealed class DynamicWorkspaceEngine
         PaneTabGroup topLeft = MakeGroup((WorkspacePaneType.Editor, "Editor"));
         PaneTabGroup topRight = MakeGroup((WorkspacePaneType.Terminal, "Terminal"));
         PaneTabGroup bottomLeft = MakeGroup((WorkspacePaneType.Files, "Files"), (WorkspacePaneType.Projects, "Projects"));
-        PaneTabGroup bottomRight = MakeGroup((WorkspacePaneType.Verification, "Verification"), (WorkspacePaneType.VisualPreview, "Preview"));
+        PaneTabGroup bottomRight = MakeGroup(
+            (WorkspacePaneType.DevelopmentServices, "Services"),
+            (WorkspacePaneType.VisualPreview, "Preview"),
+            (WorkspacePaneType.Verification, "Verification"));
 
         WorkspaceLayoutNode topRow = WorkspaceLayoutNode.CreateSplit(
             SplitOrientation.Vertical,
@@ -1090,7 +1093,9 @@ public sealed class DynamicWorkspaceEngine
             PaneTabGroup topLeft = BuildGroup(editor);
             PaneTabGroup topRight = BuildGroup(terminal);
             PaneTabGroup bottomLeft = BuildGroup(files);
-            PaneTabGroup bottomRight = BuildGroup(verification, preview);
+            PaneTabGroup bottomRight = toFullStackName
+                ? BuildGroup(TakeOrCreate(WorkspacePaneType.DevelopmentServices, "Services"), preview, verification)
+                : BuildGroup(verification, preview);
 
             foreach (WorkspacePaneDescriptor extra in existing)
             {
@@ -1099,6 +1104,7 @@ public sealed class DynamicWorkspaceEngine
                     case WorkspacePaneType.Editor: topLeft.Tabs.Add(extra); break;
                     case WorkspacePaneType.Files:
                     case WorkspacePaneType.Projects: bottomLeft.Tabs.Add(extra); break;
+                    case WorkspacePaneType.DevelopmentServices:
                     case WorkspacePaneType.Verification:
                     case WorkspacePaneType.VisualPreview: bottomRight.Tabs.Add(extra); break;
                     default: topRight.Tabs.Add(extra); break;

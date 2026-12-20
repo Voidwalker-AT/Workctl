@@ -52,6 +52,30 @@ public sealed class VisualPreviewService
     public const long MaxEstimatedDecodedBytes = 100L * 1024 * 1024; // 100 MB RGBA cap
     public const int MaxTextPreviewChars = 64 * 1024;
 
+    /// <summary>
+    /// Classifies a file-based preview target into StaticDocument, SourceArtifact, or VerificationEvidence
+    /// (Phase 4B Stage B3). Service endpoints use ContextualServicePreviewBuilder.
+    /// </summary>
+    public static Intelligence.PreviewTargetKind ClassifyFileTargetKind(string? filePath, string? runId = null)
+    {
+        if (!string.IsNullOrWhiteSpace(runId))
+            return Intelligence.PreviewTargetKind.VerificationEvidence;
+
+        string path = filePath ?? string.Empty;
+        string lower = path.ToLowerInvariant();
+        if (lower.Contains(".trx") || lower.Contains("utavo") || lower.Contains("verification") ||
+            lower.Contains("evidence") || lower.EndsWith(".log", StringComparison.Ordinal))
+        {
+            return Intelligence.PreviewTargetKind.VerificationEvidence;
+        }
+
+        string ext = Path.GetExtension(lower);
+        if (ext is ".cs" or ".ts" or ".tsx" or ".js" or ".jsx" or ".py" or ".rs" or ".go" or ".java" or ".json" or ".toml" or ".yaml" or ".yml" or ".xml" or ".xaml")
+            return Intelligence.PreviewTargetKind.SourceArtifact;
+
+        return Intelligence.PreviewTargetKind.StaticDocument;
+    }
+
     private static readonly HashSet<string> WindowsDeviceNames = new(StringComparer.OrdinalIgnoreCase)
     {
         "CON", "PRN", "AUX", "NUL",

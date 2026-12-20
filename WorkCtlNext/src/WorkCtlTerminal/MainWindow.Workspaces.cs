@@ -406,6 +406,7 @@ public partial class MainWindow
             WorkspacePaneType.Projects => CreateProjectsPaneRuntime(ws, pane),
             WorkspacePaneType.VisualPreview => CreateVisualPreviewPaneRuntime(ws, pane),
             WorkspacePaneType.Verification => CreateVerificationPaneRuntime(ws, pane),
+            WorkspacePaneType.DevelopmentServices => CreateDevelopmentServicesPaneRuntime(ws, pane),
             _ => CreatePlaceholderSurfaceRuntime(ws, pane)
         };
     }
@@ -849,6 +850,113 @@ public partial class MainWindow
         var runtime = new SurfacePaneRuntime(pane.PaneId, ws.WorkspaceId, WorkspacePaneType.VisualPreview, previewControl, previewControl: previewControl);
         _paneRegistry.Register(runtime);
         return runtime;
+    }
+
+    private SurfacePaneRuntime CreateDevelopmentServicesPaneRuntime(WorkspaceTabState ws, WorkspacePaneDescriptor pane)
+    {
+        string capturedWorkspaceId = ws.WorkspaceId;
+        var servicesControl = new DevelopmentServicesPaneControl();
+
+        void RefreshObservedServices()
+        {
+            TerminalPaneRuntime? preferredTerm = GetPreferredTerminalForWorkspace(capturedWorkspaceId);
+            if (preferredTerm is null)
+            {
+                servicesControl.UpdateSnapshot(null);
+                return;
+            }
+            SessionDevelopmentServiceSnapshot? snap = _services.DevelopmentServiceObserver.TryGetCached(preferredTerm.SessionId);
+            servicesControl.UpdateSnapshot(snap, preferredTerm.Label);
+        }
+
+        servicesControl.ConfigureOwnershipRevalidator(svc =>
+        {
+            TerminalPaneRuntime? preferredTerm = GetPreferredTerminalForWorkspace(capturedWorkspaceId);
+            if (preferredTerm is null)
+                return false;
+            SessionDevelopmentServiceSnapshot? latest = _services.DevelopmentServiceObserver.TryGetCached(preferredTerm.SessionId);
+            return DevelopmentServiceOwnershipRevalidator.IsStillOwned(svc, latest, preferredTerm.Session.HasExited);
+        });
+
+        servicesControl.RefreshRequested += RefreshObservedServices;
+        servicesControl.FocusTerminalPaneRequested += targetPaneId =>
+        {
+            WorkspaceTabState? targetWs = _workspaceEngine.Workspaces.FirstOrDefault(w => string.Equals(w.WorkspaceId, capturedWorkspaceId, StringComparison.OrdinalIgnoreCase));
+            if (targetWs is null) return;
+            (PaneTabGroup? grp, _) = _workspaceEngine.FindPaneById(targetWs, targetPaneId);
+            if (grp is not null)
+            {
+                SelectInternalTab(grp.GroupId, targetPaneId);
+                FocusPaneGroup(grp.GroupId);
+            }
+        };
+        servicesControl.RevealComponentRootRequested += componentRoot =>
+        {
+            if (Directory.Exists(componentRoot))
+            {
+                ToggleFilesOverlay();
+                StatusText.Text = $"Revealed component root: {componentRoot}";
+            }
+        };
+        servicesControl.PreviewServiceRequested += previewModel =>
+        {
+            WorkspaceTabState? targetWs = _workspaceEngine.Workspaces.FirstOrDefault(w => string.Equals(w.WorkspaceId, capturedWorkspaceId, StringComparison.OrdinalIgnoreCase));
+            if (targetWs is null) return;
+            WorkspacePaneDescriptor? existingPreview = DynamicWorkspaceEngine.EnumerateGroups(targetWs.Root)
+                .SelectMany(g => g.Tabs)
+                .FirstOrDefault(t => t.PaneType == WorkspacePaneType.VisualPreview);
+            if (existingPreview is not null &&
+                _paneRegistry.TryGet(existingPreview.PaneId, out IPaneRuntime? rt) &&
+                rt is SurfacePaneRuntime { PreviewControl: not null } previewSurface)
+            {
+                previewSurface.PreviewControl.ShowServiceEndpointPreview(previewModel);
+                (PaneTabGroup? pGrp, _) = _workspaceEngine.FindPaneById(targetWs, existingPreview.PaneId);
+                if (pGrp is not null)
+                    SelectInternalTab(pGrp.GroupId, existingPreview.PaneId);
+            }
+            else
+            {
+                StatusText.Text = $"{previewModel.Title}: {previewModel.EndpointDisplay} ({previewModel.StatusBadge})";
+            }
+        };
+        servicesControl.StatusMessagePublished += msg => StatusText.Text = msg;
+
+        RefreshObservedServices();
+        var runtime = new SurfacePaneRuntime(pane.PaneId, ws.WorkspaceId, WorkspacePaneType.DevelopmentServices, servicesControl);
+        _paneRegistry.Register(runtime);
+        return runtime;
+    }
+
+    private void OpenDevelopmentServicesSurface()
+    {
+        WorkspaceTabState? ws = _workspaceEngine.ActiveWorkspace;
+        if (ws is null) return;
+
+        WorkspacePaneDescriptor? existing = DynamicWorkspaceEngine.EnumerateGroups(ws.Root)
+            .SelectMany(g => g.Tabs)
+            .FirstOrDefault(t => t.PaneType == WorkspacePaneType.DevelopmentServices);
+        if (existing is not null)
+        {
+            (PaneTabGroup? grp, _) = _workspaceEngine.FindPaneById(ws, existing.PaneId);
+            if (grp is not null)
+            {
+                SelectInternalTab(grp.GroupId, existing.PaneId);
+                FocusPaneGroup(grp.GroupId);
+                StatusText.Text = "Focused Development Services pane.";
+                return;
+            }
+        }
+
+        WorkspaceOperationResult res = _workspaceEngine.AddInternalTab(ws, ws.ActiveGroupId, WorkspacePaneType.DevelopmentServices, title: "Services");
+        if (res.Succeeded)
+        {
+            SyncActiveWorkspaceView(focusActivePane: true);
+            StatusText.Text = "Opened Development Services pane (read-only).";
+        }
+        else
+        {
+            StatusText.Text = res.Message ?? "Could not open Development Services pane.";
+        }
     }
 
     private SurfacePaneRuntime CreateVerificationPaneRuntime(WorkspaceTabState ws, WorkspacePaneDescriptor pane)
