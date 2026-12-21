@@ -62,6 +62,14 @@ public sealed record LoopbackApiInspectorLimits(
     public TimeSpan EffectiveOverallTimeout => OverallTimeout ?? TimeSpan.FromSeconds(5);
 }
 
+public sealed record LoopbackApiRequestIdentity(
+    string RequestId,
+    string? WindowOrWorkspaceId,
+    string? PreviewPaneId,
+    string? AuthorizedServiceKey,
+    ActionableEndpointIdentity? EndpointIdentity,
+    long ContextGeneration);
+
 public sealed record LoopbackApiRequest(
     ObservedDevelopmentService? Service,
     ObservedServiceEndpoint? Endpoint,
@@ -71,7 +79,9 @@ public sealed record LoopbackApiRequest(
     bool ExplicitUserGesture,
     string? RawMethodOverride = null,
     string? HostHeaderOverrideAttempt = null,
-    string? SchemeOverrideAttempt = null);
+    string? SchemeOverrideAttempt = null,
+    string? WindowOrWorkspaceId = null,
+    string? PreviewPaneId = null);
 
 public sealed record LoopbackApiHeader(string Name, string Value);
 
@@ -114,7 +124,8 @@ public sealed record LoopbackApiResponse(
     string? ContentEncoding,
     string? JsonFallbackNote,
     LoopbackApiTimingBreakdown Timing,
-    LoopbackApiDiagnosticEvent Diagnostic);
+    LoopbackApiDiagnosticEvent Diagnostic,
+    LoopbackApiRequestIdentity? RequestIdentity = null);
 
 /// <summary>
 /// Strict relative-target URI validator for Loopback API Inspector (Phase F1 Sections 22-23).
@@ -217,7 +228,7 @@ public static class LoopbackApiTargetValidator
             return false;
         }
 
-        // Validate percent-encoding syntax and reject encoded authority/CRLF delimiters
+        // Validate percent-encoding syntax and reject encoded control/authority/backslash delimiters
         for (int i = 0; i < target.Length; i++)
         {
             if (target[i] != '%')
@@ -229,10 +240,11 @@ public static class LoopbackApiTargetValidator
                 return false;
             }
             string hex = target.Substring(i + 1, 2).ToUpperInvariant();
-            if (hex is "0D" or "0A" or "00" or "5C")
+            byte decodedByte = Convert.ToByte(hex, 16);
+            if (decodedByte < 0x20 || decodedByte == 0x7F || decodedByte == 0x5C)
             {
                 errorCode = "encoded_forbidden_delimiter";
-                errorMessage = "Request path contains forbidden encoded delimiters.";
+                errorMessage = "Request path contains forbidden encoded control characters or delimiters.";
                 return false;
             }
             if (i < pathPart.Length && hex == "40")
@@ -243,10 +255,22 @@ public static class LoopbackApiTargetValidator
             }
         }
 
-        if (pathPart.Contains("%2f%2f", StringComparison.OrdinalIgnoreCase))
+        if (target.Contains("%250d", StringComparison.OrdinalIgnoreCase) ||
+            target.Contains("%250a", StringComparison.OrdinalIgnoreCase) ||
+            target.Contains("%2500", StringComparison.OrdinalIgnoreCase) ||
+            target.Contains("%255c", StringComparison.OrdinalIgnoreCase))
+        {
+            errorCode = "double_encoded_forbidden_delimiter";
+            errorMessage = "Double-encoded control characters or backslashes are not allowed in API request paths.";
+            return false;
+        }
+
+        if (pathPart.Contains("%2f%2f", StringComparison.OrdinalIgnoreCase) ||
+            pathPart.Contains("%252f%252f", StringComparison.OrdinalIgnoreCase) ||
+            pathPart.Contains("%2540", StringComparison.OrdinalIgnoreCase))
         {
             errorCode = "encoded_authority_delimiter";
-            errorMessage = "Encoded double slashes are not allowed in API request paths.";
+            errorMessage = "Encoded authority or userinfo delimiters are not allowed in API request paths.";
             return false;
         }
 
@@ -264,8 +288,69 @@ public static class LoopbackApiTargetValidator
         }
 
         normalizedTarget = target;
-        sanitizedPathOnly = pathPart;
+        sanitizedPathOnly = SanitizePathForDiagnostics(pathPart);
         return true;
+    }
+
+    private static readonly HashSet<string> SensitivePathKeySegments = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "token", "tokens", "auth", "secret", "secrets", "key", "keys",
+        "apikey", "api-key", "session", "sessions", "password", "passwd",
+        "credential", "credentials", "bearer", "jwt", "oauth", "callback",
+        "reset", "invite", "magic-link"
+    };
+
+    public static string SanitizePathForDiagnostics(string? pathOnly)
+    {
+        if (string.IsNullOrWhiteSpace(pathOnly))
+            return "/";
+        int qIdx = pathOnly.IndexOf('?');
+        string raw = qIdx >= 0 ? pathOnly[..qIdx] : pathOnly;
+        if (!raw.StartsWith('/'))
+            raw = "/" + raw;
+
+        string[] segments = raw.Split('/');
+        bool redactNext = false;
+        for (int i = 1; i < segments.Length; i++)
+        {
+            string seg = segments[i];
+            if (string.IsNullOrEmpty(seg))
+            {
+                redactNext = false;
+                continue;
+            }
+
+            if (redactNext || LooksLikeSecretSegment(seg))
+            {
+                segments[i] = "[REDACTED]";
+                redactNext = false;
+                continue;
+            }
+
+            redactNext = SensitivePathKeySegments.Contains(seg);
+        }
+
+        return string.Join('/', segments);
+    }
+
+    private static bool LooksLikeSecretSegment(string segment)
+    {
+        if (segment.StartsWith("eyJ", StringComparison.Ordinal) && segment.Count(c => c == '.') >= 2)
+            return true;
+        if (segment.StartsWith("sk-", StringComparison.OrdinalIgnoreCase) ||
+            segment.StartsWith("ghp_", StringComparison.OrdinalIgnoreCase) ||
+            segment.StartsWith("gho_", StringComparison.OrdinalIgnoreCase) ||
+            segment.StartsWith("glpat-", StringComparison.OrdinalIgnoreCase) ||
+            segment.StartsWith("AKIA", StringComparison.Ordinal) ||
+            segment.StartsWith("xoxb-", StringComparison.OrdinalIgnoreCase) ||
+            segment.StartsWith("xoxp-", StringComparison.OrdinalIgnoreCase))
+            return true;
+        if (segment.Contains("token=", StringComparison.OrdinalIgnoreCase) ||
+            segment.Contains("secret=", StringComparison.OrdinalIgnoreCase) ||
+            segment.Contains("apikey=", StringComparison.OrdinalIgnoreCase) ||
+            segment.Contains("password=", StringComparison.OrdinalIgnoreCase))
+            return true;
+        return false;
     }
 
     public static bool TryBuildAuthorizedLoopbackUri(
@@ -363,8 +448,50 @@ public sealed class LoopbackApiInspectorSession : IDisposable
         "Proxy-Authorization",
         "Cookie",
         "Set-Cookie",
-        "X-Api-Key"
+        "X-Api-Key",
+        "X-Auth-Token",
+        "X-Access-Token",
+        "X-Session-Token",
+        "X-CSRF-Token",
+        "X-XSRF-Token",
+        "X-Secret",
+        "WWW-Authenticate",
+        "Proxy-Authenticate"
     };
+
+    private static readonly string[] SensitiveHeaderNameFragments =
+    [
+        "token", "secret", "apikey", "api-key", "password", "passwd",
+        "credential", "auth", "cookie", "session"
+    ];
+
+    public static bool IsSensitiveHeaderName(string? headerName)
+    {
+        if (string.IsNullOrWhiteSpace(headerName))
+            return false;
+        if (SensitiveHeaderNames.Contains(headerName))
+            return true;
+        foreach (string fragment in SensitiveHeaderNameFragments)
+        {
+            if (headerName.Contains(fragment, StringComparison.OrdinalIgnoreCase))
+                return true;
+        }
+        return false;
+    }
+
+    private static bool ContainsSensitiveHeaderValue(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value))
+            return false;
+        return value.Contains("Bearer ", StringComparison.OrdinalIgnoreCase) ||
+               value.Contains("Basic ", StringComparison.OrdinalIgnoreCase) ||
+               value.Contains("eyJ", StringComparison.Ordinal) ||
+               value.Contains("sk-", StringComparison.OrdinalIgnoreCase) ||
+               value.Contains("ghp_", StringComparison.OrdinalIgnoreCase) ||
+               value.Contains("glpat-", StringComparison.OrdinalIgnoreCase) ||
+               value.Contains("AKIA", StringComparison.Ordinal) ||
+               value.Contains("xoxb-", StringComparison.OrdinalIgnoreCase);
+    }
 
     private static readonly SemaphoreSlim GlobalConcurrencyGate = new(4, 4);
 
@@ -461,7 +588,8 @@ public sealed class LoopbackApiInspectorSession : IDisposable
                 return BuildTerminalResponse(
                     0, _contextGeneration, LoopbackApiOutcome.ContextInvalidated, "inspector_disposed",
                     "API inspector is closed.", request?.Method.ToString().ToUpperInvariant() ?? "GET",
-                    "/", null, totalSw, 0, 0, 0, 0, 0);
+                    "/", null, totalSw, 0, 0, 0, 0, 0,
+                    BuildRequestIdentity(0, _contextGeneration, request, request?.ExpectedIdentity));
             }
 
             seq = ++_requestSeq;
@@ -472,12 +600,13 @@ public sealed class LoopbackApiInspectorSession : IDisposable
             SafeCancelAndDispose(prev);
         }
 
+        LoopbackApiRequestIdentity reqIdentity = BuildRequestIdentity(seq, gen, request, request?.ExpectedIdentity);
         string methodStr = request?.Method == LoopbackApiMethod.Head ? "HEAD" : "GET";
         if (request is null)
         {
             return PublishIfCurrent(seq, gen, BuildTerminalResponse(
                 seq, gen, LoopbackApiOutcome.InvalidRequest, "null_request",
-                "API inspection request was missing.", methodStr, "/", null, totalSw, 0, 0, 0, 0, 0));
+                "API inspection request was missing.", methodStr, "/", null, totalSw, 0, 0, 0, 0, 0, reqIdentity));
         }
 
         // 1. Explicit method / header / scheme policy checks
@@ -561,6 +690,12 @@ public sealed class LoopbackApiInspectorSession : IDisposable
 
         ActionableEndpointIdentity expectedIdentity = request.ExpectedIdentity
             ?? ActionableEndpointIdentity.FromObserved(request.Service, request.Endpoint, gen);
+        reqIdentity = reqIdentity with
+        {
+            WindowOrWorkspaceId = reqIdentity.WindowOrWorkspaceId ?? expectedIdentity.WorkspaceId,
+            AuthorizedServiceKey = reqIdentity.AuthorizedServiceKey ?? expectedIdentity.ServiceKey,
+            EndpointIdentity = expectedIdentity
+        };
 
         // 3. Fresh endpoint ownership revalidation via shared IEndpointActionAuthority
         Stopwatch authSw = Stopwatch.StartNew();
@@ -748,7 +883,8 @@ public sealed class LoopbackApiInspectorSession : IDisposable
                 contentEncoding,
                 jsonNote,
                 timing,
-                diag);
+                diag,
+                reqIdentity);
 
             return PublishIfCurrent(seq, gen, resp);
         }
@@ -813,7 +949,9 @@ public sealed class LoopbackApiInspectorSession : IDisposable
         var sb = new StringBuilder();
         foreach (LoopbackApiHeader h in headers)
         {
-            string val = SensitiveHeaderNames.Contains(h.Name) ? "[REDACTED]" : h.Value;
+            string val = IsSensitiveHeaderName(h.Name) || ContainsSensitiveHeaderValue(h.Value)
+                ? "[REDACTED]"
+                : h.Value;
             sb.Append(h.Name).Append(": ").AppendLine(val);
         }
         return sb.ToString();
@@ -938,11 +1076,28 @@ public sealed class LoopbackApiInspectorSession : IDisposable
         return sample > 0 && (double)suspicious / sample > 0.15;
     }
 
-    private static string SanitizeExceptionMessage(string msg)
+    public static string SanitizeExceptionMessage(string? msg)
     {
         if (string.IsNullOrWhiteSpace(msg))
             return "transport error";
-        return msg.Length > 200 ? msg[..200] : msg;
+        string cleaned = msg;
+        // Strip query strings from any embedded URLs
+        cleaned = System.Text.RegularExpressions.Regex.Replace(
+            cleaned, @"\?[^\s""'<>]+", "?[REDACTED]", System.Text.RegularExpressions.RegexOptions.CultureInvariant);
+        // Strip Bearer / Basic auth tokens
+        cleaned = System.Text.RegularExpressions.Regex.Replace(
+            cleaned, @"\b(Bearer|Basic)\s+[A-Za-z0-9\-._~+/=]+", "$1 [REDACTED]",
+            System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.CultureInvariant);
+        // Strip JWTs and known API secret prefixes
+        cleaned = System.Text.RegularExpressions.Regex.Replace(
+            cleaned, @"\b(eyJ[A-Za-z0-9\-_]+\.[A-Za-z0-9\-_]+\.[A-Za-z0-9\-_]+|sk-[A-Za-z0-9\-_]{8,}|ghp_[A-Za-z0-9]{8,}|glpat-[A-Za-z0-9\-_]{8,}|AKIA[0-9A-Z]{12,}|xox[bp]-[A-Za-z0-9\-]{8,})\b",
+            "[REDACTED]", System.Text.RegularExpressions.RegexOptions.CultureInvariant);
+        // Strip key=value secrets
+        cleaned = System.Text.RegularExpressions.Regex.Replace(
+            cleaned, @"\b(token|secret|apikey|api_key|password|passwd|auth|session)=([^\s&;""']+)",
+            "$1=[REDACTED]",
+            System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.CultureInvariant);
+        return cleaned.Length > 200 ? cleaned[..200] : cleaned;
     }
 
     private bool IsStillCurrent(long seq, long gen)
@@ -957,9 +1112,9 @@ public sealed class LoopbackApiInspectorSession : IDisposable
     {
         lock (_stateLock)
         {
-            LastDiagnostic = response.Diagnostic;
             if (!_disposed && _contextGeneration == gen && _requestSeq == seq)
             {
+                LastDiagnostic = response.Diagnostic;
                 LastPublishedResponse = response;
                 return response;
             }
@@ -970,6 +1125,21 @@ public sealed class LoopbackApiInspectorSession : IDisposable
             ErrorCode = "stale_result_suppressed",
             UserMessage = "Response ignored because the inspector context or request changed."
         };
+    }
+
+    private static LoopbackApiRequestIdentity BuildRequestIdentity(
+        long seq,
+        long gen,
+        LoopbackApiRequest? request,
+        ActionableEndpointIdentity? endpointIdentity)
+    {
+        return new LoopbackApiRequestIdentity(
+            RequestId: $"req-{gen}-{seq}-{Guid.NewGuid():N}",
+            WindowOrWorkspaceId: request?.WindowOrWorkspaceId ?? request?.Service?.WorkspaceId ?? endpointIdentity?.WorkspaceId,
+            PreviewPaneId: request?.PreviewPaneId ?? request?.Service?.PaneId,
+            AuthorizedServiceKey: request?.Service?.ServiceKey ?? endpointIdentity?.ServiceKey,
+            EndpointIdentity: endpointIdentity,
+            ContextGeneration: gen);
     }
 
     private static LoopbackApiResponse BuildTerminalResponse(
@@ -986,7 +1156,8 @@ public sealed class LoopbackApiInspectorSession : IDisposable
         double buildMs,
         double headersMs,
         double bodyMs,
-        double normMs)
+        double normMs,
+        LoopbackApiRequestIdentity? requestIdentity = null)
     {
         var timing = new LoopbackApiTimingBreakdown(
             Math.Round(authMs, 2),
@@ -1005,7 +1176,7 @@ public sealed class LoopbackApiInspectorSession : IDisposable
             null, null, destinationAuthority, sanitizedPath,
             Array.Empty<LoopbackApiHeader>(),
             LoopbackApiBodyKind.Empty, null, 0, false, null, null, null,
-            timing, diag);
+            timing, diag, requestIdentity);
     }
 
     private static void SafeCancelAndDispose(CancellationTokenSource? cts)

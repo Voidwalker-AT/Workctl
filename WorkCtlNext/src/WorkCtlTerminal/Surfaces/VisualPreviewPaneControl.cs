@@ -492,11 +492,15 @@ public sealed class VisualPreviewPaneControl : UserControl
         _apiInspector?.Dispose();
         _apiInspector = new LoopbackApiInspectorSession(effectiveAuthority);
         LoopbackApiInspectorSession capturedSession = _apiInspector;
+        long activeCardRequestToken = 0;
 
-        Button btnCancel = MakeButton("Cancel", () =>
+        Button? btnCancel = null;
+        btnCancel = MakeButton("Cancel", () =>
         {
+            activeCardRequestToken++;
             capturedSession.CancelActive();
             statusLine.Text = "Cancelling request...";
+            btnCancel!.IsEnabled = false;
         });
         btnCancel.IsEnabled = false;
 
@@ -511,6 +515,7 @@ public sealed class VisualPreviewPaneControl : UserControl
                 return;
             }
 
+            long myToken = ++activeCardRequestToken;
             LoopbackApiMethod method = string.Equals(methodBox.SelectedItem as string, "HEAD", StringComparison.OrdinalIgnoreCase)
                 ? LoopbackApiMethod.Head
                 : LoopbackApiMethod.Get;
@@ -527,11 +532,15 @@ public sealed class VisualPreviewPaneControl : UserControl
                     ExpectedIdentity: capturedModel.EndpointIdentity,
                     Method: method,
                     RelativeTarget: pathBox.Text,
-                    ExplicitUserGesture: true),
+                    ExplicitUserGesture: true,
+                    WindowOrWorkspaceId: capturedModel.EndpointIdentity?.WorkspaceId ?? capturedModel.SourceService?.WorkspaceId,
+                    PreviewPaneId: capturedModel.SourceService?.PaneId),
                 revalidateEndpointAsync).ConfigureAwait(true);
 
             if (!ReferenceEquals(_currentServicePreview, capturedModel) ||
-                !ReferenceEquals(_apiInspector, capturedSession))
+                !ReferenceEquals(_apiInspector, capturedSession) ||
+                activeCardRequestToken != myToken ||
+                resp.Outcome == LoopbackApiOutcome.ContextInvalidated)
             {
                 return;
             }
@@ -702,6 +711,7 @@ public sealed class VisualPreviewPaneControl : UserControl
         string? l4RunId,
         long contextGeneration)
     {
+        CancelPendingServiceAction();
         _currentPath = filePath;
         _currentServicePreview = null;
         _serviceEndpointScroller.Visibility = Visibility.Collapsed;
