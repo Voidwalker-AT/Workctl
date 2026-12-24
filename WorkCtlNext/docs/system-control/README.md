@@ -22,3 +22,6 @@ This directory contains the canonical, sanitized System Control architecture, pr
   - [SC.1 Implemented Capabilities](sc1_implemented_capabilities.md)
   - [SC.1.1 Observability Hardening](sc1_1_observability_hardening.md)
   - [SC.2 Technical Handoff](sc1_sc2_technical_handoff.md)
+
+- [`sc2_implemented_capabilities.md`](sc2_implemented_capabilities.md) ? SC.2 native GPU, thermal, power, service, and network read-only observability + SC.1.1 entry-gate closure.
+- [`sc2_sc3_technical_handoff.md`](sc2_sc3_technical_handoff.md) ? SC.2 -> SC.3 handoff and explicit deferrals (SC.3 mutations, SC.6 OEM/OmenMon).

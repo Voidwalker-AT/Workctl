@@ -11,7 +11,7 @@
    - `proc.top` keys CPU delta samples by composite `(Pid, CreationTimeUtcTicks)` queried via `OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION)` + `GetProcessTimes`, eliminating PID-reuse misattribution.
    - Elapsed intervals use per-process monotonic `Stopwatch.GetTimestamp()` deltas normalized against total machine capacity (`ProcessorCount`).
 2. **Fast Native Process Enumeration (`SC11-03`)**:
-   - `proc.list` uses single-call `NtQuerySystemInformation(SystemProcessInformation)` in `Win32SystemObservabilityInterop`, eliminating `Win32Exception` storms on protected/system processes.
+   - `proc.list` uses native Win32 `CreateToolhelp32Snapshot` + `Process32FirstW`/`Process32NextW` with `OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION)`, `GetProcessTimes`, and `K32GetProcessMemoryInfo` in `Win32SystemObservabilityInterop`, eliminating `Win32Exception` storms on protected/system processes.
    - **Verified Performance (Frozen `workctl-next.dll`, `n=100` warm in-process)**: median **`19.972 ms`**, nearest-rank p95 **`37.302 ms`**, max **`47.632 ms`** (`<= 80 ms` **`PERFORMANCE_TARGET_MET`**; down from SC.1 median `166.5 ms` / p95 `952 ms`). Cold CLI `proc list --json` (`n=15`) improved from median `541.85 ms` / p95 `646.94 ms` to median `403.221 ms` / p95 `528.502 ms`.
 3. **Socket Ownership & Bounded `iphlpapi` Retry (`SC11-04`, `SC11-13`)**:
    - `port.list` / `port.who` perform bounded `ERROR_INSUFFICIENT_BUFFER` retries (up to 4 attempts), attach `ProcessCreationTimeUtc`, and classify `OwnershipState` (`OWNED`, `SYSTEM_IDLE_UNOWNED`, `ACCESS_DENIED`, `EXITED_DURING_QUERY`).

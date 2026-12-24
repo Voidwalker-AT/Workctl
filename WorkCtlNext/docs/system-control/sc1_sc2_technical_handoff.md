@@ -20,7 +20,7 @@
 
 ## SC.1.1 Prerequisites Closed Before SC.2
 - Composite `(Pid, CreationTimeUtcTicks)` process identity and monotonic `Stopwatch` CPU sampling (`SC11-01`, `SC11-02`).
-- `NtQuerySystemInformation` fast process enumeration meeting `<= 80 ms` warm target (`SC11-03`).
+- Native Win32 `CreateToolhelp32Snapshot` + `OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION)` + `K32GetProcessMemoryInfo` fast process enumeration meeting `<= 80 ms` warm target (`SC11-03`).
 - Live IPv4/IPv6 TCP/UDP socket ownership and bounded `iphlpapi` retry (`SC11-04`, `SC11-13`).
 - Cross-volume junction `GetVolumePathNameW` resolution, UNC rejection, and `TotalFreeBytes` quota semantics (`SC11-05`, `SC11-06`).
 - Fail-closed `CommandCorrectionEngine` context validation, in-flight submission tracking, non-blocking completion hints, degraded hardware cache preservation, dynamic `ActualExecutionPrivilege`, and strict CLI flag validation (`SC11-07`?`SC11-12`, `SC11-15`).

@@ -97,13 +97,14 @@ public sealed record SafeProcessEntry(
     string Name,
     DateTimeOffset? StartTimeUtc,
     string? ExecutableName,
-    long WorkingSetBytes,
-    long PrivateMemoryBytes,
+    long? WorkingSetBytes,
+    long? PrivateMemoryBytes,
     double? CpuPercent,
     double? TotalCpuMs,
     int ThreadCount,
     string? AccessState,
-    long? CreationTimeUtcTicks = null);
+    long? CreationTimeUtcTicks = null,
+    bool HasMemoryInfo = true);
 
 public sealed record ProcessObservationResult(
     int TotalProcesses,
@@ -161,7 +162,8 @@ public sealed record PortEndpointObservation(
     DateTimeOffset ObservedAtUtc,
     DateTimeOffset? ProcessCreationTimeUtc = null,
     string? OwnershipState = null,
-    uint? ScopeId = null);
+    uint? ScopeId = null,
+    string? AttributionLevel = null);
 
 public sealed record PortListObservationResult(
     int TotalEndpoints,
@@ -205,4 +207,5 @@ public sealed record DiskUsageObservationResult(
     bool IsNetworkPath,
     DiskVolumeObservation? Volume,
     string AccountingNote,
-    string? VolumeMountRoot = null);
+    string? VolumeMountRoot = null,
+    string? QuotaAccountingNote = null);

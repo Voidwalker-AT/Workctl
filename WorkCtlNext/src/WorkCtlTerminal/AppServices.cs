@@ -125,7 +125,11 @@ public sealed class AppServices : IDisposable
             isLearningEnabled: () => LearningStore.Enabled,
             workspaceFactsCache: SessionIntelligence.FactsCache,
             pidHintsProvider: () => TelemetryProvider.GetCachedPidHints(),
-            portHintsProvider: () => TelemetryProvider.GetCachedPortHints());
+            portHintsProvider: () => TelemetryProvider.GetCachedPortHints(),
+            serviceHintsProvider: () => TelemetryProvider.GetCachedServiceHints(),
+            gpuHintsProvider: () => TelemetryProvider.GetCachedGpuAdapterHints(),
+            netInterfaceHintsProvider: () => TelemetryProvider.GetCachedNetworkInterfaceHints(),
+            powerPlanHintsProvider: () => TelemetryProvider.GetCachedPowerPlanHints());
         SharedIntelligence = new SharedIntelligenceService(StructuredCompletion);
         DevelopmentServiceObserver = new DevelopmentServiceObservationService();
         IntelligenceIpcHandler = new IntelligenceIpcHandler(

@@ -488,6 +488,81 @@ public sealed class CapabilityDispatcher
             }));
 
         reg.Register(new RegisteredCapability(
+            "gpu.status", "GPU Adapter Status",
+            "Read-only DXGI adapter identity and WDDM adapter memory observation (never invokes nvidia-smi).",
+            "windows", RiskClassification.ReadOnly, [], formats, "gpu status --json",
+            (req, ct) => Task.FromResult<object?>(Telemetry.GetGpuStatus())));
+
+        reg.Register(new RegisteredCapability(
+            "gpu.procs", "GPU Process Observation",
+            "Read-only per-process WDDM GPU memory attribution joined to verified process identity.",
+            "windows", RiskClassification.ReadOnly, [], formats, "gpu procs [--limit <n>] --json",
+            (req, ct) => Task.FromResult<object?>(Telemetry.GetGpuProcs(req.Limit ?? 50))));
+
+        reg.Register(new RegisteredCapability(
+            "gpu.deep", "Explicit NVIDIA Deep Inspection",
+            "Explicit on-demand bounded read-only nvidia-smi inspection (may wake discrete GPU).",
+            "windows", RiskClassification.ReadOnly, [], formats, "gpu deep --json",
+            async (req, ct) => (object?)await Telemetry.GetGpuDeepAsync(ct).ConfigureAwait(false)));
+
+        reg.Register(new RegisteredCapability(
+            "thermal.status", "Thermal Sensor Status",
+            "Read-only ACPI thermal zone observation with explicit sensor provenance (OmenMon deferred to SC.6).",
+            "windows", RiskClassification.ReadOnly, [], formats, "thermal status --json",
+            (req, ct) => Task.FromResult<object?>(Telemetry.GetThermalStatus())));
+
+        reg.Register(new RegisteredCapability(
+            "power.status", "Power & AC Status",
+            "Read-only AC line, battery state, battery saver, and active power plan observation.",
+            "windows", RiskClassification.ReadOnly, [], formats, "power status --json",
+            (req, ct) => Task.FromResult<object?>(Telemetry.GetPowerStatus())));
+
+        reg.Register(new RegisteredCapability(
+            "power.plans", "Power Plan Inventory",
+            "Read-only native Windows power scheme GUIDs and localized friendly names.",
+            "windows", RiskClassification.ReadOnly, [], formats, "power plans --json",
+            (req, ct) => Task.FromResult<object?>(Telemetry.GetPowerPlans())));
+
+        reg.Register(new RegisteredCapability(
+            "power.battery", "Battery Telemetry",
+            "Read-only battery capacity, charge state, rate, and honest health calculation.",
+            "windows", RiskClassification.ReadOnly, [], formats, "power battery --json",
+            (req, ct) => Task.FromResult<object?>(Telemetry.GetPowerBattery())));
+
+        reg.Register(new RegisteredCapability(
+            "svc.list", "Windows Service List",
+            "Read-only SCM service enumeration using minimal standard-user query rights.",
+            "windows", RiskClassification.ReadOnly, [], formats, "svc list [--state <Running|Stopped>] [--limit <n>] --json",
+            (req, ct) => Task.FromResult<object?>(Telemetry.GetServiceList(req.StateFilter, req.Limit ?? 100))));
+
+        reg.Register(new RegisteredCapability(
+            "svc.inspect", "Windows Service Inspect",
+            "Read-only SCM service status, start type, PID, and dependencies (omits arguments/credentials).",
+            "windows", RiskClassification.ReadOnly, ["name"], formats, "svc inspect <name> --json",
+            (req, ct) =>
+            {
+                string? svcName = req.Query ?? req.TargetPath;
+                if (string.IsNullOrWhiteSpace(svcName))
+                    throw new DispatchFailureException(2, new ErrorDetail("INVALID_ARGUMENTS", "Service name is required for 'svc inspect'.", "windows"));
+                var env = Telemetry.GetServiceInspect(svcName);
+                if (env.Availability == "NOT_FOUND")
+                    throw new DispatchFailureException(1, new ErrorDetail("NOT_FOUND", $"Service '{svcName}' not found.", "windows"));
+                return Task.FromResult<object?>(env);
+            }));
+
+        reg.Register(new RegisteredCapability(
+            "net.interfaces", "Network Interface Inventory",
+            "Read-only Windows network interface classification, link speed, MTU, and IPv4/IPv6 addresses (MAC omitted).",
+            "windows", RiskClassification.ReadOnly, [], formats, "net interfaces --json",
+            (req, ct) => Task.FromResult<object?>(Telemetry.GetNetworkInterfaces())));
+
+        reg.Register(new RegisteredCapability(
+            "net.connections", "Network Connections",
+            "Read-only IPv4/IPv6 TCP/UDP connections reusing SC.1.1 IP Helper and verified process identity.",
+            "windows", RiskClassification.ReadOnly, [], formats, "net connections [--protocol <tcp|udp>] [--state <state>] [--limit <n>] --json",
+            (req, ct) => Task.FromResult<object?>(Telemetry.GetNetworkConnections(req.Protocol, req.StateFilter, req.Limit ?? 200))));
+
+        reg.Register(new RegisteredCapability(
             "apps.running",
             "Running Windowed Applications",
             "Inspect active processes owning visible top-level windows.",

@@ -76,7 +76,7 @@ public sealed class R83SC11ObservabilityHardeningTests
             var hit = who.Data.Matches.FirstOrDefault(m => m.Protocol == "TCP" && m.AddressFamily == "IPv4" && m.OwningPid == myPid);
             Assert.NotNull(hit);
             Assert.Equal("Loopback", hit!.BindingScope);
-            Assert.Equal("OWNED", hit.OwnershipState);
+            Assert.Equal("VERIFIED_OWNED", hit.OwnershipState);
             Assert.NotNull(hit.ProcessCreationTimeUtc);
             tcp4.Stop();
 
@@ -94,7 +94,7 @@ public sealed class R83SC11ObservabilityHardeningTests
             var hit = who.Data.Matches.FirstOrDefault(m => m.Protocol == "TCP" && m.AddressFamily == "IPv6" && m.OwningPid == myPid);
             Assert.NotNull(hit);
             Assert.Equal("Loopback", hit!.BindingScope);
-            Assert.Equal("OWNED", hit.OwnershipState);
+            Assert.Equal("VERIFIED_OWNED", hit.OwnershipState);
             Assert.NotNull(hit.ProcessCreationTimeUtc);
             Assert.NotNull(hit.ScopeId);
             tcp6.Stop();
@@ -112,7 +112,7 @@ public sealed class R83SC11ObservabilityHardeningTests
             Assert.NotNull(hit);
             Assert.Equal("BOUND", hit!.State);
             Assert.Equal("Loopback", hit.BindingScope);
-            Assert.Equal("OWNED", hit.OwnershipState);
+            Assert.Equal("VERIFIED_OWNED", hit.OwnershipState);
             Assert.NotNull(hit.ProcessCreationTimeUtc);
             udp4.Close();
 
@@ -130,7 +130,7 @@ public sealed class R83SC11ObservabilityHardeningTests
             Assert.NotNull(hit);
             Assert.Equal("BOUND", hit!.State);
             Assert.Equal("Loopback", hit.BindingScope);
-            Assert.Equal("OWNED", hit.OwnershipState);
+            Assert.Equal("VERIFIED_OWNED", hit.OwnershipState);
             Assert.NotNull(hit.ProcessCreationTimeUtc);
             udp6.Close();
 

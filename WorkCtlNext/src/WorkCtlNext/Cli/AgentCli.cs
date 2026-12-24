@@ -66,7 +66,7 @@ public sealed class AgentCli
             lowerCmd = $"project {flagArgs[0].ToLowerInvariant()}";
             flagArgs = flagArgs[1..];
         }
-        else if (lowerCmd is "sys" or "proc" or "port" or "disk" && flagArgs.Length > 0 && !flagArgs[0].StartsWith('-'))
+        else if (lowerCmd is "sys" or "proc" or "port" or "disk" or "gpu" or "thermal" or "power" or "svc" or "net" && flagArgs.Length > 0 && !flagArgs[0].StartsWith('-'))
         {
             lowerCmd = $"{lowerCmd} {flagArgs[0].ToLowerInvariant()}";
             flagArgs = flagArgs[1..];
@@ -109,6 +109,17 @@ public sealed class AgentCli
             "port who" => "port.who",
             "disk list" => "disk.list",
             "disk usage" => "disk.usage",
+            "gpu status" => "gpu.status",
+            "gpu procs" => "gpu.procs",
+            "gpu deep" => "gpu.deep",
+            "thermal status" => "thermal.status",
+            "power status" => "power.status",
+            "power plans" => "power.plans",
+            "power battery" => "power.battery",
+            "svc list" => "svc.list",
+            "svc inspect" => "svc.inspect",
+            "net interfaces" => "net.interfaces",
+            "net connections" => "net.connections",
             "rm" or "delete" or "del" => "fs.delete",
             "mv" or "move" => "fs.move",
             "cp" or "copy" => "fs.copy",
@@ -356,7 +367,7 @@ public sealed class AgentCli
                         targetPath = arg;
                         break;
                     }
-                    if (!arg.StartsWith('-') && capabilityId is "workctl.guide" or "packages.list" or "workctl.knowledge" or "workctl.complete" && query is null)
+                    if (!arg.StartsWith('-') && capabilityId is "workctl.guide" or "packages.list" or "workctl.knowledge" or "workctl.complete" or "svc.inspect" && query is null)
                     {
                         query = arg;
                         break;
@@ -397,6 +408,16 @@ public sealed class AgentCli
                 => new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "--json", "--pretty", "--compact", "--verbose", "--port" },
             "disk.usage"
                 => new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "--json", "--pretty", "--compact", "--verbose", "--path" },
+            "gpu.status" or "gpu.deep" or "thermal.status" or "power.status" or "power.plans" or "power.battery" or "net.interfaces"
+                => new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "--json", "--pretty", "--compact", "--verbose" },
+            "gpu.procs"
+                => new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "--json", "--pretty", "--compact", "--verbose", "--limit" },
+            "svc.list"
+                => new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "--json", "--pretty", "--compact", "--verbose", "--state", "--limit" },
+            "svc.inspect"
+                => new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "--json", "--pretty", "--compact", "--verbose", "--query" },
+            "net.connections"
+                => new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "--json", "--pretty", "--compact", "--verbose", "--protocol", "--state", "--limit" },
             _ => null
         };
         if (allowed is null) return true;

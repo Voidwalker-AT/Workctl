@@ -7,11 +7,11 @@ public sealed partial class WindowsTelemetryProvider
 {
     public const string CpuNormalizationPercentOfTotalMachine = "percent_of_total_machine_cpu";
 
-    private sealed record PidHintCache(DateTimeOffset CapturedAtUtc, IReadOnlyList<(int Pid, string Name)> Items);
-    private sealed record PortHintCache(DateTimeOffset CapturedAtUtc, IReadOnlyList<(int Port, string Protocol, string? ProcessName)> Items);
+    private sealed record PidHintCache(long CapturedTimestamp, IReadOnlyList<(int Pid, string Name)> Items);
+    private sealed record PortHintCache(long CapturedTimestamp, IReadOnlyList<(int Port, string Protocol, string? ProcessName)> Items);
 
-    private volatile PidHintCache _pidHintCache = new(DateTimeOffset.MinValue, []);
-    private volatile PortHintCache _portHintCache = new(DateTimeOffset.MinValue, []);
+    private volatile PidHintCache _pidHintCache = new(0, []);
+    private volatile PortHintCache _portHintCache = new(0, []);
     private int _pidRefreshInFlight;
     private int _portRefreshInFlight;
     private static readonly TimeSpan HintCacheTtl = TimeSpan.FromSeconds(5);
@@ -58,9 +58,11 @@ public sealed partial class WindowsTelemetryProvider
 
             list.Add(new SafeProcessEntry(
                 p.Pid, p.ParentPid, p.Name, startUtc, p.ExecutableName,
-                p.WorkingSetBytes, p.PrivateMemoryBytes,
+                p.HasMemoryInfo ? p.WorkingSetBytes : null,
+                p.HasMemoryInfo ? p.PrivateMemoryBytes : null,
                 CpuPercent: null, TotalCpuMs: totalCpuMs, p.ThreadCount, access,
-                CreationTimeUtcTicks: p.CreationTimeUtcTicks > 0 ? p.CreationTimeUtcTicks : null));
+                CreationTimeUtcTicks: p.CreationTimeUtcTicks > 0 ? p.CreationTimeUtcTicks : null,
+                HasMemoryInfo: p.HasMemoryInfo));
         }
 
         var degraded = accessDenied > 0 ? new List<string> { $"protected_process_metadata_restricted:{accessDenied}" } : new List<string>();
@@ -107,30 +109,30 @@ public sealed partial class WindowsTelemetryProvider
             if (p.AccessDenied) accessDenied++;
 
             if (sample1.TryGetValue(p.Pid, out var s1) &&
-                sample2.TryGetValue(p.Pid, out var s2) &&
-                s1.CreationTimeUtcTicks > 0 &&
-                s1.CreationTimeUtcTicks == s2.CreationTimeUtcTicks)
+                sample2.TryGetValue(p.Pid, out var s2))
             {
-                long deltaTicks = s2.TotalCpu100Ns - s1.TotalCpu100Ns;
-                double procElapsedMs = (s2.StopwatchTimestamp - s1.StopwatchTimestamp) * 1000.0 / Stopwatch.Frequency;
-                if (deltaTicks >= 0 && procElapsedMs > 0.5)
-                {
-                    double deltaMs = deltaTicks / 10_000.0;
-                    cpuPct = Math.Round(Math.Clamp(deltaMs / (procElapsedMs * logicalProcs) * 100.0, 0.0, 100.0), 2);
-                }
-                totalCpuMs = Math.Round(s2.TotalCpu100Ns / 10_000.0, 1);
+                cpuPct = ComputeMatchedTopCpuPercent(
+                    s1.CreationTimeUtcTicks, s2.CreationTimeUtcTicks, p.CreationTimeUtcTicks,
+                    s1.TotalCpu100Ns, s2.TotalCpu100Ns,
+                    s1.StopwatchTimestamp, s2.StopwatchTimestamp,
+                    Stopwatch.Frequency, logicalProcs);
+                if (cpuPct.HasValue)
+                    totalCpuMs = Math.Round(s2.TotalCpu100Ns / 10_000.0, 1);
             }
 
             DateTimeOffset? startUtc = p.CreationTimeUtcTicks > 0 ? new DateTimeOffset(p.CreationTimeUtcTicks, TimeSpan.Zero) : null;
             entries.Add(new SafeProcessEntry(
                 p.Pid, p.ParentPid, p.Name, startUtc, p.ExecutableName,
-                p.WorkingSetBytes, p.PrivateMemoryBytes, cpuPct, totalCpuMs, p.ThreadCount, access,
-                CreationTimeUtcTicks: p.CreationTimeUtcTicks > 0 ? p.CreationTimeUtcTicks : null));
+                p.HasMemoryInfo ? p.WorkingSetBytes : null,
+                p.HasMemoryInfo ? p.PrivateMemoryBytes : null,
+                cpuPct, totalCpuMs, p.ThreadCount, access,
+                CreationTimeUtcTicks: p.CreationTimeUtcTicks > 0 ? p.CreationTimeUtcTicks : null,
+                HasMemoryInfo: p.HasMemoryInfo));
         }
 
         var ordered = entries
             .OrderByDescending(e => e.CpuPercent ?? -1.0)
-            .ThenByDescending(e => e.WorkingSetBytes)
+            .ThenByDescending(e => e.WorkingSetBytes ?? -1L)
             .Take(clampedLimit)
             .ToList();
 
@@ -353,11 +355,8 @@ public sealed partial class WindowsTelemetryProvider
                 RequiredPrivilege: "standard_user", ActualExecutionPrivilege: actualPriv);
         }
 
-        string volumeMountRoot = Win32SystemObservabilityInterop.TryGetVolumePathName(resolved, out string vRoot)
-            ? vRoot
-            : (lexicalRoot ?? string.Empty);
-
-        if (string.IsNullOrWhiteSpace(volumeMountRoot))
+        if (!Win32SystemObservabilityInterop.TryGetVolumePathName(resolved, out string volumeMountRoot) ||
+            string.IsNullOrWhiteSpace(volumeMountRoot))
         {
             return new SystemObservationEnvelope<DiskUsageObservationResult>(
                 "1.0", "disk.usage", now, "WindowsTelemetryProvider",
@@ -425,7 +424,8 @@ public sealed partial class WindowsTelemetryProvider
             SystemObservationProvenance.LiveProvider, "AVAILABLE", actualPriv, [],
             new DiskUsageObservationResult(target, resolved, volumeMountRoot, "volume_usage", isReparse, false, vol,
                 "Resolved via GetVolumePathNameW + GetDiskFreeSpaceExW; UsedBytes = TotalBytes - TotalFreeBytes (not quota-limited AvailableBytes). Volume-scoped, not a recursive directory scan.",
-                VolumeMountRoot: volumeMountRoot),
+                VolumeMountRoot: volumeMountRoot,
+                QuotaAccountingNote: "UsedBytes = TotalBytes - TotalFreeBytes; FreeBytes = AvailableBytes (user quota-limited); TotalFreeBytes = volume-wide free bytes."),
             RequiredPrivilege: "standard_user", ActualExecutionPrivilege: actualPriv);
     }
 
@@ -433,11 +433,48 @@ public sealed partial class WindowsTelemetryProvider
     /// Strictly non-blocking PID hints for structured completion. Returns the latest cached snapshot immediately
     /// and coalesces at most one background refresh when the cache is stale.
     /// </summary>
+    internal static double? ComputeMatchedTopCpuPercent(
+        long sample1CreationTicks,
+        long sample2CreationTicks,
+        long inventoryCreationTicks,
+        long sample1Cpu100Ns,
+        long sample2Cpu100Ns,
+        long sample1Timestamp,
+        long sample2Timestamp,
+        long stopwatchFrequency,
+        int logicalProcs)
+    {
+        if (sample1CreationTicks <= 0 ||
+            sample1CreationTicks != sample2CreationTicks ||
+            inventoryCreationTicks != sample2CreationTicks)
+            return null;
+
+        long deltaTicks = sample2Cpu100Ns - sample1Cpu100Ns;
+        double procElapsedMs = (sample2Timestamp - sample1Timestamp) * 1000.0 / Math.Max(1L, stopwatchFrequency);
+        if (deltaTicks < 0 || procElapsedMs <= 0.5)
+            return null;
+
+        double deltaMs = deltaTicks / 10_000.0;
+        return Math.Round(Math.Clamp(deltaMs / (procElapsedMs * Math.Max(1, logicalProcs)) * 100.0, 0.0, 100.0), 2);
+    }
+
+    private static bool IsCacheFresh(long capturedTimestamp)
+    {
+        if (capturedTimestamp <= 0) return false;
+        double elapsedSec = (Stopwatch.GetTimestamp() - capturedTimestamp) / (double)Stopwatch.Frequency;
+        return elapsedSec >= 0 && elapsedSec <= HintCacheTtl.TotalSeconds;
+    }
+
+    /// <summary>
+    /// Strictly non-blocking PID hints for structured completion. Uses monotonic Stopwatch age accounting:
+    /// abstains (returns empty) when cache is expired while coalescing a single background refresh (ENTRY-05).
+    /// </summary>
     public IReadOnlyList<(int Pid, string Name)> GetCachedPidHints(int maxCount = 25)
     {
         var current = _pidHintCache;
         int clamped = Math.Clamp(maxCount, 1, 50);
-        if ((DateTimeOffset.UtcNow - current.CapturedAtUtc) > HintCacheTtl || current.Items.Count == 0)
+        bool fresh = IsCacheFresh(current.CapturedTimestamp);
+        if (!fresh || current.Items.Count == 0)
         {
             if (Interlocked.CompareExchange(ref _pidRefreshInFlight, 1, 0) == 0)
             {
@@ -448,19 +485,21 @@ public sealed partial class WindowsTelemetryProvider
                     finally { Volatile.Write(ref _pidRefreshInFlight, 0); }
                 });
             }
+            if (!fresh) return [];
         }
         return current.Items.Count <= clamped ? current.Items : current.Items.Take(clamped).ToList();
     }
 
     /// <summary>
-    /// Strictly non-blocking Port hints for structured completion. Returns the latest cached snapshot immediately
-    /// and coalesces at most one background refresh when the cache is stale.
+    /// Strictly non-blocking Port hints for structured completion. Uses monotonic Stopwatch age accounting:
+    /// abstains (returns empty) when cache is expired while coalescing a single background refresh (ENTRY-05).
     /// </summary>
     public IReadOnlyList<(int Port, string Protocol, string? ProcessName)> GetCachedPortHints(int maxCount = 25)
     {
         var current = _portHintCache;
         int clamped = Math.Clamp(maxCount, 1, 50);
-        if ((DateTimeOffset.UtcNow - current.CapturedAtUtc) > HintCacheTtl || current.Items.Count == 0)
+        bool fresh = IsCacheFresh(current.CapturedTimestamp);
+        if (!fresh || current.Items.Count == 0)
         {
             if (Interlocked.CompareExchange(ref _portRefreshInFlight, 1, 0) == 0)
             {
@@ -471,20 +510,27 @@ public sealed partial class WindowsTelemetryProvider
                     finally { Volatile.Write(ref _portRefreshInFlight, 0); }
                 });
             }
+            if (!fresh) return [];
         }
         return current.Items.Count <= clamped ? current.Items : current.Items.Take(clamped).ToList();
+    }
+
+    internal void SeedExpiredPidHintsForTests(IReadOnlyList<(int Pid, string Name)> items)
+    {
+        long expiredTs = Math.Max(1L, Stopwatch.GetTimestamp() - (long)(Stopwatch.Frequency * (HintCacheTtl.TotalSeconds + 10)));
+        _pidHintCache = new PidHintCache(expiredTs, items);
     }
 
     public void RefreshPidHintsSync(int maxCount = 50)
     {
         var inv = Win32SystemObservabilityInterop.CaptureFastProcessInventory();
         var items = inv.Where(p => p.Pid > 0)
-            .OrderByDescending(p => p.WorkingSetBytes)
+            .OrderByDescending(p => p.HasMemoryInfo ? p.WorkingSetBytes : -1L)
             .ThenBy(p => p.Pid)
             .Take(Math.Clamp(maxCount, 1, 50))
             .Select(p => (p.Pid, p.Name))
             .ToList();
-        _pidHintCache = new PidHintCache(DateTimeOffset.UtcNow, items);
+        _pidHintCache = new PidHintCache(Stopwatch.GetTimestamp(), items);
     }
 
     public void RefreshPortHintsSync(int maxCount = 50)
@@ -502,7 +548,7 @@ public sealed partial class WindowsTelemetryProvider
                 return (f.LocalPort, f.Protocol, name);
             })
             .ToList();
-        _portHintCache = new PortHintCache(DateTimeOffset.UtcNow, items);
+        _portHintCache = new PortHintCache(Stopwatch.GetTimestamp(), items);
     }
 
     private static Dictionary<int, Win32SystemObservabilityInterop.NativeProcessRecord> BuildPidIdentityMap()
@@ -514,7 +560,7 @@ public sealed partial class WindowsTelemetryProvider
         return map;
     }
 
-    private static PortEndpointObservation MapPortEndpoint(
+    internal static PortEndpointObservation MapPortEndpoint(
         Win32SystemObservabilityInterop.RawPortEndpoint e,
         Dictionary<int, Win32SystemObservabilityInterop.NativeProcessRecord> procMap,
         DateTimeOffset observedAtUtc)
@@ -522,6 +568,7 @@ public sealed partial class WindowsTelemetryProvider
         string? pName = null;
         string pAccess;
         string ownershipState;
+        string attributionLevel;
         DateTimeOffset? createdUtc = null;
 
         if (e.OwningPid == 0)
@@ -529,24 +576,36 @@ public sealed partial class WindowsTelemetryProvider
             pName = null;
             pAccess = "UNOWNED";
             ownershipState = "UNOWNED_KERNEL_OR_TIME_WAIT";
+            attributionLevel = "UNOWNED";
         }
         else if (procMap.TryGetValue(e.OwningPid, out var rec))
         {
             pName = rec.Name;
             createdUtc = rec.CreationTimeUtcTicks > 0 ? new DateTimeOffset(rec.CreationTimeUtcTicks, TimeSpan.Zero) : null;
             pAccess = rec.AccessDenied ? SystemObservationProvenance.AccessDenied : "OK";
-            ownershipState = "OWNED";
+            if (!rec.AccessDenied && createdUtc.HasValue)
+            {
+                ownershipState = "VERIFIED_OWNED";
+                attributionLevel = "VERIFIED_IDENTITY";
+            }
+            else
+            {
+                ownershipState = "OBSERVED_PID_ONLY";
+                attributionLevel = "OBSERVED_PID_ONLY";
+            }
         }
         else if (e.OwningPid == 4)
         {
             pName = "System";
-            pAccess = "OK";
-            ownershipState = "OWNED";
+            pAccess = SystemObservationProvenance.AccessDenied;
+            ownershipState = "OBSERVED_PID_ONLY";
+            attributionLevel = "OBSERVED_PID_ONLY";
         }
         else
         {
             pAccess = "EXITED_OR_ACCESS_DENIED";
-            ownershipState = "EXITED_OR_ACCESS_DENIED";
+            ownershipState = "UNKNOWN_OR_EXITED";
+            attributionLevel = "UNRESOLVED";
         }
 
         return new PortEndpointObservation(
@@ -555,6 +614,7 @@ public sealed partial class WindowsTelemetryProvider
             pName, pAccess, observedAtUtc,
             ProcessCreationTimeUtc: createdUtc,
             OwnershipState: ownershipState,
-            ScopeId: e.ScopeId);
+            ScopeId: e.ScopeId,
+            AttributionLevel: attributionLevel);
     }
 }

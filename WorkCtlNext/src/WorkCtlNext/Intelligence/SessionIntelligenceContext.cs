@@ -678,6 +678,8 @@ public sealed class SessionIntelligenceRegistry
         public CommandExecutionStartContext? ActiveCommandStart;
         public string? LatestSubmissionId;
         public long LatestSubmissionContextGeneration;
+        public long LatestSubmissionSequence;
+        public Dictionary<string, long> SubmissionSequences { get; } = new(StringComparer.Ordinal);
         public volatile bool IntegrationScriptInjected;
         public volatile bool PredictorRegistered;
         public volatile bool LiveQueryVerified;
@@ -941,6 +943,11 @@ public sealed class SessionIntelligenceRegistry
                 CommandIdentityConfidence: confidence,
                 StartedAtUtc: DateTimeOffset.UtcNow);
 
+            long seq = ++entry.LatestSubmissionSequence;
+            entry.SubmissionSequences[startCtx.ExecutionId] = seq;
+            if (entry.SubmissionSequences.Count > 64)
+                entry.SubmissionSequences.Clear();
+            entry.SubmissionSequences[startCtx.ExecutionId] = seq;
             entry.ActiveCommandStart = startCtx;
             entry.LatestSubmissionId = startCtx.ExecutionId;
             entry.LatestSubmissionContextGeneration = snap.ContextGeneration;
@@ -1274,8 +1281,21 @@ public sealed class SessionIntelligenceRegistry
 
             if (!string.IsNullOrWhiteSpace(assessment.SubmissionId))
             {
-                entry.LatestSubmissionId = assessment.SubmissionId;
-                entry.LatestSubmissionContextGeneration = assessment.Outcome.ContextGeneration;
+                bool activeSupersedes = entry.ActiveCommandStart is { } active &&
+                    !string.Equals(active.ExecutionId, assessment.SubmissionId, StringComparison.Ordinal);
+                bool olderThanLatest = !string.IsNullOrWhiteSpace(entry.LatestSubmissionId) &&
+                    !string.Equals(entry.LatestSubmissionId, assessment.SubmissionId, StringComparison.Ordinal) &&
+                    entry.SubmissionSequences.TryGetValue(entry.LatestSubmissionId, out long latestSeq) &&
+                    entry.SubmissionSequences.TryGetValue(assessment.SubmissionId, out long incomingSeq) &&
+                    incomingSeq < latestSeq;
+
+                if (!activeSupersedes && !olderThanLatest)
+                {
+                    if (!entry.SubmissionSequences.ContainsKey(assessment.SubmissionId))
+                        entry.SubmissionSequences[assessment.SubmissionId] = ++entry.LatestSubmissionSequence;
+                    entry.LatestSubmissionId = assessment.SubmissionId;
+                    entry.LatestSubmissionContextGeneration = assessment.Outcome.ContextGeneration;
+                }
             }
             entry.RecentOutcomes.AddLast(assessment);
             while (entry.RecentOutcomes.Count > MaxOutcomesPerSession)

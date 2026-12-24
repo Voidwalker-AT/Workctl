@@ -101,19 +101,31 @@ public sealed class StructuredCompletionService
     private readonly WorkspaceFactsCache _workspaceFactsCache;
     private readonly Func<IReadOnlyList<(int Pid, string Name)>>? _pidHintsProvider;
     private readonly Func<IReadOnlyList<(int Port, string Protocol, string? ProcessName)>>? _portHintsProvider;
+    private readonly Func<IReadOnlyList<(string Value, string Label)>>? _serviceHintsProvider;
+    private readonly Func<IReadOnlyList<(string Value, string Label)>>? _gpuHintsProvider;
+    private readonly Func<IReadOnlyList<(string Value, string Label)>>? _netInterfaceHintsProvider;
+    private readonly Func<IReadOnlyList<(string Value, string Label)>>? _powerPlanHintsProvider;
 
     public StructuredCompletionService(
         LocalLearningStore? learningStore = null,
         Func<bool>? isLearningEnabled = null,
         WorkspaceFactsCache? workspaceFactsCache = null,
         Func<IReadOnlyList<(int Pid, string Name)>>? pidHintsProvider = null,
-        Func<IReadOnlyList<(int Port, string Protocol, string? ProcessName)>>? portHintsProvider = null)
+        Func<IReadOnlyList<(int Port, string Protocol, string? ProcessName)>>? portHintsProvider = null,
+        Func<IReadOnlyList<(string Value, string Label)>>? serviceHintsProvider = null,
+        Func<IReadOnlyList<(string Value, string Label)>>? gpuHintsProvider = null,
+        Func<IReadOnlyList<(string Value, string Label)>>? netInterfaceHintsProvider = null,
+        Func<IReadOnlyList<(string Value, string Label)>>? powerPlanHintsProvider = null)
     {
         _learningStore = learningStore;
         _isLearningEnabled = isLearningEnabled;
         _workspaceFactsCache = workspaceFactsCache ?? new WorkspaceFactsCache();
         _pidHintsProvider = pidHintsProvider;
         _portHintsProvider = portHintsProvider;
+        _serviceHintsProvider = serviceHintsProvider;
+        _gpuHintsProvider = gpuHintsProvider;
+        _netInterfaceHintsProvider = netInterfaceHintsProvider;
+        _powerPlanHintsProvider = powerPlanHintsProvider;
     }
 
     public StructuredCompletionResult Complete(StructuredCompletionRequest request, IntelligenceSettings? settings)
@@ -574,6 +586,14 @@ public sealed class StructuredCompletionService
                         CollectPidHintCandidates(tool.ToolId, prefix, replaceStart, replaceLen, request, output);
                     else if (string.Equals(argKind, "port", StringComparison.OrdinalIgnoreCase))
                         CollectPortHintCandidates(tool.ToolId, prefix, replaceStart, replaceLen, request, output);
+                    else if (string.Equals(argKind, "service_name", StringComparison.OrdinalIgnoreCase))
+                        CollectNamedHintCandidates(_serviceHintsProvider, "service", tool.ToolId, prefix, replaceStart, replaceLen, request, output);
+                    else if (string.Equals(argKind, "gpu_adapter", StringComparison.OrdinalIgnoreCase))
+                        CollectNamedHintCandidates(_gpuHintsProvider, "GPU adapter", tool.ToolId, prefix, replaceStart, replaceLen, request, output);
+                    else if (string.Equals(argKind, "net_interface", StringComparison.OrdinalIgnoreCase))
+                        CollectNamedHintCandidates(_netInterfaceHintsProvider, "network interface", tool.ToolId, prefix, replaceStart, replaceLen, request, output);
+                    else if (string.Equals(argKind, "power_plan", StringComparison.OrdinalIgnoreCase))
+                        CollectNamedHintCandidates(_powerPlanHintsProvider, "power plan", tool.ToolId, prefix, replaceStart, replaceLen, request, output);
                     else if (argKind is "path" or "directory" or "file")
                         CollectFilesystemCandidates(tool.ToolId, prefix, replaceStart, replaceLen, directoriesOnly: argKind == "directory", request, output);
                 }
@@ -1409,6 +1429,55 @@ public sealed class StructuredCompletionService
             contextKind: request.Mode.ToString(),
             projectScope: request.ActiveProjectId);
         return Math.Min(12.0, freqBoost + approvedBoost);
+    }
+
+    private void CollectNamedHintCandidates(
+        Func<IReadOnlyList<(string Value, string Label)>>? provider,
+        string kindLabel,
+        string toolId,
+        string prefix,
+        int replaceStart,
+        int replaceLen,
+        StructuredCompletionRequest request,
+        List<StructuredCompletionCandidate> output)
+    {
+        if (provider is null) return;
+        IReadOnlyList<(string Value, string Label)> hints;
+        try { hints = provider(); }
+        catch { return; }
+
+        foreach (var (val, lbl) in hints)
+        {
+            double match = string.IsNullOrEmpty(prefix)
+                ? 52.0
+                : Math.Max(ScoreTextMatch(val, prefix), ScoreTextMatch(lbl, prefix) * 0.85);
+            if (!string.IsNullOrEmpty(prefix) && match <= 0) continue;
+
+            var breakdown = BuildBreakdown(
+                matchScore: match,
+                contextBoost: request.EnableContextualRanking ? 10.0 : 0.0,
+                workspaceBoost: 0.0,
+                learningBoost: 0.0,
+                risk: CommandRiskLevel.ReadOnly,
+                availability: CommandAvailabilityState.Available,
+                explicitlyPrefixed: !string.IsNullOrEmpty(prefix),
+                enableContextualRanking: request.EnableContextualRanking);
+
+            output.Add(new StructuredCompletionCandidate(
+                Label: $"{val} ({lbl})",
+                InsertText: val,
+                ReplaceStart: replaceStart,
+                ReplaceLength: replaceLen,
+                Category: CompletionCategory.Command,
+                ToolId: toolId,
+                Score: breakdown.Total,
+                Breakdown: breakdown,
+                Provenance: CommandKnowledgeProvenance.VerifiedCliProbe,
+                Availability: CommandAvailabilityState.Available,
+                Risk: CommandRiskLevel.ReadOnly,
+                Reason: $"Cached live {kindLabel} hint (non-blocking, monotonic TTL)",
+                Description: $"{kindLabel}: {lbl}"));
+        }
     }
 
     private void CollectPidHintCandidates(

@@ -28,3 +28,6 @@ Every SC phase must maintain a machine-readable `checkpoint.json` in its audit s
 
 ## SC.1.1 Prerequisite Hardening Status
 - **SC.1.1 (`feat/workctl-r83-sc-1-1-observability-hardening`)**: Completed prerequisite hardening before SC.2 (`14/15 CLOSED`, `SC11-14 PARTIALLY_CLOSED` with root-cause audit and zero assertion weakening). Warm `proc.list` meets `<= 80 ms` budget (`p50=19.972 ms`, `p95=37.302 ms`), IPv4/IPv6 sockets and cross-volume junctions live-verified, intelligence contracts fail-closed. **HARD STOP before SC.2** until explicit operator authorization.
+
+## SC.2 Status
+- **SC.2 Status:** Implemented and qualified on `feat/workctl-r83-sc-2-hardware-system-observability` (11 read-only hardware/OS commands + `ENTRY-01`?`ENTRY-09` closure; `OMENMON_TELEMETRY_DEFERRED_TO_SC6`; strictly non-elevated).
