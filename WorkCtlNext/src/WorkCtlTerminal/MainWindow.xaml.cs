@@ -2960,7 +2960,7 @@ public partial class MainWindow : Window
                                         StatusText.Text = "Correction blocked: active terminal context unavailable.";
                                         return;
                                     }
-                                    string? liveSubmissionId = _services.SessionIntelligence.GetLatestOutcome(curTerm.SessionId, currentContextOnly: true)?.SubmissionId;
+                                    string? liveSubmissionId = _services.SessionIntelligence.GetLatestSubmissionId(curTerm.SessionId, currentContextOnly: true);
                                     CommandCorrectionContextValidation check = CommandCorrectionEngine.ValidateCorrectionContext(
                                         capturedCorr,
                                         curSnap.SessionId,
@@ -3003,7 +3003,7 @@ public partial class MainWindow : Window
                                                 currentRuntimeBindingId: CommandCorrectionEngine.FormatRuntimeBindingId(curSnap.RuntimeBinding),
                                                 currentShellKind: curSnap.ShellKind,
                                                 currentProviderCapabilityId: curSnap.RuntimeBinding?.IsUlvoBound == true ? "ulvo" : null,
-                                                expectedSubmissionId: _services.SessionIntelligence.GetLatestOutcome(curTerm.SessionId, currentContextOnly: true)?.SubmissionId).IsValid;
+                                                expectedSubmissionId: _services.SessionIntelligence.GetLatestSubmissionId(curTerm.SessionId, currentContextOnly: true)).IsValid;
                                         StatusText.Text = contextStillValid
                                             ? $"Copied verified correction to clipboard: {suggestedCmd}"
                                             : $"Copied correction to clipboard (terminal context changed since failure): {suggestedCmd}";

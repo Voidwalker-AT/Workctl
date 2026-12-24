@@ -1,14 +1,19 @@
+using System.Diagnostics;
 using System.Net;
 using System.Net.Sockets;
 using System.Runtime.InteropServices;
+using System.Security.Principal;
 
 namespace WorkCtlNext.Providers;
 
 /// <summary>
-/// Read-only Win32 P/Invoke helpers for SC.1 native system observability:
-/// - iphlpapi.dll GetExtendedTcpTable / GetExtendedUdpTable (IPv4 & IPv6 owner PID tables)
-/// - kernel32.dll GetPhysicallyInstalledSystemMemory & GetLogicalProcessorInformation
+/// Read-only Win32 P/Invoke helpers for SC.1 / SC.1.1 native system observability:
+/// - kernel32.dll CreateToolhelp32Snapshot / OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION) / GetProcessTimes / K32GetProcessMemoryInfo
+/// - iphlpapi.dll GetExtendedTcpTable / GetExtendedUdpTable with bounded ERROR_INSUFFICIENT_BUFFER retry (IPv4 &amp; IPv6)
+/// - kernel32.dll GetVolumePathNameW / GetDriveTypeW / GetDiskFreeSpaceExW
+/// - kernel32.dll GetPhysicallyInstalledSystemMemory &amp; GetLogicalProcessorInformation
 /// - psapi.dll GetPerformanceInfo (accurate commit vs physical memory accounting)
+/// - Dynamic WindowsIdentity/WindowsPrincipal execution privilege query
 /// Strictly non-elevated and read-only.
 /// </summary>
 public static class Win32SystemObservabilityInterop
@@ -19,6 +24,17 @@ public static class Win32SystemObservabilityInterop
     private const int UDP_TABLE_OWNER_PID = 1;
     private const uint ERROR_INSUFFICIENT_BUFFER = 122;
     private const uint NO_ERROR = 0;
+    private const int MaxTableRetries = 4;
+
+    private const uint TH32CS_SNAPPROCESS = 0x00000002;
+    private const uint PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
+    public const uint DRIVE_UNKNOWN = 0;
+    public const uint DRIVE_NO_ROOT_DIR = 1;
+    public const uint DRIVE_REMOVABLE = 2;
+    public const uint DRIVE_FIXED = 3;
+    public const uint DRIVE_REMOTE = 4;
+    public const uint DRIVE_CDROM = 5;
+    public const uint DRIVE_RAMDISK = 6;
 
     public sealed record RawPortEndpoint(
         string Protocol,
@@ -29,7 +45,8 @@ public static class Win32SystemObservabilityInterop
         int? RemotePort,
         string? State,
         int OwningPid,
-        string BindingScope);
+        string BindingScope,
+        uint? ScopeId = null);
 
     public sealed record NativeMemoryMetrics(
         ulong? InstalledPhysicalBytes,
@@ -39,6 +56,118 @@ public static class Win32SystemObservabilityInterop
         ulong? CommitLimitBytes,
         uint? MemoryLoadPercent,
         string? Error);
+
+    public sealed record NativeProcessRecord(
+        int Pid,
+        int ParentPid,
+        string Name,
+        string? ExecutableName,
+        int ThreadCount,
+        long WorkingSetBytes,
+        long PrivateMemoryBytes,
+        long CreationTimeUtcTicks,
+        long TotalCpu100Ns,
+        bool HasProcessTimes,
+        bool HasMemoryInfo,
+        bool AccessDenied);
+
+    public sealed record NativeCpuIdentitySample(
+        int Pid,
+        long CreationTimeUtcTicks,
+        long TotalCpu100Ns,
+        long StopwatchTimestamp);
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct PROCESSENTRY32W
+    {
+        public uint dwSize;
+        public uint cntUsage;
+        public uint th32ProcessID;
+        public nuint th32DefaultHeapID;
+        public uint th32ModuleID;
+        public uint cntThreads;
+        public uint th32ParentProcessID;
+        public int pcPriClassBase;
+        public uint dwFlags;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)]
+        public string szExeFile;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct FILETIME
+    {
+        public uint dwLowDateTime;
+        public uint dwHighDateTime;
+        public long ToInt64() => ((long)dwHighDateTime << 32) | dwLowDateTime;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct PROCESS_MEMORY_COUNTERS_EX
+    {
+        public uint cb;
+        public uint PageFaultCount;
+        public nuint PeakWorkingSetSize;
+        public nuint WorkingSetSize;
+        public nuint QuotaPeakPagedPoolUsage;
+        public nuint QuotaPagedPoolUsage;
+        public nuint QuotaPeakNonPagedPoolUsage;
+        public nuint QuotaNonPagedPoolUsage;
+        public nuint PagefileUsage;
+        public nuint PeakPagefileUsage;
+        public nuint PrivateUsage;
+    }
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern IntPtr CreateToolhelp32Snapshot(uint dwFlags, uint th32ProcessID);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool Process32FirstW(IntPtr hSnapshot, ref PROCESSENTRY32W lppe);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool Process32NextW(IntPtr hSnapshot, ref PROCESSENTRY32W lppe);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern IntPtr OpenProcess(uint dwDesiredAccess, [MarshalAs(UnmanagedType.Bool)] bool bInheritHandle, int dwProcessId);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool CloseHandle(IntPtr hObject);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetProcessTimes(
+        IntPtr hProcess,
+        out FILETIME lpCreationTime,
+        out FILETIME lpExitTime,
+        out FILETIME lpKernelTime,
+        out FILETIME lpUserTime);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool K32GetProcessMemoryInfo(
+        IntPtr Process,
+        out PROCESS_MEMORY_COUNTERS_EX ppsmemCounters,
+        uint cb);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetVolumePathNameW(
+        string lpszFileName,
+        [Out] char[] lpszVolumePathName,
+        uint cchBufferLength);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern uint GetDriveTypeW(string lpRootPathName);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetDiskFreeSpaceExW(
+        string lpDirectoryName,
+        out ulong lpFreeBytesAvailableToCaller,
+        out ulong lpTotalNumberOfBytes,
+        out ulong lpTotalNumberOfFreeBytes);
 
     [DllImport("iphlpapi.dll", SetLastError = true)]
     private static extern uint GetExtendedTcpTable(
@@ -116,44 +245,232 @@ public static class Win32SystemObservabilityInterop
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool GetLogicalProcessorInformation(IntPtr buffer, ref uint returnLength);
 
-    public static int? TryGetPhysicalCoreCount()
+    public static string QueryActualExecutionPrivilege()
     {
         if (!OperatingSystem.IsWindows())
-            return null;
+            return "unknown";
+        try
+        {
+            using WindowsIdentity id = WindowsIdentity.GetCurrent();
+            return new WindowsPrincipal(id).IsInRole(WindowsBuiltInRole.Administrator)
+                ? "elevated_admin"
+                : "standard_user";
+        }
+        catch
+        {
+            return "unknown";
+        }
+    }
 
+    private static long FileTimeToUtcTicks(FILETIME ft)
+    {
+        long raw = ft.ToInt64();
+        if (raw <= 0) return 0;
+        try { return DateTime.FromFileTimeUtc(raw).Ticks; }
+        catch { return 0; }
+    }
+
+    public static IReadOnlyList<NativeProcessRecord> CaptureFastProcessInventory()
+    {
+        var results = new List<NativeProcessRecord>(384);
+        if (!OperatingSystem.IsWindows())
+            return results;
+
+        IntPtr snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if (snap == IntPtr.Zero || snap == new IntPtr(-1))
+            return results;
+
+        try
+        {
+            var entry = new PROCESSENTRY32W { dwSize = (uint)Marshal.SizeOf<PROCESSENTRY32W>() };
+            if (!Process32FirstW(snap, ref entry))
+                return results;
+
+            uint memCb = (uint)Marshal.SizeOf<PROCESS_MEMORY_COUNTERS_EX>();
+            do
+            {
+                int pid = unchecked((int)entry.th32ProcessID);
+                int ppid = unchecked((int)entry.th32ParentProcessID);
+                int threads = unchecked((int)entry.cntThreads);
+                string exeFile = entry.szExeFile ?? string.Empty;
+                string name = exeFile.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)
+                    ? exeFile[..^4]
+                    : (string.IsNullOrWhiteSpace(exeFile) ? (pid == 0 ? "System Idle Process" : "System") : exeFile);
+
+                long ws = 0;
+                long priv = 0;
+                long creationTicks = 0;
+                long totalCpu100Ns = 0;
+                bool hasTimes = false;
+                bool hasMem = false;
+                bool accessDenied = false;
+
+                if (pid > 0)
+                {
+                    IntPtr hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
+                    if (hProc != IntPtr.Zero)
+                    {
+                        try
+                        {
+                            if (GetProcessTimes(hProc, out FILETIME createFt, out _, out FILETIME kernelFt, out FILETIME userFt))
+                            {
+                                creationTicks = FileTimeToUtcTicks(createFt);
+                                totalCpu100Ns = kernelFt.ToInt64() + userFt.ToInt64();
+                                hasTimes = true;
+                            }
+                            if (K32GetProcessMemoryInfo(hProc, out PROCESS_MEMORY_COUNTERS_EX pmc, memCb))
+                            {
+                                ws = unchecked((long)pmc.WorkingSetSize);
+                                priv = unchecked((long)pmc.PrivateUsage);
+                                hasMem = true;
+                            }
+                        }
+                        finally
+                        {
+                            CloseHandle(hProc);
+                        }
+                    }
+                    else
+                    {
+                        accessDenied = true;
+                    }
+                }
+
+                results.Add(new NativeProcessRecord(
+                    pid, ppid, name,
+                    string.IsNullOrWhiteSpace(exeFile) ? null : exeFile,
+                    threads, ws, priv, creationTicks, totalCpu100Ns, hasTimes, hasMem, accessDenied));
+            }
+            while (Process32NextW(snap, ref entry));
+        }
+        finally
+        {
+            CloseHandle(snap);
+        }
+
+        return results;
+    }
+
+    public static Dictionary<int, NativeCpuIdentitySample> CaptureNativeCpuIdentitySamples()
+    {
+        var map = new Dictionary<int, NativeCpuIdentitySample>(384);
+        if (!OperatingSystem.IsWindows())
+            return map;
+
+        IntPtr snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if (snap == IntPtr.Zero || snap == new IntPtr(-1))
+            return map;
+
+        try
+        {
+            var entry = new PROCESSENTRY32W { dwSize = (uint)Marshal.SizeOf<PROCESSENTRY32W>() };
+            if (!Process32FirstW(snap, ref entry))
+                return map;
+
+            do
+            {
+                int pid = unchecked((int)entry.th32ProcessID);
+                if (pid <= 0) continue;
+
+                IntPtr hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
+                if (hProc == IntPtr.Zero) continue;
+
+                try
+                {
+                    if (GetProcessTimes(hProc, out FILETIME createFt, out _, out FILETIME kernelFt, out FILETIME userFt))
+                    {
+                        long ts = Stopwatch.GetTimestamp();
+                        long creationTicks = FileTimeToUtcTicks(createFt);
+                        long totalCpu100Ns = kernelFt.ToInt64() + userFt.ToInt64();
+                        map[pid] = new NativeCpuIdentitySample(pid, creationTicks, totalCpu100Ns, ts);
+                    }
+                }
+                finally
+                {
+                    CloseHandle(hProc);
+                }
+            }
+            while (Process32NextW(snap, ref entry));
+        }
+        finally
+        {
+            CloseHandle(snap);
+        }
+
+        return map;
+    }
+
+    public static bool TryGetVolumePathName(string fullPath, out string volumeMountRoot)
+    {
+        volumeMountRoot = string.Empty;
+        if (!OperatingSystem.IsWindows() || string.IsNullOrWhiteSpace(fullPath))
+            return false;
+        try
+        {
+            int cap = Math.Max(260, fullPath.Length + 32);
+            char[] buf = new char[cap];
+            if (GetVolumePathNameW(fullPath, buf, (uint)buf.Length))
+            {
+                int nul = Array.IndexOf(buf, '\0');
+                volumeMountRoot = (nul >= 0 ? new string(buf, 0, nul) : new string(buf)).Trim();
+                return !string.IsNullOrWhiteSpace(volumeMountRoot);
+            }
+        }
+        catch { }
+        return false;
+    }
+
+    public static uint GetDriveTypeKind(string rootPath)
+    {
+        if (!OperatingSystem.IsWindows() || string.IsNullOrWhiteSpace(rootPath))
+            return DRIVE_UNKNOWN;
+        try { return GetDriveTypeW(rootPath); }
+        catch { return DRIVE_UNKNOWN; }
+    }
+
+    public static bool TryGetDiskFreeSpaceEx(
+        string directoryOrVolumeRoot,
+        out ulong freeBytesAvailableToCaller,
+        out ulong totalBytes,
+        out ulong totalFreeBytes)
+    {
+        freeBytesAvailableToCaller = 0;
+        totalBytes = 0;
+        totalFreeBytes = 0;
+        if (!OperatingSystem.IsWindows() || string.IsNullOrWhiteSpace(directoryOrVolumeRoot))
+            return false;
+        try
+        {
+            return GetDiskFreeSpaceExW(directoryOrVolumeRoot, out freeBytesAvailableToCaller, out totalBytes, out totalFreeBytes);
+        }
+        catch { return false; }
+    }
+
+    public static int? TryGetPhysicalCoreCount()
+    {
+        if (!OperatingSystem.IsWindows()) return null;
         try
         {
             uint len = 0;
             GetLogicalProcessorInformation(IntPtr.Zero, ref len);
-            if (len == 0)
-                return null;
-
+            if (len == 0) return null;
             IntPtr buf = Marshal.AllocHGlobal((int)len);
             try
             {
-                if (!GetLogicalProcessorInformation(buf, ref len))
-                    return null;
-
+                if (!GetLogicalProcessorInformation(buf, ref len)) return null;
                 int structSize = Marshal.SizeOf<SYSTEM_LOGICAL_PROCESSOR_INFORMATION>();
                 int count = (int)(len / (uint)structSize);
                 int cores = 0;
                 for (int i = 0; i < count; i++)
                 {
                     var info = Marshal.PtrToStructure<SYSTEM_LOGICAL_PROCESSOR_INFORMATION>(IntPtr.Add(buf, i * structSize));
-                    if (info.Relationship == 0) // RelationProcessorCore
-                        cores++;
+                    if (info.Relationship == 0) cores++;
                 }
                 return cores > 0 ? cores : null;
             }
-            finally
-            {
-                Marshal.FreeHGlobal(buf);
-            }
+            finally { Marshal.FreeHGlobal(buf); }
         }
-        catch
-        {
-            return null;
-        }
+        catch { return null; }
     }
 
     public static NativeMemoryMetrics ReadMemoryMetrics()
@@ -161,23 +478,12 @@ public static class Win32SystemObservabilityInterop
         if (!OperatingSystem.IsWindows())
             return new NativeMemoryMetrics(null, null, null, null, null, null, "Win32 memory API unavailable on non-Windows host.");
 
-        ulong? installedBytes = null;
-        ulong? usableBytes = null;
-        ulong? availBytes = null;
-        ulong? committedBytes = null;
-        ulong? commitLimitBytes = null;
+        ulong? installedBytes = null, usableBytes = null, availBytes = null, committedBytes = null, commitLimitBytes = null;
         uint? memLoad = null;
         var errors = new List<string>();
 
-        try
-        {
-            if (GetPhysicallyInstalledSystemMemory(out ulong kb) && kb > 0)
-                installedBytes = kb * 1024UL;
-        }
-        catch (Exception ex)
-        {
-            errors.Add($"GetPhysicallyInstalledSystemMemory: {ex.Message}");
-        }
+        try { if (GetPhysicallyInstalledSystemMemory(out ulong kb) && kb > 0) installedBytes = kb * 1024UL; }
+        catch (Exception ex) { errors.Add($"GetPhysicallyInstalledSystemMemory: {ex.Message}"); }
 
         try
         {
@@ -188,15 +494,9 @@ public static class Win32SystemObservabilityInterop
                 availBytes = ms.ullAvailPhys;
                 memLoad = ms.dwMemoryLoad;
             }
-            else
-            {
-                errors.Add($"GlobalMemoryStatusEx failed (Win32={Marshal.GetLastWin32Error()})");
-            }
+            else errors.Add($"GlobalMemoryStatusEx failed (Win32={Marshal.GetLastWin32Error()})");
         }
-        catch (Exception ex)
-        {
-            errors.Add($"GlobalMemoryStatusEx: {ex.Message}");
-        }
+        catch (Exception ex) { errors.Add($"GlobalMemoryStatusEx: {ex.Message}"); }
 
         try
         {
@@ -209,23 +509,11 @@ public static class Win32SystemObservabilityInterop
                 usableBytes ??= (ulong)pi.PhysicalTotal * pageSize;
                 availBytes ??= (ulong)pi.PhysicalAvailable * pageSize;
             }
-            else
-            {
-                errors.Add($"GetPerformanceInfo failed (Win32={Marshal.GetLastWin32Error()})");
-            }
+            else errors.Add($"GetPerformanceInfo failed (Win32={Marshal.GetLastWin32Error()})");
         }
-        catch (Exception ex)
-        {
-            errors.Add($"GetPerformanceInfo: {ex.Message}");
-        }
+        catch (Exception ex) { errors.Add($"GetPerformanceInfo: {ex.Message}"); }
 
-        return new NativeMemoryMetrics(
-            installedBytes,
-            usableBytes,
-            availBytes,
-            committedBytes,
-            commitLimitBytes,
-            memLoad,
+        return new NativeMemoryMetrics(installedBytes, usableBytes, availBytes, committedBytes, commitLimitBytes, memLoad,
             errors.Count == 0 ? null : string.Join("; ", errors));
     }
 
@@ -254,53 +542,74 @@ public static class Win32SystemObservabilityInterop
 
     public static string ClassifyBindingScope(IPAddress addr)
     {
-        if (IPAddress.IsLoopback(addr))
-            return "Loopback";
-        if (addr.Equals(IPAddress.Any) || addr.Equals(IPAddress.IPv6Any))
-            return "Wildcard";
+        if (addr.IsIPv4MappedToIPv6)
+        {
+            IPAddress v4 = addr.MapToIPv4();
+            if (IPAddress.IsLoopback(v4)) return "Loopback";
+            if (v4.Equals(IPAddress.Any)) return "Wildcard";
+            return "SpecificInterface";
+        }
+        if (IPAddress.IsLoopback(addr)) return "Loopback";
+        if (addr.Equals(IPAddress.Any) || addr.Equals(IPAddress.IPv6Any)) return "Wildcard";
         return "SpecificInterface";
     }
 
     private static string MapTcpState(uint state) => state switch
     {
-        1 => "CLOSED",
-        2 => "LISTEN",
-        3 => "SYN_SENT",
-        4 => "SYN_RCVD",
-        5 => "ESTABLISHED",
-        6 => "FIN_WAIT1",
-        7 => "FIN_WAIT2",
-        8 => "CLOSE_WAIT",
-        9 => "CLOSING",
-        10 => "LAST_ACK",
-        11 => "TIME_WAIT",
-        12 => "DELETE_TCB",
+        1 => "CLOSED", 2 => "LISTEN", 3 => "SYN_SENT", 4 => "SYN_RCVD",
+        5 => "ESTABLISHED", 6 => "FIN_WAIT1", 7 => "FIN_WAIT2", 8 => "CLOSE_WAIT",
+        9 => "CLOSING", 10 => "LAST_ACK", 11 => "TIME_WAIT", 12 => "DELETE_TCB",
         _ => $"UNKNOWN({state})"
     };
 
-    private static void ReadTcpV4(List<RawPortEndpoint> results, List<string> errors)
+    private delegate uint TableFetchDelegate(IntPtr buffer, ref int size);
+
+    private static bool TryFetchTableWithBoundedRetry(string label, TableFetchDelegate fetcher, List<string> errors, out IntPtr allocatedBuffer)
     {
+        allocatedBuffer = IntPtr.Zero;
         int bufSize = 0;
-        uint rc = GetExtendedTcpTable(IntPtr.Zero, ref bufSize, true, AF_INET, TCP_TABLE_OWNER_PID_ALL, 0);
+        uint rc = fetcher(IntPtr.Zero, ref bufSize);
         if (rc != ERROR_INSUFFICIENT_BUFFER && rc != NO_ERROR)
         {
-            errors.Add($"GetExtendedTcpTable(IPv4) probe failed (Win32={rc})");
-            return;
+            errors.Add($"{label} probe failed (Win32={rc})");
+            return false;
         }
-        if (bufSize <= 4) return;
+        if (bufSize <= 4) return false;
 
-        IntPtr buf = Marshal.AllocHGlobal(bufSize);
+        for (int attempt = 0; attempt < MaxTableRetries; attempt++)
+        {
+            int allocSize = bufSize + (attempt > 0 ? 4096 : 0);
+            IntPtr buf = Marshal.AllocHGlobal(allocSize);
+            int callSize = allocSize;
+            rc = fetcher(buf, ref callSize);
+            if (rc == NO_ERROR)
+            {
+                allocatedBuffer = buf;
+                return true;
+            }
+            Marshal.FreeHGlobal(buf);
+            if (rc == ERROR_INSUFFICIENT_BUFFER)
+            {
+                bufSize = Math.Max(callSize, allocSize + 4096);
+                continue;
+            }
+            errors.Add($"{label} read failed (Win32={rc})");
+            return false;
+        }
+
+        errors.Add($"{label} exhausted bounded buffer retries ({MaxTableRetries}) with ERROR_INSUFFICIENT_BUFFER");
+        return false;
+    }
+
+    private static void ReadTcpV4(List<RawPortEndpoint> results, List<string> errors)
+    {
+        if (!TryFetchTableWithBoundedRetry("GetExtendedTcpTable(IPv4)",
+            (IntPtr b, ref int sz) => GetExtendedTcpTable(b, ref sz, true, AF_INET, TCP_TABLE_OWNER_PID_ALL, 0), errors, out IntPtr buf))
+            return;
         try
         {
-            rc = GetExtendedTcpTable(buf, ref bufSize, true, AF_INET, TCP_TABLE_OWNER_PID_ALL, 0);
-            if (rc != NO_ERROR)
-            {
-                errors.Add($"GetExtendedTcpTable(IPv4) read failed (Win32={rc})");
-                return;
-            }
             int numEntries = Marshal.ReadInt32(buf);
             IntPtr rowPtr = IntPtr.Add(buf, 4);
-            const int rowSize = 24; // 6 x uint32
             for (int i = 0; i < numEntries; i++)
             {
                 uint state = (uint)Marshal.ReadInt32(rowPtr, 0);
@@ -309,52 +618,26 @@ public static class Win32SystemObservabilityInterop
                 uint remoteAddrRaw = (uint)Marshal.ReadInt32(rowPtr, 12);
                 uint remotePortRaw = (uint)Marshal.ReadInt32(rowPtr, 16);
                 int pid = Marshal.ReadInt32(rowPtr, 20);
-
                 var localIp = new IPAddress(localAddrRaw);
                 var remoteIp = new IPAddress(remoteAddrRaw);
-                string stateName = MapTcpState(state);
-                results.Add(new RawPortEndpoint(
-                    Protocol: "TCP",
-                    AddressFamily: "IPv4",
-                    LocalAddress: localIp.ToString(),
-                    LocalPort: DecodePort(localPortRaw),
-                    RemoteAddress: state == 2 ? null : remoteIp.ToString(),
-                    RemotePort: state == 2 ? null : DecodePort(remotePortRaw),
-                    State: stateName,
-                    OwningPid: pid,
-                    BindingScope: ClassifyBindingScope(localIp)));
-                rowPtr = IntPtr.Add(rowPtr, rowSize);
+                results.Add(new RawPortEndpoint("TCP", "IPv4", localIp.ToString(), DecodePort(localPortRaw),
+                    state == 2 ? null : remoteIp.ToString(), state == 2 ? null : DecodePort(remotePortRaw),
+                    MapTcpState(state), pid, ClassifyBindingScope(localIp), null));
+                rowPtr = IntPtr.Add(rowPtr, 24);
             }
         }
-        finally
-        {
-            Marshal.FreeHGlobal(buf);
-        }
+        finally { Marshal.FreeHGlobal(buf); }
     }
 
     private static void ReadTcpV6(List<RawPortEndpoint> results, List<string> errors)
     {
-        int bufSize = 0;
-        uint rc = GetExtendedTcpTable(IntPtr.Zero, ref bufSize, true, AF_INET6, TCP_TABLE_OWNER_PID_ALL, 0);
-        if (rc != ERROR_INSUFFICIENT_BUFFER && rc != NO_ERROR)
-        {
-            errors.Add($"GetExtendedTcpTable(IPv6) probe failed (Win32={rc})");
+        if (!TryFetchTableWithBoundedRetry("GetExtendedTcpTable(IPv6)",
+            (IntPtr b, ref int sz) => GetExtendedTcpTable(b, ref sz, true, AF_INET6, TCP_TABLE_OWNER_PID_ALL, 0), errors, out IntPtr buf))
             return;
-        }
-        if (bufSize <= 4) return;
-
-        IntPtr buf = Marshal.AllocHGlobal(bufSize);
         try
         {
-            rc = GetExtendedTcpTable(buf, ref bufSize, true, AF_INET6, TCP_TABLE_OWNER_PID_ALL, 0);
-            if (rc != NO_ERROR)
-            {
-                errors.Add($"GetExtendedTcpTable(IPv6) read failed (Win32={rc})");
-                return;
-            }
             int numEntries = Marshal.ReadInt32(buf);
             IntPtr rowPtr = IntPtr.Add(buf, 4);
-            const int rowSize = 56; // 16 local + 4 scope + 4 port + 16 remote + 4 scope + 4 port + 4 state + 4 pid
             byte[] ipBytes = new byte[16];
             for (int i = 0; i < numEntries; i++)
             {
@@ -370,97 +653,47 @@ public static class Win32SystemObservabilityInterop
 
                 uint state = (uint)Marshal.ReadInt32(rowPtr, 48);
                 int pid = Marshal.ReadInt32(rowPtr, 52);
-
-                results.Add(new RawPortEndpoint(
-                    Protocol: "TCP",
-                    AddressFamily: "IPv6",
-                    LocalAddress: localIp.ToString(),
-                    LocalPort: DecodePort(localPortRaw),
-                    RemoteAddress: state == 2 ? null : remoteIp.ToString(),
-                    RemotePort: state == 2 ? null : DecodePort(remotePortRaw),
-                    State: MapTcpState(state),
-                    OwningPid: pid,
-                    BindingScope: ClassifyBindingScope(localIp)));
-                rowPtr = IntPtr.Add(rowPtr, rowSize);
+                results.Add(new RawPortEndpoint("TCP", "IPv6", localIp.ToString(), DecodePort(localPortRaw),
+                    state == 2 ? null : remoteIp.ToString(), state == 2 ? null : DecodePort(remotePortRaw),
+                    MapTcpState(state), pid, ClassifyBindingScope(localIp), localScope));
+                rowPtr = IntPtr.Add(rowPtr, 56);
             }
         }
-        finally
-        {
-            Marshal.FreeHGlobal(buf);
-        }
+        finally { Marshal.FreeHGlobal(buf); }
     }
 
     private static void ReadUdpV4(List<RawPortEndpoint> results, List<string> errors)
     {
-        int bufSize = 0;
-        uint rc = GetExtendedUdpTable(IntPtr.Zero, ref bufSize, true, AF_INET, UDP_TABLE_OWNER_PID, 0);
-        if (rc != ERROR_INSUFFICIENT_BUFFER && rc != NO_ERROR)
-        {
-            errors.Add($"GetExtendedUdpTable(IPv4) probe failed (Win32={rc})");
+        if (!TryFetchTableWithBoundedRetry("GetExtendedUdpTable(IPv4)",
+            (IntPtr b, ref int sz) => GetExtendedUdpTable(b, ref sz, true, AF_INET, UDP_TABLE_OWNER_PID, 0), errors, out IntPtr buf))
             return;
-        }
-        if (bufSize <= 4) return;
-
-        IntPtr buf = Marshal.AllocHGlobal(bufSize);
         try
         {
-            rc = GetExtendedUdpTable(buf, ref bufSize, true, AF_INET, UDP_TABLE_OWNER_PID, 0);
-            if (rc != NO_ERROR)
-            {
-                errors.Add($"GetExtendedUdpTable(IPv4) read failed (Win32={rc})");
-                return;
-            }
             int numEntries = Marshal.ReadInt32(buf);
             IntPtr rowPtr = IntPtr.Add(buf, 4);
-            const int rowSize = 12; // 3 x uint32
             for (int i = 0; i < numEntries; i++)
             {
                 uint localAddrRaw = (uint)Marshal.ReadInt32(rowPtr, 0);
                 uint localPortRaw = (uint)Marshal.ReadInt32(rowPtr, 4);
                 int pid = Marshal.ReadInt32(rowPtr, 8);
                 var localIp = new IPAddress(localAddrRaw);
-                results.Add(new RawPortEndpoint(
-                    Protocol: "UDP",
-                    AddressFamily: "IPv4",
-                    LocalAddress: localIp.ToString(),
-                    LocalPort: DecodePort(localPortRaw),
-                    RemoteAddress: null,
-                    RemotePort: null,
-                    State: "BOUND",
-                    OwningPid: pid,
-                    BindingScope: ClassifyBindingScope(localIp)));
-                rowPtr = IntPtr.Add(rowPtr, rowSize);
+                results.Add(new RawPortEndpoint("UDP", "IPv4", localIp.ToString(), DecodePort(localPortRaw),
+                    null, null, "BOUND", pid, ClassifyBindingScope(localIp), null));
+                rowPtr = IntPtr.Add(rowPtr, 12);
             }
         }
-        finally
-        {
-            Marshal.FreeHGlobal(buf);
-        }
+        finally { Marshal.FreeHGlobal(buf); }
     }
 
     private static void ReadUdpV6(List<RawPortEndpoint> results, List<string> errors)
     {
-        int bufSize = 0;
-        uint rc = GetExtendedUdpTable(IntPtr.Zero, ref bufSize, true, AF_INET6, UDP_TABLE_OWNER_PID, 0);
-        if (rc != ERROR_INSUFFICIENT_BUFFER && rc != NO_ERROR)
-        {
-            errors.Add($"GetExtendedUdpTable(IPv6) probe failed (Win32={rc})");
+        if (!TryFetchTableWithBoundedRetry("GetExtendedUdpTable(IPv6)",
+            (IntPtr b, ref int sz) => GetExtendedUdpTable(b, ref sz, true, AF_INET6, UDP_TABLE_OWNER_PID, 0), errors, out IntPtr buf))
             return;
-        }
-        if (bufSize <= 4) return;
-
-        IntPtr buf = Marshal.AllocHGlobal(bufSize);
         try
         {
-            rc = GetExtendedUdpTable(buf, ref bufSize, true, AF_INET6, UDP_TABLE_OWNER_PID, 0);
-            if (rc != NO_ERROR)
-            {
-                errors.Add($"GetExtendedUdpTable(IPv6) read failed (Win32={rc})");
-                return;
-            }
             int numEntries = Marshal.ReadInt32(buf);
             IntPtr rowPtr = IntPtr.Add(buf, 4);
-            const int rowSize = 28; // 16 local + 4 scope + 4 port + 4 pid
             byte[] ipBytes = new byte[16];
             for (int i = 0; i < numEntries; i++)
             {
@@ -469,22 +702,11 @@ public static class Win32SystemObservabilityInterop
                 uint localPortRaw = (uint)Marshal.ReadInt32(rowPtr, 20);
                 int pid = Marshal.ReadInt32(rowPtr, 24);
                 var localIp = new IPAddress(ipBytes, localScope);
-                results.Add(new RawPortEndpoint(
-                    Protocol: "UDP",
-                    AddressFamily: "IPv6",
-                    LocalAddress: localIp.ToString(),
-                    LocalPort: DecodePort(localPortRaw),
-                    RemoteAddress: null,
-                    RemotePort: null,
-                    State: "BOUND",
-                    OwningPid: pid,
-                    BindingScope: ClassifyBindingScope(localIp)));
-                rowPtr = IntPtr.Add(rowPtr, rowSize);
+                results.Add(new RawPortEndpoint("UDP", "IPv6", localIp.ToString(), DecodePort(localPortRaw),
+                    null, null, "BOUND", pid, ClassifyBindingScope(localIp), localScope));
+                rowPtr = IntPtr.Add(rowPtr, 28);
             }
         }
-        finally
-        {
-            Marshal.FreeHGlobal(buf);
-        }
+        finally { Marshal.FreeHGlobal(buf); }
     }
 }

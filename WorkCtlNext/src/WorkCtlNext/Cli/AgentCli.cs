@@ -366,7 +366,49 @@ public sealed class AgentCli
             }
         }
 
+        if (!ValidateSystemControlFlags(capabilityId, rest, out string? flagErr))
+        {
+            error = flagErr;
+            return false;
+        }
+
         parsed = new ParsedFlags(projectId, category, tag, query, targetPath, workingDir, detailed, compact, pretty, verbose, includeEnvStatus, includeProjects, limit, pid, cursorPosition, shellName, port, protocol, stateFilter, intervalMs);
+        return true;
+    }
+
+    private static bool ValidateSystemControlFlags(string capabilityId, string[] rest, out string? error)
+    {
+        error = null;
+        HashSet<string>? allowed = capabilityId switch
+        {
+            "sys.summary" or "sys.health" or "sys.hardware" or "sys.security" or "disk.list"
+                => new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "--json", "--pretty", "--compact", "--verbose" },
+            "proc.list"
+                => new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "--json", "--pretty", "--compact", "--verbose", "--sort", "--filter", "--limit" },
+            "proc.inspect"
+                => new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "--json", "--pretty", "--compact", "--verbose", "--pid" },
+            "proc.tree"
+                => new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "--json", "--pretty", "--compact", "--verbose", "--limit" },
+            "proc.top"
+                => new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "--json", "--pretty", "--compact", "--verbose", "--limit", "--interval-ms" },
+            "port.list"
+                => new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "--json", "--pretty", "--compact", "--verbose", "--protocol", "--state", "--limit" },
+            "port.who"
+                => new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "--json", "--pretty", "--compact", "--verbose", "--port" },
+            "disk.usage"
+                => new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "--json", "--pretty", "--compact", "--verbose", "--path" },
+            _ => null
+        };
+        if (allowed is null) return true;
+
+        foreach (string tok in rest)
+        {
+            if (tok.StartsWith('-') && !allowed.Contains(tok))
+            {
+                error = $"Option '{tok}' is not supported for '{capabilityId}'.";
+                return false;
+            }
+        }
         return true;
     }
 

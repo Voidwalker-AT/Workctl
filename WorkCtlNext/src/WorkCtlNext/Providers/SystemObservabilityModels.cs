@@ -1,9 +1,9 @@
 namespace WorkCtlNext.Providers;
 
 /// <summary>
-/// Strongly-typed SC.1 read-only system observability result records.
-/// Distinguishes provenance, availability, memory categories, CPU normalization,
-/// TCP/UDP port ownership, and volume-scoped disk usage.
+/// Strongly-typed SC.1 / SC.1.1 read-only system observability result records.
+/// Distinguishes provenance, availability, required vs actual privilege, memory categories,
+/// CPU normalization, TCP/UDP port ownership &amp; creation identity, and volume-scoped disk usage.
 /// </summary>
 public static class SystemObservationProvenance
 {
@@ -27,7 +27,9 @@ public sealed record SystemObservationEnvelope<T>(
     string Availability,
     string PrivilegeLevel,
     IReadOnlyList<string> DegradedReasons,
-    T Data);
+    T Data,
+    string? RequiredPrivilege = null,
+    string? ActualExecutionPrivilege = null);
 
 public sealed record SystemMemoryAccounting(
     ulong? InstalledPhysicalBytes,
@@ -64,7 +66,8 @@ public sealed record SystemHealthObservation(
 public sealed record DisplayAdapterSummary(
     string Name,
     string? DriverVersion,
-    string Source);
+    string Source,
+    string ProvenanceNote = "Registered display-class registry entry; does not prove active GPU telemetry or rendering load.");
 
 public sealed record SystemHardwareObservation(
     string OsEdition,
@@ -76,7 +79,9 @@ public sealed record SystemHardwareObservation(
     ulong? UsablePhysicalBytes,
     IReadOnlyList<DisplayAdapterSummary> DisplayAdapters,
     bool FromStaticCache,
-    DateTimeOffset StaticCacheCapturedAtUtc);
+    DateTimeOffset StaticCacheCapturedAtUtc,
+    IReadOnlyList<string>? OriginalDegradedReasons = null,
+    string? Completeness = null);
 
 public sealed record SystemSecurityObservation(
     string UacState,
@@ -97,7 +102,8 @@ public sealed record SafeProcessEntry(
     double? CpuPercent,
     double? TotalCpuMs,
     int ThreadCount,
-    string? AccessState);
+    string? AccessState,
+    long? CreationTimeUtcTicks = null);
 
 public sealed record ProcessObservationResult(
     int TotalProcesses,
@@ -152,7 +158,10 @@ public sealed record PortEndpointObservation(
     int OwningPid,
     string? ProcessName,
     string ProcessAccessState,
-    DateTimeOffset ObservedAtUtc);
+    DateTimeOffset ObservedAtUtc,
+    DateTimeOffset? ProcessCreationTimeUtc = null,
+    string? OwnershipState = null,
+    uint? ScopeId = null);
 
 public sealed record PortListObservationResult(
     int TotalEndpoints,
@@ -177,7 +186,8 @@ public sealed record DiskVolumeObservation(
     long? TotalBytes,
     long? AvailableBytes,
     long? UsedBytes,
-    double? UsedPercent);
+    double? UsedPercent,
+    long? TotalFreeBytes = null);
 
 public sealed record DiskListObservationResult(
     int VolumeCount,
@@ -194,4 +204,5 @@ public sealed record DiskUsageObservationResult(
     bool IsReparsePoint,
     bool IsNetworkPath,
     DiskVolumeObservation? Volume,
-    string AccountingNote);
+    string AccountingNote,
+    string? VolumeMountRoot = null);

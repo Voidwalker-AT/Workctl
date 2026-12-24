@@ -110,7 +110,9 @@ public sealed class CapabilityDispatcher
         Git = gitProvider ?? new GitProvider(config, runner);
         FileSystem = fileSystem ?? new FileSystemService(config);
         Suggestions = suggestionRanker ?? new DeterministicSuggestionRanker();
-        StructuredCompletion = new StructuredCompletionService();
+        StructuredCompletion = new StructuredCompletionService(
+            pidHintsProvider: () => Telemetry.GetCachedPidHints(),
+            portHintsProvider: () => Telemetry.GetCachedPortHints());
         ProviderDiscovery = new ProviderKnowledgeDiscoveryService(runner);
         SharedIntelligence = new SharedIntelligenceService(StructuredCompletion);
         Registry = BuildDefaultRegistry();
@@ -370,15 +372,18 @@ public sealed class CapabilityDispatcher
             RiskClassification.ReadOnly,
             [],
             formats,
-            "proc list [--sort <cpu|mem|pid|name>] [--filter <text>] [--limit <n>] --json",
+            "proc list [--sort <mem|pid|name>] [--filter <text>] [--limit <n>] --json",
             (req, ct) =>
             {
-                var sort = (req.Tag ?? "mem").ToLowerInvariant() switch
+                string rawSort = (req.Tag ?? "mem").Trim().ToLowerInvariant();
+                if (rawSort == "cpu")
+                    throw new DispatchFailureException(2, new ErrorDetail("INVALID_ARGUMENTS", "'proc list' is a single-instant snapshot and does not support '--sort cpu'; use 'workctl proc top' for interval-sampled CPU deltas.", "windows"));
+                ProcessSortField sort = rawSort switch
                 {
-                    "cpu" => ProcessSortField.Cpu,
+                    "mem" or "memory" => ProcessSortField.Memory,
                     "pid" => ProcessSortField.Pid,
                     "name" => ProcessSortField.Name,
-                    _ => ProcessSortField.Memory
+                    _ => throw new DispatchFailureException(2, new ErrorDetail("INVALID_ARGUMENTS", $"Invalid '--sort' value '{req.Tag}' for 'proc list'. Allowed: mem, pid, name.", "windows"))
                 };
                 return Task.FromResult<object?>(Telemetry.GetSafeProcessList(req.Limit ?? 50, sort, req.Query));
             }));

@@ -242,6 +242,10 @@ public static partial class CommandCorrectionEngine
 
         bool isInsert = string.Equals(candidate.ActionKind, "InsertCommand", StringComparison.OrdinalIgnoreCase);
 
+        // SC.1.1 / SC11-07: Never skip submission validation when BOTH sides are missing on InsertCommand.
+        if (isInsert && string.IsNullOrWhiteSpace(candidate.SubmissionId) && string.IsNullOrWhiteSpace(expectedSubmissionId))
+            return new(false, "Blocked: command submission identity is missing on both correction and live session; cannot safely insert correction.");
+
         // SC.1 / Section 2C prerequisite: require independently supplied current submission identity
         // whenever an actionable correction carries a submission binding, and never silently skip mismatch.
         if (isInsert && !string.IsNullOrWhiteSpace(candidate.SubmissionId) && string.IsNullOrWhiteSpace(expectedSubmissionId))

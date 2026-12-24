@@ -313,13 +313,17 @@ public sealed class R83NativeIntelligenceAndCorrectionTests
 
         // Context freshness revalidation
         var validRes = RunFailedOutcome("git stauts", "git: 'stauts' is not a git command.", catalogId: "git", projectRoot: @"C:\repo\a");
-        CommandCorrectionCandidate cand = Assert.Single(validRes.Corrections!);
+        CommandCorrectionCandidate rawCand = Assert.Single(validRes.Corrections!);
+        // SC11-07: InsertCommand must fail closed when both submission IDs are missing.
+        Assert.False(CommandCorrectionEngine.ValidateCorrectionContext(rawCand, "sess-1", "ws-1", 42, @"C:\repo\a").IsValid);
 
-        Assert.True(CommandCorrectionEngine.ValidateCorrectionContext(cand, "sess-1", "ws-1", 42, @"C:\repo\a").IsValid);
-        Assert.False(CommandCorrectionEngine.ValidateCorrectionContext(cand, "sess-2", "ws-1", 42, @"C:\repo\a").IsValid);
-        Assert.False(CommandCorrectionEngine.ValidateCorrectionContext(cand, "sess-1", "ws-2", 42, @"C:\repo\a").IsValid);
-        Assert.False(CommandCorrectionEngine.ValidateCorrectionContext(cand, "sess-1", "ws-1", 43, @"C:\repo\a").IsValid);
-        Assert.False(CommandCorrectionEngine.ValidateCorrectionContext(cand, "sess-1", "ws-1", 42, @"C:\repo\b").IsValid);
+        CommandCorrectionCandidate cand = rawCand with { SubmissionId = "sub-sc11-1" };
+        Assert.True(CommandCorrectionEngine.ValidateCorrectionContext(cand, "sess-1", "ws-1", 42, @"C:\repo\a", expectedSubmissionId: "sub-sc11-1").IsValid);
+        Assert.False(CommandCorrectionEngine.ValidateCorrectionContext(cand, "sess-2", "ws-1", 42, @"C:\repo\a", expectedSubmissionId: "sub-sc11-1").IsValid);
+        Assert.False(CommandCorrectionEngine.ValidateCorrectionContext(cand, "sess-1", "ws-2", 42, @"C:\repo\a", expectedSubmissionId: "sub-sc11-1").IsValid);
+        Assert.False(CommandCorrectionEngine.ValidateCorrectionContext(cand, "sess-1", "ws-1", 43, @"C:\repo\a", expectedSubmissionId: "sub-sc11-1").IsValid);
+        Assert.False(CommandCorrectionEngine.ValidateCorrectionContext(cand, "sess-1", "ws-1", 42, @"C:\repo\b", expectedSubmissionId: "sub-sc11-1").IsValid);
+        Assert.False(CommandCorrectionEngine.ValidateCorrectionContext(cand, "sess-1", "ws-1", 42, @"C:\repo\a", expectedSubmissionId: "sub-sc11-2").IsValid);
     }
 
     [Fact]

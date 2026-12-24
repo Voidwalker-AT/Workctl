@@ -99,15 +99,21 @@ public sealed class StructuredCompletionService
     private readonly LocalLearningStore? _learningStore;
     private readonly Func<bool>? _isLearningEnabled;
     private readonly WorkspaceFactsCache _workspaceFactsCache;
+    private readonly Func<IReadOnlyList<(int Pid, string Name)>>? _pidHintsProvider;
+    private readonly Func<IReadOnlyList<(int Port, string Protocol, string? ProcessName)>>? _portHintsProvider;
 
     public StructuredCompletionService(
         LocalLearningStore? learningStore = null,
         Func<bool>? isLearningEnabled = null,
-        WorkspaceFactsCache? workspaceFactsCache = null)
+        WorkspaceFactsCache? workspaceFactsCache = null,
+        Func<IReadOnlyList<(int Pid, string Name)>>? pidHintsProvider = null,
+        Func<IReadOnlyList<(int Port, string Protocol, string? ProcessName)>>? portHintsProvider = null)
     {
         _learningStore = learningStore;
         _isLearningEnabled = isLearningEnabled;
         _workspaceFactsCache = workspaceFactsCache ?? new WorkspaceFactsCache();
+        _pidHintsProvider = pidHintsProvider;
+        _portHintsProvider = portHintsProvider;
     }
 
     public StructuredCompletionResult Complete(StructuredCompletionRequest request, IntelligenceSettings? settings)
@@ -564,6 +570,10 @@ public sealed class StructuredCompletionService
                         CollectManifestDotnetProjectCandidates(tool.ToolId, prefix, replaceStart, replaceLen, request, output);
                     else if ((tool.ToolId == "uv" || tool.ToolId == "python") && string.Equals(exactSub.FullPath, "run", StringComparison.OrdinalIgnoreCase))
                         CollectManifestPythonEntryCandidates(tool.ToolId, prefix, replaceStart, replaceLen, request, output);
+                    else if (string.Equals(argKind, "pid", StringComparison.OrdinalIgnoreCase))
+                        CollectPidHintCandidates(tool.ToolId, prefix, replaceStart, replaceLen, request, output);
+                    else if (string.Equals(argKind, "port", StringComparison.OrdinalIgnoreCase))
+                        CollectPortHintCandidates(tool.ToolId, prefix, replaceStart, replaceLen, request, output);
                     else if (argKind is "path" or "directory" or "file")
                         CollectFilesystemCandidates(tool.ToolId, prefix, replaceStart, replaceLen, directoriesOnly: argKind == "directory", request, output);
                 }
@@ -574,6 +584,15 @@ public sealed class StructuredCompletionService
                     CollectFilesystemCandidates(tool.ToolId, prefix, replaceStart, replaceLen, directoriesOnly: false, request, output);
                 }
             }
+
+            // SC11-10: Do not leak global options onto unknown/unsupported subcommand paths (e.g. "workctl fan ").
+            bool unknownSubcommandPath = subTokens.Count > 0 && exactSub is null &&
+                !tool.Subcommands.Any(s =>
+                    s.Availability is not (CommandAvailabilityState.Unavailable or CommandAvailabilityState.Unsupported) &&
+                    s.Path.Count > subTokens.Count &&
+                    Enumerable.Range(0, subTokens.Count).All(idx => string.Equals(s.Path[idx], subTokens[idx], StringComparison.OrdinalIgnoreCase)));
+            if (unknownSubcommandPath)
+                return;
 
             // Collect applicable options (subcommand options + global options) with duplicate & mutual-exclusion guards.
             IEnumerable<CommandOptionSpec> allOptions = exactSub is not null
@@ -1390,6 +1409,105 @@ public sealed class StructuredCompletionService
             contextKind: request.Mode.ToString(),
             projectScope: request.ActiveProjectId);
         return Math.Min(12.0, freqBoost + approvedBoost);
+    }
+
+    private void CollectPidHintCandidates(
+        string toolId,
+        string prefix,
+        int replaceStart,
+        int replaceLen,
+        StructuredCompletionRequest request,
+        List<StructuredCompletionCandidate> output)
+    {
+        if (_pidHintsProvider is null) return;
+        IReadOnlyList<(int Pid, string Name)> hints;
+        try { hints = _pidHintsProvider(); }
+        catch { return; }
+
+        foreach (var (pid, name) in hints)
+        {
+            string pidText = pid.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            double match = string.IsNullOrEmpty(prefix)
+                ? 52.0
+                : Math.Max(ScoreTextMatch(pidText, prefix), ScoreTextMatch(name, prefix) * 0.85);
+            if (!string.IsNullOrEmpty(prefix) && match <= 0)
+                continue;
+
+            var breakdown = BuildBreakdown(
+                matchScore: match,
+                contextBoost: request.EnableContextualRanking ? 10.0 : 0.0,
+                workspaceBoost: 0.0,
+                learningBoost: 0.0,
+                risk: CommandRiskLevel.ReadOnly,
+                availability: CommandAvailabilityState.Available,
+                explicitlyPrefixed: !string.IsNullOrEmpty(prefix),
+                enableContextualRanking: request.EnableContextualRanking);
+
+            output.Add(new StructuredCompletionCandidate(
+                Label: $"{pidText} ({name})",
+                InsertText: pidText,
+                ReplaceStart: replaceStart,
+                ReplaceLength: replaceLen,
+                Category: CompletionCategory.Command,
+                ToolId: toolId,
+                Score: breakdown.Total,
+                Breakdown: breakdown,
+                Provenance: CommandKnowledgeProvenance.VerifiedCliProbe,
+                Availability: CommandAvailabilityState.Available,
+                Risk: CommandRiskLevel.ReadOnly,
+                Reason: $"Cached live PID hint for '{name}' (non-blocking)",
+                Description: $"Process {name} (PID {pidText})"));
+        }
+    }
+
+    private void CollectPortHintCandidates(
+        string toolId,
+        string prefix,
+        int replaceStart,
+        int replaceLen,
+        StructuredCompletionRequest request,
+        List<StructuredCompletionCandidate> output)
+    {
+        if (_portHintsProvider is null) return;
+        IReadOnlyList<(int Port, string Protocol, string? ProcessName)> hints;
+        try { hints = _portHintsProvider(); }
+        catch { return; }
+
+        foreach (var (port, proto, procName) in hints)
+        {
+            string portText = port.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            double match = string.IsNullOrEmpty(prefix)
+                ? 52.0
+                : Math.Max(ScoreTextMatch(portText, prefix), procName is not null ? ScoreTextMatch(procName, prefix) * 0.8 : 0.0);
+            if (!string.IsNullOrEmpty(prefix) && match <= 0)
+                continue;
+
+            var breakdown = BuildBreakdown(
+                matchScore: match,
+                contextBoost: request.EnableContextualRanking ? 10.0 : 0.0,
+                workspaceBoost: 0.0,
+                learningBoost: 0.0,
+                risk: CommandRiskLevel.ReadOnly,
+                availability: CommandAvailabilityState.Available,
+                explicitlyPrefixed: !string.IsNullOrEmpty(prefix),
+                enableContextualRanking: request.EnableContextualRanking);
+
+            string ownerLabel = string.IsNullOrWhiteSpace(procName) ? proto : $"{proto} | {procName}";
+            output.Add(new StructuredCompletionCandidate(
+                Label: $"{portText} ({ownerLabel})",
+                InsertText: portText,
+                ReplaceStart: replaceStart,
+                ReplaceLength: replaceLen,
+                Category: CompletionCategory.Command,
+                ToolId: toolId,
+                Score: breakdown.Total,
+                Breakdown: breakdown,
+                Provenance: CommandKnowledgeProvenance.VerifiedCliProbe,
+                Availability: CommandAvailabilityState.Available,
+                Risk: CommandRiskLevel.ReadOnly,
+                Reason: $"Cached live listening port hint ({ownerLabel}, non-blocking)",
+                Description: $"Port {portText} ({ownerLabel})"));
+        }
     }
 
     private static CompletionScoreBreakdown BuildBreakdown(

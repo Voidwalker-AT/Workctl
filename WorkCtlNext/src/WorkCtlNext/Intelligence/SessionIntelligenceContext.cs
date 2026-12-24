@@ -676,6 +676,8 @@ public sealed class SessionIntelligenceRegistry
         public object OutcomeLock { get; } = new();
         public LinkedList<CommandOutcomeAssessment> RecentOutcomes { get; } = new();
         public CommandExecutionStartContext? ActiveCommandStart;
+        public string? LatestSubmissionId;
+        public long LatestSubmissionContextGeneration;
         public volatile bool IntegrationScriptInjected;
         public volatile bool PredictorRegistered;
         public volatile bool LiveQueryVerified;
@@ -940,6 +942,8 @@ public sealed class SessionIntelligenceRegistry
                 StartedAtUtc: DateTimeOffset.UtcNow);
 
             entry.ActiveCommandStart = startCtx;
+            entry.LatestSubmissionId = startCtx.ExecutionId;
+            entry.LatestSubmissionContextGeneration = snap.ContextGeneration;
             return startCtx;
         }
     }
@@ -1268,6 +1272,11 @@ public sealed class SessionIntelligenceRegistry
             if (!allowMatchedStartContext && assessment.Outcome.ContextGeneration < snap.ContextGeneration)
                 return false;
 
+            if (!string.IsNullOrWhiteSpace(assessment.SubmissionId))
+            {
+                entry.LatestSubmissionId = assessment.SubmissionId;
+                entry.LatestSubmissionContextGeneration = assessment.Outcome.ContextGeneration;
+            }
             entry.RecentOutcomes.AddLast(assessment);
             while (entry.RecentOutcomes.Count > MaxOutcomesPerSession)
             {
@@ -1316,6 +1325,44 @@ public sealed class SessionIntelligenceRegistry
 
     public CommandOutcomeAssessment? GetLatestCurrentContextOutcome(string? sessionId)
         => GetLatestOutcome(sessionId, currentContextOnly: true);
+
+    /// <summary>
+    /// Returns the authoritative latest command submission identity for the session, including an in-flight
+    /// ActiveCommandStart (OSC 133;C) that supersedes earlier completed outcomes (SC.1.1 / SC11-08).
+    /// </summary>
+    public string? GetLatestSubmissionId(string? sessionId, bool currentContextOnly = true)
+    {
+        if (string.IsNullOrWhiteSpace(sessionId) || !_sessions.TryGetValue(sessionId.Trim(), out SessionEntry? entry))
+            return null;
+
+        lock (entry.OutcomeLock)
+        {
+            SessionIntelligenceContextSnapshot snap = entry.Snapshot;
+            if (!snap.IsAlive)
+                return null;
+
+            if (entry.ActiveCommandStart is { } active)
+            {
+                if (!currentContextOnly || active.ContextGeneration == snap.ContextGeneration)
+                    return active.ExecutionId;
+                return null;
+            }
+
+            if (!string.IsNullOrWhiteSpace(entry.LatestSubmissionId))
+            {
+                if (!currentContextOnly || entry.LatestSubmissionContextGeneration == snap.ContextGeneration)
+                    return entry.LatestSubmissionId;
+                return null;
+            }
+
+            CommandOutcomeAssessment? latest = entry.RecentOutcomes.Last?.Value;
+            if (latest is null)
+                return null;
+            if (currentContextOnly && latest.Outcome.ContextGeneration != snap.ContextGeneration)
+                return null;
+            return latest.SubmissionId;
+        }
+    }
 
     public IReadOnlyList<CommandOutcomeAssessment> GetRecentOutcomes(string? sessionId)
     {

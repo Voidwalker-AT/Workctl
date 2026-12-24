@@ -123,7 +123,9 @@ public sealed class AppServices : IDisposable
         StructuredCompletion = new StructuredCompletionService(
             LearningStore,
             isLearningEnabled: () => LearningStore.Enabled,
-            workspaceFactsCache: SessionIntelligence.FactsCache);
+            workspaceFactsCache: SessionIntelligence.FactsCache,
+            pidHintsProvider: () => TelemetryProvider.GetCachedPidHints(),
+            portHintsProvider: () => TelemetryProvider.GetCachedPortHints());
         SharedIntelligence = new SharedIntelligenceService(StructuredCompletion);
         DevelopmentServiceObserver = new DevelopmentServiceObservationService();
         IntelligenceIpcHandler = new IntelligenceIpcHandler(
