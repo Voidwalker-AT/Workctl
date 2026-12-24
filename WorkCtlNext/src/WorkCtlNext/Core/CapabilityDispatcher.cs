@@ -317,6 +317,171 @@ public sealed class CapabilityDispatcher
             "network --json",
             (req, ct) => Task.FromResult<object?>(Telemetry.GetNetworkSnapshot())));
 
+        // SC.1 Native Windows System Observability (strictly ReadOnly, non-elevated)
+        reg.Register(new RegisteredCapability(
+            "sys.summary",
+            "System Summary",
+            "Native read-only OS, CPU topology, physical vs committed memory, uptime, storage, and security summary.",
+            "windows",
+            RiskClassification.ReadOnly,
+            [],
+            formats,
+            "sys summary --json",
+            (req, ct) => Task.FromResult<object?>(Machine.GetSystemSummary())));
+
+        reg.Register(new RegisteredCapability(
+            "sys.health",
+            "System Health",
+            "Native read-only memory pressure, volume usage, process count, and telemetry degradation signals.",
+            "windows",
+            RiskClassification.ReadOnly,
+            [],
+            formats,
+            "sys health --json",
+            (req, ct) => Task.FromResult<object?>(Machine.GetSystemHealth())));
+
+        reg.Register(new RegisteredCapability(
+            "sys.hardware",
+            "System Hardware Inventory",
+            "Cached read-only OS edition/build, CPU topology, physical RAM, and display adapters (no serials/keys).",
+            "windows",
+            RiskClassification.ReadOnly,
+            [],
+            formats,
+            "sys hardware --json",
+            (req, ct) => Task.FromResult<object?>(Machine.GetSystemHardware())));
+
+        reg.Register(new RegisteredCapability(
+            "sys.security",
+            "System Security Posture",
+            "Read-only UAC, VBS/HVCI registry configuration, and current token elevation state.",
+            "windows",
+            RiskClassification.ReadOnly,
+            [],
+            formats,
+            "sys security --json",
+            (req, ct) => Task.FromResult<object?>(Machine.GetSystemSecurity())));
+
+        reg.Register(new RegisteredCapability(
+            "proc.list",
+            "Process List",
+            "Read-only native Windows process list (omits command lines and environment variables).",
+            "windows",
+            RiskClassification.ReadOnly,
+            [],
+            formats,
+            "proc list [--sort <cpu|mem|pid|name>] [--filter <text>] [--limit <n>] --json",
+            (req, ct) =>
+            {
+                var sort = (req.Tag ?? "mem").ToLowerInvariant() switch
+                {
+                    "cpu" => ProcessSortField.Cpu,
+                    "pid" => ProcessSortField.Pid,
+                    "name" => ProcessSortField.Name,
+                    _ => ProcessSortField.Memory
+                };
+                return Task.FromResult<object?>(Telemetry.GetSafeProcessList(req.Limit ?? 50, sort, req.Query));
+            }));
+
+        reg.Register(new RegisteredCapability(
+            "proc.inspect",
+            "Process Inspect",
+            "Inspect single process identity, parent/child counts, memory, and protection flags (no command line).",
+            "windows",
+            RiskClassification.ReadOnly,
+            ["pid"],
+            formats,
+            "proc inspect <pid> --json",
+            (req, ct) =>
+            {
+                if (req.Pid is null || req.Pid <= 0)
+                    throw new DispatchFailureException(2, new ErrorDetail("INVALID_ARGUMENTS", "Valid positive integer PID is required for 'proc inspect'.", "windows"));
+                var env = Telemetry.GetSafeProcessInspect(req.Pid.Value);
+                if (env.Data is null)
+                    throw new DispatchFailureException(1, new ErrorDetail("PROCESS_NOT_FOUND", $"Process {req.Pid.Value} was not found.", "windows"));
+                return Task.FromResult<object?>(env);
+            }));
+
+        reg.Register(new RegisteredCapability(
+            "proc.tree",
+            "Process Tree",
+            "Read-only causal Windows process tree accounting for parent exit and PID reuse.",
+            "windows",
+            RiskClassification.ReadOnly,
+            [],
+            formats,
+            "proc tree [--limit <n>] --json",
+            (req, ct) => Task.FromResult<object?>(Telemetry.GetSafeProcessTree(req.Limit ?? 200))));
+
+        reg.Register(new RegisteredCapability(
+            "proc.top",
+            "Process Top (Interval CPU Delta)",
+            "One-shot bounded interval CPU delta sampling normalized as percent of total machine CPU.",
+            "windows",
+            RiskClassification.ReadOnly,
+            [],
+            formats,
+            "proc top [--limit <n>] [--interval-ms <100..2000>] --json",
+            async (req, ct) => await Telemetry.GetSafeProcessTopAsync(req.Limit ?? 20, req.IntervalMs ?? 250, ct).ConfigureAwait(false)));
+
+        reg.Register(new RegisteredCapability(
+            "port.list",
+            "Port & Listener List",
+            "Native iphlpapi.dll IPv4/IPv6 TCP and UDP endpoint table with owning PID and binding scope.",
+            "windows",
+            RiskClassification.ReadOnly,
+            [],
+            formats,
+            "port list [--protocol <tcp|udp>] [--state <LISTEN|BOUND|ESTABLISHED>] [--limit <n>] --json",
+            (req, ct) => Task.FromResult<object?>(Telemetry.GetPortList(req.Protocol, req.StateFilter, req.Limit ?? 200))));
+
+        reg.Register(new RegisteredCapability(
+            "port.who",
+            "Port Owner Lookup",
+            "Return all matching IPv4/IPv6 TCP and UDP endpoints and owning processes for a local port.",
+            "windows",
+            RiskClassification.ReadOnly,
+            ["port"],
+            formats,
+            "port who <port> --json",
+            (req, ct) =>
+            {
+                if (req.Port is null || req.Port < 1 || req.Port > 65535)
+                    throw new DispatchFailureException(2, new ErrorDetail("INVALID_ARGUMENTS", "Valid port number (1-65535) is required for 'port who'.", "windows"));
+                return Task.FromResult<object?>(Telemetry.GetPortWho(req.Port.Value));
+            }));
+
+        reg.Register(new RegisteredCapability(
+            "disk.list",
+            "Disk Volume List",
+            "Read-only list of Windows volumes with drive type, filesystem, readiness, and capacities.",
+            "windows",
+            RiskClassification.ReadOnly,
+            [],
+            formats,
+            "disk list --json",
+            (req, ct) => Task.FromResult<object?>(Telemetry.GetDiskList())));
+
+        reg.Register(new RegisteredCapability(
+            "disk.usage",
+            "Disk Volume Usage",
+            "Report containing volume usage for a local path (volume-scoped; does not recursively scan directories or UNC paths).",
+            "windows",
+            RiskClassification.ReadOnly,
+            [],
+            formats,
+            "disk usage [path] --json",
+            (req, ct) =>
+            {
+                string? p = req.TargetPath ?? req.WorkingDirectory;
+                var env = Telemetry.GetDiskUsage(p);
+                if (env.Availability is "INVALID_PATH" or "BLOCKED_NETWORK_PATH")
+                    throw new DispatchFailureException(2, new ErrorDetail(env.Availability, env.Data.AccountingNote, "windows"));
+                if (env.Availability == "PATH_NOT_FOUND")
+                    throw new DispatchFailureException(1, new ErrorDetail("PATH_NOT_FOUND", env.Data.AccountingNote, "windows"));
+                return Task.FromResult<object?>(env);
+            }));
+
         reg.Register(new RegisteredCapability(
             "apps.running",
             "Running Windowed Applications",

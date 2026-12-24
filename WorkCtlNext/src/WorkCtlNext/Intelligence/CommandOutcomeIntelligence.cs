@@ -156,7 +156,8 @@ public sealed record CommandOutcomeAssessment(
     CommandOutcomeRecord Outcome,
     string ClassificationReason,
     IReadOnlyList<RecoveryRecommendation> Recommendations,
-    IReadOnlyList<CommandCorrectionCandidate>? Corrections = null);
+    IReadOnlyList<CommandCorrectionCandidate>? Corrections = null,
+    string? SubmissionId = null);
 
 /// <summary>
 /// Deterministic, bounded, zero-LLM command error classifier and contextual recovery advisor (R7.3B).
@@ -304,7 +305,8 @@ public static partial class CommandOutcomeIntelligence
                 observedInterrupt
                     ? "Observed explicit command interruption (Ctrl+C)."
                     : "Inferred possible interruption from numeric exit code (130 / 0xC000013A) without direct Ctrl+C signal.",
-                []);
+                [],
+                SubmissionId: input.SubmissionId);
         }
 
         // 2. Outcome unavailable or non-completed lifecycle states must remain honest (never infer success).
@@ -335,7 +337,8 @@ public static partial class CommandOutcomeIntelligence
             return new CommandOutcomeAssessment(
                 unavailableOutcome,
                 $"Lifecycle state is {input.LifecycleState}; abstaining from success or failure inference.",
-                []);
+                [],
+                SubmissionId: input.SubmissionId);
         }
 
         // 3. Explicit success: never infer failure merely from stderr text when ObservedSuccess == true and NonTerminatingErrorCount == 0.
@@ -370,7 +373,8 @@ public static partial class CommandOutcomeIntelligence
             return new CommandOutcomeAssessment(
                 successOutcome,
                 "Observed successful completion (stderr text alone does not override exit status).",
-                []);
+                [],
+                SubmissionId: input.SubmissionId);
         }
 
         // 4. Deterministic failure classification from structured provider signals and bounded normalized evidence.
@@ -410,7 +414,7 @@ public static partial class CommandOutcomeIntelligence
 
         IReadOnlyList<RecoveryRecommendation> recs = BuildRecommendations(failedOutcome, input, missingTarget);
         IReadOnlyList<CommandCorrectionCandidate> corrections = CommandCorrectionEngine.GenerateCorrections(input, failedOutcome);
-        return new CommandOutcomeAssessment(failedOutcome, reason, recs, corrections);
+        return new CommandOutcomeAssessment(failedOutcome, reason, recs, corrections, input.SubmissionId);
     }
 
     private static (

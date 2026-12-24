@@ -8,13 +8,15 @@
 | Phase | Title | Privilege / Safety Scope | Status |
 |---|---|---|---|
 | **SC.0** | Native Windows System Control Foundation | Read-only research, host inventory, ADRs, threat model, contracts, roadmap | **COMPLETE (Docs Only)** |
-| **SC.1** | Read-Only Native System Observability | Non-elevated `sys`, `proc` (read), `port` (read), `disk` (<100 ms p95) | `IMPLEMENTATION_NOT_STARTED` |
+| **SC.1** | Read-Only Native System Observability | Non-elevated `sys`, `proc` (read), `port` (read), `disk` + unified intelligence | **IMPLEMENTED (Experimental Feature Branch)** |
 | **SC.2** | GPU, Network, Service & Power Inspection | Non-elevated WDDM GPU (zero dGPU wake), on-demand NVML, read-only `svc`/`net`/`power`/`thermal` | `IMPLEMENTATION_NOT_STARTED` |
 | **SC.3** | Safe User-Space Process & Port Control | Non-elevated `proc stop/kill`, `port free` with `--dry-run`, `--confirm`, protected-PID denylist, audit log | `IMPLEMENTATION_NOT_STARTED` |
 | **SC.4** | Service & Config Control (Elevated Broker) | Short-lived UAC `WorkCtl.ElevationBroker`, allowlisted `svc start/stop/restart`, rollback snapshot | `IMPLEMENTATION_NOT_STARTED` |
 | **SC.5** | Windows Sudo & Power Plan Integration | `sudo status/run/audit` (never auto-enables), reversible `power plan set` | `IMPLEMENTATION_NOT_STARTED` |
 | **SC.6** | Optional OEM Thermal/Fan Adapter | External opt-in `OmenMon` CLI adapter (GPL-3.0 boundary), `HPOmenCap` conflict detection, dead-man restore, EC writes forbidden | `IMPLEMENTATION_NOT_STARTED` |
 | **SC.7** | Unified Intelligence & System Control Closure | Correlate command/build failures with live `port`/`proc`/`disk`/`gpu` diagnostics (read-only advice, never auto-mutate) | `IMPLEMENTATION_NOT_STARTED` |
+| **SC.8** | Explicit Reversible System Profiles (Proposed) | Reversible gaming, development, battery, quiet, and custom profiles | `ROADMAP_PROPOSAL_ONLY` |
+| **SC.9** | Security, Compatibility, Upgrade & Dogfood (Proposed) | System-control security hardening, install/upgrade/rollback, and dogfooding | `ROADMAP_PROPOSAL_ONLY` |
 
 ## Preserved Roadmap Tracks
 - **R8.3 NI.1**: Native intelligence stabilization & verified command correction ? **PUBLISHED & SEALED**.

@@ -10,7 +10,7 @@ namespace WorkCtlNext.Providers;
 /// Bounded read-only Windows machine provider using fast native Win32/BCL/Registry APIs.
 /// Avoids slow startup CIM/WMI scans and never requires administrator privileges.
 /// </summary>
-public sealed class WindowsMachineProvider
+public sealed partial class WindowsMachineProvider
 {
     public MachineSnapshot GetSnapshot()
     {

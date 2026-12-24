@@ -66,6 +66,11 @@ public sealed class AgentCli
             lowerCmd = $"project {flagArgs[0].ToLowerInvariant()}";
             flagArgs = flagArgs[1..];
         }
+        else if (lowerCmd is "sys" or "proc" or "port" or "disk" && flagArgs.Length > 0 && !flagArgs[0].StartsWith('-'))
+        {
+            lowerCmd = $"{lowerCmd} {flagArgs[0].ToLowerInvariant()}";
+            flagArgs = flagArgs[1..];
+        }
 
         string capabilityId = lowerCmd switch
         {
@@ -92,6 +97,18 @@ public sealed class AgentCli
             "workspace-context" or "ws-context" => "workspace.context",
             "complete" => "workctl.complete",
             "knowledge" => "workctl.knowledge",
+            "sys summary" => "sys.summary",
+            "sys health" => "sys.health",
+            "sys hardware" => "sys.hardware",
+            "sys security" => "sys.security",
+            "proc list" => "proc.list",
+            "proc inspect" => "proc.inspect",
+            "proc tree" => "proc.tree",
+            "proc top" => "proc.top",
+            "port list" => "port.list",
+            "port who" => "port.who",
+            "disk list" => "disk.list",
+            "disk usage" => "disk.usage",
             "rm" or "delete" or "del" => "fs.delete",
             "mv" or "move" => "fs.move",
             "cp" or "copy" => "fs.copy",
@@ -133,7 +150,11 @@ public sealed class AgentCli
             Pid: flags.Pid,
             Compact: flags.Compact,
             CursorPosition: flags.CursorPosition,
-            ShellName: flags.ShellName);
+            ShellName: flags.ShellName,
+            Port: flags.Port,
+            Protocol: flags.Protocol,
+            StateFilter: flags.StateFilter,
+            IntervalMs: flags.IntervalMs);
 
         DispatchOutcome outcome = await _dispatcher.DispatchAsync(req, cancellationToken).ConfigureAwait(false);
         JsonSerializerOptions jsonOpts = flags.Pretty ? JsonDefaults.Readable : JsonDefaults.Compact;
@@ -186,6 +207,10 @@ public sealed class AgentCli
         int? pid = null;
         int? cursorPosition = null;
         string? shellName = null;
+        int? port = null;
+        string? protocol = null;
+        string? stateFilter = null;
+        int? intervalMs = null;
 
         for (int i = 0; i < rest.Length; i++)
         {
@@ -266,6 +291,35 @@ public sealed class AgentCli
                     if (i + 1 >= rest.Length) { error = "Missing value for '--shell'."; return false; }
                     shellName = rest[++i];
                     break;
+                case "--port":
+                    if (i + 1 >= rest.Length || !int.TryParse(rest[++i], NumberStyles.Integer, CultureInfo.InvariantCulture, out int parsedPort) || parsedPort < 1 || parsedPort > 65535)
+                    {
+                        error = "'--port' requires an integer between 1 and 65535.";
+                        return false;
+                    }
+                    port = parsedPort;
+                    break;
+                case "--protocol":
+                    if (i + 1 >= rest.Length) { error = "Missing value for '--protocol'."; return false; }
+                    protocol = rest[++i];
+                    if (!protocol.Equals("tcp", StringComparison.OrdinalIgnoreCase) && !protocol.Equals("udp", StringComparison.OrdinalIgnoreCase))
+                    {
+                        error = "'--protocol' must be 'tcp' or 'udp'.";
+                        return false;
+                    }
+                    break;
+                case "--state":
+                    if (i + 1 >= rest.Length) { error = "Missing value for '--state'."; return false; }
+                    stateFilter = rest[++i];
+                    break;
+                case "--interval-ms":
+                    if (i + 1 >= rest.Length || !int.TryParse(rest[++i], NumberStyles.Integer, CultureInfo.InvariantCulture, out int parsedInt) || parsedInt < 100 || parsedInt > 2000)
+                    {
+                        error = "'--interval-ms' requires an integer between 100 and 2000.";
+                        return false;
+                    }
+                    intervalMs = parsedInt;
+                    break;
                 default:
                     if (!arg.StartsWith('-') && capabilityId == "wsctl.project.inspect" && projectId is null)
                     {
@@ -277,9 +331,29 @@ public sealed class AgentCli
                         targetPath = arg;
                         break;
                     }
-                    if (!arg.StartsWith('-') && capabilityId == "tasks.inspect" && pid is null && int.TryParse(arg, NumberStyles.Integer, CultureInfo.InvariantCulture, out int posPid) && posPid > 0)
+                    if (!arg.StartsWith('-') && capabilityId is "tasks.inspect" or "proc.inspect" && pid is null)
                     {
+                        if (!int.TryParse(arg, NumberStyles.Integer, CultureInfo.InvariantCulture, out int posPid) || posPid <= 0)
+                        {
+                            error = $"Invalid PID '{arg}'. Expected a positive integer.";
+                            return false;
+                        }
                         pid = posPid;
+                        break;
+                    }
+                    if (!arg.StartsWith('-') && capabilityId == "port.who" && port is null)
+                    {
+                        if (!int.TryParse(arg, NumberStyles.Integer, CultureInfo.InvariantCulture, out int posPort) || posPort < 1 || posPort > 65535)
+                        {
+                            error = $"Invalid port '{arg}'. Expected an integer between 1 and 65535.";
+                            return false;
+                        }
+                        port = posPort;
+                        break;
+                    }
+                    if (!arg.StartsWith('-') && capabilityId == "disk.usage" && targetPath is null)
+                    {
+                        targetPath = arg;
                         break;
                     }
                     if (!arg.StartsWith('-') && capabilityId is "workctl.guide" or "packages.list" or "workctl.knowledge" or "workctl.complete" && query is null)
@@ -292,7 +366,7 @@ public sealed class AgentCli
             }
         }
 
-        parsed = new ParsedFlags(projectId, category, tag, query, targetPath, workingDir, detailed, compact, pretty, verbose, includeEnvStatus, includeProjects, limit, pid, cursorPosition, shellName);
+        parsed = new ParsedFlags(projectId, category, tag, query, targetPath, workingDir, detailed, compact, pretty, verbose, includeEnvStatus, includeProjects, limit, pid, cursorPosition, shellName, port, protocol, stateFilter, intervalMs);
         return true;
     }
 
@@ -406,5 +480,9 @@ public sealed class AgentCli
         int? Limit,
         int? Pid,
         int? CursorPosition,
-        string? ShellName);
+        string? ShellName,
+        int? Port,
+        string? Protocol,
+        string? StateFilter,
+        int? IntervalMs);
 }

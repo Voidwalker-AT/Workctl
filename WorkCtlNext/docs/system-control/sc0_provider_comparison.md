@@ -10,8 +10,8 @@
 | `.NET IPGlobalProperties.GetActiveTcpListeners()` (29 listeners) | None | 21.44 ms | None | **PRIMARY (SC.1)** |
 | `.NET Process.GetProcesses()` (308 processes) | None | 25.69 ms | None | **PRIMARY (SC.1)** |
 | `.NET DriveInfo` (fixed volumes) | None | 35.71 ms | None | **PRIMARY (SC.1)** |
-| WDDM `GPUAdapterMemory` PerfCounter (3 adapters) | None | 52.82 ms | None (zero wake) | **PRIMARY (SC.2)** |
-| WDDM `GPUProcessMemory` PerfCounter (36 rows) | None | 59.19 ms | None (zero wake) | **PRIMARY (SC.2)** |
+| WDDM `GPUAdapterMemory` PerfCounter (3 counter instances; usage only, not VRAM capacity) | None | 52.82 ms | Not observed to wake dGPU (power-state proof deferred to SC.2) | **PRIMARY (SC.2)** |
+| WDDM `GPUProcessMemory` PerfCounter (36 rows) | None | 59.19 ms | Not observed to wake dGPU (power-state proof deferred to SC.2) | **PRIMARY (SC.2)** |
 | `Win32_PerfFormattedData_Counters_ThermalZoneInformation` (`\_TZ.TZ01`) | None | 73.16 ms | None | **PRIMARY (SC.2)** |
 | `nvidia-smi.exe` / NVML (`nvml.dll`) | None | 82.40 ms (NVML init error in D3cold) | **High (wakes Optimus dGPU)** | **ON-DEMAND ONLY** |
 | CIM `Win32_OperatingSystem` (WMI/CIM cold) | None | 620.70 ms | None | **SLOW / CACHE-ONLY** |
@@ -21,6 +21,6 @@
 
 ## 2. Key Architectural Findings
 1. **Native .NET + WDDM Performance Counters meet the <100 ms p95 interactive budget** without UAC elevation, kernel drivers, or waking hybrid Optimus discrete GPUs from D3cold.
-2. **NVML / `nvidia-smi` failed to initialize on the reference hybrid-GPU laptop** (`Failed to initialize NVML: Unknown Error`) when the RTX 2050 was in Optimus D3cold/non-interactive state. Therefore, WorkCtl must never make NVML a hard startup or background polling dependency.
-3. **WinRing0-based libraries (e.g., LibreHardwareMonitor) are strictly rejected**: Microsoft Defender flags `WinRing0` (`CVE-2020-14979`) as `VulnerableDriver:WinNT/Winring0`, and it is incompatible with VBS/HVCI-enabled Windows 11 systems (confirmed active on reference host: `VBS Status=2`, `HVCI=True`).
+2. **NVML / `nvidia-smi` failed to initialize on the reference hybrid-GPU laptop** (`Failed to initialize NVML: Unknown Error`) on the reference hybrid-GPU laptop (Optimus D3cold is a plausible explanation requiring independent power-state verification in SC.2). Therefore, WorkCtl must never make NVML a hard startup or background polling dependency.
+3. **Vulnerable `WinRing0`-based configurations (`CVE-2020-14979`) are rejected (distinct from asserting every possible future upstream backend is unsafe)**: Microsoft Defender flags `WinRing0` (`CVE-2020-14979`) as `VulnerableDriver:WinNT/Winring0`, and it is incompatible with VBS/HVCI-enabled Windows 11 systems (confirmed active on reference host: `VBS Status=2`, `HVCI=True`).
 4. **OmenMon is GPL-3.0 licensed, self-signed, and requires Administrator**: WorkCtl cannot link or bundle OmenMon. It may only be supported in SC.6 as an optional, user-installed external CLI adapter behind explicit opt-in and OEM service conflict detection (`HPOmenCap` observed running automatically on host).

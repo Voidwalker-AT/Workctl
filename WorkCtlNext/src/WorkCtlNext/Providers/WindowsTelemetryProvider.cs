@@ -6,7 +6,7 @@ using WorkCtlNext.Core;
 
 namespace WorkCtlNext.Providers;
 
-public sealed class WindowsTelemetryProvider
+public sealed partial class WindowsTelemetryProvider
 {
     private readonly object _sampleLock = new();
     private readonly WorkctlPathsConfig? _pathsConfig;

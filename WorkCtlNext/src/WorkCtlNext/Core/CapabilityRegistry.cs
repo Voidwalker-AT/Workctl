@@ -31,7 +31,11 @@ public sealed record CapabilityInvocationRequest(
     bool ForceTerminate = false,
     bool Compact = false,
     int? CursorPosition = null,
-    string? ShellName = null);
+    string? ShellName = null,
+    int? Port = null,
+    string? Protocol = null,
+    string? StateFilter = null,
+    int? IntervalMs = null);
 
 public sealed record RegisteredCapability(
     string Id,

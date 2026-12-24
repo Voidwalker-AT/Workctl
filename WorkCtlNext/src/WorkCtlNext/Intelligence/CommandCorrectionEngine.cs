@@ -240,6 +240,16 @@ public static partial class CommandCorrectionEngine
         if (candidate.ContextGeneration != currentContextGeneration)
             return new(false, "Blocked: session context generation is stale; rerun or inspect current directory first.");
 
+        bool isInsert = string.Equals(candidate.ActionKind, "InsertCommand", StringComparison.OrdinalIgnoreCase);
+
+        // SC.1 / Section 2C prerequisite: require independently supplied current submission identity
+        // whenever an actionable correction carries a submission binding, and never silently skip mismatch.
+        if (isInsert && !string.IsNullOrWhiteSpace(candidate.SubmissionId) && string.IsNullOrWhiteSpace(expectedSubmissionId))
+            return new(false, "Blocked: authoritative current command submission identity is missing; cannot safely insert correction.");
+
+        if (isInsert && string.IsNullOrWhiteSpace(candidate.SubmissionId) && !string.IsNullOrWhiteSpace(expectedSubmissionId))
+            return new(false, "Blocked: correction lacks a verified command submission identity.");
+
         if (!string.IsNullOrWhiteSpace(expectedSubmissionId) &&
             !string.IsNullOrWhiteSpace(candidate.SubmissionId) &&
             !string.Equals(candidate.SubmissionId, expectedSubmissionId, StringComparison.OrdinalIgnoreCase))
@@ -249,7 +259,6 @@ public static partial class CommandCorrectionEngine
             return new(false, "Blocked: active shell kind changed since this correction was generated.");
 
         // NI-03: Never bypass CWD validation when either side is null/empty for InsertCommand.
-        bool isInsert = string.Equals(candidate.ActionKind, "InsertCommand", StringComparison.OrdinalIgnoreCase);
         if (isInsert && (string.IsNullOrWhiteSpace(candidate.WorkingDirectory) || string.IsNullOrWhiteSpace(currentWorkingDirectory)))
             return new(false, "Blocked: authoritative working directory is unavailable; cannot safely insert command.");
 
@@ -264,19 +273,19 @@ public static partial class CommandCorrectionEngine
         }
 
         if (!string.IsNullOrWhiteSpace(candidate.ProjectId) &&
-            currentProjectId is not null &&
-            !string.Equals(candidate.ProjectId, currentProjectId, StringComparison.OrdinalIgnoreCase))
-            return new(false, "Blocked: owning project changed since this correction was generated.");
+            ((isInsert && string.IsNullOrWhiteSpace(currentProjectId)) ||
+             (currentProjectId is not null && !string.Equals(candidate.ProjectId, currentProjectId, StringComparison.OrdinalIgnoreCase))))
+            return new(false, "Blocked: owning project changed or is unavailable since this correction was generated.");
 
         if (!string.IsNullOrWhiteSpace(candidate.RuntimeBindingId) &&
-            currentRuntimeBindingId is not null &&
-            !string.Equals(candidate.RuntimeBindingId, currentRuntimeBindingId, StringComparison.OrdinalIgnoreCase))
-            return new(false, "Blocked: bound runtime environment changed since this correction was generated.");
+            ((isInsert && string.IsNullOrWhiteSpace(currentRuntimeBindingId)) ||
+             (currentRuntimeBindingId is not null && !string.Equals(candidate.RuntimeBindingId, currentRuntimeBindingId, StringComparison.OrdinalIgnoreCase))))
+            return new(false, "Blocked: bound runtime environment changed or is unavailable since this correction was generated.");
 
         if (!string.IsNullOrWhiteSpace(candidate.ProviderCapabilityId) &&
-            currentProviderCapabilityId is not null &&
-            !string.Equals(candidate.ProviderCapabilityId, currentProviderCapabilityId, StringComparison.OrdinalIgnoreCase))
-            return new(false, "Blocked: required provider capability changed since this correction was generated.");
+            ((isInsert && string.IsNullOrWhiteSpace(currentProviderCapabilityId)) ||
+             (currentProviderCapabilityId is not null && !string.Equals(candidate.ProviderCapabilityId, currentProviderCapabilityId, StringComparison.OrdinalIgnoreCase))))
+            return new(false, "Blocked: required provider capability changed or is unavailable since this correction was generated.");
 
         return new(true, "Verified current session, workspace, context generation, working directory, and execution context.");
     }
