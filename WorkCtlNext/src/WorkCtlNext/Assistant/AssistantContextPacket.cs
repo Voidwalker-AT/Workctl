@@ -472,7 +472,27 @@ public static class AssistantContextPacketBuilder
         if (developmentServices is not null && !developmentServices.ObservationUnavailable)
         {
             DevelopmentServiceSurfaceModel svcSurface = DevelopmentServiceSurfacePresenter.BuildSurfaceModel(developmentServices);
-            foreach (DevelopmentServiceCardViewModel svc in svcSurface.LiveServices.Take(4))
+            string normCwd = string.IsNullOrWhiteSpace(context.WorkingDirectory)
+                ? string.Empty
+                : context.WorkingDirectory.Trim().TrimEnd('\\', '/');
+            IOrderedEnumerable<DevelopmentServiceCardViewModel> prioritizedLiveServices = svcSurface.LiveServices
+                .OrderByDescending(svc =>
+                {
+                    if (string.IsNullOrEmpty(normCwd) || string.IsNullOrWhiteSpace(svc.ComponentRoot))
+                        return 0;
+                    string normComp = svc.ComponentRoot.Trim().TrimEnd('\\', '/');
+                    if (normComp.Equals(normCwd, StringComparison.OrdinalIgnoreCase) ||
+                        normComp.StartsWith(normCwd + "\\", StringComparison.OrdinalIgnoreCase) ||
+                        normCwd.StartsWith(normComp + "\\", StringComparison.OrdinalIgnoreCase))
+                        return 2;
+                    return 0;
+                })
+                .ThenByDescending(svc => svc.OwnershipConfidence == DevServiceOwnershipConfidence.VerifiedSessionAndEndpoint ? 1 : 0)
+                .ThenByDescending(svc => svc.HasPositiveHttpEvidence ? 1 : 0)
+                .ThenBy(svc => svc.DisplayName, StringComparer.OrdinalIgnoreCase)
+                .ThenBy(svc => svc.ObservedEndpointLabel, StringComparer.OrdinalIgnoreCase);
+
+            foreach (DevelopmentServiceCardViewModel svc in prioritizedLiveServices.Take(4))
             {
                 string safeLine = AssistantPromptSanitizer.RedactAndSanitizeUntrustedText(
                     $"ObservedService: {svc.DisplayName} [{svc.LifecycleBadgeText}] component={svc.ComponentName} runtime={svc.RuntimeLabel} endpoint={svc.ObservedEndpointLabel} ownership={svc.OwnershipConfidence}",

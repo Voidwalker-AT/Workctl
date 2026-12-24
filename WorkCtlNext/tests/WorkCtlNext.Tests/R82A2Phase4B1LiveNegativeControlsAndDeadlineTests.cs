@@ -13,6 +13,7 @@ namespace WorkCtlNext.Tests;
 /// Phase 4B.1 Closure C1 (Live Native Windows TCP Negative Controls L01-L15 + Continuity)
 /// and C4 (Production FullStackComponentDiscovery Deadline Qualification).
 /// </summary>
+[Collection("HostIntegrationLiveProcess")]
 public sealed class R82A2Phase4B1LiveNegativeControlsAndDeadlineTests
 {
     private sealed class RecordingLauncher : ISystemBrowserLauncher

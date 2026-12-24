@@ -131,7 +131,10 @@ public sealed record CommandOutcomeClassificationInput(
     bool UtavoProviderAvailable = true,
     bool UlvoProviderAvailable = true,
     string? ObservedCommandText = null,
-    CompletionShellKind ShellKind = CompletionShellKind.PowerShell7);
+    CompletionShellKind ShellKind = CompletionShellKind.PowerShell7,
+    string? SubmissionId = null,
+    string? TerminalCwd = null,
+    string? ProviderCapabilityId = null);
 
 /// <summary>
 /// Context-bound, grounded, safety-classified recovery recommendation.

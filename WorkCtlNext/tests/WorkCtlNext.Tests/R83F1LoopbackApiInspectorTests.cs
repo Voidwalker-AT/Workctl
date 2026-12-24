@@ -487,20 +487,27 @@ public sealed class R83F1LoopbackApiInspectorTests
         });
 
         var fx = BuildVerifiedFixture(server.Port);
-        using var inspector = new LoopbackApiInspectorSession(limits: new LoopbackApiInspectorLimits(
+        using var hangInspector = new LoopbackApiInspectorSession(limits: new LoopbackApiInspectorLimits(
             MaxResponseBodyBytes: 2048,
             MaxJsonDepth: 16,
             ConnectTimeout: TimeSpan.FromMilliseconds(500),
             OverallTimeout: TimeSpan.FromMilliseconds(400)));
-        inspector.InvalidateContext(1);
+        hangInspector.InvalidateContext(1);
         Task<EndpointRevalidationContext> Reval(ActionableEndpointIdentity _, CancellationToken __) => Task.FromResult(fx.Reval);
 
-        // TR02 + TR19: Hang times out cleanly, followed by healthy retry!
-        var rHang = await inspector.ExecuteAsync(new(fx.Service, fx.Endpoint, fx.Identity, LoopbackApiMethod.Get, "/hang", true), Reval);
+        // TR02 + TR19: Hang times out cleanly, followed by healthy retry on the same session!
+        var rHang = await hangInspector.ExecuteAsync(new(fx.Service, fx.Endpoint, fx.Identity, LoopbackApiMethod.Get, "/hang", true), Reval);
         Assert.Equal(LoopbackApiOutcome.TimedOut, rHang.Outcome);
-        var rHealthy = await inspector.ExecuteAsync(new(fx.Service, fx.Endpoint, fx.Identity, LoopbackApiMethod.Get, "/ok", true), Reval);
+        var rHealthy = await hangInspector.ExecuteAsync(new(fx.Service, fx.Endpoint, fx.Identity, LoopbackApiMethod.Get, "/ok", true), Reval);
         Assert.Equal(LoopbackApiOutcome.Complete, rHealthy.Outcome);
         Assert.Equal("healthy", rHealthy.RenderedBodyText);
+
+        // Dedicated session with default timeouts for non-hang transport adversarial checks (prevents parallel CPU jitter
+        // from falsely hitting the 400ms hang-probe timeout on /gzip or /deep-json).
+        using var inspector = new LoopbackApiInspectorSession(limits: new LoopbackApiInspectorLimits(
+            MaxResponseBodyBytes: 2048,
+            MaxJsonDepth: 16));
+        inspector.InvalidateContext(1);
 
         // TR08 & TR09: Missing Content-Length & Chunked
         var rNoCl = await inspector.ExecuteAsync(new(fx.Service, fx.Endpoint, fx.Identity, LoopbackApiMethod.Get, "/no-cl", true), Reval);

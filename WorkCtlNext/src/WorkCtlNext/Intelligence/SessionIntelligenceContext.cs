@@ -582,7 +582,7 @@ public sealed class WorkspaceFactsCache
             if (!fi.Exists || fi.Length > MaxPackageJsonBytes)
                 return actions;
 
-            using FileStream fs = File.OpenRead(packageJsonPath);
+            using var fs = new FileStream(packageJsonPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
             using JsonDocument doc = JsonDocument.Parse(fs);
             if (doc.RootElement.ValueKind == JsonValueKind.Object &&
                 doc.RootElement.TryGetProperty("scripts", out JsonElement scripts) &&

@@ -10,6 +10,7 @@ using Xunit;
 
 namespace WorkCtlNext.Tests;
 
+[Collection("HostIntegrationLiveProcess")]
 public sealed class R82A2Phase4BDevelopmentServicesTests
 {
     private sealed class RecordingBrowserLauncher : ISystemBrowserLauncher

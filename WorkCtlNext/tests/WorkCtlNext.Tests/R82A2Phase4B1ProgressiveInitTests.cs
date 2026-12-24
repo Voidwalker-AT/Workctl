@@ -231,6 +231,10 @@ public sealed class R82A2Phase4B1ProgressiveInitTests : IDisposable
 
         (string token2, _) = registry.RegisterSession("w1", "ws1", "p1-new", "sess-mono", CompletionShellKind.PowerShell7, appDir);
         registry.UpdateSessionEffectivePath("sess-mono", fakeBin);
+        (_, IntelligenceSnapshotStatus reusedStatus) = await registry.TryAwaitOrRefreshPreparedSnapshotAsync(
+            "sess-mono", discovery, TimeSpan.FromSeconds(2), ct,
+            minimumStage: PreparedSnapshotReadinessStage.ProviderReady);
+        Assert.Equal(IntelligenceSnapshotStatus.Ready, reusedStatus);
         IpcResponseEnvelope reusedResp = await handler.HandleAsync(MakeCompleteReq("sess-mono", token2, "utavo dog", appDir, "req-reused"), ct);
         Assert.True(reusedResp.Ok);
         var reusedData = Assert.IsType<IntelligenceIpcCompleteData>(reusedResp.Data);

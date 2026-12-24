@@ -2916,12 +2916,30 @@ public partial class MainWindow : Window
                 !_failureHintTracker.IsDismissed(latestFailure.Outcome.OutcomeId))
             {
                 var failureItems = new List<CommandPaletteItem>();
-                // R8.3: Verified native C# command corrections (strictly Insert/Copy only; never auto-executes; revalidates context freshness).
+                // R8.3 NI.1: Verified native C# command corrections (strictly Insert/Copy/ExplainOnly; never auto-executes; revalidates context freshness).
                 if (latestFailure.Corrections is { Count: > 0 })
                 {
                     foreach (CommandCorrectionCandidate corr in latestFailure.Corrections.Take(3))
                     {
-                        if (corr.AutoExecute || corr.Risk == CommandRiskLevel.Destructive)
+                        if (corr.AutoExecute)
+                            continue;
+
+                        if (string.Equals(corr.ActionKind, "ExplainOnly", StringComparison.OrdinalIgnoreCase))
+                        {
+                            string explanationText = $"{corr.Title}: {corr.GroundingReason}";
+                            failureItems.Add(new CommandPaletteItem(
+                                Category: "FIX LAST COMMAND",
+                                Label: $"{corr.Title} — {corr.GroundingReason}",
+                                Shortcut: "GUIDANCE",
+                                SearchAliases: $"fix last command explain guidance help {corr.RuleFamily} {corr.Title}",
+                                Execute: () =>
+                                {
+                                    StatusText.Text = explanationText;
+                                }));
+                            continue;
+                        }
+
+                        if (corr.Risk == CommandRiskLevel.Destructive)
                             continue;
 
                         if (string.Equals(corr.ActionKind, "InsertCommand", StringComparison.OrdinalIgnoreCase) &&
@@ -2947,7 +2965,11 @@ public partial class MainWindow : Window
                                         curSnap.SessionId,
                                         curSnap.WorkspaceId,
                                         curSnap.ContextGeneration,
-                                        curSnap.TerminalCwd);
+                                        curSnap.TerminalCwd,
+                                        currentProjectId: curSnap.OwningProjectId,
+                                        currentRuntimeBindingId: CommandCorrectionEngine.FormatRuntimeBindingId(curSnap.RuntimeBinding),
+                                        currentShellKind: curSnap.ShellKind,
+                                        currentProviderCapabilityId: curSnap.RuntimeBinding?.IsUlvoBound == true ? "ulvo" : null);
                                     if (!check.IsValid)
                                     {
                                         StatusText.Text = check.Reason;
@@ -2965,7 +2987,23 @@ public partial class MainWindow : Window
                                     try
                                     {
                                         Clipboard.SetText(suggestedCmd);
-                                        StatusText.Text = $"Copied verified correction to clipboard: {suggestedCmd}";
+                                        bool contextStillValid =
+                                            _activeTerminalRuntime is { } curTerm &&
+                                            _services.SessionIntelligence.TryGetSnapshot(curTerm.SessionId, out SessionIntelligenceContextSnapshot? curSnap) &&
+                                            curSnap is not null &&
+                                            CommandCorrectionEngine.ValidateCorrectionContext(
+                                                capturedCorr,
+                                                curSnap.SessionId,
+                                                curSnap.WorkspaceId,
+                                                curSnap.ContextGeneration,
+                                                curSnap.TerminalCwd,
+                                                currentProjectId: curSnap.OwningProjectId,
+                                                currentRuntimeBindingId: CommandCorrectionEngine.FormatRuntimeBindingId(curSnap.RuntimeBinding),
+                                                currentShellKind: curSnap.ShellKind,
+                                                currentProviderCapabilityId: curSnap.RuntimeBinding?.IsUlvoBound == true ? "ulvo" : null).IsValid;
+                                        StatusText.Text = contextStillValid
+                                            ? $"Copied verified correction to clipboard: {suggestedCmd}"
+                                            : $"Copied correction to clipboard (terminal context changed since failure): {suggestedCmd}";
                                     }
                                     catch { }
                                 }));

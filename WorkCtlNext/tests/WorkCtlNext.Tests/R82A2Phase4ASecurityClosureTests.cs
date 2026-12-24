@@ -234,14 +234,16 @@ public sealed class R82A2Phase4ASecurityClosureTests
             };
 
             // C01: Concurrent reads of same component share ONE scan (single-flight)
-            var t1 = Task.Run(() => cache.GetOrScan(dirA, ct), ct);
+            // Use LongRunning dedicated threads because ScanHookForTests intentionally blocks on ManualResetEventSlim.Wait;
+            // running blocking barriers on ThreadPool threads starves parallel xUnit tests.
+            var t1 = Task.Factory.StartNew(() => cache.GetOrScan(dirA, ct), ct, TaskCreationOptions.LongRunning, TaskScheduler.Default);
             Assert.True(scanEntered.Wait(TimeSpan.FromSeconds(5), ct));
             using var t2Started = new ManualResetEventSlim(false);
-            var t2 = Task.Run(() =>
+            var t2 = Task.Factory.StartNew(() =>
             {
                 t2Started.Set();
                 return cache.GetOrScan(dirA, ct);
-            }, ct);
+            }, ct, TaskCreationOptions.LongRunning, TaskScheduler.Default);
             Assert.True(t2Started.Wait(TimeSpan.FromSeconds(5), ct));
             await Task.Delay(50, ct); // let t2 join the in-flight epoch=0 Lazy task
 

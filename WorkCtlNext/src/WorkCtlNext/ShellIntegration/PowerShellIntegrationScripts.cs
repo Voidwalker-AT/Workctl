@@ -90,7 +90,8 @@ public static class PowerShellIntegrationScripts
         string? workCtlExePath,
         bool isPowerShell7,
         int timeoutMs = 1500,
-        bool highContrast = false)
+        bool highContrast = false,
+        string? commandPaletteShortcut = null)
     {
         ArgumentNullException.ThrowIfNull(settings);
         if (!settings.EnableCommandKnowledge && !settings.EnableWorkspaceContextIntelligence)
@@ -117,7 +118,7 @@ public static class PowerShellIntegrationScripts
 
         if (settings.EnableOutcomeAssistance)
         {
-            parts.Add(BuildSessionFixLastHelperScript());
+            parts.Add(BuildSessionFixLastHelperScript(commandPaletteShortcut));
         }
 
         return string.Join(Environment.NewLine + Environment.NewLine, parts);
@@ -437,17 +438,23 @@ try {
     /// command correction guidance without ever overwriting existing user commands/aliases,
     /// without touching $PROFILE, and without ever auto-executing any command.
     /// </summary>
-    public static string BuildSessionFixLastHelperScript() => """
-# WorkCtl R8.3 Session-Scoped Safe Command Correction Helper (never overwrites existing commands/aliases; never touches $PROFILE; never auto-executes)
+    public static string BuildSessionFixLastHelperScript(string? commandPaletteShortcut = null)
+    {
+        string shortcutLabel = string.IsNullOrWhiteSpace(commandPaletteShortcut)
+            ? "Ctrl+Shift+P"
+            : commandPaletteShortcut.Trim().Replace("'", "''");
+        return $$"""
+# WorkCtl R8.3 NI.1 Session-Scoped Safe Command Correction Helper (never overwrites existing commands/aliases; never touches $PROFILE; never auto-executes)
 if (-not (Get-Command -Name 'fix-last' -ErrorAction SilentlyContinue)) {
     function global:fix-last {
-        Write-Host '[WorkCtl] Open Command Palette (Ctrl+Shift+P) -> "Fix Last Command" to inspect, copy, or insert a verified correction. WorkCtl never auto-executes corrections.' -ForegroundColor DarkGray
+        Write-Host '[WorkCtl] Open Command Palette ({{shortcutLabel}}) -> "Fix Last Command" to inspect, copy, or insert a verified correction. WorkCtl never auto-executes corrections.' -ForegroundColor DarkGray
     }
     $global:WorkCtlFixLastHelperStatus = 'RegisteredSessionOnly'
 } else {
     $global:WorkCtlFixLastHelperStatus = 'SkippedCollisionPreservedExisting'
 }
 """;
+    }
 
     public static string BuildUnregisterPredictorScript() => $$"""
 try {

@@ -632,7 +632,10 @@ public partial class MainWindow
                 RuntimeBinding: snap.RuntimeBinding,
                 ProjectMapping: mapping,
                 ObservedCommandText: sig.SafeCommandHint,
-                ShellKind: snap.ShellKind);
+                ShellKind: snap.ShellKind,
+                SubmissionId: startCtx?.ExecutionId,
+                TerminalCwd: attributionCwd,
+                ProviderCapabilityId: snap.RuntimeBinding?.IsUlvoBound == true ? "ulvo" : null);
 
             CommandOutcomeAssessment assessment = _services.SharedIntelligence.AssessCommandOutcome(input);
             _services.SessionIntelligence.RecordSessionOutcome(sessionId, assessment, allowMatchedStartContext: hasStartCtx);
@@ -657,11 +660,13 @@ public partial class MainWindow
         if (profile is TerminalShellProfile.PowerShell or TerminalShellProfile.WindowsPowerShell)
         {
             string? cliExe = ConPtyTerminalSession.ResolveWorkctlCliExecutable();
+            string paletteShortcut = ShortcutRegistry.GetChord(_effectiveSettings.Shortcuts, "open.palette");
             nativeIntelScript = PowerShellIntegrationScripts.BuildCombinedSessionIntelligenceScript(
                 _effectiveSettings.Intelligence,
                 cliExe,
                 isPowerShell7: profile == TerminalShellProfile.PowerShell,
-                highContrast: IsEffectiveHighContrast(_effectiveSettings.Appearance));
+                highContrast: IsEffectiveHighContrast(_effectiveSettings.Appearance),
+                commandPaletteShortcut: paletteShortcut);
         }
 
         var session = ConPtyTerminalSession.Start(

@@ -13,6 +13,7 @@ namespace WorkCtlNext.Tests;
 /// WorkCtl R8.3 F1.1 Security, Lifecycle, Privacy &amp; Reliability Qualification Suite.
 /// Covers Sections 2, 3, 4, 5, 6, and 9 with real loopback TCP sockets and atomic request counters.
 /// </summary>
+[Collection("HostIntegrationLiveProcess")]
 public sealed class R83F11SecurityLifecycleQualificationTests
 {
     private sealed class LoopbackProbeServer : IAsyncDisposable

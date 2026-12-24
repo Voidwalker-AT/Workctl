@@ -49,27 +49,36 @@ public sealed class R81FNativePerformanceIntelligenceTests
     [Fact]
     public async Task N04_WorkspaceFactsCache_BackgroundRefresh_CoalescesAndPopulatesCache()
     {
-        var cache = new WorkspaceFactsCache(TimeSpan.FromSeconds(30));
-        string cwd = Directory.GetCurrentDirectory();
-
-        Assert.Null(cache.TryGetCached(cwd));
-        Assert.False(cache.RequestBackgroundRefresh(@"\\server\share\repo", externalCancellation: TestContext.Current.CancellationToken)); // UNC rejected
-
-        bool queued = cache.RequestBackgroundRefresh(cwd, externalCancellation: TestContext.Current.CancellationToken);
-        Assert.True(queued);
-
-        // Wait up to 2s for background scan to finish
-        DateTime deadline = DateTime.UtcNow.AddSeconds(2);
-        SessionWorkspaceFacts? warmed = null;
-        while (DateTime.UtcNow < deadline)
+        string tempDir = Path.Combine(Path.GetTempPath(), $"wctl_n04_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        File.WriteAllText(Path.Combine(tempDir, "package.json"), "{\"name\":\"n04\",\"scripts\":{\"test\":\"echo ok\"}}");
+        try
         {
-            warmed = cache.TryGetCached(cwd);
-            if (warmed is not null) break;
-            await Task.Delay(20, TestContext.Current.CancellationToken);
-        }
+            var cache = new WorkspaceFactsCache(TimeSpan.FromSeconds(30));
 
-        Assert.NotNull(warmed);
-        Assert.True(cache.BackgroundScansCompleted >= 1);
+            Assert.Null(cache.TryGetCached(tempDir));
+            Assert.False(cache.RequestBackgroundRefresh(@"\\server\share\repo", externalCancellation: TestContext.Current.CancellationToken)); // UNC rejected
+
+            bool queued = cache.RequestBackgroundRefresh(tempDir, externalCancellation: TestContext.Current.CancellationToken);
+            Assert.True(queued);
+
+            // Wait up to 2s for background scan to finish
+            DateTime deadline = DateTime.UtcNow.AddSeconds(2);
+            SessionWorkspaceFacts? warmed = null;
+            while (DateTime.UtcNow < deadline)
+            {
+                warmed = cache.TryGetCached(tempDir);
+                if (warmed is not null) break;
+                await Task.Delay(20, TestContext.Current.CancellationToken);
+            }
+
+            Assert.NotNull(warmed);
+            Assert.True(cache.BackgroundScansCompleted >= 1);
+        }
+        finally
+        {
+            try { Directory.Delete(tempDir, recursive: true); } catch { }
+        }
     }
 
     [Fact]

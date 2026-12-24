@@ -44,7 +44,12 @@ public sealed record CommandCorrectionCandidate(
     string? WorkingDirectory,
     string OriginalCommandRedacted,
     bool RequiresConfirmation = false,
-    bool AutoExecute = false);
+    bool AutoExecute = false,
+    string? SubmissionId = null,
+    string? ProjectId = null,
+    string? RuntimeBindingId = null,
+    string? ProviderCapabilityId = null,
+    CompletionShellKind ShellKind = CompletionShellKind.PowerShell7);
 
 public sealed record CommandCorrectionContextValidation(
     bool IsValid,
@@ -120,61 +125,77 @@ public static partial class CommandCorrectionEngine
             return [];
 
         string redactedCmd = RedactCommandForDisplay(rawCmd);
-        string? cwd = input.WorkspaceFacts?.RootDirectory ?? input.ProjectRoot;
+        // NI-01: Prefer authoritative TerminalCwd over project root fallback.
+        string? cwd = !string.IsNullOrWhiteSpace(input.TerminalCwd)
+            ? input.TerminalCwd
+            : (input.WorkspaceFacts?.RootDirectory ?? input.ProjectRoot);
         var results = new List<CommandCorrectionCandidate>(4);
 
-        // Family J: Verified safe recovery (e.g., git push --set-upstream origin <branch>)
+        // Family J: Verified safe recovery (currently bounded to Git upstream-branch push recovery).
         TryAddVerifiedSafeRecovery(input, snippet, rawCmd, redactedCmd, cwd, results);
 
-        // Tokenize command if available
-        List<string> tokens = TokenizeSimple(rawCmd);
+        // Tokenize command with exact source character spans to preserve quoting, whitespace, Unicode, and trailing args (NI-04).
+        List<TokenSpan> tokens = TokenizeWithSpans(rawCmd);
         if (tokens.Count > 0)
         {
-            string rootToken = tokens[0];
+            string rootToken = tokens[0].Text;
             CommandToolSpec? resolvedTool = CommandKnowledgeCatalog.FindTool(rootToken);
 
             // Family I: Provider / tool "did you mean" output parsing (validated against catalog/safe tokens)
-            TryAddDidYouMeanCorrection(input, snippet, tokens, resolvedTool, redactedCmd, cwd, results);
+            TryAddDidYouMeanCorrection(input, rawCmd, snippet, tokens, resolvedTool, redactedCmd, cwd, results);
 
             if (resolvedTool is null)
             {
                 // Family A: Executable / command-name typo
-                TryAddExecutableTypoCorrection(input, tokens, redactedCmd, cwd, results);
+                TryAddExecutableTypoCorrection(input, rawCmd, tokens, redactedCmd, cwd, results);
             }
             else
             {
                 // Family D: Shell / option format mismatch (-s / --s on slash tools like shutdown/ipconfig, or /s on dash tools)
-                TryAddOptionFormatMismatchCorrection(input, resolvedTool, tokens, redactedCmd, cwd, results);
+                TryAddOptionFormatMismatchCorrection(input, rawCmd, resolvedTool, tokens, redactedCmd, cwd, results);
 
                 // Family E: Missing required argument / incomplete option (explain-only; never fabricates values)
                 TryAddMissingRequiredArgumentGuidance(input, resolvedTool, tokens, snippet, redactedCmd, cwd, results);
 
                 // Family B: Subcommand typo
-                TryAddSubcommandTypoCorrection(input, resolvedTool, tokens, redactedCmd, cwd, results);
+                TryAddSubcommandTypoCorrection(input, rawCmd, resolvedTool, tokens, redactedCmd, cwd, results);
 
                 // Family C: Flag / option typo
-                TryAddFlagTypoCorrection(input, resolvedTool, tokens, redactedCmd, cwd, results);
+                TryAddFlagTypoCorrection(input, rawCmd, resolvedTool, tokens, redactedCmd, cwd, results);
 
-                // Family G: Project script typo (npm run <script>)
-                TryAddProjectScriptTypoCorrection(input, resolvedTool, tokens, redactedCmd, cwd, results);
+                // Family G: Project script typo (npm run <script>; case-sensitive per npm contract)
+                TryAddProjectScriptTypoCorrection(input, rawCmd, resolvedTool, tokens, redactedCmd, cwd, results);
             }
 
-            // Family F: Path / directory / file typo (bounded local directory check)
-            TryAddPathTypoCorrection(input, tokens, redactedCmd, cwd, results);
+            // Family F: Path / directory / file typo (bounded local directory check; requires non-empty cwd)
+            TryAddPathTypoCorrection(input, rawCmd, tokens, redactedCmd, cwd, results);
 
-            // Family H: Runtime / environment / provider mismatch
-            TryAddRuntimeEnvironmentCorrection(input, outcome, tokens, redactedCmd, cwd, results);
+            // Family H: ULVO-bound Python/runtime environment mismatch (bounded to verified ULVO runtime binding)
+            TryAddRuntimeEnvironmentCorrection(input, rawCmd, outcome, tokens, redactedCmd, cwd, results);
         }
+
+        // NI-03: Incomplete session/workspace binding must never emit executable/insertable commands; degrade to ExplainOnly.
+        bool hasCompleteIdentity = !string.IsNullOrWhiteSpace(input.SessionId) && !string.IsNullOrWhiteSpace(input.WorkspaceId);
 
         // Deduplicate by SuggestedCommand + RuleFamily, enforce AutoExecute=false, cap at 3 best candidates.
         var deduped = new List<CommandCorrectionCandidate>(results.Count);
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        foreach (CommandCorrectionCandidate c in results.OrderByDescending(x => x.Confidence))
+        foreach (CommandCorrectionCandidate rawCand in results.OrderByDescending(x => x.Confidence))
         {
+            CommandCorrectionCandidate c = rawCand;
+            if (!hasCompleteIdentity && string.Equals(c.ActionKind, "InsertCommand", StringComparison.OrdinalIgnoreCase))
+            {
+                c = c with
+                {
+                    ActionKind = "ExplainOnly",
+                    GroundingReason = c.GroundingReason + " (Session/workspace binding incomplete; explain-only.)"
+                };
+            }
+
             string key = $"{c.ActionKind}|{c.SuggestedCommand ?? c.Title}";
             if (!seen.Add(key))
                 continue;
-            // Hard invariant: never allow AutoExecute=true or destructive unrequested /f injection.
+            // Hard invariant: never allow AutoExecute=true.
             if (c.AutoExecute)
                 continue;
             deduped.Add(c);
@@ -194,23 +215,43 @@ public static partial class CommandCorrectionEngine
         string? currentSessionId,
         string? currentWorkspaceId,
         long currentContextGeneration,
-        string? currentWorkingDirectory)
+        string? currentWorkingDirectory,
+        string? currentProjectId = null,
+        string? currentRuntimeBindingId = null,
+        CompletionShellKind? currentShellKind = null,
+        string? currentProviderCapabilityId = null,
+        string? expectedSubmissionId = null)
     {
         ArgumentNullException.ThrowIfNull(candidate);
 
         if (candidate.AutoExecute)
             return new(false, "Blocked: command corrections are strictly insert/copy-only and never auto-execute.");
 
-        if (string.IsNullOrWhiteSpace(currentSessionId) ||
+        if (string.IsNullOrWhiteSpace(candidate.SessionId) ||
+            string.IsNullOrWhiteSpace(currentSessionId) ||
             !string.Equals(candidate.SessionId, currentSessionId, StringComparison.OrdinalIgnoreCase))
             return new(false, "Blocked: terminal session changed since this correction was generated.");
 
-        if (string.IsNullOrWhiteSpace(currentWorkspaceId) ||
+        if (string.IsNullOrWhiteSpace(candidate.WorkspaceId) ||
+            string.IsNullOrWhiteSpace(currentWorkspaceId) ||
             !string.Equals(candidate.WorkspaceId, currentWorkspaceId, StringComparison.OrdinalIgnoreCase))
             return new(false, "Blocked: active workspace changed since this correction was generated.");
 
         if (candidate.ContextGeneration != currentContextGeneration)
             return new(false, "Blocked: session context generation is stale; rerun or inspect current directory first.");
+
+        if (!string.IsNullOrWhiteSpace(expectedSubmissionId) &&
+            !string.IsNullOrWhiteSpace(candidate.SubmissionId) &&
+            !string.Equals(candidate.SubmissionId, expectedSubmissionId, StringComparison.OrdinalIgnoreCase))
+            return new(false, "Blocked: correction is bound to a different command submission.");
+
+        if (currentShellKind.HasValue && candidate.ShellKind != currentShellKind.Value)
+            return new(false, "Blocked: active shell kind changed since this correction was generated.");
+
+        // NI-03: Never bypass CWD validation when either side is null/empty for InsertCommand.
+        bool isInsert = string.Equals(candidate.ActionKind, "InsertCommand", StringComparison.OrdinalIgnoreCase);
+        if (isInsert && (string.IsNullOrWhiteSpace(candidate.WorkingDirectory) || string.IsNullOrWhiteSpace(currentWorkingDirectory)))
+            return new(false, "Blocked: authoritative working directory is unavailable; cannot safely insert command.");
 
         if (!string.IsNullOrWhiteSpace(candidate.WorkingDirectory) &&
             !string.IsNullOrWhiteSpace(currentWorkingDirectory) &&
@@ -222,7 +263,22 @@ public static partial class CommandCorrectionEngine
             return new(false, "Blocked: working directory changed since this correction was generated.");
         }
 
-        return new(true, "Verified current session, workspace, context generation, and working directory.");
+        if (!string.IsNullOrWhiteSpace(candidate.ProjectId) &&
+            currentProjectId is not null &&
+            !string.Equals(candidate.ProjectId, currentProjectId, StringComparison.OrdinalIgnoreCase))
+            return new(false, "Blocked: owning project changed since this correction was generated.");
+
+        if (!string.IsNullOrWhiteSpace(candidate.RuntimeBindingId) &&
+            currentRuntimeBindingId is not null &&
+            !string.Equals(candidate.RuntimeBindingId, currentRuntimeBindingId, StringComparison.OrdinalIgnoreCase))
+            return new(false, "Blocked: bound runtime environment changed since this correction was generated.");
+
+        if (!string.IsNullOrWhiteSpace(candidate.ProviderCapabilityId) &&
+            currentProviderCapabilityId is not null &&
+            !string.Equals(candidate.ProviderCapabilityId, currentProviderCapabilityId, StringComparison.OrdinalIgnoreCase))
+            return new(false, "Blocked: required provider capability changed since this correction was generated.");
+
+        return new(true, "Verified current session, workspace, context generation, working directory, and execution context.");
     }
 
     public static bool ContainsSecretOrSensitiveContent(string text)
@@ -275,32 +331,74 @@ public static partial class CommandCorrectionEngine
         return command.Length <= 160 ? command : command[..157] + "...";
     }
 
+    public static string? FormatRuntimeBindingId(SessionRuntimeBinding? binding) =>
+        binding is null ? null : $"{binding.Provider ?? ""}|{binding.RuntimeKind ?? ""}|{binding.BindingSummary ?? ""}|{binding.State}";
+
+    private static CommandCorrectionCandidate BuildCandidate(
+        CommandOutcomeClassificationInput input,
+        string correctionId,
+        CommandCorrectionRuleFamily ruleFamily,
+        string title,
+        string? suggestedCommand,
+        string actionKind,
+        CommandRiskLevel risk,
+        double confidence,
+        string groundingReason,
+        CommandKnowledgeProvenance provenance,
+        string? cwd,
+        string redactedCmd,
+        bool requiresConfirmation = false,
+        string? providerCapabilityOverride = null) =>
+        new(
+            CorrectionId: correctionId,
+            RuleFamily: ruleFamily,
+            Title: title,
+            SuggestedCommand: suggestedCommand,
+            ActionKind: actionKind,
+            Risk: risk,
+            Confidence: confidence,
+            GroundingReason: groundingReason,
+            Provenance: provenance,
+            SessionId: input.SessionId,
+            WorkspaceId: input.WorkspaceId,
+            ContextGeneration: input.ContextGeneration,
+            WorkingDirectory: cwd,
+            OriginalCommandRedacted: redactedCmd,
+            RequiresConfirmation: requiresConfirmation || risk == CommandRiskLevel.Destructive,
+            AutoExecute: false,
+            SubmissionId: input.SubmissionId,
+            ProjectId: input.ProjectId ?? input.ProjectMapping?.OwningProjectId,
+            RuntimeBindingId: FormatRuntimeBindingId(input.RuntimeBinding),
+            ProviderCapabilityId: providerCapabilityOverride ?? input.ProviderCapabilityId,
+            ShellKind: input.ShellKind);
+
     private static void TryAddExecutableTypoCorrection(
         CommandOutcomeClassificationInput input,
-        List<string> tokens,
+        string rawCmd,
+        List<TokenSpan> tokens,
         string redactedCmd,
         string? cwd,
         List<CommandCorrectionCandidate> results)
     {
-        string root = tokens[0];
+        string root = tokens[0].Text;
         if (root.Length < 2 || root.Contains('\\') || root.Contains('/'))
             return;
 
         // Well-known quick transposition (e.g., sl -> ls) plus catalog tool IDs and aliases.
-        var candidates = new List<(string Name, int Distance, CommandRiskLevel Risk)>();
+        var candidates = new List<(string Name, int Distance)>();
         var seenNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
         foreach (CommandToolSpec tool in CommandKnowledgeCatalog.All)
         {
-            ConsiderName(tool.ToolId, CommandRiskLevel.ReadOnly);
+            ConsiderName(tool.ToolId);
             foreach (string alias in tool.Aliases)
             {
                 if (!alias.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
-                    ConsiderName(alias, CommandRiskLevel.ReadOnly);
+                    ConsiderName(alias);
             }
         }
 
-        void ConsiderName(string candidateName, CommandRiskLevel risk)
+        void ConsiderName(string candidateName)
         {
             if (!seenNames.Add(candidateName))
                 return;
@@ -309,7 +407,7 @@ public static partial class CommandCorrectionEngine
             int maxDist = root.Length <= 3 ? 1 : 2;
             int dist = DamerauLevenshteinDistance(root.ToLowerInvariant(), candidateName.ToLowerInvariant());
             if (dist > 0 && dist <= maxDist)
-                candidates.Add((candidateName, dist, risk));
+                candidates.Add((candidateName, dist));
         }
 
         if (candidates.Count == 0)
@@ -321,7 +419,7 @@ public static partial class CommandCorrectionEngine
         var bestMatches = candidates.Where(c => c.Distance == bestDist).ToList();
         if (bestMatches.Count > 1 && tokens.Count >= 2)
         {
-            string nextTok = tokens[1];
+            string nextTok = tokens[1].Text;
             var contextMatched = bestMatches.Where(m =>
             {
                 CommandToolSpec? t = CommandKnowledgeCatalog.FindTool(m.Name);
@@ -336,34 +434,31 @@ public static partial class CommandCorrectionEngine
             return;
 
         string fixedRoot = bestMatches[0].Name;
-        string suggested = RebuildCommand(fixedRoot, tokens.Skip(1));
-        CommandRiskLevel risk = string.Equals(fixedRoot, "shutdown", StringComparison.OrdinalIgnoreCase)
-            ? CommandRiskLevel.Destructive
-            : CommandRiskLevel.ReadOnly;
+        string suggested = ReplaceTokenSpan(rawCmd, tokens[0], fixedRoot);
+        CommandToolSpec? targetTool = CommandKnowledgeCatalog.FindTool(fixedRoot);
+        CommandRiskLevel risk = ClassifyCommandRisk(targetTool, tokens, subOverride: null, replacedOption: null);
 
-        results.Add(new CommandCorrectionCandidate(
-            CorrectionId: $"corr-exe-{fixedRoot.ToLowerInvariant()}",
-            RuleFamily: CommandCorrectionRuleFamily.ExecutableTypo,
-            Title: $"Fix command typo '{root}' -> '{fixedRoot}'",
-            SuggestedCommand: suggested,
-            ActionKind: "InsertCommand",
-            Risk: risk,
-            Confidence: bestDist == 1 ? 0.94 : 0.84,
-            GroundingReason: $"'{fixedRoot}' is the unique verified command in WorkCtl's catalog within edit distance {bestDist} of '{root}'.",
-            Provenance: CommandKnowledgeProvenance.BuiltInContract,
-            SessionId: input.SessionId,
-            WorkspaceId: input.WorkspaceId,
-            ContextGeneration: input.ContextGeneration,
-            WorkingDirectory: cwd,
-            OriginalCommandRedacted: redactedCmd,
-            RequiresConfirmation: risk == CommandRiskLevel.Destructive,
-            AutoExecute: false));
+        results.Add(BuildCandidate(
+            input,
+            correctionId: $"corr-exe-{fixedRoot.ToLowerInvariant()}",
+            ruleFamily: CommandCorrectionRuleFamily.ExecutableTypo,
+            title: $"Fix command typo '{root}' -> '{fixedRoot}'",
+            suggestedCommand: suggested,
+            actionKind: "InsertCommand",
+            risk: risk,
+            confidence: bestDist == 1 ? 0.94 : 0.84,
+            groundingReason: $"'{fixedRoot}' is the unique verified command in WorkCtl's catalog within edit distance {bestDist} of '{root}'.",
+            provenance: CommandKnowledgeProvenance.BuiltInContract,
+            cwd: cwd,
+            redactedCmd: redactedCmd,
+            requiresConfirmation: risk == CommandRiskLevel.Destructive));
     }
 
     private static void TryAddSubcommandTypoCorrection(
         CommandOutcomeClassificationInput input,
+        string rawCmd,
         CommandToolSpec tool,
-        List<string> tokens,
+        List<TokenSpan> tokens,
         string redactedCmd,
         string? cwd,
         List<CommandCorrectionCandidate> results)
@@ -371,7 +466,7 @@ public static partial class CommandCorrectionEngine
         if (tool.Subcommands.Count == 0 || tokens.Count < 2)
             return;
 
-        string subToken = tokens[1];
+        string subToken = tokens[1].Text;
         if (subToken.StartsWith('-') || subToken.StartsWith('/'))
             return;
 
@@ -384,9 +479,9 @@ public static partial class CommandCorrectionEngine
 
         if (firstSegments.Contains(subToken, StringComparer.OrdinalIgnoreCase))
         {
-            if (tokens.Count >= 3 && !tokens[2].StartsWith('-') && !tokens[2].StartsWith('/'))
+            if (tokens.Count >= 3 && !tokens[2].Text.StartsWith('-') && !tokens[2].Text.StartsWith('/'))
             {
-                string secondTok = tokens[2];
+                string secondTok = tokens[2].Text;
                 var secondSegments = tool.Subcommands
                     .Where(s => s.Path.Count > 1 && string.Equals(s.Path[0], subToken, StringComparison.OrdinalIgnoreCase))
                     .Select(s => s.Path[1])
@@ -396,25 +491,28 @@ public static partial class CommandCorrectionEngine
                 {
                     if (TryFindUniqueClosest(secondTok, secondSegments, out string bestSecond, out int dist2))
                     {
-                        var rebuilt = new List<string>(tokens);
-                        rebuilt[2] = bestSecond;
-                        string suggested2 = string.Join(" ", rebuilt);
-                        results.Add(new CommandCorrectionCandidate(
-                            CorrectionId: $"corr-sub2-{tool.ToolId}-{bestSecond}",
-                            RuleFamily: CommandCorrectionRuleFamily.SubcommandTypo,
-                            Title: $"Fix subcommand typo '{secondTok}' -> '{bestSecond}'",
-                            SuggestedCommand: suggested2,
-                            ActionKind: "InsertCommand",
-                            Risk: CommandRiskLevel.ReadOnly,
-                            Confidence: dist2 == 1 ? 0.93 : 0.85,
-                            GroundingReason: $"'{tool.ToolId} {subToken} {bestSecond}' is a verified subcommand in WorkCtl's catalog (edit distance {dist2}).",
-                            Provenance: tool.Provenance,
-                            SessionId: input.SessionId,
-                            WorkspaceId: input.WorkspaceId,
-                            ContextGeneration: input.ContextGeneration,
-                            WorkingDirectory: cwd,
-                            OriginalCommandRedacted: redactedCmd,
-                            AutoExecute: false));
+                        CommandSubcommandSpec? matchedSub2 = tool.Subcommands.FirstOrDefault(s =>
+                            s.Path.Count > 1 &&
+                            string.Equals(s.Path[0], subToken, StringComparison.OrdinalIgnoreCase) &&
+                            string.Equals(s.Path[1], bestSecond, StringComparison.OrdinalIgnoreCase));
+                        if (matchedSub2?.Risk == CommandRiskLevel.Destructive)
+                            return;
+
+                        string suggested2 = ReplaceTokenSpan(rawCmd, tokens[2], bestSecond);
+                        CommandRiskLevel risk2 = ClassifyCommandRisk(tool, tokens, subOverride: matchedSub2, replacedOption: null);
+                        results.Add(BuildCandidate(
+                            input,
+                            correctionId: $"corr-sub2-{tool.ToolId}-{bestSecond}",
+                            ruleFamily: CommandCorrectionRuleFamily.SubcommandTypo,
+                            title: $"Fix subcommand typo '{secondTok}' -> '{bestSecond}'",
+                            suggestedCommand: suggested2,
+                            actionKind: "InsertCommand",
+                            risk: risk2,
+                            confidence: dist2 == 1 ? 0.93 : 0.85,
+                            groundingReason: $"'{tool.ToolId} {subToken} {bestSecond}' is a verified subcommand in WorkCtl's catalog (edit distance {dist2}).",
+                            provenance: tool.Provenance,
+                            cwd: cwd,
+                            redactedCmd: redactedCmd));
                     }
                 }
             }
@@ -428,32 +526,29 @@ public static partial class CommandCorrectionEngine
             if (matchedSpec?.Risk == CommandRiskLevel.Destructive)
                 return;
 
-            var rebuilt = new List<string>(tokens);
-            rebuilt[1] = bestSub;
-            string suggested = string.Join(" ", rebuilt);
-            results.Add(new CommandCorrectionCandidate(
-                CorrectionId: $"corr-sub-{tool.ToolId}-{bestSub}",
-                RuleFamily: CommandCorrectionRuleFamily.SubcommandTypo,
-                Title: $"Fix subcommand typo '{subToken}' -> '{bestSub}'",
-                SuggestedCommand: suggested,
-                ActionKind: "InsertCommand",
-                Risk: matchedSpec?.Risk ?? CommandRiskLevel.ReadOnly,
-                Confidence: dist == 1 ? 0.95 : 0.86,
-                GroundingReason: $"'{tool.ToolId} {bestSub}' is the unique verified subcommand within edit distance {dist} of '{subToken}'.",
-                Provenance: tool.Provenance,
-                SessionId: input.SessionId,
-                WorkspaceId: input.WorkspaceId,
-                ContextGeneration: input.ContextGeneration,
-                WorkingDirectory: cwd,
-                OriginalCommandRedacted: redactedCmd,
-                AutoExecute: false));
+            string suggested = ReplaceTokenSpan(rawCmd, tokens[1], bestSub);
+            CommandRiskLevel risk = ClassifyCommandRisk(tool, tokens, subOverride: matchedSpec, replacedOption: null);
+            results.Add(BuildCandidate(
+                input,
+                correctionId: $"corr-sub-{tool.ToolId}-{bestSub}",
+                ruleFamily: CommandCorrectionRuleFamily.SubcommandTypo,
+                title: $"Fix subcommand typo '{subToken}' -> '{bestSub}'",
+                suggestedCommand: suggested,
+                actionKind: "InsertCommand",
+                risk: risk,
+                confidence: dist == 1 ? 0.95 : 0.86,
+                groundingReason: $"'{tool.ToolId} {bestSub}' is the unique verified subcommand within edit distance {dist} of '{subToken}'.",
+                provenance: tool.Provenance,
+                cwd: cwd,
+                redactedCmd: redactedCmd));
         }
     }
 
     private static void TryAddFlagTypoCorrection(
         CommandOutcomeClassificationInput input,
+        string rawCmd,
         CommandToolSpec tool,
-        List<string> tokens,
+        List<TokenSpan> tokens,
         string redactedCmd,
         string? cwd,
         List<CommandCorrectionCandidate> results)
@@ -467,62 +562,67 @@ public static partial class CommandCorrectionEngine
 
         var validNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var safeOptionNames = new List<string>();
+        var optionByName = new Dictionary<string, CommandOptionSpec>(StringComparer.OrdinalIgnoreCase);
         foreach (CommandOptionSpec opt in allOptions)
         {
             validNames.Add(opt.Name);
+            optionByName.TryAdd(opt.Name, opt);
             foreach (string a in opt.Aliases) validNames.Add(a);
             if (opt.Risk != CommandRiskLevel.Destructive)
                 safeOptionNames.Add(opt.Name);
         }
 
         bool usesSlash = allOptions.Any(o => o.Name.StartsWith('/'));
-        var rebuilt = new List<string>(tokens);
-        bool changed = false;
+        var replacements = new List<(TokenSpan Span, string Replacement)>();
         string? firstBad = null;
         string? firstGood = null;
+        CommandOptionSpec? highestOpt = null;
 
         for (int i = 1; i < tokens.Count; i++)
         {
-            string tok = tokens[i];
+            string tok = tokens[i].Text;
             bool isFlag = tok.StartsWith('-') || (usesSlash && tok.StartsWith('/'));
             if (!isFlag || validNames.Contains(tok))
                 continue;
 
             if (TryFindUniqueClosest(tok, safeOptionNames, out string bestOpt, out _))
             {
-                rebuilt[i] = bestOpt;
-                changed = true;
+                replacements.Add((tokens[i], bestOpt));
                 firstBad ??= tok;
                 firstGood ??= bestOpt;
+                if (optionByName.TryGetValue(bestOpt, out CommandOptionSpec? optSpec) &&
+                    (highestOpt is null || optSpec.Risk > highestOpt.Risk))
+                {
+                    highestOpt = optSpec;
+                }
             }
         }
 
-        if (!changed || firstBad is null || firstGood is null)
+        if (replacements.Count == 0 || firstBad is null || firstGood is null)
             return;
 
-        string suggested = string.Join(" ", rebuilt);
-        results.Add(new CommandCorrectionCandidate(
-            CorrectionId: $"corr-flag-{tool.ToolId}-{firstGood.TrimStart('-', '/')}",
-            RuleFamily: CommandCorrectionRuleFamily.FlagOrOptionTypo,
-            Title: $"Fix option typo '{firstBad}' -> '{firstGood}'",
-            SuggestedCommand: suggested,
-            ActionKind: "InsertCommand",
-            Risk: CommandRiskLevel.ReadOnly,
-            Confidence: 0.90,
-            GroundingReason: $"'{firstGood}' is a verified non-destructive option for '{tool.ToolId}'.",
-            Provenance: tool.Provenance,
-            SessionId: input.SessionId,
-            WorkspaceId: input.WorkspaceId,
-            ContextGeneration: input.ContextGeneration,
-            WorkingDirectory: cwd,
-            OriginalCommandRedacted: redactedCmd,
-            AutoExecute: false));
+        string suggested = ReplaceTokenSpans(rawCmd, replacements);
+        CommandRiskLevel risk = ClassifyCommandRisk(tool, tokens, subOverride: null, replacedOption: highestOpt);
+        results.Add(BuildCandidate(
+            input,
+            correctionId: $"corr-flag-{tool.ToolId}-{firstGood.TrimStart('-', '/')}",
+            ruleFamily: CommandCorrectionRuleFamily.FlagOrOptionTypo,
+            title: $"Fix option typo '{firstBad}' -> '{firstGood}'",
+            suggestedCommand: suggested,
+            actionKind: "InsertCommand",
+            risk: risk,
+            confidence: 0.90,
+            groundingReason: $"'{firstGood}' is a verified non-destructive option for '{tool.ToolId}'.",
+            provenance: tool.Provenance,
+            cwd: cwd,
+            redactedCmd: redactedCmd));
     }
 
     private static void TryAddOptionFormatMismatchCorrection(
         CommandOutcomeClassificationInput input,
+        string rawCmd,
         CommandToolSpec tool,
-        List<string> tokens,
+        List<TokenSpan> tokens,
         string redactedCmd,
         string? cwd,
         List<CommandCorrectionCandidate> results)
@@ -544,12 +644,12 @@ public static partial class CommandCorrectionEngine
                 validByStem[stem] = opt;
         }
 
-        var rebuilt = new List<string>(tokens);
-        bool changed = false;
+        var replacements = new List<(TokenSpan Span, string Replacement)>();
+        CommandOptionSpec? highestOpt = null;
 
         for (int i = 1; i < tokens.Count; i++)
         {
-            string tok = tokens[i];
+            string tok = tokens[i].Text;
             if (usesSlash && !usesDash && tok.StartsWith('-'))
             {
                 string stem = tok.TrimStart('-');
@@ -557,8 +657,8 @@ public static partial class CommandCorrectionEngine
                     match.Name.StartsWith('/') &&
                     !string.Equals(match.Name, "/f", StringComparison.OrdinalIgnoreCase))
                 {
-                    rebuilt[i] = match.Name;
-                    changed = true;
+                    replacements.Add((tokens[i], match.Name));
+                    if (highestOpt is null || match.Risk > highestOpt.Risk) highestOpt = match;
                 }
             }
             else if (usesDash && !usesSlash && tok.StartsWith('/') && tok.Length > 1 && !tok.Contains('\\'))
@@ -568,42 +668,39 @@ public static partial class CommandCorrectionEngine
                     match.Name.StartsWith('-') &&
                     match.Risk != CommandRiskLevel.Destructive)
                 {
-                    rebuilt[i] = match.Name;
-                    changed = true;
+                    replacements.Add((tokens[i], match.Name));
+                    if (highestOpt is null || match.Risk > highestOpt.Risk) highestOpt = match;
                 }
             }
         }
 
-        if (!changed)
+        if (replacements.Count == 0)
             return;
 
-        string suggested = string.Join(" ", rebuilt);
-        bool isShutdown = string.Equals(tool.ToolId, "shutdown", StringComparison.OrdinalIgnoreCase);
-        results.Add(new CommandCorrectionCandidate(
-            CorrectionId: $"corr-fmt-{tool.ToolId}",
-            RuleFamily: CommandCorrectionRuleFamily.OptionFormatMismatch,
-            Title: usesSlash
+        string suggested = ReplaceTokenSpans(rawCmd, replacements);
+        CommandRiskLevel risk = ClassifyCommandRisk(tool, tokens, subOverride: null, replacedOption: highestOpt);
+        results.Add(BuildCandidate(
+            input,
+            correctionId: $"corr-fmt-{tool.ToolId}",
+            ruleFamily: CommandCorrectionRuleFamily.OptionFormatMismatch,
+            title: usesSlash
                 ? $"Convert POSIX-style options to Windows '/' switches for '{tool.ToolId}'"
                 : $"Convert '/' switch to '{tool.ToolId}' dash option syntax",
-            SuggestedCommand: suggested,
-            ActionKind: "InsertCommand",
-            Risk: isShutdown ? CommandRiskLevel.Destructive : CommandRiskLevel.ReadOnly,
-            Confidence: 0.92,
-            GroundingReason: $"'{tool.DisplayName}' uses {(usesSlash ? "'/' switches" : "'-'/'--' options")} per verified command grammar.",
-            Provenance: tool.Provenance,
-            SessionId: input.SessionId,
-            WorkspaceId: input.WorkspaceId,
-            ContextGeneration: input.ContextGeneration,
-            WorkingDirectory: cwd,
-            OriginalCommandRedacted: redactedCmd,
-            RequiresConfirmation: isShutdown,
-            AutoExecute: false));
+            suggestedCommand: suggested,
+            actionKind: "InsertCommand",
+            risk: risk,
+            confidence: 0.92,
+            groundingReason: $"'{tool.DisplayName}' uses {(usesSlash ? "'/' switches" : "'-'/'--' options")} per verified command grammar.",
+            provenance: tool.Provenance,
+            cwd: cwd,
+            redactedCmd: redactedCmd,
+            requiresConfirmation: risk == CommandRiskLevel.Destructive));
     }
 
     private static void TryAddMissingRequiredArgumentGuidance(
         CommandOutcomeClassificationInput input,
         CommandToolSpec tool,
-        List<string> tokens,
+        List<TokenSpan> tokens,
         string snippet,
         string redactedCmd,
         string? cwd,
@@ -613,7 +710,7 @@ public static partial class CommandCorrectionEngine
             return;
 
         List<CommandOptionSpec> allOptions = CollectToolOptionsForTokens(tool, tokens);
-        string lastTok = tokens[^1];
+        string lastTok = tokens[^1].Text;
         CommandOptionSpec? trailingOpt = allOptions.FirstOrDefault(o =>
             string.Equals(o.Name, lastTok, StringComparison.OrdinalIgnoreCase) ||
             o.Aliases.Any(a => string.Equals(a, lastTok, StringComparison.OrdinalIgnoreCase)));
@@ -631,22 +728,19 @@ public static partial class CommandCorrectionEngine
                 _ => "<value>"
             };
 
-            results.Add(new CommandCorrectionCandidate(
-                CorrectionId: $"corr-missing-arg-{tool.ToolId}-{trailingOpt.Name.TrimStart('-', '/')}",
-                RuleFamily: CommandCorrectionRuleFamily.MissingRequiredArgument,
-                Title: $"Option '{trailingOpt.Name}' requires a {valueHint} value",
-                SuggestedCommand: null,
-                ActionKind: "ExplainOnly",
-                Risk: CommandRiskLevel.ReadOnly,
-                Confidence: 0.91,
-                GroundingReason: $"{trailingOpt.Description} WorkCtl will not fabricate a {valueHint} value automatically.",
-                Provenance: tool.Provenance,
-                SessionId: input.SessionId,
-                WorkspaceId: input.WorkspaceId,
-                ContextGeneration: input.ContextGeneration,
-                WorkingDirectory: cwd,
-                OriginalCommandRedacted: redactedCmd,
-                AutoExecute: false));
+            results.Add(BuildCandidate(
+                input,
+                correctionId: $"corr-missing-arg-{tool.ToolId}-{trailingOpt.Name.TrimStart('-', '/')}",
+                ruleFamily: CommandCorrectionRuleFamily.MissingRequiredArgument,
+                title: $"Option '{trailingOpt.Name}' requires a {valueHint} value",
+                suggestedCommand: null,
+                actionKind: "ExplainOnly",
+                risk: CommandRiskLevel.ReadOnly,
+                confidence: 0.91,
+                groundingReason: $"{trailingOpt.Description} WorkCtl will not fabricate a {valueHint} value automatically.",
+                provenance: tool.Provenance,
+                cwd: cwd,
+                redactedCmd: redactedCmd));
             return;
         }
 
@@ -654,28 +748,26 @@ public static partial class CommandCorrectionEngine
         if (m.Success)
         {
             string optName = m.Groups[1].Value;
-            results.Add(new CommandCorrectionCandidate(
-                CorrectionId: $"corr-missing-arg-msg-{tool.ToolId}",
-                RuleFamily: CommandCorrectionRuleFamily.MissingRequiredArgument,
-                Title: $"Provide the required value for '{optName}'",
-                SuggestedCommand: null,
-                ActionKind: "ExplainOnly",
-                Risk: CommandRiskLevel.ReadOnly,
-                Confidence: 0.82,
-                GroundingReason: $"Observed tool output indicates '{optName}' requires an explicit argument value.",
-                Provenance: CommandKnowledgeProvenance.Inferred,
-                SessionId: input.SessionId,
-                WorkspaceId: input.WorkspaceId,
-                ContextGeneration: input.ContextGeneration,
-                WorkingDirectory: cwd,
-                OriginalCommandRedacted: redactedCmd,
-                AutoExecute: false));
+            results.Add(BuildCandidate(
+                input,
+                correctionId: $"corr-missing-arg-msg-{tool.ToolId}",
+                ruleFamily: CommandCorrectionRuleFamily.MissingRequiredArgument,
+                title: $"Provide the required value for '{optName}'",
+                suggestedCommand: null,
+                actionKind: "ExplainOnly",
+                risk: CommandRiskLevel.ReadOnly,
+                confidence: 0.82,
+                groundingReason: $"Observed tool output indicates '{optName}' requires an explicit argument value.",
+                provenance: CommandKnowledgeProvenance.Inferred,
+                cwd: cwd,
+                redactedCmd: redactedCmd));
         }
     }
 
     private static void TryAddPathTypoCorrection(
         CommandOutcomeClassificationInput input,
-        List<string> tokens,
+        string rawCmd,
+        List<TokenSpan> tokens,
         string redactedCmd,
         string? cwd,
         List<CommandCorrectionCandidate> results)
@@ -683,11 +775,12 @@ public static partial class CommandCorrectionEngine
         if (tokens.Count < 2 || string.IsNullOrWhiteSpace(cwd) || WorkspaceFactsCache.IsNetworkOrUncPath(cwd))
             return;
 
-        string root = tokens[0].ToLowerInvariant();
+        string root = tokens[0].Text.ToLowerInvariant();
         if (root is not ("cd" or "set-location" or "sl" or "ls" or "dir" or "get-childitem" or "cat" or "get-content" or "type"))
             return;
 
-        string rawTarget = tokens[^1].Trim('"', '\'');
+        TokenSpan targetSpan = tokens[^1];
+        string rawTarget = targetSpan.Text.Trim('"', '\'');
         if (string.IsNullOrWhiteSpace(rawTarget) || rawTarget.StartsWith('-') || rawTarget.StartsWith('/'))
             return;
         if (StructuredCompletionService.IsExcludedSensitivePath(rawTarget))
@@ -740,113 +833,105 @@ public static partial class CommandCorrectionEngine
                 ? bestLeaf
                 : Path.Combine(rawParent, bestLeaf);
             string quoted = StructuredCompletionService.QuoteArgumentForShell(fixedTarget, input.ShellKind);
-            var rebuilt = new List<string>(tokens);
-            rebuilt[^1] = quoted;
-            string suggested = string.Join(" ", rebuilt);
+            string suggested = ReplaceTokenSpan(rawCmd, targetSpan, quoted);
 
-            results.Add(new CommandCorrectionCandidate(
-                CorrectionId: $"corr-path-{bestLeaf.ToLowerInvariant()}",
-                RuleFamily: CommandCorrectionRuleFamily.PathOrDirectoryTypo,
-                Title: $"Fix path typo '{leaf}' -> '{bestLeaf}'",
-                SuggestedCommand: suggested,
-                ActionKind: "InsertCommand",
-                Risk: CommandRiskLevel.ReadOnly,
-                Confidence: dist == 1 ? 0.93 : 0.84,
-                GroundingReason: $"Verified local {(directoriesOnly ? "directory" : "path")} '{bestLeaf}' exists in '{parentDir}' (edit distance {dist}).",
-                Provenance: CommandKnowledgeProvenance.WorkspaceManifest,
-                SessionId: input.SessionId,
-                WorkspaceId: input.WorkspaceId,
-                ContextGeneration: input.ContextGeneration,
-                WorkingDirectory: cwd,
-                OriginalCommandRedacted: redactedCmd,
-                AutoExecute: false));
+            results.Add(BuildCandidate(
+                input,
+                correctionId: $"corr-path-{bestLeaf.ToLowerInvariant()}",
+                ruleFamily: CommandCorrectionRuleFamily.PathOrDirectoryTypo,
+                title: $"Fix path typo '{leaf}' -> '{bestLeaf}'",
+                suggestedCommand: suggested,
+                actionKind: "InsertCommand",
+                risk: CommandRiskLevel.ReadOnly,
+                confidence: dist == 1 ? 0.93 : 0.84,
+                groundingReason: $"Verified local {(directoriesOnly ? "directory" : "path")} '{bestLeaf}' exists in '{parentDir}' (edit distance {dist}).",
+                provenance: CommandKnowledgeProvenance.WorkspaceManifest,
+                cwd: cwd,
+                redactedCmd: redactedCmd));
         }
     }
 
     private static void TryAddProjectScriptTypoCorrection(
         CommandOutcomeClassificationInput input,
+        string rawCmd,
         CommandToolSpec tool,
-        List<string> tokens,
+        List<TokenSpan> tokens,
         string redactedCmd,
         string? cwd,
         List<CommandCorrectionCandidate> results)
     {
         if (!string.Equals(tool.ToolId, "npm", StringComparison.OrdinalIgnoreCase) ||
             tokens.Count < 3 ||
-            !string.Equals(tokens[1], "run", StringComparison.OrdinalIgnoreCase))
+            !string.Equals(tokens[1].Text, "run", StringComparison.OrdinalIgnoreCase))
             return;
 
         IReadOnlyList<string>? declared = input.WorkspaceFacts?.DeclaredActions;
         if (declared is null || declared.Count == 0)
             return;
 
-        string scriptName = tokens[2];
-        if (declared.Contains(scriptName, StringComparer.OrdinalIgnoreCase))
+        string scriptName = tokens[2].Text;
+        // NI-08: npm script names are case-sensitive in package.json; use Ordinal comparison.
+        if (declared.Contains(scriptName, StringComparer.Ordinal))
             return;
 
-        if (TryFindUniqueClosest(scriptName, declared, out string bestScript, out int dist))
+        if (TryFindUniqueClosest(scriptName, declared, out string bestScript, out int dist, caseSensitive: true))
         {
-            var rebuilt = new List<string>(tokens);
-            rebuilt[2] = bestScript;
-            string suggested = string.Join(" ", rebuilt);
-            results.Add(new CommandCorrectionCandidate(
-                CorrectionId: $"corr-script-{bestScript}",
-                RuleFamily: CommandCorrectionRuleFamily.ProjectScriptTypo,
-                Title: $"Fix npm script typo '{scriptName}' -> '{bestScript}'",
-                SuggestedCommand: suggested,
-                ActionKind: "InsertCommand",
-                Risk: CommandRiskLevel.Mutating,
-                Confidence: dist == 1 ? 0.95 : 0.87,
-                GroundingReason: $"Script '{bestScript}' is declared in this workspace's package.json (edit distance {dist}).",
-                Provenance: CommandKnowledgeProvenance.WorkspaceManifest,
-                SessionId: input.SessionId,
-                WorkspaceId: input.WorkspaceId,
-                ContextGeneration: input.ContextGeneration,
-                WorkingDirectory: cwd,
-                OriginalCommandRedacted: redactedCmd,
-                AutoExecute: false));
+            string suggested = ReplaceTokenSpan(rawCmd, tokens[2], bestScript);
+            results.Add(BuildCandidate(
+                input,
+                correctionId: $"corr-script-{bestScript}",
+                ruleFamily: CommandCorrectionRuleFamily.ProjectScriptTypo,
+                title: $"Fix npm script typo '{scriptName}' -> '{bestScript}'",
+                suggestedCommand: suggested,
+                actionKind: "InsertCommand",
+                risk: CommandRiskLevel.Mutating,
+                confidence: dist == 1 ? 0.95 : 0.87,
+                groundingReason: $"Script '{bestScript}' is declared in this workspace's package.json (exact case-sensitive match, edit distance {dist}).",
+                provenance: CommandKnowledgeProvenance.WorkspaceManifest,
+                cwd: cwd,
+                redactedCmd: redactedCmd));
         }
     }
 
     private static void TryAddRuntimeEnvironmentCorrection(
         CommandOutcomeClassificationInput input,
+        string rawCmd,
         CommandOutcomeRecord outcome,
-        List<string> tokens,
+        List<TokenSpan> tokens,
         string redactedCmd,
         string? cwd,
         List<CommandCorrectionCandidate> results)
     {
-        string root = tokens[0].ToLowerInvariant();
+        string root = tokens[0].Text.ToLowerInvariant();
         if (outcome.ErrorCategory is CommandErrorCategory.PythonImportFailure or CommandErrorCategory.CommandNotFound &&
             root is "python" or "python3" or "pytest" or "pip" &&
             input.RuntimeBinding?.IsUlvoBound == true &&
             input.RuntimeBinding.State == RuntimeResolutionState.Resolved &&
             input.UlvoProviderAvailable)
         {
-            string suggested = $"ulvo exec -- {string.Join(" ", tokens)}";
-            results.Add(new CommandCorrectionCandidate(
-                CorrectionId: "corr-runtime-ulvo-exec",
-                RuleFamily: CommandCorrectionRuleFamily.RuntimeOrEnvironmentMismatch,
-                Title: "Run inside verified ULVO-bound project runtime",
-                SuggestedCommand: suggested,
-                ActionKind: "InsertCommand",
-                Risk: CommandRiskLevel.Mutating,
-                Confidence: 0.86,
-                GroundingReason: "Current workspace has a verified ULVO runtime binding; running via 'ulvo exec --' uses the bound environment.",
-                Provenance: CommandKnowledgeProvenance.VerifiedCliProbe,
-                SessionId: input.SessionId,
-                WorkspaceId: input.WorkspaceId,
-                ContextGeneration: input.ContextGeneration,
-                WorkingDirectory: cwd,
-                OriginalCommandRedacted: redactedCmd,
-                AutoExecute: false));
+            string suggested = $"ulvo exec -- {rawCmd}";
+            results.Add(BuildCandidate(
+                input,
+                correctionId: "corr-runtime-ulvo-exec",
+                ruleFamily: CommandCorrectionRuleFamily.RuntimeOrEnvironmentMismatch,
+                title: "Run inside verified ULVO-bound project runtime",
+                suggestedCommand: suggested,
+                actionKind: "InsertCommand",
+                risk: CommandRiskLevel.Mutating,
+                confidence: 0.86,
+                groundingReason: "Current workspace has a verified ULVO runtime binding; running via 'ulvo exec --' uses the bound environment.",
+                provenance: CommandKnowledgeProvenance.VerifiedCliProbe,
+                cwd: cwd,
+                redactedCmd: redactedCmd,
+                providerCapabilityOverride: "ulvo"));
         }
     }
 
     private static void TryAddDidYouMeanCorrection(
         CommandOutcomeClassificationInput input,
+        string rawCmd,
         string snippet,
-        List<string> tokens,
+        List<TokenSpan> tokens,
         CommandToolSpec? tool,
         string redactedCmd,
         string? cwd,
@@ -865,34 +950,31 @@ public static partial class CommandCorrectionEngine
         if (string.IsNullOrWhiteSpace(suggestedSub) || !IsSafeToken(suggestedSub))
             return;
 
+        CommandSubcommandSpec? verified = null;
         // Validate against catalog if tool is known to prevent untrusted/hallucinated injection.
         if (tool is not null && tool.Subcommands.Count > 0)
         {
-            CommandSubcommandSpec? verified = tool.Subcommands.FirstOrDefault(s =>
+            verified = tool.Subcommands.FirstOrDefault(s =>
                 s.Path.Count > 0 && string.Equals(s.Path[0], suggestedSub, StringComparison.OrdinalIgnoreCase));
             if (verified is null || verified.Risk == CommandRiskLevel.Destructive)
                 return;
         }
 
-        var rebuilt = new List<string>(tokens);
-        rebuilt[1] = suggestedSub;
-        string suggested = string.Join(" ", rebuilt);
-        results.Add(new CommandCorrectionCandidate(
-            CorrectionId: $"corr-dym-{tokens[0].ToLowerInvariant()}-{suggestedSub}",
-            RuleFamily: CommandCorrectionRuleFamily.ToolDidYouMeanOutput,
-            Title: $"Apply verified tool suggestion '{suggestedSub}'",
-            SuggestedCommand: suggested,
-            ActionKind: "InsertCommand",
-            Risk: CommandRiskLevel.ReadOnly,
-            Confidence: 0.94,
-            GroundingReason: $"Tool output suggested '{suggestedSub}' and WorkCtl validated it against known safe syntax.",
-            Provenance: CommandKnowledgeProvenance.VerifiedCliProbe,
-            SessionId: input.SessionId,
-            WorkspaceId: input.WorkspaceId,
-            ContextGeneration: input.ContextGeneration,
-            WorkingDirectory: cwd,
-            OriginalCommandRedacted: redactedCmd,
-            AutoExecute: false));
+        string suggested = ReplaceTokenSpan(rawCmd, tokens[1], suggestedSub);
+        CommandRiskLevel risk = ClassifyCommandRisk(tool, tokens, subOverride: verified, replacedOption: null);
+        results.Add(BuildCandidate(
+            input,
+            correctionId: $"corr-dym-{tokens[0].Text.ToLowerInvariant()}-{suggestedSub}",
+            ruleFamily: CommandCorrectionRuleFamily.ToolDidYouMeanOutput,
+            title: $"Apply verified tool suggestion '{suggestedSub}'",
+            suggestedCommand: suggested,
+            actionKind: "InsertCommand",
+            risk: risk,
+            confidence: 0.94,
+            groundingReason: $"Tool output suggested '{suggestedSub}' and WorkCtl validated it against known safe syntax.",
+            provenance: CommandKnowledgeProvenance.VerifiedCliProbe,
+            cwd: cwd,
+            redactedCmd: redactedCmd));
     }
 
     private static void TryAddVerifiedSafeRecovery(
@@ -917,41 +999,149 @@ public static partial class CommandCorrectionEngine
                 if (IsSafeGitRef(remote) && IsSafeGitRef(branch))
                 {
                     string suggested = $"git push --set-upstream {remote} {branch}";
-                    results.Add(new CommandCorrectionCandidate(
-                        CorrectionId: "corr-git-set-upstream",
-                        RuleFamily: CommandCorrectionRuleFamily.VerifiedSafeRecovery,
-                        Title: $"Set upstream branch '{remote}/{branch}' and push",
-                        SuggestedCommand: suggested,
-                        ActionKind: "InsertCommand",
-                        Risk: CommandRiskLevel.Mutating,
-                        Confidence: 0.95,
-                        GroundingReason: "Grounded in Git's own upstream-branch diagnostic; insert-only and requires explicit user execution.",
-                        Provenance: CommandKnowledgeProvenance.VerifiedCliProbe,
-                        SessionId: input.SessionId,
-                        WorkspaceId: input.WorkspaceId,
-                        ContextGeneration: input.ContextGeneration,
-                        WorkingDirectory: cwd,
-                        OriginalCommandRedacted: redactedCmd,
-                        RequiresConfirmation: false,
-                        AutoExecute: false));
+                    results.Add(BuildCandidate(
+                        input,
+                        correctionId: "corr-git-set-upstream",
+                        ruleFamily: CommandCorrectionRuleFamily.VerifiedSafeRecovery,
+                        title: $"Set upstream branch '{remote}/{branch}' and push",
+                        suggestedCommand: suggested,
+                        actionKind: "InsertCommand",
+                        risk: CommandRiskLevel.Mutating,
+                        confidence: 0.95,
+                        groundingReason: "Grounded in Git's own upstream-branch diagnostic; insert-only and requires explicit user execution.",
+                        provenance: CommandKnowledgeProvenance.VerifiedCliProbe,
+                        cwd: cwd,
+                        redactedCmd: redactedCmd));
                 }
             }
         }
     }
 
-    private static List<CommandOptionSpec> CollectToolOptionsForTokens(CommandToolSpec tool, List<string> tokens)
+    private readonly record struct TokenSpan(string Text, int Start, int Length);
+
+    private static List<TokenSpan> TokenizeWithSpans(string command)
+    {
+        var tokens = new List<TokenSpan>();
+        if (string.IsNullOrWhiteSpace(command)) return tokens;
+
+        int i = 0;
+        while (i < command.Length)
+        {
+            while (i < command.Length && char.IsWhiteSpace(command[i])) i++;
+            if (i >= command.Length) break;
+
+            int start = i;
+            if (command[i] is '"' or '\'')
+            {
+                char quote = command[i++];
+                while (i < command.Length && command[i] != quote) i++;
+                if (i < command.Length) i++;
+                tokens.Add(new TokenSpan(command[start..i], start, i - start));
+            }
+            else
+            {
+                while (i < command.Length && !char.IsWhiteSpace(command[i])) i++;
+                tokens.Add(new TokenSpan(command[start..i], start, i - start));
+            }
+        }
+        return tokens;
+    }
+
+    private static string ReplaceTokenSpan(string rawCommand, TokenSpan span, string replacement) =>
+        string.Concat(rawCommand.AsSpan(0, span.Start), replacement, rawCommand.AsSpan(span.Start + span.Length));
+
+    private static string ReplaceTokenSpans(string rawCommand, IReadOnlyList<(TokenSpan Span, string Replacement)> replacements)
+    {
+        if (replacements.Count == 0)
+            return rawCommand;
+        if (replacements.Count == 1)
+            return ReplaceTokenSpan(rawCommand, replacements[0].Span, replacements[0].Replacement);
+
+        // Apply from right to left so earlier spans remain valid.
+        string result = rawCommand;
+        foreach ((TokenSpan span, string repl) in replacements.OrderByDescending(r => r.Span.Start))
+        {
+            result = ReplaceTokenSpan(result, span, repl);
+        }
+        return result;
+    }
+
+    /// <summary>
+    /// Computes honest, conservative risk classification for a suggested command correction (NI-05).
+    /// Never labels shutdown, mutating subcommands/options, or unknown mutating operations as ReadOnly.
+    /// </summary>
+    private static CommandRiskLevel ClassifyCommandRisk(
+        CommandToolSpec? tool,
+        List<TokenSpan> tokens,
+        CommandSubcommandSpec? subOverride,
+        CommandOptionSpec? replacedOption)
+    {
+        if (tool is null)
+            return CommandRiskLevel.Mutating;
+
+        if (string.Equals(tool.ToolId, "shutdown", StringComparison.OrdinalIgnoreCase))
+            return CommandRiskLevel.Destructive;
+
+        CommandRiskLevel risk = CommandRiskLevel.ReadOnly;
+
+        if (replacedOption is not null && replacedOption.Risk > risk)
+            risk = replacedOption.Risk;
+
+        CommandSubcommandSpec? sub = subOverride;
+        if (sub is null && tokens.Count >= 2 && tool.Subcommands.Count > 0)
+        {
+            sub = tool.Subcommands.FirstOrDefault(s =>
+                s.Path.Count == 2 &&
+                tokens.Count >= 3 &&
+                string.Equals(s.Path[0], tokens[1].Text, StringComparison.OrdinalIgnoreCase) &&
+                string.Equals(s.Path[1], tokens[2].Text, StringComparison.OrdinalIgnoreCase))
+                ?? tool.Subcommands.FirstOrDefault(s =>
+                s.Path.Count == 1 &&
+                string.Equals(s.Path[0], tokens[1].Text, StringComparison.OrdinalIgnoreCase));
+        }
+
+        if (sub is not null)
+        {
+            if (sub.Risk > risk)
+                risk = sub.Risk;
+        }
+        else if (tool.Subcommands.Count > 0 && tokens.Count >= 2 && !tokens[1].Text.StartsWith('-') && !tokens[1].Text.StartsWith('/'))
+        {
+            // Unknown/unverified subcommand on a multi-subcommand tool: conservatively treat as Mutating, never ReadOnly.
+            if (risk < CommandRiskLevel.Mutating)
+                risk = CommandRiskLevel.Mutating;
+        }
+
+        // Also inspect any catalog-matched flags already present on the command line.
+        List<CommandOptionSpec> allOpts = CollectToolOptionsForTokens(tool, tokens);
+        for (int i = 1; i < tokens.Count; i++)
+        {
+            string tok = tokens[i].Text;
+            if (!tok.StartsWith('-') && !tok.StartsWith('/'))
+                continue;
+            CommandOptionSpec? opt = allOpts.FirstOrDefault(o =>
+                string.Equals(o.Name, tok, StringComparison.OrdinalIgnoreCase) ||
+                o.Aliases.Any(a => string.Equals(a, tok, StringComparison.OrdinalIgnoreCase)));
+            if (opt is not null && opt.Risk > risk)
+                risk = opt.Risk;
+        }
+
+        return risk;
+    }
+
+    private static List<CommandOptionSpec> CollectToolOptionsForTokens(CommandToolSpec tool, List<TokenSpan> tokens)
     {
         var opts = new List<CommandOptionSpec>(tool.GlobalOptions);
         if (tokens.Count >= 2)
         {
             CommandSubcommandSpec? sub = tool.Subcommands.FirstOrDefault(s =>
-                s.Path.Count == 1 && string.Equals(s.Path[0], tokens[1], StringComparison.OrdinalIgnoreCase));
+                s.Path.Count == 1 && string.Equals(s.Path[0], tokens[1].Text, StringComparison.OrdinalIgnoreCase));
             if (sub is null && tokens.Count >= 3)
             {
                 sub = tool.Subcommands.FirstOrDefault(s =>
                     s.Path.Count == 2 &&
-                    string.Equals(s.Path[0], tokens[1], StringComparison.OrdinalIgnoreCase) &&
-                    string.Equals(s.Path[1], tokens[2], StringComparison.OrdinalIgnoreCase));
+                    string.Equals(s.Path[0], tokens[1].Text, StringComparison.OrdinalIgnoreCase) &&
+                    string.Equals(s.Path[1], tokens[2].Text, StringComparison.OrdinalIgnoreCase));
             }
             if (sub is not null)
                 opts.AddRange(sub.Options);
@@ -959,19 +1149,26 @@ public static partial class CommandCorrectionEngine
         return opts;
     }
 
-    private static bool TryFindUniqueClosest(string input, IEnumerable<string> candidates, out string best, out int bestDistance)
+    private static bool TryFindUniqueClosest(
+        string input,
+        IEnumerable<string> candidates,
+        out string best,
+        out int bestDistance,
+        bool caseSensitive = false)
     {
         best = string.Empty;
         bestDistance = int.MaxValue;
         int maxDist = input.Length <= 3 ? 1 : 2;
-        string lowerInput = input.ToLowerInvariant();
+        string normalizedInput = caseSensitive ? input : input.ToLowerInvariant();
+        StringComparison eqComparison = caseSensitive ? StringComparison.Ordinal : StringComparison.OrdinalIgnoreCase;
         int ties = 0;
 
         foreach (string cand in candidates)
         {
             if (string.IsNullOrWhiteSpace(cand)) continue;
             if (Math.Abs(cand.Length - input.Length) > maxDist) continue;
-            int d = DamerauLevenshteinDistance(lowerInput, cand.ToLowerInvariant());
+            string normalizedCand = caseSensitive ? cand : cand.ToLowerInvariant();
+            int d = DamerauLevenshteinDistance(normalizedInput, normalizedCand);
             if (d <= 0 || d > maxDist) continue;
             if (d < bestDistance)
             {
@@ -979,7 +1176,7 @@ public static partial class CommandCorrectionEngine
                 best = cand;
                 ties = 1;
             }
-            else if (d == bestDistance && !string.Equals(best, cand, StringComparison.OrdinalIgnoreCase))
+            else if (d == bestDistance && !string.Equals(best, cand, eqComparison))
             {
                 ties++;
             }
@@ -1020,41 +1217,6 @@ public static partial class CommandCorrectionEngine
             }
         }
         return d[n, m];
-    }
-
-    private static List<string> TokenizeSimple(string command)
-    {
-        var tokens = new List<string>();
-        if (string.IsNullOrWhiteSpace(command)) return tokens;
-
-        int i = 0;
-        while (i < command.Length)
-        {
-            while (i < command.Length && char.IsWhiteSpace(command[i])) i++;
-            if (i >= command.Length) break;
-
-            int start = i;
-            if (command[i] is '"' or '\'')
-            {
-                char quote = command[i++];
-                while (i < command.Length && command[i] != quote) i++;
-                if (i < command.Length) i++;
-                tokens.Add(command[start..i]);
-            }
-            else
-            {
-                while (i < command.Length && !char.IsWhiteSpace(command[i])) i++;
-                tokens.Add(command[start..i]);
-            }
-        }
-        return tokens;
-    }
-
-    private static string RebuildCommand(string newRoot, IEnumerable<string> rest)
-    {
-        var parts = new List<string> { newRoot };
-        parts.AddRange(rest);
-        return string.Join(" ", parts);
     }
 
     private static bool IsSafeToken(string tok)

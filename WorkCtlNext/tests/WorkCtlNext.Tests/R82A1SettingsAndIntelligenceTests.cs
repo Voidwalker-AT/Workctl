@@ -9,6 +9,7 @@ using Xunit;
 
 namespace WorkCtlNext.Tests;
 
+[Collection("HostIntegrationLiveProcess")]
 public sealed class R82A1SettingsAndIntelligenceTests
 {
     private static string CreateTempSettingsPath(string name)
@@ -292,7 +293,7 @@ public sealed class R82A1SettingsAndIntelligenceTests
         server.Start();
         string pipeName = server.PipeName;
 
-        string? script = PowerShellIntegrationScripts.BuildCombinedSessionIntelligenceScript(settings, "workctl-next.exe", isPowerShell7: true);
+        string? script = PowerShellIntegrationScripts.BuildCombinedSessionIntelligenceScript(settings, "workctl-next.exe", isPowerShell7: true, timeoutMs: 200);
         Assert.False(string.IsNullOrWhiteSpace(script));
 
         var extraEnv = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
@@ -320,13 +321,13 @@ public sealed class R82A1SettingsAndIntelligenceTests
 
             Assert.True(session.NativeIntelligenceInjected);
 
-            // Wait for initial prompt readiness (OSC 133;B or PS prompt)
+            // Wait specifically for OSC 133;B prompt-ready marker (not generic "PS " banner text) so startup script finishes.
             DateTime deadline = DateTime.UtcNow.AddSeconds(15);
             while (DateTime.UtcNow < deadline)
             {
                 string snap;
                 lock (outputLock) snap = output.ToString();
-                if (snap.Contains("]133;B", StringComparison.Ordinal) || snap.Contains("PS ", StringComparison.Ordinal))
+                if (snap.Contains("]133;B", StringComparison.Ordinal))
                     break;
                 await Task.Delay(150, TestContext.Current.CancellationToken);
             }
@@ -337,15 +338,22 @@ public sealed class R82A1SettingsAndIntelligenceTests
             string probeScriptPath = Path.Combine(tempWorkDir, "probe.ps1");
             string probeScriptBody =
                 "$sub = Get-PSSubsystem -Kind CommandPredictor\r\n" +
-                "$tab = (TabExpansion2 -inputScript 'workctl st' -cursorColumn 10).CompletionMatches | ForEach-Object { $_.CompletionText }\r\n" +
-                "$wctlTab = (TabExpansion2 -inputScript 'wctl st' -cursorColumn 7).CompletionMatches | ForEach-Object { $_.CompletionText }\r\n" +
-                "$raw = [WorkCtlNativePredictor]::QueryWarmIpcRaw('workctl st', 10, 'pwsh7', (Get-Location).ProviderPath, 8, 1000)\r\n" +
+                "$tab = @(); $wctlTab = @(); $raw = $null\r\n" +
+                "for ($i = 0; $i -lt 4; $i++) {\r\n" +
+                "    if ($tab.Count -eq 0) { $tab = @((TabExpansion2 -inputScript 'workctl st' -cursorColumn 10).CompletionMatches | ForEach-Object { $_.CompletionText }) }\r\n" +
+                "    if ($wctlTab.Count -eq 0) { $wctlTab = @((TabExpansion2 -inputScript 'wctl st' -cursorColumn 7).CompletionMatches | ForEach-Object { $_.CompletionText }) }\r\n" +
+                "    if ([string]::IsNullOrWhiteSpace($raw)) { $raw = [WorkCtlNativePredictor]::QueryWarmIpcRaw('workctl st', 10, 'pwsh7', (Get-Location).ProviderPath, 8, 500) }\r\n" +
+                "    if ($tab.Count -gt 0 -and $wctlTab.Count -gt 0 -and (-not [string]::IsNullOrWhiteSpace($raw))) { break }\r\n" +
+                "    Start-Sleep -Milliseconds 150\r\n" +
+                "}\r\n" +
                 "@{ completer=$global:WorkCtlCompleterStatus; predictor=$global:WorkCtlPredictorStatus; isRegistered=$sub.IsRegistered; implCount=@($sub.Implementations).Count; tab=@($tab); wctlTab=@($wctlTab); hasRaw=(-not [string]::IsNullOrWhiteSpace($raw)) } | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath '" + probeTmp.Replace("'", "''") + "' -Encoding UTF8\r\n" +
                 "Move-Item -LiteralPath '" + probeTmp.Replace("'", "''") + "' -Destination '" + probeFile.Replace("'", "''") + "' -Force\r\n";
             File.WriteAllText(probeScriptPath, probeScriptBody, Encoding.UTF8);
 
-            await Task.Delay(250, TestContext.Current.CancellationToken);
-            session.WriteInput($"& '{probeScriptPath.Replace("'", "''")}'\r");
+            await Task.Delay(300, TestContext.Current.CancellationToken);
+            // tempWorkDir is already the ConPTY working directory; invoke .\probe.ps1 (12 chars vs 105-char full path)
+            // so per-keystroke PSReadLine predictor callbacks don't stall on a 105-char GUID path under parallel load.
+            session.WriteInput(".\\probe.ps1\r");
 
             DateTime probeDeadline = DateTime.UtcNow.AddSeconds(20);
             while (DateTime.UtcNow < probeDeadline && !File.Exists(probeFile))
@@ -353,7 +361,12 @@ public sealed class R82A1SettingsAndIntelligenceTests
                 await Task.Delay(150, TestContext.Current.CancellationToken);
             }
 
-            Assert.True(File.Exists(probeFile), $"Live ConPTY probe did not write '{probeFile}'. Output tail: {output}");
+            if (!File.Exists(probeFile))
+            {
+                string outputTail;
+                lock (outputLock) outputTail = output.ToString();
+                Assert.Fail($"Live ConPTY probe did not write '{probeFile}'. Output tail: {outputTail}");
+            }
             string probeJson = File.ReadAllText(probeFile);
             using JsonDocument doc = JsonDocument.Parse(probeJson);
             JsonElement root = doc.RootElement;
