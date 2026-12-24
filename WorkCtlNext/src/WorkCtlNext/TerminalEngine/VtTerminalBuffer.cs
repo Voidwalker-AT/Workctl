@@ -2,7 +2,13 @@ using System.Text;
 
 namespace WorkCtlNext.TerminalEngine;
 
-public readonly record struct TerminalCell(char Char, uint ForegroundRgb, uint BackgroundRgb, bool Bold);
+public readonly record struct TerminalCell(
+    char Char,
+    uint ForegroundRgb,
+    uint BackgroundRgb,
+    bool Bold,
+    bool Faint = false,
+    bool Italic = false);
 
 public readonly record struct TerminalBufferPoint(long LineSeqId, int Column);
 
@@ -138,6 +144,8 @@ public sealed class VtTerminalBuffer
     private uint _currentFg = DefaultFg;
     private uint _currentBg = DefaultBg;
     private bool _currentBold;
+    private bool _currentFaint;
+    private bool _currentItalic;
     private bool _currentReverse;
     private bool _cursorVisible = true;
     private bool _isAlternateScreen;
@@ -1373,7 +1381,7 @@ public sealed class VtTerminalBuffer
         }
         uint fg = _currentReverse ? _currentBg : _currentFg;
         uint bg = _currentReverse ? _currentFg : _currentBg;
-        _grid[_cursorY, _cursorX] = new TerminalCell(ch, fg, bg, _currentBold);
+        _grid[_cursorY, _cursorX] = new TerminalCell(ch, fg, bg, _currentBold, _currentFaint, _currentItalic);
         _cursorX++;
     }
 
@@ -1946,8 +1954,11 @@ public sealed class VtTerminalBuffer
             int code = nums[i];
             if (code == 0) ResetAttributes();
             else if (code == 1) _currentBold = true;
+            else if (code == 2) _currentFaint = true;
+            else if (code == 3) _currentItalic = true;
             else if (code == 7) _currentReverse = true;
-            else if (code == 22) _currentBold = false;
+            else if (code == 22) { _currentBold = false; _currentFaint = false; }
+            else if (code == 23) _currentItalic = false;
             else if (code == 27) _currentReverse = false;
             else if (code >= 30 && code <= 37) _currentFg = Ansi16Palette[code - 30];
             else if (code == 39) _currentFg = DefaultFg;
@@ -1977,6 +1988,8 @@ public sealed class VtTerminalBuffer
         _currentFg = DefaultFg;
         _currentBg = DefaultBg;
         _currentBold = false;
+        _currentFaint = false;
+        _currentItalic = false;
         _currentReverse = false;
     }
 

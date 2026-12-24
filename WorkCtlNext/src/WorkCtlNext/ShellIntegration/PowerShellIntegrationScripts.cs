@@ -89,7 +89,8 @@ public static class PowerShellIntegrationScripts
         IntelligenceSettings settings,
         string? workCtlExePath,
         bool isPowerShell7,
-        int timeoutMs = 1500)
+        int timeoutMs = 1500,
+        bool highContrast = false)
     {
         ArgumentNullException.ThrowIfNull(settings);
         if (!settings.EnableCommandKnowledge && !settings.EnableWorkspaceContextIntelligence)
@@ -100,7 +101,7 @@ public static class PowerShellIntegrationScripts
         if (!wantCompleter && !wantPredictor)
             return null;
 
-        var parts = new List<string>(2);
+        var parts = new List<string>(3);
         if (wantCompleter)
         {
             string exe = !string.IsNullOrWhiteSpace(workCtlExePath) ? workCtlExePath : "workctl-next.exe";
@@ -109,7 +110,14 @@ public static class PowerShellIntegrationScripts
 
         if (wantPredictor)
         {
-            parts.Add(BuildSessionCommandPredictorPrototypeScript(enableFeedback: settings.EnableSuggestionFeedbackCapture));
+            parts.Add(BuildSessionCommandPredictorPrototypeScript(
+                enableFeedback: settings.EnableSuggestionFeedbackCapture,
+                highContrast: highContrast));
+        }
+
+        if (settings.EnableOutcomeAssistance)
+        {
+            parts.Add(BuildSessionFixLastHelperScript());
         }
 
         return string.Join(Environment.NewLine + Environment.NewLine, parts);
@@ -363,13 +371,23 @@ $global:WorkCtlCompleterStatus = 'Registered'
     /// returns ONLY safe prefix extensions of the user's current input, and leaves PSReadLine 100% authoritative.
     /// On Windows PowerShell 5.1, exits cleanly without error and sets $global:WorkCtlPredictorStatus.
     /// </summary>
-    public static string BuildSessionCommandPredictorPrototypeScript(bool enableFeedback = false, string? predictorAssemblyPath = null)
+    public const string QuietGraphiteInlinePredictionVt = "\x1b[38;2;130;138;150;3m";
+    public const string HighContrastInlinePredictionVt = "\x1b[38;2;176;184;196;3m";
+    public const string StockPsReadLineDefaultInlinePredictionVt = "\x1b[97;2;3m";
+
+    public static string BuildSessionCommandPredictorPrototypeScript(
+        bool enableFeedback = false,
+        string? predictorAssemblyPath = null,
+        bool highContrast = false)
     {
         string feedbackBool = enableFeedback ? "true" : "false";
         string resolvedPath = ResolvePredictorAssemblyPath(predictorAssemblyPath).Replace("'", "''");
+        string ghostColorExpr = highContrast
+            ? "$([char]27)[38;2;176;184;196;3m"
+            : "$([char]27)[38;2;130;138;150;3m";
 
         return $$"""
-# WorkCtl R8.1F Precompiled Session-Scoped Dynamic ICommandPredictor (SubsystemManager; PowerShell 7+ only; Opt-In; Warm IPC; zero $PROFILE writes)
+# WorkCtl R8.3 Precompiled Session-Scoped Dynamic ICommandPredictor (SubsystemManager; PowerShell 7+ only; Opt-In; Warm IPC; zero $PROFILE writes)
 if ($PSVersionTable.PSVersion.Major -lt 7) {
     $global:WorkCtlPredictorStatus = 'DisabledUnsupportedShell'
     return
@@ -393,6 +411,19 @@ try {
     $null = [WorkCtlNativePredictor]::RegisterOrReplace(${{feedbackBool}})
     if (Get-Module -Name PSReadLine -ErrorAction SilentlyContinue) {
         Set-PSReadLineOption -PredictionSource HistoryAndPlugin -ErrorAction SilentlyContinue
+        # Apply session-scoped distinct ghost-text styling only when PSReadLine is still at its stock default
+        # (\x1b[97;2;3m) or unset, strictly preserving any explicit user InlinePrediction customization.
+        try {
+            $psrlOpt = Get-PSReadLineOption -ErrorAction SilentlyContinue
+            $curGhost = if ($null -ne $psrlOpt -and $null -ne $psrlOpt.Colors) { [string]$psrlOpt.Colors.InlinePrediction } else { '' }
+            $stockDefault = "$([char]27)[97;2;3m"
+            if ([string]::IsNullOrEmpty($curGhost) -or $curGhost -eq $stockDefault) {
+                Set-PSReadLineOption -Colors @{ InlinePrediction = "{{ghostColorExpr}}" } -ErrorAction SilentlyContinue
+                $global:WorkCtlGhostStyleApplied = '{{(highContrast ? "HighContrast" : "QuietGraphite")}}'
+            } else {
+                $global:WorkCtlGhostStyleApplied = 'PreservedUserCustomization'
+            }
+        } catch {}
     }
     $global:WorkCtlPredictorStatus = 'Registered'
 } catch {
@@ -400,6 +431,23 @@ try {
 }
 """;
     }
+
+    /// <summary>
+    /// Optional, non-colliding, session-scoped helper ('fix-last') that surfaces WorkCtl's verified
+    /// command correction guidance without ever overwriting existing user commands/aliases,
+    /// without touching $PROFILE, and without ever auto-executing any command.
+    /// </summary>
+    public static string BuildSessionFixLastHelperScript() => """
+# WorkCtl R8.3 Session-Scoped Safe Command Correction Helper (never overwrites existing commands/aliases; never touches $PROFILE; never auto-executes)
+if (-not (Get-Command -Name 'fix-last' -ErrorAction SilentlyContinue)) {
+    function global:fix-last {
+        Write-Host '[WorkCtl] Open Command Palette (Ctrl+Shift+P) -> "Fix Last Command" to inspect, copy, or insert a verified correction. WorkCtl never auto-executes corrections.' -ForegroundColor DarkGray
+    }
+    $global:WorkCtlFixLastHelperStatus = 'RegisteredSessionOnly'
+} else {
+    $global:WorkCtlFixLastHelperStatus = 'SkippedCollisionPreservedExisting'
+}
+""";
 
     public static string BuildUnregisterPredictorScript() => $$"""
 try {

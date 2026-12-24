@@ -52,7 +52,9 @@ public sealed record CommandOptionSpec(
     string? MutuallyExclusiveGroup = null,
     string? MinVersion = null,
     CommandAvailabilityState Availability = CommandAvailabilityState.Available,
-    CommandRiskLevel Risk = CommandRiskLevel.ReadOnly);
+    CommandRiskLevel Risk = CommandRiskLevel.ReadOnly,
+    IReadOnlyList<string>? RequiresAnyOf = null,
+    IReadOnlyList<string>? IncompatibleWith = null);
 
 public sealed record CommandSubcommandSpec(
     IReadOnlyList<string> Path,
@@ -183,7 +185,26 @@ public static class CommandKnowledgeCatalog
         BuildScoopSpec(),
         BuildWingetSpec(),
         BuildRipgrepSpec(),
-        BuildFdSpec()
+        BuildFdSpec(),
+        // R8.3 Windows system utilities (verified against Microsoft Learn command reference)
+        BuildShutdownSpec(),
+        BuildIpconfigSpec(),
+        BuildNetstatSpec(),
+        BuildTasklistSpec(),
+        BuildRobocopySpec(),
+        BuildPingSpec(),
+        BuildWhereSpec(),
+        BuildSysteminfoSpec(),
+        BuildWhoamiSpec(),
+        BuildFindstrSpec(),
+        // R8.3 Core PowerShell cmdlets
+        BuildGetChildItemSpec(),
+        BuildGetProcessSpec(),
+        BuildSelectStringSpec(),
+        BuildTestNetConnectionSpec(),
+        BuildGetServiceSpec(),
+        BuildGetContentSpec(),
+        BuildMeasureObjectSpec()
     ];
 
     private static CommandToolSpec BuildWorkCtlSpec()
@@ -826,6 +847,396 @@ public static class CommandKnowledgeCatalog
                 new("--status", [], CommandOptionValueKind.Flag, "Show WSL status."),
                 new("--list", ["-l"], CommandOptionValueKind.Flag, "List installed Linux distributions."),
                 new("--version", ["-v"], CommandOptionValueKind.Flag, "Display WSL version information.")
+            ],
+            Subcommands: []);
+
+    // =========================================================================
+    // R8.3 Windows System Utilities (Microsoft Learn command reference)
+    // =========================================================================
+
+    private static CommandToolSpec BuildShutdownSpec()
+    {
+        // Authoritative grammar: https://learn.microsoft.com/en-us/windows-server/administration/windows-commands/shutdown
+        // /l is standalone only; /hybrid requires /s; /o requires /r; /p is local immediate power-off (no /t or /m);
+        // /t accepts 0..315360000 seconds (default 30); /f forces app close (Destructive, never auto-appended).
+        const string modeGroup = "shutdown-mode";
+        return new CommandToolSpec(
+            ToolId: "shutdown",
+            DisplayName: "Windows Shutdown",
+            Aliases: ["shutdown.exe"],
+            Priority: 3,
+            Summary: "Shut down, restart, log off, hibernate, or abort a scheduled Windows shutdown.",
+            VerifiedVersion: null,
+            Availability: CommandAvailabilityState.Unknown,
+            Provenance: CommandKnowledgeProvenance.StaticCatalog,
+            GlobalOptions:
+            [
+                new("/s", [], CommandOptionValueKind.Flag, "Shut down the computer.", MutuallyExclusiveGroup: modeGroup, Risk: CommandRiskLevel.Destructive),
+                new("/r", [], CommandOptionValueKind.Flag, "Full shutdown and restart the computer.", MutuallyExclusiveGroup: modeGroup, Risk: CommandRiskLevel.Destructive),
+                new("/a", [], CommandOptionValueKind.Flag, "Abort a pending system shutdown.", MutuallyExclusiveGroup: modeGroup, Risk: CommandRiskLevel.Mutating, IncompatibleWith: ["/t", "/f", "/c", "/d", "/hybrid", "/o"]),
+                new("/h", [], CommandOptionValueKind.Flag, "Hibernate the local computer.", MutuallyExclusiveGroup: modeGroup, Risk: CommandRiskLevel.Mutating, IncompatibleWith: ["/t", "/f", "/c", "/m", "/fw", "/hybrid", "/o"]),
+                new("/l", [], CommandOptionValueKind.Flag, "Log off the current user (standalone only).", MutuallyExclusiveGroup: modeGroup, Risk: CommandRiskLevel.Mutating, IncompatibleWith: ["/t", "/f", "/c", "/m", "/d", "/fw", "/hybrid", "/o"]),
+                new("/p", [], CommandOptionValueKind.Flag, "Turn off the local computer with no time-out or warning.", MutuallyExclusiveGroup: modeGroup, Risk: CommandRiskLevel.Destructive, IncompatibleWith: ["/t", "/m", "/c", "/fw", "/hybrid", "/o"]),
+                new("/g", [], CommandOptionValueKind.Flag, "Full shutdown and restart, restarting registered applications.", MutuallyExclusiveGroup: modeGroup, Risk: CommandRiskLevel.Destructive),
+                new("/sg", [], CommandOptionValueKind.Flag, "Shut down and restart registered applications on next boot.", MutuallyExclusiveGroup: modeGroup, Risk: CommandRiskLevel.Destructive),
+                new("/e", [], CommandOptionValueKind.Flag, "Document the reason for an unexpected shutdown.", MutuallyExclusiveGroup: modeGroup, Risk: CommandRiskLevel.Mutating, IncompatibleWith: ["/t", "/f", "/hybrid", "/o", "/fw"]),
+                new("/i", [], CommandOptionValueKind.Flag, "Display the Remote Shutdown Dialog GUI (must be first option).", MutuallyExclusiveGroup: modeGroup, Risk: CommandRiskLevel.Interactive, IncompatibleWith: ["/t", "/f", "/c", "/m", "/d", "/fw", "/hybrid", "/o"]),
+                new("/t", [], CommandOptionValueKind.Number, "Set time-out period before shutdown in seconds (0-315360000; default 30).", Risk: CommandRiskLevel.ReadOnly, IncompatibleWith: ["/l", "/p", "/h", "/a", "/i", "/e"]),
+                new("/c", [], CommandOptionValueKind.String, "Comment on the reason for restart or shutdown (max 512 chars).", Risk: CommandRiskLevel.ReadOnly, IncompatibleWith: ["/l", "/p", "/h", "/a", "/i"]),
+                new("/hybrid", [], CommandOptionValueKind.Flag, "Perform a shutdown and prepare for fast startup (requires /s).", Risk: CommandRiskLevel.Mutating, RequiresAnyOf: ["/s"], IncompatibleWith: ["/r", "/l", "/p", "/h", "/a", "/i", "/g", "/sg", "/e"]),
+                new("/o", [], CommandOptionValueKind.Flag, "Go to the advanced boot options menu and restart (requires /r).", Risk: CommandRiskLevel.Mutating, RequiresAnyOf: ["/r"], IncompatibleWith: ["/s", "/l", "/p", "/h", "/a", "/i", "/g", "/sg", "/e"]),
+                new("/fw", [], CommandOptionValueKind.Flag, "Combine with a shutdown option to boot to firmware UI on next boot.", Risk: CommandRiskLevel.Mutating, IncompatibleWith: ["/l", "/p", "/h", "/i", "/e"]),
+                new("/m", [], CommandOptionValueKind.String, "Specify target remote computer (\\\\computername).", Risk: CommandRiskLevel.Mutating, IncompatibleWith: ["/l", "/p", "/h", "/i"]),
+                new("/d", [], CommandOptionValueKind.String, "Provide reason code for restart or shutdown ([p|u:]xx:yy).", Risk: CommandRiskLevel.ReadOnly, IncompatibleWith: ["/l", "/a", "/i"]),
+                new("/f", [], CommandOptionValueKind.Flag, "Force running applications to close without forewarning users.", Risk: CommandRiskLevel.Destructive, IncompatibleWith: ["/l", "/h", "/a", "/i", "/e"]),
+                new("/?", [], CommandOptionValueKind.Flag, "Display shutdown usage help.", Risk: CommandRiskLevel.ReadOnly)
+            ],
+            Subcommands: []);
+    }
+
+    private static CommandToolSpec BuildIpconfigSpec() =>
+        new(
+            ToolId: "ipconfig",
+            DisplayName: "IPConfig",
+            Aliases: ["ipconfig.exe"],
+            Priority: 3,
+            Summary: "Display and manage Windows TCP/IP network configuration.",
+            VerifiedVersion: null,
+            Availability: CommandAvailabilityState.Unknown,
+            Provenance: CommandKnowledgeProvenance.StaticCatalog,
+            GlobalOptions:
+            [
+                new("/all", [], CommandOptionValueKind.Flag, "Display full TCP/IP configuration information."),
+                new("/displaydns", [], CommandOptionValueKind.Flag, "Display contents of the DNS Resolver Cache."),
+                new("/flushdns", [], CommandOptionValueKind.Flag, "Purge the DNS Resolver cache.", Risk: CommandRiskLevel.Mutating),
+                new("/release", [], CommandOptionValueKind.Flag, "Release the IPv4 address for the specified adapter.", Risk: CommandRiskLevel.Mutating),
+                new("/renew", [], CommandOptionValueKind.Flag, "Renew the IPv4 address for the specified adapter.", Risk: CommandRiskLevel.Mutating),
+                new("/registerdns", [], CommandOptionValueKind.Flag, "Refresh all DHCP leases and re-register DNS names.", Risk: CommandRiskLevel.Mutating),
+                new("/?", [], CommandOptionValueKind.Flag, "Display ipconfig usage help.")
+            ],
+            Subcommands: []);
+
+    private static CommandToolSpec BuildNetstatSpec() =>
+        new(
+            ToolId: "netstat",
+            DisplayName: "Netstat",
+            Aliases: ["netstat.exe"],
+            Priority: 3,
+            Summary: "Display active TCP connections, listening ports, and network statistics.",
+            VerifiedVersion: null,
+            Availability: CommandAvailabilityState.Unknown,
+            Provenance: CommandKnowledgeProvenance.StaticCatalog,
+            GlobalOptions:
+            [
+                new("-a", [], CommandOptionValueKind.Flag, "Display all connections and listening ports."),
+                new("-n", [], CommandOptionValueKind.Flag, "Display addresses and port numbers in numerical form."),
+                new("-o", [], CommandOptionValueKind.Flag, "Display the owning process ID associated with each connection."),
+                new("-b", [], CommandOptionValueKind.Flag, "Display the executable involved in creating each connection (requires elevation)."),
+                new("-p", [], CommandOptionValueKind.Enum, "Show connections for the specified protocol.", AllowedValues: ["TCP", "UDP", "TCPv6", "UDPv6"]),
+                new("-r", [], CommandOptionValueKind.Flag, "Display the routing table."),
+                new("-s", [], CommandOptionValueKind.Flag, "Display per-protocol statistics."),
+                new("-e", [], CommandOptionValueKind.Flag, "Display Ethernet statistics.")
+            ],
+            Subcommands: []);
+
+    private static CommandToolSpec BuildTasklistSpec() =>
+        new(
+            ToolId: "tasklist",
+            DisplayName: "Tasklist",
+            Aliases: ["tasklist.exe"],
+            Priority: 3,
+            Summary: "Display currently running local or remote Windows processes.",
+            VerifiedVersion: null,
+            Availability: CommandAvailabilityState.Unknown,
+            Provenance: CommandKnowledgeProvenance.StaticCatalog,
+            GlobalOptions:
+            [
+                new("/fi", [], CommandOptionValueKind.String, "Display processes matching a filter expression (e.g. \"IMAGENAME eq pwsh.exe\")."),
+                new("/fo", [], CommandOptionValueKind.Enum, "Specify output format.", AllowedValues: ["TABLE", "LIST", "CSV"]),
+                new("/svc", [], CommandOptionValueKind.Flag, "Display services hosted in each process."),
+                new("/m", [], CommandOptionValueKind.String, "List tasks using the given module/DLL pattern."),
+                new("/v", [], CommandOptionValueKind.Flag, "Display verbose task information."),
+                new("/nh", [], CommandOptionValueKind.Flag, "Suppress column header in output."),
+                new("/?", [], CommandOptionValueKind.Flag, "Display tasklist usage help.")
+            ],
+            Subcommands: []);
+
+    private static CommandToolSpec BuildRobocopySpec() =>
+        new(
+            ToolId: "robocopy",
+            DisplayName: "Robocopy",
+            Aliases: ["robocopy.exe"],
+            Priority: 3,
+            Summary: "Robust Windows file and directory copy utility.",
+            VerifiedVersion: null,
+            Availability: CommandAvailabilityState.Unknown,
+            Provenance: CommandKnowledgeProvenance.StaticCatalog,
+            GlobalOptions:
+            [
+                new("/e", [], CommandOptionValueKind.Flag, "Copy subdirectories, including empty ones.", Risk: CommandRiskLevel.Mutating),
+                new("/l", [], CommandOptionValueKind.Flag, "List only — do not copy, timestamp, or delete any files (dry run).", Risk: CommandRiskLevel.ReadOnly),
+                new("/z", [], CommandOptionValueKind.Flag, "Copy files in restartable mode.", Risk: CommandRiskLevel.Mutating),
+                new("/mt", [], CommandOptionValueKind.Flag, "Do multi-threaded copies (default 8 threads).", Risk: CommandRiskLevel.Mutating),
+                new("/xd", [], CommandOptionValueKind.Directory, "Exclude directories matching given names/paths.", Repeatable: true),
+                new("/xf", [], CommandOptionValueKind.String, "Exclude files matching given names/wildcards.", Repeatable: true),
+                new("/np", [], CommandOptionValueKind.Flag, "No progress — do not display percentage copied."),
+                new("/nfl", [], CommandOptionValueKind.Flag, "No file list — do not log file names."),
+                new("/ndl", [], CommandOptionValueKind.Flag, "No directory list — do not log directory names."),
+                new("/mir", [], CommandOptionValueKind.Flag, "Mirror a directory tree (DELETES extra files at destination!).", Risk: CommandRiskLevel.Destructive),
+                new("/?", [], CommandOptionValueKind.Flag, "Display robocopy usage help.")
+            ],
+            Subcommands: []);
+
+    private static CommandToolSpec BuildPingSpec() =>
+        new(
+            ToolId: "ping",
+            DisplayName: "Ping",
+            Aliases: ["ping.exe"],
+            Priority: 3,
+            Summary: "Verify IP-level connectivity to another TCP/IP host.",
+            VerifiedVersion: null,
+            Availability: CommandAvailabilityState.Unknown,
+            Provenance: CommandKnowledgeProvenance.StaticCatalog,
+            GlobalOptions:
+            [
+                new("-n", [], CommandOptionValueKind.Number, "Number of echo requests to send."),
+                new("-w", [], CommandOptionValueKind.Number, "Timeout in milliseconds to wait for each reply."),
+                new("-l", [], CommandOptionValueKind.Number, "Send buffer size in bytes."),
+                new("-4", [], CommandOptionValueKind.Flag, "Force using IPv4.", MutuallyExclusiveGroup: "ip-version"),
+                new("-6", [], CommandOptionValueKind.Flag, "Force using IPv6.", MutuallyExclusiveGroup: "ip-version"),
+                new("-a", [], CommandOptionValueKind.Flag, "Resolve addresses to hostnames."),
+                new("-t", [], CommandOptionValueKind.Flag, "Ping the specified host until stopped.", Risk: CommandRiskLevel.Interactive)
+            ],
+            Subcommands: []);
+
+    private static CommandToolSpec BuildWhereSpec() =>
+        new(
+            ToolId: "where",
+            DisplayName: "Where",
+            Aliases: ["where.exe"],
+            Priority: 3,
+            Summary: "Locate files matching a search pattern along PATH or a directory.",
+            VerifiedVersion: null,
+            Availability: CommandAvailabilityState.Unknown,
+            Provenance: CommandKnowledgeProvenance.StaticCatalog,
+            GlobalOptions:
+            [
+                new("/r", [], CommandOptionValueKind.Directory, "Recursively search starting from the specified directory."),
+                new("/q", [], CommandOptionValueKind.Flag, "Quiet mode — return exit code without displaying files."),
+                new("/f", [], CommandOptionValueKind.Flag, "Display matched filenames in double quotes."),
+                new("/t", [], CommandOptionValueKind.Flag, "Display file size, last modified date, and time."),
+                new("/?", [], CommandOptionValueKind.Flag, "Display where usage help.")
+            ],
+            Subcommands: []);
+
+    private static CommandToolSpec BuildSysteminfoSpec() =>
+        new(
+            ToolId: "systeminfo",
+            DisplayName: "Systeminfo",
+            Aliases: ["systeminfo.exe"],
+            Priority: 3,
+            Summary: "Display detailed Windows OS, hardware, and hotfix configuration.",
+            VerifiedVersion: null,
+            Availability: CommandAvailabilityState.Unknown,
+            Provenance: CommandKnowledgeProvenance.StaticCatalog,
+            GlobalOptions:
+            [
+                new("/fo", [], CommandOptionValueKind.Enum, "Specify output format.", AllowedValues: ["TABLE", "LIST", "CSV"]),
+                new("/nh", [], CommandOptionValueKind.Flag, "Suppress column header in output."),
+                new("/?", [], CommandOptionValueKind.Flag, "Display systeminfo usage help.")
+            ],
+            Subcommands: []);
+
+    private static CommandToolSpec BuildWhoamiSpec() =>
+        new(
+            ToolId: "whoami",
+            DisplayName: "Whoami",
+            Aliases: ["whoami.exe"],
+            Priority: 3,
+            Summary: "Display current user, group, and privilege information.",
+            VerifiedVersion: null,
+            Availability: CommandAvailabilityState.Unknown,
+            Provenance: CommandKnowledgeProvenance.StaticCatalog,
+            GlobalOptions:
+            [
+                new("/all", [], CommandOptionValueKind.Flag, "Display current user name, groups, and privileges."),
+                new("/user", [], CommandOptionValueKind.Flag, "Display current user name and SID."),
+                new("/groups", [], CommandOptionValueKind.Flag, "Display group membership for the current user."),
+                new("/priv", [], CommandOptionValueKind.Flag, "Display security privileges of the current user."),
+                new("/fo", [], CommandOptionValueKind.Enum, "Specify output format.", AllowedValues: ["TABLE", "LIST", "CSV"]),
+                new("/?", [], CommandOptionValueKind.Flag, "Display whoami usage help.")
+            ],
+            Subcommands: []);
+
+    private static CommandToolSpec BuildFindstrSpec() =>
+        new(
+            ToolId: "findstr",
+            DisplayName: "Findstr",
+            Aliases: ["findstr.exe"],
+            Priority: 3,
+            Summary: "Search for text patterns in files.",
+            VerifiedVersion: null,
+            Availability: CommandAvailabilityState.Unknown,
+            Provenance: CommandKnowledgeProvenance.StaticCatalog,
+            GlobalOptions:
+            [
+                new("/i", [], CommandOptionValueKind.Flag, "Case-insensitive search."),
+                new("/s", [], CommandOptionValueKind.Flag, "Search current directory and all subdirectories."),
+                new("/n", [], CommandOptionValueKind.Flag, "Print the line number before each matching line."),
+                new("/r", [], CommandOptionValueKind.Flag, "Use search strings as regular expressions."),
+                new("/l", [], CommandOptionValueKind.Flag, "Use search strings literally."),
+                new("/v", [], CommandOptionValueKind.Flag, "Print only lines that do not contain a match."),
+                new("/m", [], CommandOptionValueKind.Flag, "Print only the filename if a file contains a match."),
+                new("/?", [], CommandOptionValueKind.Flag, "Display findstr usage help.")
+            ],
+            Subcommands: []);
+
+    // =========================================================================
+    // R8.3 Core PowerShell Cmdlets
+    // =========================================================================
+
+    private static CommandToolSpec BuildGetChildItemSpec() =>
+        new(
+            ToolId: "Get-ChildItem",
+            DisplayName: "Get-ChildItem",
+            Aliases: ["gci", "dir", "ls"],
+            Priority: 2,
+            Summary: "List files and directories in one or more locations.",
+            VerifiedVersion: null,
+            Availability: CommandAvailabilityState.Unknown,
+            Provenance: CommandKnowledgeProvenance.StaticCatalog,
+            GlobalOptions:
+            [
+                new("-Path", [], CommandOptionValueKind.Path, "Path to one or more locations."),
+                new("-Filter", [], CommandOptionValueKind.String, "Provider-level wildcard filter (e.g. *.cs)."),
+                new("-Recurse", [], CommandOptionValueKind.Flag, "List items in subdirectories recursively."),
+                new("-Force", [], CommandOptionValueKind.Flag, "Include hidden and system items."),
+                new("-File", [], CommandOptionValueKind.Flag, "Return files only.", MutuallyExclusiveGroup: "gci-kind"),
+                new("-Directory", [], CommandOptionValueKind.Flag, "Return directories only.", MutuallyExclusiveGroup: "gci-kind"),
+                new("-Depth", [], CommandOptionValueKind.Number, "Maximum recursion depth."),
+                new("-Name", [], CommandOptionValueKind.Flag, "Return only the names of items.")
+            ],
+            Subcommands: []);
+
+    private static CommandToolSpec BuildGetProcessSpec() =>
+        new(
+            ToolId: "Get-Process",
+            DisplayName: "Get-Process",
+            Aliases: ["gps", "ps"],
+            Priority: 2,
+            Summary: "List processes running on the local computer.",
+            VerifiedVersion: null,
+            Availability: CommandAvailabilityState.Unknown,
+            Provenance: CommandKnowledgeProvenance.StaticCatalog,
+            GlobalOptions:
+            [
+                new("-Name", [], CommandOptionValueKind.String, "Process name or wildcard pattern."),
+                new("-Id", [], CommandOptionValueKind.Number, "Process ID (PID)."),
+                new("-FileVersionInfo", [], CommandOptionValueKind.Flag, "Get file version information for the program."),
+                new("-Module", [], CommandOptionValueKind.Flag, "List loaded modules for the process.")
+            ],
+            Subcommands: []);
+
+    private static CommandToolSpec BuildSelectStringSpec() =>
+        new(
+            ToolId: "Select-String",
+            DisplayName: "Select-String",
+            Aliases: ["sls"],
+            Priority: 2,
+            Summary: "Search for text and regex patterns in strings and files.",
+            VerifiedVersion: null,
+            Availability: CommandAvailabilityState.Unknown,
+            Provenance: CommandKnowledgeProvenance.StaticCatalog,
+            GlobalOptions:
+            [
+                new("-Pattern", [], CommandOptionValueKind.String, "Text or regular expression pattern to search for."),
+                new("-Path", [], CommandOptionValueKind.Path, "Path to files to search."),
+                new("-SimpleMatch", [], CommandOptionValueKind.Flag, "Perform a literal (non-regex) match."),
+                new("-CaseSensitive", [], CommandOptionValueKind.Flag, "Make the match case-sensitive."),
+                new("-Context", [], CommandOptionValueKind.Number, "Capture specified lines before and after each match."),
+                new("-List", [], CommandOptionValueKind.Flag, "Return only the first match in each input file."),
+                new("-NotMatch", [], CommandOptionValueKind.Flag, "Find text that does not match the specified pattern.")
+            ],
+            Subcommands: []);
+
+    private static CommandToolSpec BuildTestNetConnectionSpec() =>
+        new(
+            ToolId: "Test-NetConnection",
+            DisplayName: "Test-NetConnection",
+            Aliases: ["tnc"],
+            Priority: 2,
+            Summary: "Display diagnostic information for a network connection or TCP port.",
+            VerifiedVersion: null,
+            Availability: CommandAvailabilityState.Unknown,
+            Provenance: CommandKnowledgeProvenance.StaticCatalog,
+            GlobalOptions:
+            [
+                new("-ComputerName", [], CommandOptionValueKind.String, "Target hostname or IP address."),
+                new("-Port", [], CommandOptionValueKind.Number, "TCP port number to test."),
+                new("-InformationLevel", [], CommandOptionValueKind.Enum, "Detail level of output.", AllowedValues: ["Detailed", "Quiet"]),
+                new("-TraceRoute", [], CommandOptionValueKind.Flag, "Trace the route to the remote host.")
+            ],
+            Subcommands: []);
+
+    private static CommandToolSpec BuildGetServiceSpec() =>
+        new(
+            ToolId: "Get-Service",
+            DisplayName: "Get-Service",
+            Aliases: ["gsv"],
+            Priority: 2,
+            Summary: "Get Windows services on the local computer.",
+            VerifiedVersion: null,
+            Availability: CommandAvailabilityState.Unknown,
+            Provenance: CommandKnowledgeProvenance.StaticCatalog,
+            GlobalOptions:
+            [
+                new("-Name", [], CommandOptionValueKind.String, "Service name or wildcard pattern."),
+                new("-DisplayName", [], CommandOptionValueKind.String, "Service display name or wildcard pattern."),
+                new("-DependentServices", [], CommandOptionValueKind.Flag, "Get services that depend on the specified service."),
+                new("-RequiredServices", [], CommandOptionValueKind.Flag, "Get services that the specified service requires.")
+            ],
+            Subcommands: []);
+
+    private static CommandToolSpec BuildGetContentSpec() =>
+        new(
+            ToolId: "Get-Content",
+            DisplayName: "Get-Content",
+            Aliases: ["gc", "cat"],
+            Priority: 2,
+            Summary: "Read the contents of a file.",
+            VerifiedVersion: null,
+            Availability: CommandAvailabilityState.Unknown,
+            Provenance: CommandKnowledgeProvenance.StaticCatalog,
+            GlobalOptions:
+            [
+                new("-Path", [], CommandOptionValueKind.File, "Path to the file to read."),
+                new("-Tail", [], CommandOptionValueKind.Number, "Return the last N lines of the file."),
+                new("-TotalCount", [], CommandOptionValueKind.Number, "Return the first N lines of the file."),
+                new("-Raw", [], CommandOptionValueKind.Flag, "Return the file as a single string."),
+                new("-Wait", [], CommandOptionValueKind.Flag, "Keep the file open and stream new lines.", Risk: CommandRiskLevel.Interactive)
+            ],
+            Subcommands: []);
+
+    private static CommandToolSpec BuildMeasureObjectSpec() =>
+        new(
+            ToolId: "Measure-Object",
+            DisplayName: "Measure-Object",
+            Aliases: ["measure"],
+            Priority: 3,
+            Summary: "Calculate numeric properties or count lines, words, and characters.",
+            VerifiedVersion: null,
+            Availability: CommandAvailabilityState.Unknown,
+            Provenance: CommandKnowledgeProvenance.StaticCatalog,
+            GlobalOptions:
+            [
+                new("-Property", [], CommandOptionValueKind.String, "Property name to measure."),
+                new("-Sum", [], CommandOptionValueKind.Flag, "Display the sum of values."),
+                new("-Average", [], CommandOptionValueKind.Flag, "Display the average of values."),
+                new("-Maximum", [], CommandOptionValueKind.Flag, "Display the maximum value."),
+                new("-Minimum", [], CommandOptionValueKind.Flag, "Display the minimum value."),
+                new("-Line", [], CommandOptionValueKind.Flag, "Count lines in text input."),
+                new("-Word", [], CommandOptionValueKind.Flag, "Count words in text input."),
+                new("-Character", [], CommandOptionValueKind.Flag, "Count characters in text input.")
             ],
             Subcommands: []);
 }

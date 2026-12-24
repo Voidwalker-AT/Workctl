@@ -2916,6 +2916,62 @@ public partial class MainWindow : Window
                 !_failureHintTracker.IsDismissed(latestFailure.Outcome.OutcomeId))
             {
                 var failureItems = new List<CommandPaletteItem>();
+                // R8.3: Verified native C# command corrections (strictly Insert/Copy only; never auto-executes; revalidates context freshness).
+                if (latestFailure.Corrections is { Count: > 0 })
+                {
+                    foreach (CommandCorrectionCandidate corr in latestFailure.Corrections.Take(3))
+                    {
+                        if (corr.AutoExecute || corr.Risk == CommandRiskLevel.Destructive)
+                            continue;
+
+                        if (string.Equals(corr.ActionKind, "InsertCommand", StringComparison.OrdinalIgnoreCase) &&
+                            !string.IsNullOrWhiteSpace(corr.SuggestedCommand))
+                        {
+                            string suggestedCmd = corr.SuggestedCommand;
+                            CommandCorrectionCandidate capturedCorr = corr;
+                            failureItems.Add(new CommandPaletteItem(
+                                Category: "FIX LAST COMMAND",
+                                Label: $"{corr.Title} — {suggestedCmd}",
+                                Shortcut: "INSERT",
+                                SearchAliases: $"fix last command correct correction typo insert {corr.RuleFamily} {suggestedCmd}",
+                                Execute: () =>
+                                {
+                                    TerminalPaneRuntime? curTerm = _activeTerminalRuntime;
+                                    if (curTerm is null || !_services.SessionIntelligence.TryGetSnapshot(curTerm.SessionId, out SessionIntelligenceContextSnapshot? curSnap) || curSnap is null)
+                                    {
+                                        StatusText.Text = "Correction blocked: active terminal context unavailable.";
+                                        return;
+                                    }
+                                    CommandCorrectionContextValidation check = CommandCorrectionEngine.ValidateCorrectionContext(
+                                        capturedCorr,
+                                        curSnap.SessionId,
+                                        curSnap.WorkspaceId,
+                                        curSnap.ContextGeneration,
+                                        curSnap.TerminalCwd);
+                                    if (!check.IsValid)
+                                    {
+                                        StatusText.Text = check.Reason;
+                                        return;
+                                    }
+                                    TrySafeInsertIntoActiveShell(suggestedCmd, contextKind: "VerifiedCommandCorrection");
+                                }));
+                            failureItems.Add(new CommandPaletteItem(
+                                Category: "FIX LAST COMMAND",
+                                Label: $"Copy fix: {suggestedCmd}",
+                                Shortcut: "COPY",
+                                SearchAliases: $"fix last command copy correction clipboard {corr.RuleFamily} {suggestedCmd}",
+                                Execute: () =>
+                                {
+                                    try
+                                    {
+                                        Clipboard.SetText(suggestedCmd);
+                                        StatusText.Text = $"Copied verified correction to clipboard: {suggestedCmd}";
+                                    }
+                                    catch { }
+                                }));
+                        }
+                    }
+                }
                 foreach (RecoveryRecommendation rec in latestFailure.Recommendations.Take(4))
                 {
                     if (rec.Risk == CommandRiskLevel.Destructive)

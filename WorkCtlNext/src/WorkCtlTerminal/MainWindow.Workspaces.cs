@@ -630,7 +630,9 @@ public partial class MainWindow
                 ProjectRoot: mapping.OwningProjectRoot,
                 WorkspaceFacts: snap.WorkspaceFacts,
                 RuntimeBinding: snap.RuntimeBinding,
-                ProjectMapping: mapping);
+                ProjectMapping: mapping,
+                ObservedCommandText: sig.SafeCommandHint,
+                ShellKind: snap.ShellKind);
 
             CommandOutcomeAssessment assessment = _services.SharedIntelligence.AssessCommandOutcome(input);
             _services.SessionIntelligence.RecordSessionOutcome(sessionId, assessment, allowMatchedStartContext: hasStartCtx);
@@ -658,7 +660,8 @@ public partial class MainWindow
             nativeIntelScript = PowerShellIntegrationScripts.BuildCombinedSessionIntelligenceScript(
                 _effectiveSettings.Intelligence,
                 cliExe,
-                isPowerShell7: profile == TerminalShellProfile.PowerShell);
+                isPowerShell7: profile == TerminalShellProfile.PowerShell,
+                highContrast: IsEffectiveHighContrast(_effectiveSettings.Appearance));
         }
 
         var session = ConPtyTerminalSession.Start(

@@ -129,7 +129,9 @@ public sealed record CommandOutcomeClassificationInput(
     string? FailedRequirement = null,
     string? EvidenceRef = null,
     bool UtavoProviderAvailable = true,
-    bool UlvoProviderAvailable = true);
+    bool UlvoProviderAvailable = true,
+    string? ObservedCommandText = null,
+    CompletionShellKind ShellKind = CompletionShellKind.PowerShell7);
 
 /// <summary>
 /// Context-bound, grounded, safety-classified recovery recommendation.
@@ -150,7 +152,8 @@ public sealed record RecoveryRecommendation(
 public sealed record CommandOutcomeAssessment(
     CommandOutcomeRecord Outcome,
     string ClassificationReason,
-    IReadOnlyList<RecoveryRecommendation> Recommendations);
+    IReadOnlyList<RecoveryRecommendation> Recommendations,
+    IReadOnlyList<CommandCorrectionCandidate>? Corrections = null);
 
 /// <summary>
 /// Deterministic, bounded, zero-LLM command error classifier and contextual recovery advisor (R7.3B).
@@ -403,7 +406,8 @@ public static partial class CommandOutcomeIntelligence
             EvidenceRef: input.EvidenceRef);
 
         IReadOnlyList<RecoveryRecommendation> recs = BuildRecommendations(failedOutcome, input, missingTarget);
-        return new CommandOutcomeAssessment(failedOutcome, reason, recs);
+        IReadOnlyList<CommandCorrectionCandidate> corrections = CommandCorrectionEngine.GenerateCorrections(input, failedOutcome);
+        return new CommandOutcomeAssessment(failedOutcome, reason, recs, corrections);
     }
 
     private static (

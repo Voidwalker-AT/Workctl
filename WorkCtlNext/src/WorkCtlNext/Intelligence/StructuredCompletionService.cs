@@ -191,12 +191,17 @@ public sealed class StructuredCompletionService
 
         // Also capture all flags already present anywhere on the line (excluding the active token being edited)
         // so duplicate non-repeatable flags and mutually exclusive groups are respected even with cursor in the middle.
+        CommandToolSpec? resolvedRootTool = precedingTokens.Count > 0 && request.EnableCommandKnowledge
+            ? CommandKnowledgeCatalog.FindTool(precedingTokens[0], request.RuntimeToolOverrides)
+            : null;
+        bool allowSlashFlags = request.Shell == CompletionShellKind.Cmd || ToolUsesSlashSwitches(resolvedRootTool);
+
         var existingFlags = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         for (int i = 0; i < tokens.Count; i++)
         {
             if (i == activeIndex) continue;
             string t = tokens[i].UnquotedText;
-            if (t.StartsWith('-') || (request.Shell == CompletionShellKind.Cmd && t.StartsWith('/')))
+            if (t.StartsWith('-') || (allowSlashFlags && t.StartsWith('/')))
                 existingFlags.Add(t);
         }
 
@@ -444,13 +449,15 @@ public sealed class StructuredCompletionService
         if (tool is not null && tool.Availability is CommandAvailabilityState.Unavailable or CommandAvailabilityState.Unsupported)
             return;
 
+        bool allowSlashFlags = request.Shell == CompletionShellKind.Cmd || ToolUsesSlashSwitches(tool);
+
         // Extract non-flag subcommand path tokens after the root tool.
         List<string> subTokens = [];
         string? awaitingOptionValueFor = null;
         for (int i = 1; i < precedingTokens.Count; i++)
         {
             string tok = precedingTokens[i];
-            if (tok.StartsWith('-') || (request.Shell == CompletionShellKind.Cmd && tok.StartsWith('/')))
+            if (tok.StartsWith('-') || (allowSlashFlags && tok.StartsWith('/')))
             {
                 awaitingOptionValueFor = tok;
             }
@@ -465,7 +472,7 @@ public sealed class StructuredCompletionService
             }
         }
 
-        // Case 1: Previous token is an option expecting a specific value (e.g., --color <val>, --project <id>, --cwd <dir>).
+        // Case 1: Previous token is an option expecting a specific value (e.g., --color <val>, --project <id>, --cwd <dir>, shutdown /t <sec>).
         if (tool is not null && awaitingOptionValueFor is not null)
         {
             CommandOptionSpec? optSpec = FindOptionSpec(tool, subTokens, awaitingOptionValueFor);
@@ -476,7 +483,7 @@ public sealed class StructuredCompletionService
             }
         }
 
-        bool typingFlag = prefix.StartsWith('-') || (request.Shell == CompletionShellKind.Cmd && prefix.StartsWith('/'));
+        bool typingFlag = prefix.StartsWith('-') || (allowSlashFlags && prefix.StartsWith('/'));
 
         // Case 2: Tool subcommands & options from unified CommandKnowledgeCatalog
         if (tool is not null)
@@ -560,6 +567,12 @@ public sealed class StructuredCompletionService
                     else if (argKind is "path" or "directory" or "file")
                         CollectFilesystemCandidates(tool.ToolId, prefix, replaceStart, replaceLen, directoriesOnly: argKind == "directory", request, output);
                 }
+                else if (exactSub is null &&
+                         (string.Equals(tool.ToolId, "Get-ChildItem", StringComparison.OrdinalIgnoreCase) ||
+                          string.Equals(tool.ToolId, "Get-Content", StringComparison.OrdinalIgnoreCase)))
+                {
+                    CollectFilesystemCandidates(tool.ToolId, prefix, replaceStart, replaceLen, directoriesOnly: false, request, output);
+                }
             }
 
             // Collect applicable options (subcommand options + global options) with duplicate & mutual-exclusion guards.
@@ -567,13 +580,19 @@ public sealed class StructuredCompletionService
                 ? exactSub.Options.Concat(tool.GlobalOptions)
                 : tool.GlobalOptions;
 
-            // Compute already-satisfied mutually exclusive groups.
+            // Compute already-satisfied mutually exclusive groups and active incompatibility set.
             var usedMutexGroups = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var blockedByExisting = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             foreach (CommandOptionSpec opt in allOptions)
             {
-                if (string.IsNullOrWhiteSpace(opt.MutuallyExclusiveGroup)) continue;
-                if (IsOptionAlreadyUsed(opt, existingFlags))
+                if (!IsOptionAlreadyUsed(opt, existingFlags)) continue;
+                if (!string.IsNullOrWhiteSpace(opt.MutuallyExclusiveGroup))
                     usedMutexGroups.Add(opt.MutuallyExclusiveGroup!);
+                if (opt.IncompatibleWith is not null)
+                {
+                    foreach (string inc in opt.IncompatibleWith)
+                        blockedByExisting.Add(inc);
+                }
             }
 
             foreach (CommandOptionSpec opt in allOptions)
@@ -583,6 +602,12 @@ public sealed class StructuredCompletionService
                 if (!opt.Repeatable && IsOptionAlreadyUsed(opt, existingFlags))
                     continue;
                 if (!string.IsNullOrWhiteSpace(opt.MutuallyExclusiveGroup) && usedMutexGroups.Contains(opt.MutuallyExclusiveGroup!))
+                    continue;
+                if (blockedByExisting.Contains(opt.Name))
+                    continue;
+                if (opt.IncompatibleWith is not null && opt.IncompatibleWith.Any(existingFlags.Contains))
+                    continue;
+                if (opt.RequiresAnyOf is { Count: > 0 } && !opt.RequiresAnyOf.Any(existingFlags.Contains))
                     continue;
 
                 if (!typingFlag && !string.IsNullOrEmpty(prefix))
@@ -1398,6 +1423,26 @@ public sealed class StructuredCompletionService
             LearningBoost: Math.Round(enableContextualRanking ? learningBoost : 0.0, 2),
             RiskAdjustment: Math.Round(riskAdj, 2),
             AvailabilityAdjustment: Math.Round(availAdj, 2));
+    }
+
+    private static bool ToolUsesSlashSwitches(CommandToolSpec? tool)
+    {
+        if (tool is null)
+            return false;
+        foreach (CommandOptionSpec opt in tool.GlobalOptions)
+        {
+            if (opt.Name.StartsWith('/'))
+                return true;
+        }
+        foreach (CommandSubcommandSpec sub in tool.Subcommands)
+        {
+            foreach (CommandOptionSpec opt in sub.Options)
+            {
+                if (opt.Name.StartsWith('/'))
+                    return true;
+            }
+        }
+        return false;
     }
 
     private static CommandSubcommandSpec? FindExactSubcommand(CommandToolSpec tool, List<string> subTokens)

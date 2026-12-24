@@ -18,11 +18,14 @@ public sealed class TerminalCanvasControl : FrameworkElement
 {
     private Typeface _regularTypeface = new(new FontFamily("Cascadia Mono, Consolas, Courier New"), FontStyles.Normal, FontWeights.Normal, FontStretches.Normal);
     private Typeface _boldTypeface = new(new FontFamily("Cascadia Mono, Consolas, Courier New"), FontStyles.Normal, FontWeights.Bold, FontStretches.Normal);
+    private Typeface _italicTypeface = new(new FontFamily("Cascadia Mono, Consolas, Courier New"), FontStyles.Italic, FontWeights.Normal, FontStretches.Normal);
+    private Typeface _boldItalicTypeface = new(new FontFamily("Cascadia Mono, Consolas, Courier New"), FontStyles.Italic, FontWeights.Bold, FontStretches.Normal);
     private double _fontSizeDip = 14.0;
     private double _defaultFontSizeDip = 14.0;
     private double _lineSpacingMultiplier = 1.0;
     private string _cursorShape = "Underline";
     private uint _canvasBgRgb = VtTerminalBuffer.DefaultBg;
+    private bool _highContrast;
 
     private const int MaxBrushCacheEntries = 512;
     private readonly Dictionary<uint, SolidColorBrush> _brushCache = new();
@@ -331,10 +334,13 @@ public sealed class TerminalCanvasControl : FrameworkElement
         var family = new FontFamily(string.IsNullOrWhiteSpace(fontFamily) ? "Cascadia Mono, Consolas, Courier New" : fontFamily);
         _regularTypeface = new Typeface(family, FontStyles.Normal, FontWeights.Normal, FontStretches.Normal);
         _boldTypeface = new Typeface(family, FontStyles.Normal, FontWeights.Bold, FontStretches.Normal);
+        _italicTypeface = new Typeface(family, FontStyles.Italic, FontWeights.Normal, FontStretches.Normal);
+        _boldItalicTypeface = new Typeface(family, FontStyles.Italic, FontWeights.Bold, FontStretches.Normal);
         _defaultFontSizeDip = Math.Clamp(fontSizeDip, 10.0, 26.0);
         _fontSizeDip = _defaultFontSizeDip;
         _lineSpacingMultiplier = Math.Clamp(lineSpacingMultiplier, 1.0, 1.6);
         _cursorShape = string.IsNullOrWhiteSpace(cursorShape) ? "Underline" : cursorShape;
+        _highContrast = highContrast;
         _canvasBgRgb = highContrast ? 0x000000u : VtTerminalBuffer.DefaultBg;
 
         _selectionBrush = highContrast
@@ -1283,13 +1289,16 @@ public sealed class TerminalCanvasControl : FrameworkElement
                 while (runEnd < cols &&
                        grid[r, runEnd].ForegroundRgb == first.ForegroundRgb &&
                        grid[r, runEnd].BackgroundRgb == first.BackgroundRgb &&
-                       grid[r, runEnd].Bold == first.Bold)
+                       grid[r, runEnd].Bold == first.Bold &&
+                       grid[r, runEnd].Faint == first.Faint &&
+                       grid[r, runEnd].Italic == first.Italic)
                 {
                     runEnd++;
                 }
 
                 double x = padX + c * _cellWidth;
                 int runLen = runEnd - c;
+                uint effectiveBgRgb = first.BackgroundRgb == VtTerminalBuffer.DefaultBg ? _canvasBgRgb : first.BackgroundRgb;
                 if (first.BackgroundRgb != VtTerminalBuffer.DefaultBg)
                 {
                     dc.DrawRectangle(GetBrush(first.BackgroundRgb), null, new Rect(x, y, runLen * _cellWidth, _cellHeight));
@@ -1306,13 +1315,21 @@ public sealed class TerminalCanvasControl : FrameworkElement
 
                 if (anyNonSpace)
                 {
+                    Typeface runTypeface = (first.Bold, first.Italic) switch
+                    {
+                        (true, true) => _boldItalicTypeface,
+                        (true, false) => _boldTypeface,
+                        (false, true) => _italicTypeface,
+                        _ => _regularTypeface
+                    };
+                    uint effectiveFgRgb = ResolveEffectiveForegroundRgb(first.ForegroundRgb, effectiveBgRgb, first.Faint, _highContrast);
                     var ft = new FormattedText(
                         sb.ToString(),
                         CultureInfo.InvariantCulture,
                         FlowDirection.LeftToRight,
-                        first.Bold ? _boldTypeface : _regularTypeface,
+                        runTypeface,
                         _fontSizeDip,
-                        GetBrush(first.ForegroundRgb),
+                        GetBrush(effectiveFgRgb),
                         dpi);
                     dc.DrawText(ft, new Point(x, y));
                 }
@@ -1357,6 +1374,30 @@ public sealed class TerminalCanvasControl : FrameworkElement
             dpi);
         _cellWidth = Math.Max(6.0, ft.WidthIncludingTrailingWhitespace);
         _cellHeight = Math.Max(14.0, Math.Ceiling(ft.Height * _lineSpacingMultiplier));
+    }
+
+    /// <summary>
+    /// Computes the rendered RGB color for a terminal cell, applying WCAG-readable dimming
+    /// for SGR 2 (Faint/Dim) cells so inline ghost-text predictions remain visually distinct
+    /// from typed input in both Quiet Graphite and High Contrast themes.
+    /// </summary>
+    public static uint ResolveEffectiveForegroundRgb(uint fgRgb, uint bgRgb, bool faint, bool highContrast)
+    {
+        if (!faint)
+            return fgRgb;
+
+        double factor = highContrast ? 0.68 : 0.48;
+        int fgR = (int)((fgRgb >> 16) & 0xFF);
+        int fgG = (int)((fgRgb >> 8) & 0xFF);
+        int fgB = (int)(fgRgb & 0xFF);
+        int bgR = (int)((bgRgb >> 16) & 0xFF);
+        int bgG = (int)((bgRgb >> 8) & 0xFF);
+        int bgB = (int)(bgRgb & 0xFF);
+
+        int r = Math.Clamp((int)Math.Round(bgR + (fgR - bgR) * factor), 0, 255);
+        int g = Math.Clamp((int)Math.Round(bgG + (fgG - bgG) * factor), 0, 255);
+        int b = Math.Clamp((int)Math.Round(bgB + (fgB - bgB) * factor), 0, 255);
+        return ((uint)r << 16) | ((uint)g << 8) | (uint)b;
     }
 
     private SolidColorBrush GetBrush(uint rgb)
