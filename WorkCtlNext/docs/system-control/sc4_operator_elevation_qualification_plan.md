@@ -1,39 +1,59 @@
-# WorkCtl R8.3 SC.4 / SC.4.1 ? Operator-Supervised Live UAC Qualification Plan
+# WorkCtl R8.3 SC.4 — Operator-Supervised Elevation Qualification Runbook
 
-> **HARD STOP NOTICE:** This plan MUST ONLY be executed manually by the workstation operator with explicit UAC consent. Never run this plan unattended.
+**Status:** Executable Operator Qualification Procedure (Operator-Gate Implementation Closure Complete; Live UAC / Live SCM Qualification Pending Explicit Operator Execution)  
+**Scope:** Strictly restricted to the dedicated standalone disposable Windows service `QualDisposableTestSvc` (`QualDisposableTestSvc.exe`, `WIN32_OWN_PROCESS`).  
+**Prohibited:** Never use `svchost.exe`, real Windows services, Windows Defender, Windows Sudo, Scoop, or installed `WorkCtl 1.0.0-rc.3` during qualification.
 
-## 1. Prerequisites
-- Deploy `WorkCtl.ElevationBroker.exe` and its companion runtime files (`*.dll`, `*.deps.json`, `*.runtimeconfig.json`) into a protected `Program Files` directory owned by `Administrators` / `SYSTEM` / `TrustedInstaller` with no standard-user write ACLs and zero reparse points in the ancestor chain.
-- Verify `workctl elevate doctor --json` reports `trustTier = "OPERATOR_QUALIFICATION_PENDING"` (or `PROTECTED_DEPLOYMENT_VERIFIED`) and matches the sealed `CanonicalExecutableSha256`.
-- Verify protocol constants match source of truth (`ElevationBrokerModels.cs`):
-  - `ProtocolVersion = "1.0"`
-  - `MaxFrameBytes = 32768`
-  - `MaxJsonDepth = 8`
-  - `MaxRequestLifetimeSeconds = 120`
-  - `DefaultPollBudgetMs = 15000`
+## 1. Prerequisites (Administrator Setup — Executed Manually by Operator)
 
-## 2. Create a Non-Protected Disposable Test Service
-> **CRITICAL:** Do NOT name the disposable service with a `WorkCtl*` prefix, because `ServiceProtectionPolicy` permanently blocks all `WorkCtl*` service names. Use a neutral name such as **`QualDisposableTestSvc`**.
+1. **Deploy Verified Protected Broker Tree (Admin-Owned, Non-Admin Read-Only, Zero Reparse Points):**
+   - Copy the frozen `WorkCtl.ElevationBroker` directory to `C:\Program Files\WorkCtl\ElevationBroker\`.
+   - Copy the frozen `QualDisposableTestSvc` directory to `C:\Program Files\WorkCtl\Qualification\`.
+   - Verify owner is `BUILTIN\Administrators` or `NT AUTHORITY\SYSTEM`, and remove any non-admin write/delete/ACL-modify rights (`icacls "C:\Program Files\WorkCtl" /inheritance:r /grant:r "SYSTEM:(OI)(CI)F" "Administrators:(OI)(CI)F" "Users:(OI)(CI)RX"`).
+   - Confirm self-check passes from protected location:
+     ```powershell
+     "C:\Program Files\WorkCtl\ElevationBroker\WorkCtl.ElevationBroker.exe" --self-check
+     "C:\Program Files\WorkCtl\Qualification\QualDisposableTestSvc.exe" --self-check
+     ```
+     Verify `realElevationAllowed: true`, `trustState: "PROTECTED_SYSTEM_DEPLOYMENT"`, and `protectedNonceStorePath: "C:\\ProgramData\\WorkCtl\\ElevationBroker\\broker_nonces.json"`.
 
-From an explicitly elevated operator terminal:
-```powershell
-sc.exe create QualDisposableTestSvc binPath= "C:\Windows\System32\svchost.exe -k LocalService" start= demand DisplayName= "Qualification Disposable Test Service"
-sc.exe query QualDisposableTestSvc
-```
+2. **Initialize Protected Nonce Storage Directory (`%ProgramData%`):**
+   ```powershell
+   New-Item -ItemType Directory -Force -Path "C:\ProgramData\WorkCtl\ElevationBroker" | Out-Null
+   icacls "C:\ProgramData\WorkCtl\ElevationBroker" /inheritance:r /grant:r "SYSTEM:(OI)(CI)F" "Administrators:(OI)(CI)F"
+   ```
+   Standard users MUST NOT have write, delete, or ACL-modify access to `C:\ProgramData\WorkCtl\ElevationBroker`.
 
-## 3. Supervised Qualification Checks (Manual UAC Approval)
-1. **Standard-user preview & dry-run (no UAC):**
-   - `workctl svc dependencies QualDisposableTestSvc --json`
-   - `workctl svc start QualDisposableTestSvc --dry-run --json`
-2. **Protected service refusal (no UAC):**
-   - `workctl svc stop WinDefend --execute --json` -> MUST return `BLOCKED` without launching broker or UAC.
-3. **Interactive elevated-side confirmation denial:**
-   - Trigger scoped broker for `QualDisposableTestSvc` and deny confirmation -> MUST return `ELEVATED_CONFIRMATION_REQUIRED` / denied with zero native dispatch.
-4. **Interactive elevated-side confirmation approval:**
-   - Approve single-use operation -> verify broker exits cleanly (`zero lingering WorkCtl.ElevationBroker.exe`), nonce is recorded in `BrokerNonceStore` (SHA-256 hash only), and replay of the same nonce is rejected (`REPLAY_DETECTED`).
+3. **Register Dedicated Disposable Service (`WIN32_OWN_PROCESS`, Manual Start, Zero Side Effects):**
+   > Note: Do NOT include `"WorkCtl"` in `DisplayName` so the protected `'WorkCtl'` service-family guard remains intact.
+   ```powershell
+   sc.exe create QualDisposableTestSvc binPath= "\"C:\Program Files\WorkCtl\Qualification\QualDisposableTestSvc.exe\"" start= demand type= own DisplayName= "Disposable Qualification Test Service"
+   sc.exe qc QualDisposableTestSvc
+   sc.exe query QualDisposableTestSvc
+   ```
 
-## 4. Mandatory Cleanup
+## 2. Supervised Operator Qualification Sequence
+
+1. **Standard-User Read-Only & Dry-Run Checks (0 UAC):**
+   - `workctl-next.exe svc dependencies QualDisposableTestSvc --json`
+   - `workctl-next.exe svc start QualDisposableTestSvc --dry-run --json`
+2. **Protected & Production-Blocked Refusal Checks (0 UAC):**
+   - Default `ProductionBlocked` mode refuses real elevation (`BROKER_REAL_ELEVATION_BLOCKED`) without triggering UAC.
+   - Protected services (e.g., `WinDefend`, `EventLog`, launch-protected PPL services, shared-host `WIN32_SHARE_PROCESS` services) are refused (`BLOCKED`) without triggering UAC.
+3. **Restricted Qualification Mode (`BrokerExecutionMode.RestrictedQualification`, `--qualification-mode --interactive-confirm`):**
+   - **UAC Cancel Control:** Cancel the Windows UAC prompt -> verify `CANCELLED_BEFORE_AUTHORIZATION`, zero broker process left running.
+   - **Elevated Confirmation Deny Control:** Approve UAC, then click **No** (default) in the elevated `Win32TrustedElevatedConfirmationProvider` dialog -> verify `BLOCKED` (`ELEVATED_CONFIRMATION_DENIED`), zero SCM mutation, broker exits cleanly.
+   - **Elevated Confirmation Approve Control (Start / Stop / Restart):** Approve UAC, inspect the broker-authoritative live metadata (`ServiceName`, `BinaryPath`, `ServiceAccount`, `LaunchProtectionStatus`, `RequestId`, `ExpiresAtUtc`), click **Yes** -> verify `VERIFIED_DESIRED_STATE`, `ExitVerified=true`, zero lingering `WorkCtl.ElevationBroker.exe`, and hashed nonce recorded in `C:\ProgramData\WorkCtl\ElevationBroker\broker_nonces.json`.
+   - **Cross-Launch Replay Control:** Attempt to replay the same nonce -> verify `BLOCKED` (`NONCE_REPLAY_DETECTED`).
+
+## 3. Mandatory Cleanup & Recovery
+
 ```powershell
 sc.exe stop QualDisposableTestSvc
 sc.exe delete QualDisposableTestSvc
+Remove-Item -Recurse -Force "C:\ProgramData\WorkCtl\ElevationBroker" -ErrorAction SilentlyContinue
+Remove-Item -Recurse -Force "C:\Program Files\WorkCtl\Qualification" -ErrorAction SilentlyContinue
+Remove-Item -Recurse -Force "C:\Program Files\WorkCtl\ElevationBroker" -ErrorAction SilentlyContinue
+Get-Process WorkCtl.ElevationBroker, QualDisposableTestSvc -ErrorAction SilentlyContinue
 ```
+Verify `sc.exe query QualDisposableTestSvc` returns `1060` (does not exist) and zero lingering processes remain.

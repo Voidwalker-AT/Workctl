@@ -1,4 +1,4 @@
-﻿using System.Collections.Concurrent;
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Text.RegularExpressions;
 using WorkCtlNext.Providers;
@@ -290,8 +290,38 @@ public sealed class ScopedElevationBrokerEngine
             !string.Equals(live.ServiceType, request.ExpectedServiceType, StringComparison.OrdinalIgnoreCase))
             return Reject(request, "SERVICE_TYPE_CHANGED", $"Service type changed: expected '{request.ExpectedServiceType}', observed '{live.ServiceType}'.", sw, now, preState: live.CurrentState);
 
+        // GATE-08: Complete service identity & configuration binding
+        if (!string.IsNullOrWhiteSpace(request.ExpectedBinaryPath) &&
+            !string.Equals(live.BinaryPath, request.ExpectedBinaryPath, StringComparison.OrdinalIgnoreCase))
+            return Reject(request, "SERVICE_BINARY_PATH_CHANGED", $"Service executable path changed: expected '{request.ExpectedBinaryPath}', observed '{live.BinaryPath}'.", sw, now, preState: live.CurrentState);
+        if (!string.IsNullOrWhiteSpace(request.ExpectedServiceAccount) &&
+            !string.Equals(live.ServiceAccount, request.ExpectedServiceAccount, StringComparison.OrdinalIgnoreCase))
+            return Reject(request, "SERVICE_ACCOUNT_CHANGED", $"Service account changed: expected '{request.ExpectedServiceAccount}', observed '{live.ServiceAccount}'.", sw, now, preState: live.CurrentState);
+        if (!string.IsNullOrWhiteSpace(request.ExpectedLaunchProtectionStatus) &&
+            !string.Equals(live.LaunchProtectionStatus, request.ExpectedLaunchProtectionStatus, StringComparison.OrdinalIgnoreCase))
+            return Reject(request, "SERVICE_LAUNCH_PROTECTION_CHANGED", $"Service launch protection changed: expected '{request.ExpectedLaunchProtectionStatus}', observed '{live.LaunchProtectionStatus}'.", sw, now, preState: live.CurrentState);
+        if (!string.IsNullOrWhiteSpace(request.ExpectedConfigFingerprint) &&
+            !string.IsNullOrWhiteSpace(live.ConfigFingerprint) &&
+            !string.Equals(live.ConfigFingerprint, request.ExpectedConfigFingerprint, StringComparison.OrdinalIgnoreCase))
+            return Reject(request, "SERVICE_CONFIG_FINGERPRINT_CHANGED", "Service configuration fingerprint drifted from authorized snapshot.", sw, now, preState: live.CurrentState);
+
+        // GATE-03 / Sec 4 & 7: Exclusive verified disposable-service enforcement in QualificationMode
+        if (request.QualificationMode)
+        {
+            bool nameOk = string.Equals(live.CanonicalServiceName, BrokerProtocolConstants.QualificationServiceName, StringComparison.OrdinalIgnoreCase);
+            bool ownProcOk = string.Equals(live.ServiceType, "OWN_PROCESS", StringComparison.OrdinalIgnoreCase) || string.Equals(live.ServiceType, "WIN32_OWN_PROCESS", StringComparison.OrdinalIgnoreCase) || string.Equals(live.ServiceType, "Win32OwnProcess", StringComparison.OrdinalIgnoreCase);
+            bool exeOk = !string.IsNullOrWhiteSpace(live.BinaryPath) &&
+                         live.BinaryPath.Contains(BrokerProtocolConstants.QualificationServiceExeName, StringComparison.OrdinalIgnoreCase) &&
+                         !live.BinaryPath.Contains("svchost.exe", StringComparison.OrdinalIgnoreCase);
+            if (!nameOk || !ownProcOk || !exeOk)
+                return Reject(request, "QUALIFICATION_SCOPE_VIOLATION",
+                    $"Restricted qualification mode permits only verified standalone '{BrokerProtocolConstants.QualificationServiceName}' ({BrokerProtocolConstants.QualificationServiceExeName}); rejected '{live.CanonicalServiceName}' (type={live.ServiceType}, bin={live.BinaryPath ?? "UNKNOWN"}).",
+                    sw, now, preState: live.CurrentState);
+        }
+
+        // GATE-03: Authoritative launch-protection status & conservative shared-host rejection wired in production
         ServiceProtectionDecision policy = ServiceProtectionPolicy.Evaluate(
-            live, _operatorProtectedServices, launchProtectionStatus: null, rejectSharedHostProcess: false, explicitlyRegisteredDisposableServices: _explicitlyRegisteredDisposableServices);
+            live, _operatorProtectedServices, launchProtectionStatus: live.LaunchProtectionStatus, rejectSharedHostProcess: true, explicitlyRegisteredDisposableServices: _explicitlyRegisteredDisposableServices);
         if (!policy.Allowed)
             return Reject(request, policy.ReasonCode, policy.ReasonMessage, sw, now, preState: live.CurrentState);
 
@@ -349,8 +379,15 @@ public sealed class ScopedElevationBrokerEngine
         if (string.Equals(s.StartupType, "Disabled", StringComparison.OrdinalIgnoreCase))
             return "Service became Disabled after stop.";
 
+        if (!string.IsNullOrWhiteSpace(request.ExpectedBinaryPath) &&
+            !string.Equals(s.BinaryPath, request.ExpectedBinaryPath, StringComparison.OrdinalIgnoreCase))
+            return "Service binary path changed after stop before restart start.";
+        if (!string.IsNullOrWhiteSpace(request.ExpectedConfigFingerprint) &&
+            !string.IsNullOrWhiteSpace(s.ConfigFingerprint) &&
+            !string.Equals(s.ConfigFingerprint, request.ExpectedConfigFingerprint, StringComparison.OrdinalIgnoreCase))
+            return "Service configuration fingerprint changed after stop before restart start.";
         ServiceProtectionDecision pol = ServiceProtectionPolicy.Evaluate(
-            s, _operatorProtectedServices, launchProtectionStatus: null, rejectSharedHostProcess: false, explicitlyRegisteredDisposableServices: _explicitlyRegisteredDisposableServices);
+            s, _operatorProtectedServices, launchProtectionStatus: s.LaunchProtectionStatus, rejectSharedHostProcess: true, explicitlyRegisteredDisposableServices: _explicitlyRegisteredDisposableServices);
         if (!pol.Allowed)
             return $"Protection policy blocked start: {pol.ReasonCode}";
 

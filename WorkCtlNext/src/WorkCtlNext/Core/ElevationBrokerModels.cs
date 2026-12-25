@@ -12,6 +12,8 @@ public static class BrokerProtocolConstants
     public const int MaxReadWriteTimeoutMs = 10000;
     public const int DefaultPollBudgetMs = 15000;
     public static readonly string[] AllowedCapabilities = ["svc.start", "svc.stop", "svc.restart"];
+    public const string QualificationServiceName = "QualDisposableTestSvc";
+    public const string QualificationServiceExeName = "QualDisposableTestSvc.exe";
 }
 
 public static class ServiceMutationOutcomeStatus
@@ -55,7 +57,12 @@ public sealed record BrokerRequest(
     string Nonce,
     IReadOnlyList<string> ExpectedConsequences,
     long? CallerCreationTicks = null,
-    string? PipeInstanceId = null);
+    string? PipeInstanceId = null,
+    string? ExpectedBinaryPath = null,
+    string? ExpectedServiceAccount = null,
+    string? ExpectedLaunchProtectionStatus = null,
+    string? ExpectedConfigFingerprint = null,
+    bool QualificationMode = false);
 
 public sealed record ServiceStepOutcome(
     string StepName,

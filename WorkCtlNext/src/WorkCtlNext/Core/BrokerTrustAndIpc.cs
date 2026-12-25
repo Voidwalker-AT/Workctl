@@ -90,26 +90,15 @@ public static class BrokerTrustValidator
                     var dirInfo = new DirectoryInfo(dir);
                     DirectorySecurity sec = dirInfo.GetAccessControl(AccessControlSections.Access);
                     var rules = sec.GetAccessRules(includeExplicit: true, includeInherited: true, typeof(SecurityIdentifier));
-                    var usersSid = new SecurityIdentifier(WellKnownSidType.BuiltinUsersSid, null);
-                    var authUsersSid = new SecurityIdentifier(WellKnownSidType.AuthenticatedUserSid, null);
-                    var everyoneSid = new SecurityIdentifier(WellKnownSidType.WorldSid, null);
-                    string? currentUserSid = WindowsIdentity.GetCurrent().User?.Value;
-
                     bool anyNonAdminWrite = false;
                     foreach (FileSystemAccessRule rule in rules)
                     {
                         if (rule.AccessControlType != AccessControlType.Allow) continue;
-                        bool hasWrite = (rule.FileSystemRights & (FileSystemRights.Write | FileSystemRights.Modify | FileSystemRights.FullControl | FileSystemRights.WriteData | FileSystemRights.CreateFiles)) != 0;
-                        if (!hasWrite) continue;
-
-                        if (rule.IdentityReference is SecurityIdentifier sid)
+                        if (rule.IdentityReference is SecurityIdentifier sid &&
+                            BrokerDeploymentTrustHardening.IsAclWritableByNonAdminsForMaskAndSid(rule.FileSystemRights, sid))
                         {
-                            if (sid == usersSid || sid == authUsersSid || sid == everyoneSid ||
-                                (!string.IsNullOrEmpty(currentUserSid) && string.Equals(sid.Value, currentUserSid, StringComparison.OrdinalIgnoreCase)))
-                            {
-                                anyNonAdminWrite = true;
-                                break;
-                            }
+                            anyNonAdminWrite = true;
+                            break;
                         }
                     }
 
@@ -537,6 +526,57 @@ public static class BrokerDeploymentTrustHardening
         catch { return true; } // Fail closed
     }
 
+    public static bool HasReparsePointInPathChainPublic(string path) => HasReparsePointInPathChain(path);
+
+    public static bool IsTrustedAdminOwnerPublic(string path) =>
+        OperatingSystem.IsWindows() && IsTrustedAdminOwner(path);
+
+    public static bool IsPathWritableByNonAdminsPublic(string path)
+    {
+        if (!OperatingSystem.IsWindows()) return true;
+        try
+        {
+            System.Security.AccessControl.FileSystemSecurity acl = File.Exists(path)
+                ? new FileInfo(path).GetAccessControl()
+                : new DirectoryInfo(path).GetAccessControl();
+            return IsAclWritableByNonAdmins(acl);
+        }
+        catch { return true; }
+    }
+
+    [System.Runtime.Versioning.SupportedOSPlatform("windows")]
+    public static System.Security.AccessControl.FileSystemRights AtomicWriteOrAclRights =>
+        System.Security.AccessControl.FileSystemRights.WriteData |
+        System.Security.AccessControl.FileSystemRights.AppendData |
+        System.Security.AccessControl.FileSystemRights.WriteExtendedAttributes |
+        System.Security.AccessControl.FileSystemRights.WriteAttributes |
+        System.Security.AccessControl.FileSystemRights.Delete |
+        System.Security.AccessControl.FileSystemRights.DeleteSubdirectoriesAndFiles |
+        System.Security.AccessControl.FileSystemRights.ChangePermissions |
+        System.Security.AccessControl.FileSystemRights.TakeOwnership;
+
+    [System.Runtime.Versioning.SupportedOSPlatform("windows")]
+    public static bool IsTrustedAdministrativeSid(System.Security.Principal.SecurityIdentifier sid)
+    {
+        var admins = new System.Security.Principal.SecurityIdentifier(System.Security.Principal.WellKnownSidType.BuiltinAdministratorsSid, null);
+        var system = new System.Security.Principal.SecurityIdentifier(System.Security.Principal.WellKnownSidType.LocalSystemSid, null);
+        var creatorOwner = new System.Security.Principal.SecurityIdentifier(System.Security.Principal.WellKnownSidType.CreatorOwnerSid, null);
+        return sid == admins ||
+               sid == system ||
+               sid == creatorOwner ||
+               string.Equals(sid.Value, "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464", StringComparison.OrdinalIgnoreCase);
+    }
+
+    [System.Runtime.Versioning.SupportedOSPlatform("windows")]
+    public static bool IsAclWritableByNonAdminsForMaskAndSid(
+        System.Security.AccessControl.FileSystemRights rights,
+        System.Security.Principal.SecurityIdentifier sid)
+    {
+        if ((rights & AtomicWriteOrAclRights) == 0)
+            return false;
+        return !IsTrustedAdministrativeSid(sid);
+    }
+
     [System.Runtime.Versioning.SupportedOSPlatform("windows")]
     private static bool IsTrustedAdminOwner(string path)
     {
@@ -549,7 +589,6 @@ public static class BrokerDeploymentTrustHardening
             if (owner is null) return false;
             var admins = new System.Security.Principal.SecurityIdentifier(System.Security.Principal.WellKnownSidType.BuiltinAdministratorsSid, null);
             var system = new System.Security.Principal.SecurityIdentifier(System.Security.Principal.WellKnownSidType.LocalSystemSid, null);
-            // TrustedInstaller SID: S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464
             return owner == admins || owner == system ||
                    string.Equals(owner.Value, "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464", StringComparison.OrdinalIgnoreCase);
         }
@@ -559,28 +598,11 @@ public static class BrokerDeploymentTrustHardening
     [System.Runtime.Versioning.SupportedOSPlatform("windows")]
     private static bool IsAclWritableByNonAdmins(System.Security.AccessControl.FileSystemSecurity acl)
     {
-        var blockedSids = new[]
-        {
-            new System.Security.Principal.SecurityIdentifier(System.Security.Principal.WellKnownSidType.BuiltinUsersSid, null),
-            new System.Security.Principal.SecurityIdentifier(System.Security.Principal.WellKnownSidType.AuthenticatedUserSid, null),
-            new System.Security.Principal.SecurityIdentifier(System.Security.Principal.WellKnownSidType.WorldSid, null),
-            new System.Security.Principal.SecurityIdentifier(System.Security.Principal.WellKnownSidType.InteractiveSid, null),
-        };
-        var writeMask =
-            System.Security.AccessControl.FileSystemRights.Write |
-            System.Security.AccessControl.FileSystemRights.WriteData |
-            System.Security.AccessControl.FileSystemRights.AppendData |
-            System.Security.AccessControl.FileSystemRights.CreateFiles |
-            System.Security.AccessControl.FileSystemRights.Modify |
-            System.Security.AccessControl.FileSystemRights.FullControl |
-            System.Security.AccessControl.FileSystemRights.TakeOwnership |
-            System.Security.AccessControl.FileSystemRights.ChangePermissions;
-
         foreach (System.Security.AccessControl.FileSystemAccessRule rule in acl.GetAccessRules(true, true, typeof(System.Security.Principal.SecurityIdentifier)))
         {
             if (rule.AccessControlType != System.Security.AccessControl.AccessControlType.Allow) continue;
-            if ((rule.FileSystemRights & writeMask) == 0) continue;
-            if (rule.IdentityReference is System.Security.Principal.SecurityIdentifier sid && blockedSids.Contains(sid))
+            if (rule.IdentityReference is System.Security.Principal.SecurityIdentifier sid &&
+                IsAclWritableByNonAdminsForMaskAndSid(rule.FileSystemRights, sid))
                 return true;
         }
         return false;
@@ -592,7 +614,7 @@ public static class BrokerDeploymentTrustHardening
         try
         {
             var dir = new DirectoryInfo(startDir);
-            while (dir is not null && dir.Parent is not null) // stop above drive root
+            while (dir is not null && dir.Parent is not null)
             {
                 if (!dir.Exists) return false;
                 if (IsAclWritableByNonAdmins(dir.GetAccessControl()))
@@ -609,7 +631,18 @@ public static class BrokerDeploymentTrustHardening
     {
         try
         {
-            foreach (string file in Directory.EnumerateFiles(brokerDir))
+            foreach (string sub in Directory.EnumerateDirectories(brokerDir, "*", SearchOption.AllDirectories))
+            {
+                if ((File.GetAttributes(sub) & FileAttributes.ReparsePoint) != 0)
+                {
+                    reparseAbsent = false;
+                    return false;
+                }
+                if (!IsTrustedAdminOwner(sub) || IsAclWritableByNonAdmins(new DirectoryInfo(sub).GetAccessControl()))
+                    return false;
+            }
+
+            foreach (string file in Directory.EnumerateFiles(brokerDir, "*", SearchOption.AllDirectories))
             {
                 string lower = file.ToLowerInvariant();
                 if (!DependencyExtensions.Any(ext => lower.EndsWith(ext, StringComparison.Ordinal)))
@@ -619,67 +652,11 @@ public static class BrokerDeploymentTrustHardening
                     reparseAbsent = false;
                     return false;
                 }
-                if (IsAclWritableByNonAdmins(new FileInfo(file).GetAccessControl()))
+                if (!IsTrustedAdminOwner(file) || IsAclWritableByNonAdmins(new FileInfo(file).GetAccessControl()))
                     return false;
             }
             return true;
         }
         catch { return false; }
-    }
-}
-
-public sealed record BrokerLaunchOutcome(
-    bool Launched,
-    int? BrokerPid,
-    long? BrokerCreationTicks,
-    string StatusCode,
-    string Detail,
-    BrokerResponse? Response = null);
-
-/// <summary>
-/// Production scoped broker launch & IPC transport abstraction (SC41-09, Sec 6).
-/// Real UAC elevation remains operator-gated; controlled non-elevated seams qualify the exact pipeline.
-/// </summary>
-public interface IScopedBrokerLauncher
-{
-    Task<BrokerLaunchOutcome> LaunchAndExecuteAsync(
-        string brokerExecutablePath,
-        BrokerRequest request,
-        CancellationToken ct);
-}
-
-public sealed class OperatorGatedScopedBrokerLauncher : IScopedBrokerLauncher
-{
-    private readonly bool _allowRealUacLaunch;
-
-    public OperatorGatedScopedBrokerLauncher(bool allowRealUacLaunch = false)
-    {
-        _allowRealUacLaunch = allowRealUacLaunch;
-    }
-
-    public Task<BrokerLaunchOutcome> LaunchAndExecuteAsync(
-        string brokerExecutablePath,
-        BrokerRequest request,
-        CancellationToken ct)
-    {
-        BrokerTrustAssessment trust = BrokerDeploymentTrustHardening.AssessBrokerDeploymentStrict(
-            brokerExecutablePath, operatorQualificationComplete: _allowRealUacLaunch);
-        if (!trust.IsTrustedForRealElevation || !_allowRealUacLaunch)
-        {
-            return Task.FromResult(new BrokerLaunchOutcome(
-                Launched: false,
-                BrokerPid: null,
-                BrokerCreationTicks: null,
-                StatusCode: ServiceMutationOutcomeStatus.BrokerRealElevationBlocked,
-                Detail: trust.UntrustedLocationReason ?? "Real UAC elevation is operator-gated and blocked in unqualified deployment."));
-        }
-
-        // Native ShellExecuteExW("runas") path is only reachable after explicit operator-supervised deployment qualification.
-        return Task.FromResult(new BrokerLaunchOutcome(
-            Launched: false,
-            BrokerPid: null,
-            BrokerCreationTicks: null,
-            StatusCode: BrokerTrustState.OperatorQualificationPending,
-            Detail: "Operator-supervised UAC qualification required before live runas dispatch."));
     }
 }

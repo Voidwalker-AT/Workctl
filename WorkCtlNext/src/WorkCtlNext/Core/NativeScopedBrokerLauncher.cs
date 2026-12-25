@@ -1,0 +1,536 @@
+using System.ComponentModel;
+using System.Diagnostics;
+using System.IO.Pipes;
+using System.Runtime.InteropServices;
+using System.Text.Json;
+using WorkCtlNext.Providers;
+
+namespace WorkCtlNext.Core;
+
+/// <summary>
+/// Execution posture for NativeScopedBrokerLauncher.
+/// ProductionBlocked keeps ordinary privileged execution fail-closed (no UAC).
+/// RestrictedQualification permits elevated launch ONLY for the dedicated disposable qualification service
+/// from a verified protected deployment.
+/// ControlledNonElevatedTest permits real child-process + real Named Pipe IPC qualification without UAC
+/// against an isolated in-memory mock service backend.
+/// </summary>
+public enum BrokerExecutionMode
+{
+    ProductionBlocked = 0,
+    RestrictedQualification = 1,
+    ControlledNonElevatedTest = 2
+}
+
+public sealed record BrokerLaunchOutcome(
+    bool Launched,
+    int? BrokerPid,
+    long? BrokerCreationTicks,
+    string StatusCode,
+    string Message,
+    BrokerResponse? Response,
+    bool ExitVerified = false,
+    int? BrokerExitCode = null)
+{
+    public string Status => StatusCode;
+}
+
+public sealed record BrokerSpawnedProcess(
+    int ProcessId,
+    long CreationTimeUtcTicks,
+    Func<int, CancellationToken, Task<(bool Exited, int? ExitCode)>> WaitForExitAsync,
+    Func<bool> CheckHasExited,
+    Action DisposeHandle);
+
+public sealed record BrokerSpawnResult(
+    bool Success,
+    BrokerSpawnedProcess? Process,
+    string? ErrorStatus,
+    string? ErrorMessage);
+
+public interface IBrokerProcessSpawner
+{
+    BrokerSpawnResult Spawn(string brokerExecutablePath, string arguments, bool elevateViaRunAs);
+}
+
+public interface IScopedBrokerLauncher
+{
+    Task<BrokerLaunchOutcome> LaunchAndExecuteAsync(
+        string brokerExecutablePath,
+        BrokerRequest request,
+        CancellationToken ct = default,
+        BrokerProcessLifecycleCoordinator? lifecycle = null,
+        string runId = "sc4-exec");
+}
+
+/// <summary>
+/// Native Win32 ShellExecuteExW(runas) spawner for RestrictedQualification mode,
+/// and non-elevated Process.Start spawner for ControlledNonElevatedTest mode.
+/// </summary>
+public sealed class NativeWin32BrokerProcessSpawner : IBrokerProcessSpawner
+{
+    private const uint SEE_MASK_NOCLOSEPROCESS = 0x00000040;
+    private const uint SEE_MASK_NOASYNC = 0x00000100;
+    private const int SW_SHOWNORMAL = 1;
+    private const int ERROR_CANCELLED = 1223;
+    private const uint WAIT_OBJECT_0 = 0x00000000;
+    private const uint STILL_ACTIVE = 259;
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct SHELLEXECUTEINFOW
+    {
+        public int cbSize;
+        public uint fMask;
+        public nint hwnd;
+        [MarshalAs(UnmanagedType.LPWStr)] public string? lpVerb;
+        [MarshalAs(UnmanagedType.LPWStr)] public string? lpFile;
+        [MarshalAs(UnmanagedType.LPWStr)] public string? lpParameters;
+        [MarshalAs(UnmanagedType.LPWStr)] public string? lpDirectory;
+        public int nShow;
+        public nint hInstApp;
+        public nint lpIDList;
+        [MarshalAs(UnmanagedType.LPWStr)] public string? lpClass;
+        public nint hkeyClass;
+        public uint dwHotKey;
+        public nint hIconOrMonitor;
+        public nint hProcess;
+    }
+
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern bool ShellExecuteExW(ref SHELLEXECUTEINFOW pExecInfo);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern uint GetProcessId(nint hProcess);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool GetProcessTimes(nint hProcess, out long creation, out long exit, out long kernel, out long user);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern uint WaitForSingleObject(nint hHandle, uint dwMilliseconds);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool GetExitCodeProcess(nint hProcess, out uint lpExitCode);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool CloseHandle(nint hObject);
+
+    public BrokerSpawnResult Spawn(string brokerExecutablePath, string arguments, bool elevateViaRunAs)
+    {
+        if (string.IsNullOrWhiteSpace(brokerExecutablePath) || !File.Exists(brokerExecutablePath))
+            return new BrokerSpawnResult(false, null, ServiceMutationOutcomeStatus.VerificationUnavailable, "Broker executable not found.");
+
+        if (!elevateViaRunAs)
+            return SpawnNonElevated(brokerExecutablePath, arguments);
+
+        if (!OperatingSystem.IsWindows())
+            return new BrokerSpawnResult(false, null, ServiceMutationOutcomeStatus.VerificationUnavailable, "Elevated broker launch requires Windows.");
+
+        var sei = new SHELLEXECUTEINFOW
+        {
+            cbSize = Marshal.SizeOf<SHELLEXECUTEINFOW>(),
+            fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC,
+            lpVerb = "runas",
+            lpFile = brokerExecutablePath,
+            lpParameters = arguments,
+            lpDirectory = Path.GetDirectoryName(brokerExecutablePath),
+            nShow = SW_SHOWNORMAL
+        };
+
+        if (!ShellExecuteExW(ref sei))
+        {
+            int err = Marshal.GetLastWin32Error();
+            if (err == ERROR_CANCELLED)
+                return new BrokerSpawnResult(false, null, ServiceMutationOutcomeStatus.CancelledBeforeAuthorization, "Operator cancelled or denied the UAC elevation prompt.");
+            return new BrokerSpawnResult(false, null, ServiceMutationOutcomeStatus.VerificationUnavailable, $"ShellExecuteExW(runas) failed with Win32 error {err}.");
+        }
+
+        if (sei.hProcess == nint.Zero)
+            return new BrokerSpawnResult(false, null, ServiceMutationOutcomeStatus.VerificationUnavailable, "ShellExecuteExW succeeded without returning a broker process handle.");
+
+        nint hProc = sei.hProcess;
+        int pid = unchecked((int)GetProcessId(hProc));
+        long creationTicks = GetProcessTimes(hProc, out long ftCreate, out _, out _, out _)
+            ? DateTime.FromFileTimeUtc(ftCreate).Ticks
+            : DateTime.UtcNow.Ticks;
+
+        int disposed = 0;
+        var spawned = new BrokerSpawnedProcess(
+            ProcessId: pid,
+            CreationTimeUtcTicks: creationTicks,
+            WaitForExitAsync: async (timeoutMs, ct) =>
+            {
+                int waited = 0;
+                const int slice = 50;
+                while (waited < timeoutMs)
+                {
+                    if (Volatile.Read(ref disposed) != 0)
+                        return (false, null);
+                    uint w = WaitForSingleObject(hProc, 0);
+                    if (w == WAIT_OBJECT_0)
+                    {
+                        bool gotCode = GetExitCodeProcess(hProc, out uint code);
+                        return (true, gotCode ? unchecked((int)code) : null);
+                    }
+                    ct.ThrowIfCancellationRequested();
+                    await Task.Delay(slice, ct).ConfigureAwait(false);
+                    waited += slice;
+                }
+                if (Volatile.Read(ref disposed) == 0 && WaitForSingleObject(hProc, 0) == WAIT_OBJECT_0)
+                {
+                    bool gotCode = GetExitCodeProcess(hProc, out uint code);
+                    return (true, gotCode ? unchecked((int)code) : null);
+                }
+                return (false, null);
+            },
+            CheckHasExited: () =>
+            {
+                if (Volatile.Read(ref disposed) != 0) return false;
+                if (WaitForSingleObject(hProc, 0) == WAIT_OBJECT_0) return true;
+                return GetExitCodeProcess(hProc, out uint code) && code != STILL_ACTIVE;
+            },
+            DisposeHandle: () =>
+            {
+                if (Interlocked.Exchange(ref disposed, 1) == 0 && hProc != nint.Zero)
+                    CloseHandle(hProc);
+            });
+
+        return new BrokerSpawnResult(true, spawned, null, null);
+    }
+
+    private static BrokerSpawnResult SpawnNonElevated(string brokerExecutablePath, string arguments)
+    {
+        try
+        {
+            var psi = new ProcessStartInfo
+            {
+                FileName = brokerExecutablePath,
+                Arguments = arguments,
+                WorkingDirectory = Path.GetDirectoryName(brokerExecutablePath) ?? Environment.CurrentDirectory,
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true
+            };
+            Process? proc = Process.Start(psi);
+            if (proc is null)
+                return new BrokerSpawnResult(false, null, ServiceMutationOutcomeStatus.VerificationUnavailable, "Failed to start non-elevated broker child process.");
+
+            int pid = proc.Id;
+            long creationTicks;
+            try { creationTicks = proc.StartTime.ToUniversalTime().Ticks; }
+            catch { creationTicks = DateTime.UtcNow.Ticks; }
+
+            var spawned = new BrokerSpawnedProcess(
+                ProcessId: pid,
+                CreationTimeUtcTicks: creationTicks,
+                WaitForExitAsync: async (timeoutMs, ct) =>
+                {
+                    using var waitCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                    waitCts.CancelAfter(timeoutMs);
+                    try
+                    {
+                        await proc.WaitForExitAsync(waitCts.Token).ConfigureAwait(false);
+                        return (proc.HasExited, proc.HasExited ? proc.ExitCode : null);
+                    }
+                    catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+                    {
+                        return (proc.HasExited, proc.HasExited ? proc.ExitCode : null);
+                    }
+                },
+                CheckHasExited: () =>
+                {
+                    try { return proc.HasExited; }
+                    catch { return false; }
+                },
+                DisposeHandle: () =>
+                {
+                    try { proc.Dispose(); } catch { }
+                });
+
+            return new BrokerSpawnResult(true, spawned, null, null);
+        }
+        catch (Win32Exception ex)
+        {
+            return new BrokerSpawnResult(false, null, ServiceMutationOutcomeStatus.VerificationUnavailable, $"Non-elevated broker launch failed: {ex.Message}");
+        }
+        catch (Exception ex)
+        {
+            return new BrokerSpawnResult(false, null, ServiceMutationOutcomeStatus.VerificationUnavailable, $"Non-elevated broker launch failed: {ex.Message}");
+        }
+    }
+}
+
+/// <summary>
+/// Actual SC.4 operator-gate broker launcher implementing:
+/// - Fail-closed ProductionBlocked mode (default).
+/// - Narrowly restricted RestrictedQualification mode (QualDisposableTestSvc + protected deployment + Win32 runas + real Named Pipe IPC).
+/// - Non-elevated ControlledNonElevatedTest mode (real child process + real Named Pipe IPC + controlled mock backend).
+/// - Immediate ownership registration upon spawn and verified child exit before marking ExitConfirmed.
+/// </summary>
+public sealed class NativeScopedBrokerLauncher : IScopedBrokerLauncher
+{
+    private readonly BrokerExecutionMode _mode;
+    private readonly IBrokerProcessSpawner _spawner;
+    private readonly Func<string, string>? _controlledTestArgsFactory;
+    private readonly int _connectTimeoutMs;
+    private readonly int _exitWaitTimeoutMs;
+
+    public NativeScopedBrokerLauncher(
+        BrokerExecutionMode mode = BrokerExecutionMode.ProductionBlocked,
+        IBrokerProcessSpawner? spawner = null,
+        Func<string, string>? controlledTestArgsFactory = null,
+        int connectTimeoutMs = 5000,
+        int exitWaitTimeoutMs = 4000)
+    {
+        _mode = mode;
+        _spawner = spawner ?? new NativeWin32BrokerProcessSpawner();
+        _controlledTestArgsFactory = controlledTestArgsFactory;
+        _connectTimeoutMs = Math.Clamp(connectTimeoutMs, 250, 20000);
+        _exitWaitTimeoutMs = Math.Clamp(exitWaitTimeoutMs, 250, 20000);
+    }
+
+    public BrokerExecutionMode Mode => _mode;
+
+    public async Task<BrokerLaunchOutcome> LaunchAndExecuteAsync(
+        string brokerExecutablePath,
+        BrokerRequest request,
+        CancellationToken ct = default,
+        BrokerProcessLifecycleCoordinator? lifecycle = null,
+        string runId = "sc4-exec")
+    {
+        if (request is null)
+        {
+            return new BrokerLaunchOutcome(false, null, null, ServiceMutationOutcomeStatus.Blocked,
+                "Broker request is null.", null);
+        }
+
+        if (_mode == BrokerExecutionMode.ProductionBlocked)
+        {
+            return new BrokerLaunchOutcome(
+                Launched: false,
+                StatusCode: ServiceMutationOutcomeStatus.BrokerRealElevationBlocked,
+                Message: "Real privileged broker execution remains disabled in ProductionBlocked mode until operator qualification is completed and explicitly enabled.",
+                BrokerPid: null,
+                BrokerCreationTicks: null,
+                Response: null);
+        }
+
+        string pipeName = $"workctl_sc4_broker_{Guid.NewGuid():N}";
+        bool elevateViaRunAs;
+        string launchArgs;
+
+        if (_mode == BrokerExecutionMode.RestrictedQualification)
+        {
+            if (!request.QualificationMode ||
+                !string.Equals(request.CanonicalServiceName, BrokerProtocolConstants.QualificationServiceName, StringComparison.OrdinalIgnoreCase))
+            {
+                return new BrokerLaunchOutcome(
+                    Launched: false,
+                    StatusCode: ServiceMutationOutcomeStatus.BrokerRealElevationBlocked,
+                    Message: $"RestrictedQualification mode exclusively permits '{BrokerProtocolConstants.QualificationServiceName}' with QualificationMode=true.",
+                    BrokerPid: null,
+                    BrokerCreationTicks: null,
+                    Response: null);
+            }
+
+            BrokerTrustAssessment trust = BrokerDeploymentTrustHardening.AssessBrokerDeploymentStrict(brokerExecutablePath);
+            if (!trust.IsTrustedForRealElevation)
+            {
+                return new BrokerLaunchOutcome(
+                    Launched: false,
+                    StatusCode: ServiceMutationOutcomeStatus.BrokerRealElevationBlocked,
+                    Message: trust.UntrustedLocationReason ?? "Broker executable failed strict protected deployment verification.",
+                    BrokerPid: null,
+                    BrokerCreationTicks: null,
+                    Response: null);
+            }
+
+            elevateViaRunAs = true;
+            launchArgs = $"--pipe {pipeName} --qualification-mode --interactive-confirm";
+        }
+        else
+        {
+            if (_controlledTestArgsFactory is null)
+            {
+                return new BrokerLaunchOutcome(
+                    Launched: false,
+                    StatusCode: ServiceMutationOutcomeStatus.VerificationUnavailable,
+                    Message: "ControlledNonElevatedTest requires an explicit controlledTestArgsFactory.",
+                    BrokerPid: null,
+                    BrokerCreationTicks: null,
+                    Response: null);
+            }
+
+            elevateViaRunAs = false;
+            launchArgs = _controlledTestArgsFactory(pipeName);
+        }
+
+        BrokerSpawnResult spawn = _spawner.Spawn(brokerExecutablePath, launchArgs, elevateViaRunAs);
+        if (!spawn.Success || spawn.Process is null)
+        {
+            return new BrokerLaunchOutcome(
+                Launched: false,
+                StatusCode: spawn.ErrorStatus ?? ServiceMutationOutcomeStatus.VerificationUnavailable,
+                Message: spawn.ErrorMessage ?? "Failed to launch scoped elevation broker.",
+                BrokerPid: null,
+                BrokerCreationTicks: null,
+                Response: null);
+        }
+
+        BrokerSpawnedProcess child = spawn.Process;
+        // GATE-07: Immediately register broker PID and creation ticks upon spawn BEFORE any IPC wait.
+        lifecycle?.RegisterBrokerLaunch(runId, request.RequestId, child.ProcessId, child.CreationTimeUtcTicks, brokerExecutablePath);
+
+        BrokerResponse? parsedResponse = null;
+        string finalStatus = ServiceMutationOutcomeStatus.VerificationUnavailable;
+        string finalMessage = "Broker IPC did not return a response.";
+
+        try
+        {
+            using var pipeClient = new NamedPipeClientStream(
+                serverName: ".",
+                pipeName: pipeName,
+                direction: PipeDirection.InOut,
+                options: PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
+
+            bool connected = await ConnectWithChildLivenessCheckAsync(pipeClient, child, _connectTimeoutMs, ct).ConfigureAwait(false);
+            if (!connected)
+            {
+                finalStatus = ServiceMutationOutcomeStatus.VerificationUnavailable;
+                finalMessage = child.CheckHasExited()
+                    ? "Broker process exited before accepting the named pipe connection."
+                    : "Timed out waiting to connect to the scoped broker named pipe.";
+            }
+            else
+            {
+                byte[] reqBytes = JsonSerializer.SerializeToUtf8Bytes(request);
+                await BrokerIpcFraming.WriteFramedMessageAsync(pipeClient, reqBytes, ct).ConfigureAwait(false);
+                await pipeClient.FlushAsync(ct).ConfigureAwait(false);
+
+                var (respBytes, readErr, readMsg) = await BrokerIpcFraming.ReadFramedMessageAsync(pipeClient, ct).ConfigureAwait(false);
+                if (respBytes is null || readErr is not null)
+                {
+                    finalStatus = ServiceMutationOutcomeStatus.VerificationUnavailable;
+                    finalMessage = $"Broker IPC response read failed ({readErr}): {readMsg}";
+                }
+                else
+                {
+                    BrokerResponse? resp = JsonSerializer.Deserialize<BrokerResponse>(respBytes, BrokerIpcFraming.StrictJsonOptions);
+                    if (resp is null)
+                    {
+                        finalStatus = ServiceMutationOutcomeStatus.VerificationUnavailable;
+                        finalMessage = "Broker returned a null response payload.";
+                    }
+                    else if (!string.Equals(resp.RequestId, request.RequestId, StringComparison.Ordinal))
+                    {
+                        finalStatus = ServiceMutationOutcomeStatus.Blocked;
+                        finalMessage = $"Broker response RequestId mismatch (expected '{request.RequestId}', got '{resp.RequestId}').";
+                    }
+                    else if (resp.ProtocolVersion != BrokerProtocolConstants.ProtocolVersion)
+                    {
+                        finalStatus = ServiceMutationOutcomeStatus.Blocked;
+                        finalMessage = $"Broker response protocol version mismatch ({resp.ProtocolVersion}).";
+                    }
+                    else
+                    {
+                        parsedResponse = resp;
+                        finalStatus = resp.Status;
+                        finalMessage = resp.Message;
+                    }
+                }
+            }
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            finalStatus = ServiceMutationOutcomeStatus.CancelledBeforeAuthorization;
+            finalMessage = "Broker IPC operation was cancelled by caller.";
+        }
+        catch (Exception ex)
+        {
+            finalStatus = ServiceMutationOutcomeStatus.VerificationUnavailable;
+            finalMessage = $"Broker IPC transport error: {ex.Message}";
+        }
+
+        // GATE-07: Verify actual broker child exit before recording ExitConfirmed in lifecycle ledger.
+        bool exitVerified = false;
+        int? exitCode = null;
+        try
+        {
+            var (exited, code) = await child.WaitForExitAsync(_exitWaitTimeoutMs, CancellationToken.None).ConfigureAwait(false);
+            exitVerified = exited;
+            exitCode = code;
+            if (exitVerified)
+                lifecycle?.RecordBrokerExited(request.RequestId, child.ProcessId, child.CreationTimeUtcTicks);
+        }
+        finally
+        {
+            child.DisposeHandle();
+        }
+
+        return new BrokerLaunchOutcome(
+            Launched: true,
+            StatusCode: finalStatus,
+            Message: finalMessage,
+            BrokerPid: child.ProcessId,
+            BrokerCreationTicks: child.CreationTimeUtcTicks,
+            Response: parsedResponse,
+            ExitVerified: exitVerified,
+            BrokerExitCode: exitCode);
+    }
+
+    private static async Task<bool> ConnectWithChildLivenessCheckAsync(
+        NamedPipeClientStream client,
+        BrokerSpawnedProcess child,
+        int totalTimeoutMs,
+        CancellationToken ct)
+    {
+        var sw = Stopwatch.StartNew();
+        while (sw.ElapsedMilliseconds < totalTimeoutMs)
+        {
+            ct.ThrowIfCancellationRequested();
+            try
+            {
+                await client.ConnectAsync(150, ct).ConfigureAwait(false);
+                return client.IsConnected;
+            }
+            catch (TimeoutException)
+            {
+                if (child.CheckHasExited())
+                    return false;
+            }
+            catch (IOException)
+            {
+                if (child.CheckHasExited())
+                    return false;
+                await Task.Delay(50, ct).ConfigureAwait(false);
+            }
+        }
+        return false;
+    }
+}
+
+/// <summary>
+/// Backwards-compatible default launcher facade that keeps ordinary production execution
+/// in ProductionBlocked mode while allowing explicit RestrictedQualification opt-in.
+/// </summary>
+public sealed class OperatorGatedScopedBrokerLauncher : IScopedBrokerLauncher
+{
+    private readonly NativeScopedBrokerLauncher _inner;
+
+    public OperatorGatedScopedBrokerLauncher(
+        bool allowRealUacLaunch = false,
+        IBrokerProcessSpawner? spawner = null)
+    {
+        _inner = new NativeScopedBrokerLauncher(
+            mode: allowRealUacLaunch ? BrokerExecutionMode.RestrictedQualification : BrokerExecutionMode.ProductionBlocked,
+            spawner: spawner);
+    }
+
+    public Task<BrokerLaunchOutcome> LaunchAndExecuteAsync(
+        string brokerExecutablePath,
+        BrokerRequest request,
+        CancellationToken ct = default,
+        BrokerProcessLifecycleCoordinator? lifecycle = null,
+        string runId = "sc4-exec")
+        => _inner.LaunchAndExecuteAsync(brokerExecutablePath, request, ct, lifecycle, runId);
+}

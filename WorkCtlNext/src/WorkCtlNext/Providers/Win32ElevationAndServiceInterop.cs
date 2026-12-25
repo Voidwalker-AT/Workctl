@@ -79,7 +79,31 @@ public static class Win32ElevationAndServiceInterop
         uint Win32ExitCode,
         uint ServiceSpecificExitCode,
         uint ServiceFlags,
-        bool RunsInSystemProcess);
+        bool RunsInSystemProcess,
+        string? BinaryPath = null,
+        string? ServiceAccount = null,
+        string LaunchProtectionStatus = "NONE",
+        string ConfigFingerprint = "");
+
+    public static string ComputeServiceConfigFingerprint(
+        string canonicalName,
+        string? binaryPath,
+        string? serviceAccount,
+        string serviceType,
+        string? startupType,
+        string launchProtectionStatus,
+        IReadOnlyList<string> dependencies)
+    {
+        string joined = string.Join("|",
+            canonicalName.Trim().ToLowerInvariant(),
+            (binaryPath ?? string.Empty).Trim().ToLowerInvariant(),
+            (serviceAccount ?? string.Empty).Trim().ToLowerInvariant(),
+            serviceType.Trim().ToUpperInvariant(),
+            (startupType ?? string.Empty).Trim().ToUpperInvariant(),
+            launchProtectionStatus.Trim().ToUpperInvariant(),
+            string.Join(",", dependencies.OrderBy(d => d, StringComparer.OrdinalIgnoreCase)));
+        return Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(joined))).ToLowerInvariant();
+    }
 
     [StructLayout(LayoutKind.Sequential)]
     private struct SERVICE_STATUS_PROCESS
@@ -500,7 +524,14 @@ public static class Win32ElevationAndServiceInterop
                     Win32ExitCode: st.dwWin32ExitCode,
                     ServiceSpecificExitCode: st.dwServiceSpecificExitCode,
                     ServiceFlags: st.dwServiceFlags,
-                    RunsInSystemProcess: (st.dwServiceFlags & SERVICE_RUNS_IN_SYSTEM_PROCESS) != 0);
+                    RunsInSystemProcess: (st.dwServiceFlags & SERVICE_RUNS_IN_SYSTEM_PROCESS) != 0,
+                    BinaryPath: cfg.BinaryPath,
+                    ServiceAccount: cfg.ServiceAccount,
+                    LaunchProtectionStatus: cfg.LaunchProtectionStatus,
+                    ConfigFingerprint: ComputeServiceConfigFingerprint(
+                        serviceName, cfg.BinaryPath, cfg.ServiceAccount,
+                        Win32HardwareObservabilityInterop.MapServiceType(st.dwServiceType),
+                        cfg.StartType, cfg.LaunchProtectionStatus, cfg.Dependencies));
                 return (rec, false, false, null);
             }
             finally { CloseServiceHandle(svc); }
@@ -508,26 +539,29 @@ public static class Win32ElevationAndServiceInterop
         finally { CloseServiceHandle(scm); }
     }
 
-    private static (string? StartType, IReadOnlyList<string> Dependencies, string? DisplayName, string Availability) QueryConfigOnly(IntPtr scm, string serviceName)
+    private static (string? StartType, IReadOnlyList<string> Dependencies, string? DisplayName, string Availability, string? BinaryPath, string? ServiceAccount, string LaunchProtectionStatus) QueryConfigOnly(IntPtr scm, string serviceName)
     {
         IntPtr svc = OpenServiceW(scm, serviceName, SERVICE_QUERY_CONFIG);
         if (svc == IntPtr.Zero)
         {
             int err = Marshal.GetLastWin32Error();
-            return (null, [], null, err == ERROR_ACCESS_DENIED ? "ACCESS_DENIED" : $"OPEN_ERR_{err}");
+            return (null, [], null, err == ERROR_ACCESS_DENIED ? "ACCESS_DENIED" : $"OPEN_ERR_{err}", null, null, "UNKNOWN");
         }
         try
         {
+            string launchProt = QueryLaunchProtectionOnHandle(svc);
             QueryServiceConfigW(svc, IntPtr.Zero, 0, out uint needed);
-            if (needed == 0 || needed > 65536) return (null, [], null, "CONFIG_UNAVAILABLE");
+            if (needed == 0 || needed > 65536) return (null, [], null, "CONFIG_UNAVAILABLE", null, null, launchProt);
             IntPtr buf = Marshal.AllocHGlobal((int)needed);
             try
             {
-                if (!QueryServiceConfigW(svc, buf, needed, out _)) return (null, [], null, "CONFIG_UNAVAILABLE");
+                if (!QueryServiceConfigW(svc, buf, needed, out _)) return (null, [], null, "CONFIG_UNAVAILABLE", null, null, launchProt);
                 var cfg = Marshal.PtrToStructure<QUERY_SERVICE_CONFIGW>(buf);
                 var deps = ReadDoubleNullList(cfg.lpDependencies);
                 string? disp = cfg.lpDisplayName != IntPtr.Zero ? Marshal.PtrToStringUni(cfg.lpDisplayName) : null;
-                return (Win32HardwareObservabilityInterop.MapServiceStartType(cfg.dwStartType), deps, disp, "AVAILABLE");
+                string? binPath = cfg.lpBinaryPathName != IntPtr.Zero ? Marshal.PtrToStringUni(cfg.lpBinaryPathName) : null;
+                string? acct = cfg.lpServiceStartName != IntPtr.Zero ? Marshal.PtrToStringUni(cfg.lpServiceStartName) : null;
+                return (Win32HardwareObservabilityInterop.MapServiceStartType(cfg.dwStartType), deps, disp, "AVAILABLE", binPath, acct, launchProt);
             }
             finally { Marshal.FreeHGlobal(buf); }
         }

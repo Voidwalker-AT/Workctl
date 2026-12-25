@@ -50,3 +50,8 @@ python WorkCtlNext\packaging\build_portable_release.py --version 1.0.0-rc.2 --ou
 - [`docs/KEYBOARD_SHORTCUTS.md`](docs/KEYBOARD_SHORTCUTS.md)
 - [`docs/DESIGN_SYSTEM_V2.md`](docs/DESIGN_SYSTEM_V2.md)
 - [`AGENTS.md`](AGENTS.md)
+
+## System Control Roadmap Status (R8.3)
+- **SC.3.1 (Published):** Read-only native hardware/process/service visibility and mutation safety closure.
+- **SC.4 / SC.4.1 / SC.4 Operator-Gate Implementation Closure (Experimental Feature Branch):** Scoped single-operation elevation broker (WorkCtl.ElevationBroker), real Named Pipe IPC launcher (NativeScopedBrokerLauncher), native Win32 elevated confirmation (Win32TrustedElevatedConfirmationProvider), protected %ProgramData% nonce store, standalone disposable qualification service (QualDisposableTestSvc), and strict fail-closed ProductionBlocked default. Live UAC / SCM qualification requires explicit operator execution per [docs/system-control/sc4_operator_elevation_qualification_plan.md](docs/system-control/sc4_operator_elevation_qualification_plan.md).
+- **Upcoming:** SC.5, SC.6, SC.7 (not yet implemented).

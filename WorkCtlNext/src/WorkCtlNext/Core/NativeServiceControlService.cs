@@ -1,4 +1,4 @@
-﻿using System.Diagnostics;
+using System.Diagnostics;
 using System.Security.Cryptography;
 using System.Text.RegularExpressions;
 using WorkCtlNext.Providers;
@@ -189,7 +189,7 @@ public sealed class NativeServiceControlService
 
         var live = q.Service;
         ServiceProtectionDecision policy = ServiceProtectionPolicy.Evaluate(
-            live, _operatorProtectedServices, launchProtectionStatus: null, rejectSharedHostProcess: false, explicitlyRegisteredDisposableServices: _explicitlyRegisteredDisposableServices);
+            live, _operatorProtectedServices, launchProtectionStatus: live.LaunchProtectionStatus, rejectSharedHostProcess: true, explicitlyRegisteredDisposableServices: _explicitlyRegisteredDisposableServices);
         var activeDeps = live.DependentServices
             .Where(d => !string.Equals(d.CurrentState, "STOPPED", StringComparison.OrdinalIgnoreCase))
             .Select(d => new ServiceDependencyItem(d.ServiceName, d.DisplayName, d.CurrentState))
@@ -261,7 +261,8 @@ public sealed class NativeServiceControlService
         string capabilityId,
         string? requestedName,
         bool executeRequested,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        bool qualificationMode = false)
     {
         ServiceMutationPreviewResult preview = EvaluateServiceMutation(capabilityId, requestedName, dryRun: !executeRequested, executeRequested: executeRequested);
         if (!executeRequested)
@@ -269,6 +270,9 @@ public sealed class NativeServiceControlService
 
         if (preview.Status == ServiceMutationOutcomeStatus.Blocked)
             return (preview, null);
+
+        string targetName = preview.CanonicalServiceName ?? requestedName ?? string.Empty;
+        var liveSnap = _backend.InspectService(targetName).Service;
 
         var tok = Win32ElevationAndServiceInterop.InspectCurrentTokenReadOnly();
         using Process cur = Process.GetCurrentProcess();
@@ -284,7 +288,7 @@ public sealed class NativeServiceControlService
             Nonce: nonce,
             CapabilityId: capabilityId,
             Operation: preview.RequestedOperation,
-            CanonicalServiceName: preview.CanonicalServiceName ?? requestedName ?? string.Empty,
+            CanonicalServiceName: targetName,
             ExpectedCurrentState: preview.CurrentState ?? "UNKNOWN",
             ExpectedStartupType: preview.StartupType,
             ExpectedServiceType: preview.ServiceType,
@@ -294,20 +298,17 @@ public sealed class NativeServiceControlService
             CreatedAtUtc: now,
             ExpiresAtUtc: now.AddSeconds(BrokerProtocolConstants.MaxRequestLifetimeSeconds),
             ExpectedConsequences: preview.ExpectedConsequences,
-            CallerCreationTicks: creationTicks);
+            CallerCreationTicks: creationTicks,
+            ExpectedBinaryPath: liveSnap?.BinaryPath,
+            ExpectedServiceAccount: liveSnap?.ServiceAccount,
+            ExpectedLaunchProtectionStatus: liveSnap?.LaunchProtectionStatus,
+            ExpectedConfigFingerprint: liveSnap?.ConfigFingerprint,
+            QualificationMode: qualificationMode);
 
         string brokerPath = _explicitBrokerPath ?? BrokerDeploymentTrustHardening.AssessBrokerDeploymentStrict(null).BrokerExecutablePath ?? string.Empty;
-        BrokerLaunchOutcome outcome = await _brokerLauncher.LaunchAndExecuteAsync(brokerPath, req, ct).ConfigureAwait(false);
-        if (outcome.Launched && outcome.BrokerPid.HasValue && _brokerLifecycle is not null)
-        {
-            long bTicks = outcome.BrokerCreationTicks ?? 0;
-            _brokerLifecycle.RegisterBrokerLaunch("sc41-exec", reqId, outcome.BrokerPid.Value, bTicks, brokerPath);
-            _brokerLifecycle.RecordBrokerExited(reqId, outcome.BrokerPid.Value, bTicks);
-        }
-
+        BrokerLaunchOutcome outcome = await _brokerLauncher.LaunchAndExecuteAsync(brokerPath, req, ct, lifecycle: _brokerLifecycle, runId: qualificationMode ? "sc4-qual" : "sc4-exec").ConfigureAwait(false);
         return (preview, outcome);
     }
-
     private static bool ContainsWildcardOrBulkSyntax(string s)
         => s.Contains('*') || s.Contains('?') || s.Contains(',') || s.Contains(';') || s.Contains('|') || s.Contains('&') || s.Contains(' ');
 

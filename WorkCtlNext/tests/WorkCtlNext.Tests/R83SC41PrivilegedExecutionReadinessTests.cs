@@ -1,4 +1,4 @@
-﻿using System.Diagnostics;
+using System.Diagnostics;
 using WorkCtlNext.Core;
 using WorkCtlNext.Intelligence;
 using WorkCtlNext.Providers;
@@ -406,7 +406,7 @@ public sealed class R83SC41PrivilegedExecutionReadinessTests
         private readonly ControlledBackend _backend;
         public InlineControlledLauncher(ControlledBackend backend) => _backend = backend;
 
-        public async Task<BrokerLaunchOutcome> LaunchAndExecuteAsync(string brokerExecutablePath, BrokerRequest request, CancellationToken ct)
+        public async Task<BrokerLaunchOutcome> LaunchAndExecuteAsync(string brokerExecutablePath, BrokerRequest request, CancellationToken ct = default, BrokerProcessLifecycleCoordinator? lifecycle = null, string runId = "sc4-exec")
         {
             var engine = new ScopedElevationBrokerEngine(
                 _backend, new CapturingConfirmationProvider(),

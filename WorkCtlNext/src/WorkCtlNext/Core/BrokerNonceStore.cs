@@ -12,7 +12,9 @@ public enum NonceStoreHealthState
     CorruptedStore,
     InterruptedPersistence,
     AccessDenied,
-    UnavailableStorage
+    UnavailableStorage,
+    UnprotectedStorage,
+    UnexpectedMissingEstablishedStore
 }
 
 public sealed record NonceConsumptionResult(
@@ -30,10 +32,13 @@ public sealed record NonceStoreEntry(
     DateTimeOffset ExpiresAtUtc);
 
 /// <summary>
-/// Bounded, crash-safe, cross-process persistent nonce ledger (SC.4.1 Sec 8 / V19).
-/// Stores only SHA-256 hashes of consumed nonces (never plaintext reusable secrets),
-/// synchronized by a cross-process named Mutex with atomic temp-file swap.
-/// Fails closed on corruption, interrupted persistence, or storage bounds overflow.
+/// Bounded, crash-safe, cross-process persistent nonce ledger (SC.4.1 / Operator-Gate GATE-05).
+/// - Production contract targets administrator-protected %ProgramData%\WorkCtl\ElevationBroker\broker_nonces.json
+///   with Global\ cross-session Mutex synchronization and strict owner/ACL/reparse-point verification.
+/// - Controlled non-elevated qualification uses explicit temporary store paths with requireProtectedStorage=false.
+/// - Stores only SHA-256 hashes of consumed nonces (never plaintext reusable secrets).
+/// - Fails closed on serialized null, malformed JSON, invalid entry records, interrupted persistence,
+///   unexpected missing established store, or storage bounds overflow.
 /// </summary>
 public sealed class BrokerNonceStore
 {
@@ -45,41 +50,160 @@ public sealed class BrokerNonceStore
     private readonly string _storePath;
     private readonly Func<DateTimeOffset> _clock;
     private readonly string _mutexName;
+    private readonly bool _requireProtectedStorage;
+    private readonly bool _requireEstablishedStore;
+    private readonly Func<string, (bool Protected, string? Reason)>? _protectedStorageVerifier;
 
-    public BrokerNonceStore(string storePath, Func<DateTimeOffset>? clock = null)
+    public static string GetProtectedProductionStorePath() =>
+        Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
+            "WorkCtl",
+            "ElevationBroker",
+            "broker_nonces.json");
+
+    public BrokerNonceStore(
+        string storePath,
+        Func<DateTimeOffset>? clock = null,
+        bool requireProtectedStorage = false,
+        bool requireEstablishedStore = false,
+        Func<string, (bool Protected, string? Reason)>? protectedStorageVerifier = null)
     {
         if (string.IsNullOrWhiteSpace(storePath))
             throw new ArgumentException("Store path is required.", nameof(storePath));
         _storePath = Path.GetFullPath(storePath);
         _clock = clock ?? (() => DateTimeOffset.UtcNow);
+        _requireProtectedStorage = requireProtectedStorage;
+        _requireEstablishedStore = requireEstablishedStore;
+        _protectedStorageVerifier = protectedStorageVerifier;
         string pathHash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(_storePath.ToLowerInvariant())))[..16];
-        _mutexName = $"Local\\WorkCtl_SC41_BrokerNonceStore_{pathHash}";
+        string scopePrefix = requireProtectedStorage ? "Global" : "Local";
+        _mutexName = $"{scopePrefix}\\WorkCtl_SC4_BrokerNonceStore_{pathHash}";
     }
 
     public string StorePath => _storePath;
+    public bool RequiresProtectedStorage => _requireProtectedStorage;
+    public string MutexName => _mutexName;
 
     public static string HashNonce(string nonce) =>
         Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(nonce))).ToLowerInvariant();
+
+    public static (bool Protected, string? Reason) VerifyProtectedStoragePath(string storePath)
+    {
+        try
+        {
+            string full = Path.GetFullPath(storePath);
+            string progData = Path.GetFullPath(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData));
+            if (!full.StartsWith(progData + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
+                return (false, $"Nonce store path '{full}' is outside administrator-protected ProgramData root '{progData}'.");
+
+            if (BrokerDeploymentTrustHardening.HasReparsePointInPathChainPublic(full))
+                return (false, "Reparse point / symlink / junction detected in nonce store path chain.");
+
+            string? dir = Path.GetDirectoryName(full);
+            if (string.IsNullOrWhiteSpace(dir) || !Directory.Exists(dir))
+                return (false, "Administrator-protected nonce store directory does not exist.");
+
+            if (OperatingSystem.IsWindows())
+            {
+                if (!BrokerDeploymentTrustHardening.IsTrustedAdminOwnerPublic(dir))
+                    return (false, "Nonce store directory is not owned by Administrators, SYSTEM, or TrustedInstaller.");
+                if (BrokerDeploymentTrustHardening.IsPathWritableByNonAdminsPublic(dir))
+                    return (false, "Nonce store directory allows write/modify access to non-administrative identities.");
+                if (File.Exists(full))
+                {
+                    if (!BrokerDeploymentTrustHardening.IsTrustedAdminOwnerPublic(full))
+                        return (false, "Nonce store file is not owned by Administrators, SYSTEM, or TrustedInstaller.");
+                    if (BrokerDeploymentTrustHardening.IsPathWritableByNonAdminsPublic(full))
+                        return (false, "Nonce store file allows write/modify access to non-administrative identities.");
+                }
+            }
+            return (true, null);
+        }
+        catch (Exception ex)
+        {
+            return (false, $"Protected storage verification failed: {ex.Message}");
+        }
+    }
+
+    private static bool TryParseStrictEntries(string rawJson, out List<NonceStoreEntry>? entries, out string? error)
+    {
+        entries = null;
+        error = null;
+        if (string.IsNullOrWhiteSpace(rawJson))
+        {
+            error = "Nonce store file is empty.";
+            return false;
+        }
+        string trimmed = rawJson.Trim();
+        if (string.Equals(trimmed, "null", StringComparison.Ordinal))
+        {
+            error = "Nonce store JSON evaluated to literal null; failing closed.";
+            return false;
+        }
+        try
+        {
+            var parsed = JsonSerializer.Deserialize<List<NonceStoreEntry>>(trimmed);
+            if (parsed is null)
+            {
+                error = "Nonce store JSON deserialized to null; failing closed.";
+                return false;
+            }
+            if (parsed.Count > MaxEntryCount)
+            {
+                error = $"Nonce store entry count ({parsed.Count}) exceeds MaxEntryCount ({MaxEntryCount}).";
+                return false;
+            }
+            foreach (NonceStoreEntry e in parsed)
+            {
+                if (e is null ||
+                    string.IsNullOrWhiteSpace(e.NonceHashHex) ||
+                    e.NonceHashHex.Length != 64 ||
+                    !e.NonceHashHex.All(Uri.IsHexDigit) ||
+                    string.IsNullOrWhiteSpace(e.RequestId) ||
+                    string.IsNullOrWhiteSpace(e.CapabilityId) ||
+                    string.IsNullOrWhiteSpace(e.CanonicalServiceName) ||
+                    e.ConsumedAtUtc == default ||
+                    e.ExpiresAtUtc == default)
+                {
+                    error = "Nonce store contains an invalid or incomplete entry record; failing closed.";
+                    return false;
+                }
+            }
+            entries = parsed;
+            return true;
+        }
+        catch (JsonException ex)
+        {
+            error = $"Nonce store JSON is malformed: {ex.Message}";
+            return false;
+        }
+    }
 
     public NonceStoreHealthState InspectHealth()
     {
         try
         {
+            if (_requireProtectedStorage)
+            {
+                var check = _protectedStorageVerifier is not null
+                    ? _protectedStorageVerifier(_storePath)
+                    : VerifyProtectedStoragePath(_storePath);
+                if (!check.Protected)
+                    return NonceStoreHealthState.UnprotectedStorage;
+            }
             if (File.Exists(_storePath + ".tmp"))
                 return NonceStoreHealthState.InterruptedPersistence;
             if (!File.Exists(_storePath))
-                return NonceStoreHealthState.MissingStore;
+                return _requireEstablishedStore ? NonceStoreHealthState.UnexpectedMissingEstablishedStore : NonceStoreHealthState.MissingStore;
             var fi = new FileInfo(_storePath);
             if (fi.Length > MaxStoreBytes)
                 return NonceStoreHealthState.CorruptedStore;
             string json = File.ReadAllText(_storePath, Encoding.UTF8);
-            var entries = JsonSerializer.Deserialize<List<NonceStoreEntry>>(json);
-            if (entries is null || entries.Count > MaxEntryCount)
+            if (!TryParseStrictEntries(json, out List<NonceStoreEntry>? entries, out _) || entries is null)
                 return NonceStoreHealthState.CorruptedStore;
             return entries.Count == 0 ? NonceStoreHealthState.ValidEmptyStore : NonceStoreHealthState.ValidPopulatedStore;
         }
         catch (UnauthorizedAccessException) { return NonceStoreHealthState.AccessDenied; }
-        catch (JsonException) { return NonceStoreHealthState.CorruptedStore; }
         catch (IOException) { return NonceStoreHealthState.UnavailableStorage; }
     }
 
@@ -93,6 +217,15 @@ public sealed class BrokerNonceStore
         if (string.IsNullOrWhiteSpace(nonce) || nonce.Length < 12 || nonce.Length > MaxNonceLength)
             return new NonceConsumptionResult(false, "INVALID_NONCE_BOUNDS", "Nonce is empty or outside allowed length bounds.", NonceStoreHealthState.ValidEmptyStore);
 
+        if (_requireProtectedStorage)
+        {
+            var check = _protectedStorageVerifier is not null
+                ? _protectedStorageVerifier(_storePath)
+                : VerifyProtectedStoragePath(_storePath);
+            if (!check.Protected)
+                return new NonceConsumptionResult(false, "NONCE_STORE_UNPROTECTED_STORAGE", check.Reason ?? "Nonce store is not in administrator-protected storage.", NonceStoreHealthState.UnprotectedStorage);
+        }
+
         using var mutex = new Mutex(false, _mutexName);
         bool acquired = false;
         try
@@ -103,7 +236,7 @@ public sealed class BrokerNonceStore
             }
             catch (AbandonedMutexException)
             {
-                acquired = true; // Safe recovery: we still validate file integrity below before trusting state.
+                acquired = true;
             }
 
             if (!acquired)
@@ -123,18 +256,16 @@ public sealed class BrokerNonceStore
                 var fi = new FileInfo(_storePath);
                 if (fi.Length > MaxStoreBytes)
                     return new NonceConsumptionResult(false, "NONCE_STORE_CORRUPTED", "Nonce ledger exceeds maximum size bound.", NonceStoreHealthState.CorruptedStore);
-                try
-                {
-                    string raw = File.ReadAllText(_storePath, Encoding.UTF8);
-                    entries = JsonSerializer.Deserialize<List<NonceStoreEntry>>(raw) ?? [];
-                }
-                catch
-                {
-                    return new NonceConsumptionResult(false, "NONCE_STORE_CORRUPTED", "Nonce ledger JSON is corrupted; failing closed.", NonceStoreHealthState.CorruptedStore);
-                }
+                string raw = File.ReadAllText(_storePath, Encoding.UTF8);
+                if (!TryParseStrictEntries(raw, out List<NonceStoreEntry>? parsed, out string? parseErr) || parsed is null)
+                    return new NonceConsumptionResult(false, "NONCE_STORE_CORRUPTED", parseErr ?? "Nonce ledger JSON is corrupted; failing closed.", NonceStoreHealthState.CorruptedStore);
+                entries = parsed;
+            }
+            else if (_requireEstablishedStore)
+            {
+                return new NonceConsumptionResult(false, "NONCE_STORE_MISSING_ESTABLISHED", "Established nonce store is unexpectedly missing; failing closed.", NonceStoreHealthState.UnexpectedMissingEstablishedStore);
             }
 
-            // Prune expired entries boundedly
             entries.RemoveAll(e => e.ExpiresAtUtc <= now);
 
             string nonceHash = HashNonce(nonce);
