@@ -92,7 +92,10 @@ public static class ServiceProtectionPolicy
 
     public static ServiceProtectionDecision Evaluate(
         Win32ElevationAndServiceInterop.RawExtendedServiceRecord? service,
-        IReadOnlySet<string>? operatorProtectedServices = null)
+        IReadOnlySet<string>? operatorProtectedServices = null,
+        string? launchProtectionStatus = null,
+        bool rejectSharedHostProcess = false,
+        IReadOnlySet<string>? explicitlyRegisteredDisposableServices = null)
     {
         if (service is null)
             return new ServiceProtectionDecision(false, "SERVICE_METADATA_UNAVAILABLE",
@@ -137,6 +140,26 @@ public static class ServiceProtectionPolicy
         if (operatorProtectedServices is not null && operatorProtectedServices.Contains(service.CanonicalServiceName))
             return new ServiceProtectionDecision(false, "PROTECTED_OPERATOR_SERVICE",
                 $"Service '{service.CanonicalServiceName}' is explicitly protected by operator policy.", "OPERATOR_PROTECTED");
+
+        if (!string.IsNullOrWhiteSpace(launchProtectionStatus) &&
+            !string.Equals(launchProtectionStatus, "NONE", StringComparison.OrdinalIgnoreCase))
+            return new ServiceProtectionDecision(false, "PROTECTED_LAUNCH_PROTECTED_SERVICE",
+                $"Service '{service.CanonicalServiceName}' has launch protection '{launchProtectionStatus}' and cannot be mutated.", "LAUNCH_PROTECTED");
+
+        bool isOwnProcess = (service.RawServiceType & 0x10) != 0;
+        bool isShareProcess = (service.RawServiceType & 0x20) != 0;
+        if (!isOwnProcess && !isShareProcess)
+            return new ServiceProtectionDecision(false, "UNSUPPORTED_SERVICE_TYPE",
+                $"Service '{service.CanonicalServiceName}' has unsupported Win32 service type 0x{service.RawServiceType:X}.", "UNSUPPORTED_TYPE");
+
+        if (rejectSharedHostProcess && isShareProcess && !isOwnProcess &&
+            (explicitlyRegisteredDisposableServices is null || !explicitlyRegisteredDisposableServices.Contains(service.CanonicalServiceName)))
+            return new ServiceProtectionDecision(false, "PROTECTED_SHARED_HOST_SERVICE",
+                $"Service '{service.CanonicalServiceName}' runs in a shared host process (SERVICE_WIN32_SHARE_PROCESS) and is blocked conservatively.", "SHARED_HOST");
+
+        if (service.Dependencies is not null && service.Dependencies.Any(d => !string.IsNullOrWhiteSpace(d) && d.TrimStart().StartsWith('+')))
+            return new ServiceProtectionDecision(false, "UNRESOLVED_DEPENDENCY_GROUP",
+                $"Service '{service.CanonicalServiceName}' declares a '+' load-order dependency group which cannot be safely skipped; failing closed.", "DEPENDENCY_GROUP");
 
         return new ServiceProtectionDecision(true, "ALLOWED_BY_CONSERVATIVE_POLICY",
             $"Service '{service.CanonicalServiceName}' passed conservative SC.4 protection checks.", "STANDARD_SERVICE");

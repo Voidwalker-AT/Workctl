@@ -241,8 +241,18 @@ public sealed class R83SC2HardwareSystemObservabilityTests
         var resSvc = svc.Complete(new StructuredCompletionRequest("workctl svc inspect Ev", 22));
         Assert.Contains(resSvc.Candidates, c => c.InsertText == "EventLog");
 
-        // Unsupported mutation subcommands must return 0 suggestions
-        Assert.Empty(svc.Complete(new StructuredCompletionRequest("workctl svc stop ", 17)).Candidates);
+        // SC.4.1 reconciled contract: `svc stop` is now a registered preview/dry-run command.
+        // Completion must return safe service/preview candidates without ever injecting privileged execution flags or credentials.
+        var resSvcStop = svc.Complete(new StructuredCompletionRequest("workctl svc stop ", 17));
+        Assert.Contains(resSvcStop.Candidates, c => c.InsertText == "EventLog");
+        Assert.Contains(resSvcStop.Candidates, c => c.InsertText == "--dry-run");
+        Assert.DoesNotContain(resSvcStop.Candidates, c => c.InsertText.Contains("--execute", StringComparison.OrdinalIgnoreCase));
+        Assert.DoesNotContain(resSvcStop.Candidates, c => c.InsertText.Contains("--confirm", StringComparison.OrdinalIgnoreCase));
+        Assert.DoesNotContain(resSvcStop.Candidates, c => c.InsertText.Contains("--force", StringComparison.OrdinalIgnoreCase));
+        Assert.DoesNotContain(resSvcStop.Candidates, c => c.InsertText.Contains("token", StringComparison.OrdinalIgnoreCase) || c.InsertText.Contains("approval", StringComparison.OrdinalIgnoreCase) || c.InsertText.Contains("nonce", StringComparison.OrdinalIgnoreCase));
+        Assert.DoesNotContain(resSvcStop.Candidates, c => c.InsertText.Contains("elevate", StringComparison.OrdinalIgnoreCase) || c.InsertText.Contains("sudo", StringComparison.OrdinalIgnoreCase));
+        Assert.DoesNotContain(resSvcStop.Candidates, c => c.InsertText == "*");
+        // Unsupported mutation subcommands must still return 0 suggestions
         Assert.Empty(svc.Complete(new StructuredCompletionRequest("workctl power set ", 18)).Candidates);
         Assert.Empty(svc.Complete(new StructuredCompletionRequest("workctl fan ", 12)).Candidates);
 

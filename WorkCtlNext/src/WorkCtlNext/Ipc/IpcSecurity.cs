@@ -303,4 +303,121 @@ public static class IpcSecurity
             Marshal.FreeHGlobal(buf);
         }
     }
+
+    /// <summary>
+    /// Verifies an IPC client connecting to the SC.4.1 scoped elevation broker (SC41-02).
+    /// Binds actual client PID, process creation ticks (defending against PID reuse),
+    /// Windows session ID, User SID, Integrity Level RID, and pipe instance handle.
+    /// Supports same-user split-token UAC where client IL <= server IL for the same User SID.
+    /// </summary>
+    public static bool TryVerifyBrokerClient(
+        NamedPipeServerStream pipe,
+        out WorkCtlNext.Core.BrokerClientIdentity? clientIdentity,
+        out string? failureReason,
+        bool allowSameUserSplitTokenElevation = true)
+    {
+        clientIdentity = null;
+        failureReason = null;
+
+        if (!OperatingSystem.IsWindows())
+        {
+            failureReason = "Broker IPC verification requires Windows.";
+            return false;
+        }
+
+        nint pipeHandle = pipe.SafePipeHandle.DangerousGetHandle();
+        if (!GetNamedPipeClientProcessId(pipeHandle, out uint clientPidUint) || clientPidUint == 0)
+        {
+            failureReason = $"GetNamedPipeClientProcessId failed (Win32={Marshal.GetLastWin32Error()}).";
+            return false;
+        }
+
+        int clientPid = unchecked((int)clientPidUint);
+        int serverPid = Environment.ProcessId;
+        int serverSessionId;
+        int clientSessionId;
+        long clientCreationTicks;
+        try
+        {
+            using Process serverProc = Process.GetProcessById(serverPid);
+            using Process clientProc = Process.GetProcessById(clientPid);
+            serverSessionId = serverProc.SessionId;
+            clientSessionId = clientProc.SessionId;
+            clientCreationTicks = clientProc.StartTime.ToUniversalTime().Ticks;
+        }
+        catch (Exception ex)
+        {
+            failureReason = $"Failed to inspect broker IPC client process {clientPid}: {ex.Message}";
+            return false;
+        }
+
+        if (clientSessionId != serverSessionId)
+        {
+            failureReason = $"Rejected broker IPC client PID {clientPid}: session mismatch ({clientSessionId} != {serverSessionId}).";
+            return false;
+        }
+
+        if (!TryQueryProcessSecurityIdentity((uint)serverPid, out string? serverSid, out uint serverIl, out string? serverErr))
+        {
+            failureReason = $"Failed to query broker server security identity: {serverErr}";
+            return false;
+        }
+
+        if (!TryQueryProcessSecurityIdentity(clientPidUint, out string? clientSid, out uint clientIl, out string? clientErr))
+        {
+            failureReason = $"Rejected broker IPC client PID {clientPid}: failed to query token identity ({clientErr}).";
+            return false;
+        }
+
+        if (!string.Equals(serverSid, clientSid, StringComparison.OrdinalIgnoreCase))
+        {
+            failureReason = $"Rejected broker IPC client PID {clientPid}: user SID mismatch.";
+            return false;
+        }
+
+        bool ilAllowed = allowSameUserSplitTokenElevation
+            ? (clientIl <= serverIl && clientIl >= 0x2000) // Medium or higher, never Low/Untrusted
+            : (clientIl == serverIl);
+        if (!ilAllowed)
+        {
+            failureReason = $"Rejected broker IPC client PID {clientPid}: disallowed integrity level (client=0x{clientIl:X}, server=0x{serverIl:X}).";
+            return false;
+        }
+
+        clientIdentity = new WorkCtlNext.Core.BrokerClientIdentity(
+            clientPid, clientCreationTicks, clientSessionId, clientSid!, clientIl, $"pipe-{pipeHandle.ToInt64():x}");
+        return true;
+    }
+
+    public static bool TryVerifyLiveProcessIdentity(int pid, long expectedCreationTicks, out string? error)
+    {
+        error = null;
+        if (pid <= 0 || expectedCreationTicks <= 0)
+        {
+            error = "Invalid PID or creation ticks.";
+            return false;
+        }
+        try
+        {
+            using Process proc = Process.GetProcessById(pid);
+            if (proc.HasExited)
+            {
+                error = $"Client process PID {pid} has exited.";
+                return false;
+            }
+            long actualTicks = proc.StartTime.ToUniversalTime().Ticks;
+            if (actualTicks != expectedCreationTicks)
+            {
+                error = $"Client PID {pid} creation ticks mismatch (PID reuse suspected).";
+                return false;
+            }
+            return true;
+        }
+        catch (Exception ex)
+        {
+            error = $"Client process PID {pid} unavailable: {ex.Message}";
+            return false;
+        }
+    }
+
 }

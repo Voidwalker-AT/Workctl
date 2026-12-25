@@ -53,7 +53,9 @@ public sealed record BrokerRequest(
     DateTimeOffset CreatedAtUtc,
     DateTimeOffset ExpiresAtUtc,
     string Nonce,
-    IReadOnlyList<string> ExpectedConsequences);
+    IReadOnlyList<string> ExpectedConsequences,
+    long? CallerCreationTicks = null,
+    string? PipeInstanceId = null);
 
 public sealed record ServiceStepOutcome(
     string StepName,
@@ -98,7 +100,14 @@ public sealed record BrokerTrustAssessment(
     bool DirectoryAclProtected,
     bool WritableByStandardUsers,
     string? UntrustedLocationReason,
-    IReadOnlyList<string> Prerequisites);
+    IReadOnlyList<string> Prerequisites,
+    bool OwnerTrusted = false,
+    bool AncestorDirsTrusted = false,
+    bool DependenciesTrusted = false,
+    bool ReparsePointsAbsent = false,
+    bool EnvironmentAndCwdSafe = false,
+    string TrustTier = "REAL_EXECUTION_BLOCKED",
+    string? CanonicalExecutableSha256 = null);
 
 public sealed record ElevationStatusReport(
     string SchemaVersion,
@@ -115,7 +124,10 @@ public sealed record ElevationStatusReport(
     IReadOnlyList<string> SupportedPrivilegedCapabilities,
     bool WindowsSudoAvailable,
     string WindowsSudoConfigurationStatus,
-    DateTimeOffset CapturedAtUtc);
+    DateTimeOffset CapturedAtUtc,
+    bool? VerifiedCurrentTokenElevated = null,
+    bool? VerifiedAdministratorGroupMember = null,
+    string? TokenQueryError = null);
 
 public sealed record ElevationDoctorReport(
     string SchemaVersion,
@@ -206,3 +218,30 @@ public sealed record ServiceAuditReceipt(
     int Win32Error,
     string? ErrorCode,
     DateTimeOffset TimestampUtc);
+public static class BrokerTrustState
+{
+    public const string BrokerPresent = "BROKER_PRESENT";
+    public const string DeploymentMetadataVerified = "DEPLOYMENT_METADATA_VERIFIED";
+    public const string ProtectedDeploymentVerified = "PROTECTED_DEPLOYMENT_VERIFIED";
+    public const string OperatorQualificationPending = "OPERATOR_QUALIFICATION_PENDING";
+    public const string RealExecutionBlocked = "REAL_EXECUTION_BLOCKED";
+}
+
+public sealed record BrokerClientIdentity(
+    int Pid,
+    long CreationTicks,
+    int SessionId,
+    string UserSid,
+    uint IntegrityRid,
+    string? PipeInstanceId = null);
+
+public sealed record AuthoritativeConfirmationPrompt(
+    string CanonicalServiceName,
+    string Operation,
+    string CurrentVerifiedState,
+    IReadOnlyList<string> RelevantDependencies,
+    IReadOnlyList<string> ActiveDependentServices,
+    IReadOnlyList<string> AuthoritativeConsequences,
+    IReadOnlyList<string> IrreversibleEffects,
+    string RequiredPrivilege,
+    DateTimeOffset ExpiresAtUtc);

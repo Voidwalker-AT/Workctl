@@ -1,22 +1,39 @@
-# WorkCtl R8.3 SC.4 ? Operator-Supervised Elevation Qualification Plan
+# WorkCtl R8.3 SC.4 / SC.4.1 ? Operator-Supervised Live UAC Qualification Plan
 
-## 1. Purpose
-Unattended SC.4 execution deliberately stops before triggering real UAC prompts, installing disposable services, or mutating any Windows service (`LIVE_UAC_QUALIFICATION = NOT_EXECUTED`, `LIVE_PRIVILEGED_SERVICE_MUTATION = NOT_EXECUTED`, `PROTECTED_BROKER_DEPLOYMENT = NOT_QUALIFIED`). This plan defines the exact operator-supervised steps to qualify real elevation when explicitly authorized.
+> **HARD STOP NOTICE:** This plan MUST ONLY be executed manually by the workstation operator with explicit UAC consent. Never run this plan unattended.
 
-## 2. Prerequisites (Operator-Executed)
-1. **Protected Deployment**: Copy the verified frozen `WorkCtl.ElevationBroker.exe` and its runtime dependencies from `Retained_Candidates\WorkCtl_R8_3_SC_4\elevation-broker\` into an administrator-owned directory under `C:\Program Files\WorkCtl\Broker\` with ACLs denying write access to `Users`, `Authenticated Users`, and `Everyone`.
-2. **Hash Verification**: Confirm `Get-FileHash` of deployed `WorkCtl.ElevationBroker.exe` matches `sc4_frozen_candidate_manifest.json`.
-3. **Doctor Check**: Run `workctl-next.exe elevate doctor --json` as a standard user and verify `brokerExecutablePresent: true` and `brokerTrustStatus: "PROTECTED_DEPLOYMENT_VERIFIED"`.
+## 1. Prerequisites
+- Deploy `WorkCtl.ElevationBroker.exe` and its companion runtime files (`*.dll`, `*.deps.json`, `*.runtimeconfig.json`) into a protected `Program Files` directory owned by `Administrators` / `SYSTEM` / `TrustedInstaller` with no standard-user write ACLs and zero reparse points in the ancestor chain.
+- Verify `workctl elevate doctor --json` reports `trustTier = "OPERATOR_QUALIFICATION_PENDING"` (or `PROTECTED_DEPLOYMENT_VERIFIED`) and matches the sealed `CanonicalExecutableSha256`.
+- Verify protocol constants match source of truth (`ElevationBrokerModels.cs`):
+  - `ProtocolVersion = "1.0"`
+  - `MaxFrameBytes = 32768`
+  - `MaxJsonDepth = 8`
+  - `MaxRequestLifetimeSeconds = 120`
+  - `DefaultPollBudgetMs = 15000`
 
-## 3. Disposable Non-Production Test Service
-1. Register a minimal, reversible, non-production test service (e.g., `WorkCtlQualDisposableSvc`, `start= demand`, non-system account) solely for qualification. Never target production Windows services (`Spooler`, `EventLog`, `WinDefend`, etc.).
-2. Verify `workctl-next.exe svc inspect WorkCtlQualDisposableSvc --json` and `svc dependencies WorkCtlQualDisposableSvc --json` as a standard user (0 UAC prompts).
+## 2. Create a Non-Protected Disposable Test Service
+> **CRITICAL:** Do NOT name the disposable service with a `WorkCtl*` prefix, because `ServiceProtectionPolicy` permanently blocks all `WorkCtl*` service names. Use a neutral name such as **`QualDisposableTestSvc`**.
 
-## 4. Supervised Elevation & Rollback Matrix
-1. **UAC Cancellation Test**: Run `workctl-next.exe svc start WorkCtlQualDisposableSvc --execute` and click **No** on the UAC prompt. Verify structured `ELEVATION_CANCELLED_BY_USER` outcome and zero service state change.
-2. **Supervised Start / Stop / Restart**:
-   - Generate preview -> approve with single-use approval ID + token -> consent to UAC prompt.
-   - Verify `VERIFIED_DESIRED_STATE` via independent `sc.exe query WorkCtlQualDisposableSvc`.
-   - Verify token replay immediately returns `REPLAY_DETECTED` with zero UAC prompt.
-   - Verify `WorkCtl.ElevationBroker.exe` exits immediately after the single operation (0 orphan broker processes).
-3. **Cleanup & Teardown**: Stop and delete `WorkCtlQualDisposableSvc` (`sc.exe delete WorkCtlQualDisposableSvc`), verify zero residual processes/Event ID 26 popups, and archive the operator qualification receipt.
+From an explicitly elevated operator terminal:
+```powershell
+sc.exe create QualDisposableTestSvc binPath= "C:\Windows\System32\svchost.exe -k LocalService" start= demand DisplayName= "Qualification Disposable Test Service"
+sc.exe query QualDisposableTestSvc
+```
+
+## 3. Supervised Qualification Checks (Manual UAC Approval)
+1. **Standard-user preview & dry-run (no UAC):**
+   - `workctl svc dependencies QualDisposableTestSvc --json`
+   - `workctl svc start QualDisposableTestSvc --dry-run --json`
+2. **Protected service refusal (no UAC):**
+   - `workctl svc stop WinDefend --execute --json` -> MUST return `BLOCKED` without launching broker or UAC.
+3. **Interactive elevated-side confirmation denial:**
+   - Trigger scoped broker for `QualDisposableTestSvc` and deny confirmation -> MUST return `ELEVATED_CONFIRMATION_REQUIRED` / denied with zero native dispatch.
+4. **Interactive elevated-side confirmation approval:**
+   - Approve single-use operation -> verify broker exits cleanly (`zero lingering WorkCtl.ElevationBroker.exe`), nonce is recorded in `BrokerNonceStore` (SHA-256 hash only), and replay of the same nonce is rejected (`REPLAY_DETECTED`).
+
+## 4. Mandatory Cleanup
+```powershell
+sc.exe stop QualDisposableTestSvc
+sc.exe delete QualDisposableTestSvc
+```

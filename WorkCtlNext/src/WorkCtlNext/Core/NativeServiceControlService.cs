@@ -1,12 +1,13 @@
-using System.Diagnostics;
+﻿using System.Diagnostics;
+using System.Security.Cryptography;
 using System.Text.RegularExpressions;
 using WorkCtlNext.Providers;
 
 namespace WorkCtlNext.Core;
 
 /// <summary>
-/// Standard-user SC.4 service observability, elevation status/doctor, and preview-first
-/// service mutation facade (Sec 12, 13, 14, 23).
+/// Standard-user SC.4 / SC.4.1 service observability, elevation status/doctor, preview-first
+/// service mutation facade, and wired scoped broker launch/lifecycle orchestration.
 /// Never requests UAC elevation automatically and never mutates Windows services directly.
 /// </summary>
 public sealed class NativeServiceControlService
@@ -17,15 +18,24 @@ public sealed class NativeServiceControlService
     private readonly INativeServiceControlBackend _backend;
     private readonly string? _explicitBrokerPath;
     private readonly IReadOnlySet<string>? _operatorProtectedServices;
+    private readonly IReadOnlySet<string>? _explicitlyRegisteredDisposableServices;
+    private readonly IScopedBrokerLauncher _brokerLauncher;
+    private readonly BrokerProcessLifecycleCoordinator? _brokerLifecycle;
 
     public NativeServiceControlService(
         INativeServiceControlBackend? backend = null,
         string? explicitBrokerPath = null,
-        IReadOnlySet<string>? operatorProtectedServices = null)
+        IReadOnlySet<string>? operatorProtectedServices = null,
+        IScopedBrokerLauncher? brokerLauncher = null,
+        BrokerProcessLifecycleCoordinator? brokerLifecycle = null,
+        IReadOnlySet<string>? explicitlyRegisteredDisposableServices = null)
     {
         _backend = backend ?? new Win32NativeServiceControlBackend();
         _explicitBrokerPath = explicitBrokerPath;
         _operatorProtectedServices = operatorProtectedServices;
+        _brokerLauncher = brokerLauncher ?? new OperatorGatedScopedBrokerLauncher(allowRealUacLaunch: false);
+        _brokerLifecycle = brokerLifecycle;
+        _explicitlyRegisteredDisposableServices = explicitlyRegisteredDisposableServices;
     }
 
     public ElevationStatusReport GetElevationStatus()
@@ -33,7 +43,7 @@ public sealed class NativeServiceControlService
         DateTimeOffset now = DateTimeOffset.UtcNow;
         var tok = Win32ElevationAndServiceInterop.InspectCurrentTokenReadOnly();
         var sudo = Win32ElevationAndServiceInterop.InspectWindowsSudoReadOnly();
-        var trust = BrokerTrustValidator.AssessBrokerExecutable(_explicitBrokerPath);
+        var trust = BrokerDeploymentTrustHardening.AssessBrokerDeploymentStrict(_explicitBrokerPath);
 
         return new ElevationStatusReport(
             SchemaVersion: SchemaVersion,
@@ -50,22 +60,33 @@ public sealed class NativeServiceControlService
             SupportedPrivilegedCapabilities: BrokerProtocolConstants.AllowedCapabilities,
             WindowsSudoAvailable: sudo.ExecutableAvailable,
             WindowsSudoConfigurationStatus: sudo.ConfigurationStatus,
-            CapturedAtUtc: now);
+            CapturedAtUtc: now,
+            VerifiedCurrentTokenElevated: tok.VerifiedIsElevated,
+            VerifiedAdministratorGroupMember: tok.VerifiedIsAdminGroup,
+            TokenQueryError: tok.ErrorDetail);
     }
 
     public ElevationDoctorReport GetElevationDoctor()
     {
         DateTimeOffset now = DateTimeOffset.UtcNow;
         ElevationStatusReport status = GetElevationStatus();
-        BrokerTrustAssessment trust = BrokerTrustValidator.AssessBrokerExecutable(_explicitBrokerPath);
+        BrokerTrustAssessment trust = BrokerDeploymentTrustHardening.AssessBrokerDeploymentStrict(_explicitBrokerPath);
+
+        string elevDesc = status.VerifiedCurrentTokenElevated switch
+        {
+            true => "ELEVATED",
+            false => "STANDARD_USER",
+            null => $"UNVERIFIED ({status.ElevationVerificationStatus})"
+        };
 
         var checks = new List<string>
         {
-            $"token_elevation: {(status.CurrentTokenElevated ? "ELEVATED" : "STANDARD_USER")} (type={status.TokenElevationType}, integrity={status.IntegrityLevel})",
-            $"admin_group_member: {status.AdministratorGroupMember} (distinct from elevated token)",
+            $"token_elevation: {elevDesc} (type={status.TokenElevationType}, integrity={status.IntegrityLevel})",
+            $"admin_group_member: {(status.VerifiedAdministratorGroupMember?.ToString() ?? "UNKNOWN")} (distinct from elevated token)",
             $"broker_executable_exists: {trust.ExecutableExists} ({trust.BrokerExecutablePath ?? "none"})",
-            $"broker_protected_directory: {trust.InProtectedDirectory}",
-            $"broker_acl_protected: {trust.DirectoryAclProtected} (writable_by_standard_users={trust.WritableByStandardUsers})",
+            $"broker_trust_state: {trust.TrustTier} (sha256={trust.CanonicalExecutableSha256 ?? "none"})",
+            $"broker_protected_directory: {trust.InProtectedDirectory} (reparse_free={trust.ReparsePointsAbsent})",
+            $"broker_acl_protected: {trust.DirectoryAclProtected} (deps_protected={trust.DependenciesTrusted}, writable_by_standard_users={trust.WritableByStandardUsers})",
             $"windows_sudo: available={status.WindowsSudoAvailable}, config={status.WindowsSudoConfigurationStatus} (read-only; not modified)",
             "real_uac_qualification: NOT_EXECUTED (requires separate explicit operator authorization)"
         };
@@ -81,7 +102,7 @@ public sealed class NativeServiceControlService
             BrokerTrust: trust,
             Checks: checks,
             BlockingPrerequisites: blockers,
-            OverallReadiness: trust.IsTrustedForRealElevation ? "READY_FOR_OPERATOR_QUALIFICATION" : ServiceMutationOutcomeStatus.BrokerRealElevationBlocked,
+            OverallReadiness: trust.IsTrustedForRealElevation ? BrokerTrustState.OperatorQualificationPending : ServiceMutationOutcomeStatus.BrokerRealElevationBlocked,
             CapturedAtUtc: now);
     }
 
@@ -147,7 +168,6 @@ public sealed class NativeServiceControlService
             return Blocked(capabilityId, mode, name, op, "INVALID_SERVICE_NAME",
                 $"Service target '{name}' rejected: wildcards, bulk lists, paths, and shell syntax are forbidden.", sw, now);
 
-        // Reject ambiguous display-name matches if exact canonical service name does not exist.
         ServiceQueryResult q = _backend.InspectService(name);
         if (q.NotFound)
         {
@@ -168,7 +188,8 @@ public sealed class NativeServiceControlService
                 $"Service inspection failed ({q.Error ?? "unavailable"}); failing closed.", sw, now);
 
         var live = q.Service;
-        ServiceProtectionDecision policy = ServiceProtectionPolicy.Evaluate(live, _operatorProtectedServices);
+        ServiceProtectionDecision policy = ServiceProtectionPolicy.Evaluate(
+            live, _operatorProtectedServices, launchProtectionStatus: null, rejectSharedHostProcess: false, explicitlyRegisteredDisposableServices: _explicitlyRegisteredDisposableServices);
         var activeDeps = live.DependentServices
             .Where(d => !string.Equals(d.CurrentState, "STOPPED", StringComparison.OrdinalIgnoreCase))
             .Select(d => new ServiceDependencyItem(d.ServiceName, d.DisplayName, d.CurrentState))
@@ -195,9 +216,27 @@ public sealed class NativeServiceControlService
                 $"Blocked: '{live.CanonicalServiceName}' has {activeDeps.Count} active dependent service(s).", sw.ElapsedMilliseconds, now);
         }
 
+        if (op is "start" or "restart")
+        {
+            if (string.Equals(live.StartupType, "Disabled", StringComparison.OrdinalIgnoreCase))
+                return new ServiceMutationPreviewResult(SchemaVersion, capabilityId, mode, ServiceMutationOutcomeStatus.Blocked,
+                    false, false, name, live.CanonicalServiceName, live.DisplayName, live.CurrentState, op, live.StartupType,
+                    live.ServiceType, live.ProcessId, live.Dependencies, activeDeps, live.ConfigAvailability, live.DependentsAvailability,
+                    "elevated_scoped_broker", consequences, policy, verifyAvail, "SERVICE_DISABLED",
+                    $"Blocked: '{live.CanonicalServiceName}' is Disabled and cannot {op}.", sw.ElapsedMilliseconds, now);
+
+            string? depGroup = live.Dependencies.FirstOrDefault(d => !string.IsNullOrWhiteSpace(d) && d.StartsWith('+'));
+            if (depGroup is not null)
+                return new ServiceMutationPreviewResult(SchemaVersion, capabilityId, mode, ServiceMutationOutcomeStatus.Blocked,
+                    false, false, name, live.CanonicalServiceName, live.DisplayName, live.CurrentState, op, live.StartupType,
+                    live.ServiceType, live.ProcessId, live.Dependencies, activeDeps, live.ConfigAvailability, live.DependentsAvailability,
+                    "elevated_scoped_broker", consequences, policy, verifyAvail, "UNRESOLVED_DEPENDENCY_GROUP",
+                    $"Blocked: '{live.CanonicalServiceName}' depends on unresolved load-order group '{depGroup}'.", sw.ElapsedMilliseconds, now);
+        }
+
         if (executeRequested && !dryRun)
         {
-            BrokerTrustAssessment trust = BrokerTrustValidator.AssessBrokerExecutable(_explicitBrokerPath);
+            BrokerTrustAssessment trust = BrokerDeploymentTrustHardening.AssessBrokerDeploymentStrict(_explicitBrokerPath);
             if (!trust.IsTrustedForRealElevation)
             {
                 return new ServiceMutationPreviewResult(SchemaVersion, capabilityId, mode, ServiceMutationOutcomeStatus.BrokerRealElevationBlocked,
@@ -218,6 +257,57 @@ public sealed class NativeServiceControlService
             sw.ElapsedMilliseconds, now);
     }
 
+    public async Task<(ServiceMutationPreviewResult Preview, BrokerLaunchOutcome? BrokerOutcome)> ExecuteServiceMutationViaBrokerAsync(
+        string capabilityId,
+        string? requestedName,
+        bool executeRequested,
+        CancellationToken ct = default)
+    {
+        ServiceMutationPreviewResult preview = EvaluateServiceMutation(capabilityId, requestedName, dryRun: !executeRequested, executeRequested: executeRequested);
+        if (!executeRequested)
+            return (preview, null);
+
+        if (preview.Status == ServiceMutationOutcomeStatus.Blocked)
+            return (preview, null);
+
+        var tok = Win32ElevationAndServiceInterop.InspectCurrentTokenReadOnly();
+        using Process cur = Process.GetCurrentProcess();
+        long creationTicks = 0;
+        try { creationTicks = cur.StartTime.ToUniversalTime().Ticks; } catch { }
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+
+        string nonce = Convert.ToHexString(RandomNumberGenerator.GetBytes(16));
+        string reqId = $"req-{Guid.NewGuid():N}";
+        var req = new BrokerRequest(
+            ProtocolVersion: BrokerProtocolConstants.ProtocolVersion,
+            RequestId: reqId,
+            Nonce: nonce,
+            CapabilityId: capabilityId,
+            Operation: preview.RequestedOperation,
+            CanonicalServiceName: preview.CanonicalServiceName ?? requestedName ?? string.Empty,
+            ExpectedCurrentState: preview.CurrentState ?? "UNKNOWN",
+            ExpectedStartupType: preview.StartupType,
+            ExpectedServiceType: preview.ServiceType,
+            CallerUserSid: tok.UserSid ?? string.Empty,
+            CallerSessionId: tok.SessionId,
+            CallerPid: cur.Id,
+            CreatedAtUtc: now,
+            ExpiresAtUtc: now.AddSeconds(BrokerProtocolConstants.MaxRequestLifetimeSeconds),
+            ExpectedConsequences: preview.ExpectedConsequences,
+            CallerCreationTicks: creationTicks);
+
+        string brokerPath = _explicitBrokerPath ?? BrokerDeploymentTrustHardening.AssessBrokerDeploymentStrict(null).BrokerExecutablePath ?? string.Empty;
+        BrokerLaunchOutcome outcome = await _brokerLauncher.LaunchAndExecuteAsync(brokerPath, req, ct).ConfigureAwait(false);
+        if (outcome.Launched && outcome.BrokerPid.HasValue && _brokerLifecycle is not null)
+        {
+            long bTicks = outcome.BrokerCreationTicks ?? 0;
+            _brokerLifecycle.RegisterBrokerLaunch("sc41-exec", reqId, outcome.BrokerPid.Value, bTicks, brokerPath);
+            _brokerLifecycle.RecordBrokerExited(reqId, outcome.BrokerPid.Value, bTicks);
+        }
+
+        return (preview, outcome);
+    }
+
     private static bool ContainsWildcardOrBulkSyntax(string s)
         => s.Contains('*') || s.Contains('?') || s.Contains(',') || s.Contains(';') || s.Contains('|') || s.Contains('&') || s.Contains(' ');
 
@@ -235,7 +325,7 @@ public sealed class NativeServiceControlService
             if (activeDeps.Count > 0)
                 list.Add($"Blocked by {activeDeps.Count} active dependent service(s): {string.Join(", ", activeDeps.Select(d => d.ServiceName))}.");
         }
-        if (op == "start" && live.Dependencies.Count > 0)
+        if ((op == "start" || op == "restart") && live.Dependencies.Count > 0)
             list.Add($"Declared dependencies ({string.Join(", ", live.Dependencies)}) must already be running; implicit dependency starts are blocked.");
         return list;
     }

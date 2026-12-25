@@ -43,7 +43,9 @@ public static class Win32ElevationAndServiceInterop
         string? UserSid,
         int SessionId,
         string VerificationStatus,
-        string? ErrorDetail = null);
+        string? ErrorDetail = null,
+        bool? VerifiedIsElevated = null,
+        bool? VerifiedIsAdminGroup = null);
 
     public sealed record WindowsSudoSnapshot(
         bool ExecutableAvailable,
@@ -243,19 +245,31 @@ public static class Win32ElevationAndServiceInterop
 
         try
         {
+            bool elevOk = false;
             bool isElevated = false;
+            bool elevTypeOk = false;
             string elevType = "UNKNOWN";
+            bool ilOk = false;
             string integrity = "UNKNOWN";
             uint? integrityRid = null;
+            var errors = new List<string>();
 
             IntPtr buf4 = Marshal.AllocHGlobal(4);
             try
             {
                 if (GetTokenInformation(token, TokenElevationClass, buf4, 4, out _))
+                {
+                    elevOk = true;
                     isElevated = Marshal.ReadInt32(buf4) != 0;
+                }
+                else
+                {
+                    errors.Add($"TokenElevation Win32={Marshal.GetLastWin32Error()}");
+                }
 
                 if (GetTokenInformation(token, TokenElevationTypeClass, buf4, 4, out _))
                 {
+                    elevTypeOk = true;
                     int t = Marshal.ReadInt32(buf4);
                     elevType = t switch
                     {
@@ -266,6 +280,10 @@ public static class Win32ElevationAndServiceInterop
                     };
                     if (t == 2 || t == 3)
                         isAdminGroup = true;
+                }
+                else
+                {
+                    errors.Add($"TokenElevationType Win32={Marshal.GetLastWin32Error()}");
                 }
             }
             finally { Marshal.FreeHGlobal(buf4); }
@@ -286,6 +304,7 @@ public static class Win32ElevationAndServiceInterop
                             {
                                 uint rid = (uint)Marshal.ReadInt32(GetSidSubAuthority(sidAttr.Sid, (uint)(subCount - 1)));
                                 integrityRid = rid;
+                                ilOk = true;
                                 integrity = rid switch
                                 {
                                     < 0x1000 => "Untrusted",
@@ -297,17 +316,112 @@ public static class Win32ElevationAndServiceInterop
                             }
                         }
                     }
+                    else
+                    {
+                        errors.Add($"TokenIntegrityLevel Win32={Marshal.GetLastWin32Error()}");
+                    }
                 }
                 finally { Marshal.FreeHGlobal(ilBuf); }
             }
+            else
+            {
+                errors.Add($"TokenIntegrityLevelSize Win32={Marshal.GetLastWin32Error()}");
+            }
 
-            return new TokenPrivilegeSnapshot(
-                isElevated, elevType, integrity, integrityRid, isAdminGroup, userSid, sessionId, "VERIFIED_NATIVE_TOKEN");
+            return EvaluateTokenQueryResults(
+                elevOk, isElevated, elevTypeOk, elevType, ilOk, integrity, integrityRid,
+                isAdminGroup, userSid, sessionId, errors.Count > 0 ? string.Join("; ", errors) : null);
         }
         finally
         {
             CloseHandle(token);
         }
+    }
+
+    public static TokenPrivilegeSnapshot EvaluateTokenQueryResults(
+        bool elevQueryOk,
+        bool observedElevated,
+        bool elevTypeQueryOk,
+        string observedElevationType,
+        bool integrityQueryOk,
+        string observedIntegrity,
+        uint? observedIntegrityRid,
+        bool observedAdminGroup,
+        string? userSid,
+        int sessionId,
+        string? errorDetail = null)
+    {
+        if (!elevQueryOk)
+        {
+            return new TokenPrivilegeSnapshot(
+                false,
+                elevTypeQueryOk ? observedElevationType : "UNKNOWN",
+                integrityQueryOk ? observedIntegrity : "UNKNOWN",
+                integrityQueryOk ? observedIntegrityRid : null,
+                observedAdminGroup,
+                userSid,
+                sessionId,
+                "TOKEN_QUERY_FAILED",
+                errorDetail ?? "TokenElevation native query failed; elevation state is unknown.",
+                VerifiedIsElevated: null,
+                VerifiedIsAdminGroup: elevTypeQueryOk ? observedAdminGroup : null);
+        }
+
+        if (!elevTypeQueryOk || !integrityQueryOk)
+        {
+            return new TokenPrivilegeSnapshot(
+                observedElevated,
+                elevTypeQueryOk ? observedElevationType : "UNKNOWN",
+                integrityQueryOk ? observedIntegrity : "UNKNOWN",
+                integrityQueryOk ? observedIntegrityRid : null,
+                observedAdminGroup,
+                userSid,
+                sessionId,
+                "PARTIAL_TOKEN_VERIFICATION",
+                errorDetail ?? "One or more required native token queries failed.",
+                VerifiedIsElevated: observedElevated,
+                VerifiedIsAdminGroup: elevTypeQueryOk ? observedAdminGroup : null);
+        }
+
+        return new TokenPrivilegeSnapshot(
+            observedElevated,
+            observedElevationType,
+            observedIntegrity,
+            observedIntegrityRid,
+            observedAdminGroup,
+            userSid,
+            sessionId,
+            "VERIFIED_NATIVE_TOKEN",
+            errorDetail,
+            VerifiedIsElevated: observedElevated,
+            VerifiedIsAdminGroup: observedAdminGroup);
+    }
+
+    public const uint SERVICE_CONFIG_LAUNCH_PROTECTED = 12;
+
+    [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    private static extern bool QueryServiceConfig2W(
+        IntPtr hService, uint dwInfoLevel, IntPtr lpBuffer, uint cbBufSize, out uint pcbBytesNeeded);
+
+    public static string QueryLaunchProtectionOnHandle(IntPtr svcHandle)
+    {
+        if (svcHandle == IntPtr.Zero) return "UNAVAILABLE";
+        IntPtr buf = Marshal.AllocHGlobal(16);
+        try
+        {
+            if (!QueryServiceConfig2W(svcHandle, SERVICE_CONFIG_LAUNCH_PROTECTED, buf, 16, out _))
+                return "UNAVAILABLE";
+            uint val = (uint)Marshal.ReadInt32(buf);
+            return val switch
+            {
+                0 => "NONE",
+                1 => "WINDOWS",
+                2 => "WINDOWS_LIGHT",
+                3 => "ANTIMALWARE_LIGHT",
+                _ => $"UNKNOWN({val})"
+            };
+        }
+        finally { Marshal.FreeHGlobal(buf); }
     }
 
     public static WindowsSudoSnapshot InspectWindowsSudoReadOnly()

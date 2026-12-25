@@ -316,3 +316,370 @@ public sealed class BrokerProcessLifecycleCoordinator
     public IReadOnlyList<ManagedProcessLifecycle.OwnedResourceEntry> GetUnresolvedBrokers()
         => _ledger.GetUnresolvedResources();
 }
+/// <summary>
+/// SC.4.1 Strict Protected Deployment Trust Verifier (SC41-01, Sec 4).
+/// Evaluates canonical executable identity (SHA-256), protected installation root,
+/// owner trust (Administrators/SYSTEM/TrustedInstaller), ancestor-directory ACLs,
+/// executable + managed/native/runtime-config dependency ACLs, reparse-point absence,
+/// and runtime environment/CWD safety. Fails closed on any missing or unverifiable check.
+/// </summary>
+public static class BrokerDeploymentTrustHardening
+{
+    private static readonly string[] DangerousEnvVars =
+    [
+        "DOTNET_STARTUP_HOOKS",
+        "COR_ENABLE_PROFILING",
+        "CORECLR_ENABLE_PROFILING",
+        "COMPLUS_ProfAPI_ProfilerCompatibilitySetting",
+        "DOTNET_ADDITIONAL_DEPS",
+        "DOTNET_SHARED_STORE"
+    ];
+
+    private static readonly string[] UntrustedCwdSegments =
+    [
+        "\\temp\\", "\\tmp\\", "\\downloads\\", "\\audits\\", "\\staging\\", "\\workctl_r83_"
+    ];
+
+    private static readonly string[] DependencyExtensions =
+    [
+        ".exe", ".dll", ".deps.json", ".runtimeconfig.json"
+    ];
+
+    /// <summary>
+    /// Controlled filesystem/ACL/owner probe seam enabling unit tests to independently isolate each
+    /// deployment trust boundary without modifying Program Files or weakening Windows Security.
+    /// Production callers pass null to use live Windows OS checks.
+    /// </summary>
+    public interface IBrokerDeploymentProbe
+    {
+        BrokerTrustAssessment AssessBase(string? candidatePath);
+        string? ComputeCanonicalSha256(string fullPath, out string? error);
+        bool HasReparsePointInChain(string fullPath);
+        bool IsOwnerTrusted(string fullPath);
+        bool AreAncestorsTrusted(string directoryPath);
+        bool AreDependenciesTrusted(string directoryPath, ref bool reparseAbsent);
+    }
+    public static BrokerTrustAssessment AssessBrokerDeploymentStrict(
+        string? candidatePath,
+        bool operatorQualificationComplete = false,
+        IReadOnlyDictionary<string, string?>? environmentOverride = null,
+        string? workingDirectoryOverride = null,
+        IBrokerDeploymentProbe? probe = null)
+    {
+        BrokerTrustAssessment baseAssessment = probe is not null
+            ? probe.AssessBase(candidatePath)
+            : BrokerTrustValidator.AssessBrokerExecutable(candidatePath);
+        var prereqs = new List<string>(baseAssessment.Prerequisites);
+
+        bool envSafe = true;
+        foreach (string v in DangerousEnvVars)
+        {
+            string? val = environmentOverride is not null
+                ? (environmentOverride.TryGetValue(v, out string? ov) ? ov : null)
+                : Environment.GetEnvironmentVariable(v);
+            if (!string.IsNullOrWhiteSpace(val))
+            {
+                envSafe = false;
+                prereqs.Add($"Untrusted runtime environment variable '{v}' is set.");
+            }
+        }
+
+        string cwd = (workingDirectoryOverride ?? Environment.CurrentDirectory).ToLowerInvariant() + "\\";
+        foreach (string seg in UntrustedCwdSegments)
+        {
+            if (cwd.Contains(seg, StringComparison.Ordinal))
+            {
+                envSafe = false;
+                prereqs.Add($"Working directory is in an untrusted path segment '{seg.Trim('\\')}'.");
+                break;
+            }
+        }
+
+        if (!baseAssessment.ExecutableExists || string.IsNullOrWhiteSpace(baseAssessment.BrokerExecutablePath))
+        {
+            return baseAssessment with
+            {
+                IsTrustedForRealElevation = false,
+                StatusCode = ServiceMutationOutcomeStatus.BrokerRealElevationBlocked,
+                TrustTier = BrokerTrustState.RealExecutionBlocked,
+                EnvironmentAndCwdSafe = envSafe,
+                Prerequisites = prereqs
+            };
+        }
+
+        string fullPath = Path.GetFullPath(baseAssessment.BrokerExecutablePath);
+        string? canonicalSha = null;
+        if (probe is not null)
+        {
+            canonicalSha = probe.ComputeCanonicalSha256(fullPath, out string? shaErr);
+            if (!string.IsNullOrWhiteSpace(shaErr))
+                prereqs.Add($"Failed to compute canonical executable SHA-256: {shaErr}");
+        }
+        else
+        {
+            try
+            {
+                using var fs = File.OpenRead(fullPath);
+                canonicalSha = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(fs)).ToLowerInvariant();
+            }
+            catch (Exception ex)
+            {
+                prereqs.Add($"Failed to compute canonical executable SHA-256: {ex.Message}");
+            }
+        }
+
+        bool reparseAbsent = probe is not null ? !probe.HasReparsePointInChain(fullPath) : !HasReparsePointInPathChain(fullPath);
+        if (!reparseAbsent)
+            prereqs.Add("Reparse point / symlink / junction detected in broker executable or ancestor directory chain.");
+
+        bool ownerTrusted = false;
+        bool ancestorsTrusted = false;
+        bool depsTrusted = false;
+
+        if (probe is not null)
+        {
+            ownerTrusted = probe.IsOwnerTrusted(fullPath);
+            if (!ownerTrusted)
+                prereqs.Add("Broker executable or install directory is not owned by Administrators, SYSTEM, or TrustedInstaller.");
+
+            ancestorsTrusted = probe.AreAncestorsTrusted(Path.GetDirectoryName(fullPath)!);
+            if (!ancestorsTrusted)
+                prereqs.Add("One or more ancestor directories allow write/modify access to non-administrative identities.");
+
+            depsTrusted = probe.AreDependenciesTrusted(Path.GetDirectoryName(fullPath)!, ref reparseAbsent);
+            if (!depsTrusted)
+                prereqs.Add("Broker executable or one or more managed/native/runtime-config dependencies allow non-admin write access or contain reparse points.");
+        }
+        else if (OperatingSystem.IsWindows())
+        {
+            ownerTrusted = IsTrustedAdminOwner(fullPath) && IsTrustedAdminOwner(Path.GetDirectoryName(fullPath)!);
+            if (!ownerTrusted)
+                prereqs.Add("Broker executable or install directory is not owned by Administrators, SYSTEM, or TrustedInstaller.");
+
+            ancestorsTrusted = AreAncestorDirectoriesProtected(Path.GetDirectoryName(fullPath)!);
+            if (!ancestorsTrusted)
+                prereqs.Add("One or more ancestor directories allow write/modify access to non-administrative identities.");
+
+            depsTrusted = AreBrokerFilesAndDependenciesProtected(Path.GetDirectoryName(fullPath)!, ref reparseAbsent);
+            if (!depsTrusted)
+                prereqs.Add("Broker executable or one or more managed/native/runtime-config dependencies allow non-admin write access or contain reparse points.");
+        }
+        else
+        {
+            prereqs.Add("Windows ACL/owner verification unavailable on non-Windows host.");
+        }
+
+        bool metadataVerified =
+            baseAssessment.ExecutableExists &&
+            baseAssessment.InProtectedDirectory &&
+            baseAssessment.DirectoryAclProtected &&
+            !baseAssessment.WritableByStandardUsers &&
+            ownerTrusted &&
+            ancestorsTrusted &&
+            depsTrusted &&
+            reparseAbsent &&
+            envSafe &&
+            !string.IsNullOrWhiteSpace(canonicalSha);
+
+        string tier;
+        bool trustedForRealElevation;
+        string statusCode;
+        if (!metadataVerified)
+        {
+            tier = baseAssessment.ExecutableExists ? BrokerTrustState.BrokerPresent : BrokerTrustState.RealExecutionBlocked;
+            trustedForRealElevation = false;
+            statusCode = ServiceMutationOutcomeStatus.BrokerRealElevationBlocked;
+        }
+        else if (!operatorQualificationComplete)
+        {
+            tier = BrokerTrustState.OperatorQualificationPending;
+            trustedForRealElevation = false;
+            statusCode = BrokerTrustState.OperatorQualificationPending;
+            prereqs.Add("Operator-supervised UAC qualification gate has not been completed for this deployment.");
+        }
+        else
+        {
+            tier = BrokerTrustState.ProtectedDeploymentVerified;
+            trustedForRealElevation = true;
+            statusCode = BrokerTrustState.ProtectedDeploymentVerified;
+        }
+
+        return baseAssessment with
+        {
+            IsTrustedForRealElevation = trustedForRealElevation,
+            StatusCode = statusCode,
+            OwnerTrusted = ownerTrusted,
+            AncestorDirsTrusted = ancestorsTrusted,
+            DependenciesTrusted = depsTrusted,
+            ReparsePointsAbsent = reparseAbsent,
+            EnvironmentAndCwdSafe = envSafe,
+            TrustTier = tier,
+            CanonicalExecutableSha256 = canonicalSha,
+            Prerequisites = prereqs.Distinct(StringComparer.Ordinal).ToList()
+        };
+    }
+
+    private static bool HasReparsePointInPathChain(string fullPath)
+    {
+        try
+        {
+            if (File.Exists(fullPath) && (File.GetAttributes(fullPath) & FileAttributes.ReparsePoint) != 0)
+                return true;
+            var dir = new DirectoryInfo(Path.GetDirectoryName(fullPath)!);
+            while (dir is not null)
+            {
+                if (dir.Exists && (dir.Attributes & FileAttributes.ReparsePoint) != 0)
+                    return true;
+                dir = dir.Parent;
+            }
+            return false;
+        }
+        catch { return true; } // Fail closed
+    }
+
+    [System.Runtime.Versioning.SupportedOSPlatform("windows")]
+    private static bool IsTrustedAdminOwner(string path)
+    {
+        try
+        {
+            var sec = File.Exists(path)
+                ? (System.Security.AccessControl.FileSystemSecurity)new FileInfo(path).GetAccessControl()
+                : new DirectoryInfo(path).GetAccessControl();
+            var owner = sec.GetOwner(typeof(System.Security.Principal.SecurityIdentifier)) as System.Security.Principal.SecurityIdentifier;
+            if (owner is null) return false;
+            var admins = new System.Security.Principal.SecurityIdentifier(System.Security.Principal.WellKnownSidType.BuiltinAdministratorsSid, null);
+            var system = new System.Security.Principal.SecurityIdentifier(System.Security.Principal.WellKnownSidType.LocalSystemSid, null);
+            // TrustedInstaller SID: S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464
+            return owner == admins || owner == system ||
+                   string.Equals(owner.Value, "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464", StringComparison.OrdinalIgnoreCase);
+        }
+        catch { return false; }
+    }
+
+    [System.Runtime.Versioning.SupportedOSPlatform("windows")]
+    private static bool IsAclWritableByNonAdmins(System.Security.AccessControl.FileSystemSecurity acl)
+    {
+        var blockedSids = new[]
+        {
+            new System.Security.Principal.SecurityIdentifier(System.Security.Principal.WellKnownSidType.BuiltinUsersSid, null),
+            new System.Security.Principal.SecurityIdentifier(System.Security.Principal.WellKnownSidType.AuthenticatedUserSid, null),
+            new System.Security.Principal.SecurityIdentifier(System.Security.Principal.WellKnownSidType.WorldSid, null),
+            new System.Security.Principal.SecurityIdentifier(System.Security.Principal.WellKnownSidType.InteractiveSid, null),
+        };
+        var writeMask =
+            System.Security.AccessControl.FileSystemRights.Write |
+            System.Security.AccessControl.FileSystemRights.WriteData |
+            System.Security.AccessControl.FileSystemRights.AppendData |
+            System.Security.AccessControl.FileSystemRights.CreateFiles |
+            System.Security.AccessControl.FileSystemRights.Modify |
+            System.Security.AccessControl.FileSystemRights.FullControl |
+            System.Security.AccessControl.FileSystemRights.TakeOwnership |
+            System.Security.AccessControl.FileSystemRights.ChangePermissions;
+
+        foreach (System.Security.AccessControl.FileSystemAccessRule rule in acl.GetAccessRules(true, true, typeof(System.Security.Principal.SecurityIdentifier)))
+        {
+            if (rule.AccessControlType != System.Security.AccessControl.AccessControlType.Allow) continue;
+            if ((rule.FileSystemRights & writeMask) == 0) continue;
+            if (rule.IdentityReference is System.Security.Principal.SecurityIdentifier sid && blockedSids.Contains(sid))
+                return true;
+        }
+        return false;
+    }
+
+    [System.Runtime.Versioning.SupportedOSPlatform("windows")]
+    private static bool AreAncestorDirectoriesProtected(string startDir)
+    {
+        try
+        {
+            var dir = new DirectoryInfo(startDir);
+            while (dir is not null && dir.Parent is not null) // stop above drive root
+            {
+                if (!dir.Exists) return false;
+                if (IsAclWritableByNonAdmins(dir.GetAccessControl()))
+                    return false;
+                dir = dir.Parent;
+            }
+            return true;
+        }
+        catch { return false; }
+    }
+
+    [System.Runtime.Versioning.SupportedOSPlatform("windows")]
+    private static bool AreBrokerFilesAndDependenciesProtected(string brokerDir, ref bool reparseAbsent)
+    {
+        try
+        {
+            foreach (string file in Directory.EnumerateFiles(brokerDir))
+            {
+                string lower = file.ToLowerInvariant();
+                if (!DependencyExtensions.Any(ext => lower.EndsWith(ext, StringComparison.Ordinal)))
+                    continue;
+                if ((File.GetAttributes(file) & FileAttributes.ReparsePoint) != 0)
+                {
+                    reparseAbsent = false;
+                    return false;
+                }
+                if (IsAclWritableByNonAdmins(new FileInfo(file).GetAccessControl()))
+                    return false;
+            }
+            return true;
+        }
+        catch { return false; }
+    }
+}
+
+public sealed record BrokerLaunchOutcome(
+    bool Launched,
+    int? BrokerPid,
+    long? BrokerCreationTicks,
+    string StatusCode,
+    string Detail,
+    BrokerResponse? Response = null);
+
+/// <summary>
+/// Production scoped broker launch & IPC transport abstraction (SC41-09, Sec 6).
+/// Real UAC elevation remains operator-gated; controlled non-elevated seams qualify the exact pipeline.
+/// </summary>
+public interface IScopedBrokerLauncher
+{
+    Task<BrokerLaunchOutcome> LaunchAndExecuteAsync(
+        string brokerExecutablePath,
+        BrokerRequest request,
+        CancellationToken ct);
+}
+
+public sealed class OperatorGatedScopedBrokerLauncher : IScopedBrokerLauncher
+{
+    private readonly bool _allowRealUacLaunch;
+
+    public OperatorGatedScopedBrokerLauncher(bool allowRealUacLaunch = false)
+    {
+        _allowRealUacLaunch = allowRealUacLaunch;
+    }
+
+    public Task<BrokerLaunchOutcome> LaunchAndExecuteAsync(
+        string brokerExecutablePath,
+        BrokerRequest request,
+        CancellationToken ct)
+    {
+        BrokerTrustAssessment trust = BrokerDeploymentTrustHardening.AssessBrokerDeploymentStrict(
+            brokerExecutablePath, operatorQualificationComplete: _allowRealUacLaunch);
+        if (!trust.IsTrustedForRealElevation || !_allowRealUacLaunch)
+        {
+            return Task.FromResult(new BrokerLaunchOutcome(
+                Launched: false,
+                BrokerPid: null,
+                BrokerCreationTicks: null,
+                StatusCode: ServiceMutationOutcomeStatus.BrokerRealElevationBlocked,
+                Detail: trust.UntrustedLocationReason ?? "Real UAC elevation is operator-gated and blocked in unqualified deployment."));
+        }
+
+        // Native ShellExecuteExW("runas") path is only reachable after explicit operator-supervised deployment qualification.
+        return Task.FromResult(new BrokerLaunchOutcome(
+            Launched: false,
+            BrokerPid: null,
+            BrokerCreationTicks: null,
+            StatusCode: BrokerTrustState.OperatorQualificationPending,
+            Detail: "Operator-supervised UAC qualification required before live runas dispatch."));
+    }
+}

@@ -337,7 +337,7 @@ public sealed class R83SC4ScopedElevationServiceControlTests
         // 4. Post-action query failure => VERIFICATION_UNAVAILABLE (never claimed verified!)
         var backendQFail = new FakeServiceBackend();
         backendQFail.Services["SampleDisposableSvc"] = MakeService("SampleDisposableSvc", "STOPPED");
-        backendQFail.PostActionQueries = new Queue<ServiceQueryResult>([new ServiceQueryResult(null, false, true, "query_failed")]);
+        backendQFail.PostActionQueries = new Queue<ServiceQueryResult>([new ServiceQueryResult(MakeService("SampleDisposableSvc", "STOPPED"), false, false, null), new ServiceQueryResult(null, false, true, "query_failed")]);
         var engineQFail = new ScopedElevationBrokerEngine(backendQFail, new FixedConfirmationProvider(true), "S-1-5-21-1000", 1, () => now, (_, _) => Task.CompletedTask);
         var qFailRes = await engineQFail.ExecuteSingleOperationAsync(MakeRequest(cap: "svc.start", op: "start", svc: "SampleDisposableSvc", expectedState: "STOPPED"), TestContext.Current.CancellationToken);
         Assert.Equal(ServiceMutationOutcomeStatus.VerificationUnavailable, qFailRes.Status);
