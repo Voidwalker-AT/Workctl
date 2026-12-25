@@ -122,12 +122,17 @@ public sealed class ProcessRunner : IProcessRunner
             process.StartInfo.ArgumentList.Add(arg);
         }
 
+        using ManagedProcessLifecycle.DisposableProcessJob? processJob = ManagedProcessLifecycle.DisposableProcessJob.TryCreate();
         try
         {
-            if (!process.Start())
+            using (ManagedProcessLifecycle.EnterChildErrorModeScope())
             {
-                return new SubprocessResult(-1, string.Empty, string.Empty, sw.ElapsedMilliseconds, false, false, true, $"Failed to start '{executable}'.");
+                if (!process.Start())
+                {
+                    return new SubprocessResult(-1, string.Empty, string.Empty, sw.ElapsedMilliseconds, false, false, true, $"Failed to start '{executable}'.");
+                }
             }
+            try { processJob?.TryAssignProcess(process.Handle); } catch { }
         }
         catch (Exception ex)
         {

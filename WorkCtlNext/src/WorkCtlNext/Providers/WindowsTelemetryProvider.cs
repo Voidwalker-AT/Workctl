@@ -10,6 +10,7 @@ public sealed partial class WindowsTelemetryProvider
 {
     private readonly object _sampleLock = new();
     private readonly WorkctlPathsConfig? _pathsConfig;
+    private readonly IProcessRunner _processRunner;
     private bool _hasCpuSample;
     private ulong _lastIdleTicks;
     private ulong _lastKernelTicks;
@@ -19,9 +20,10 @@ public sealed partial class WindowsTelemetryProvider
     private readonly ConcurrentDictionary<(int Pid, long CreatedTicks), string> _ownerCache = new();
     private readonly ConcurrentDictionary<int, long> _workCtlOwnedPids = new();
 
-    public WindowsTelemetryProvider(WorkctlPathsConfig? pathsConfig = null)
+    public WindowsTelemetryProvider(WorkctlPathsConfig? pathsConfig = null, IProcessRunner? processRunner = null)
     {
         _pathsConfig = pathsConfig;
+        _processRunner = processRunner ?? new ProcessRunner();
     }
 
     public void RegisterOwnedProcess(int pid, long creationTimeUtcTicks = 0)

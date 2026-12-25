@@ -29,7 +29,7 @@ public static class Program
 
         if (!IsTuiLaunch(args) && AgentCli.IsCliCommand(args))
         {
-            var cliDispatcher = new CapabilityDispatcher(config, runner, policyMode: DispatcherPolicyMode.ReadOnly);
+            var cliDispatcher = new CapabilityDispatcher(config, runner, policyMode: DispatcherPolicyMode.GuardedSystemControl);
             var cli = new AgentCli(cliDispatcher, Console.Out, Console.Error);
             return await cli.ExecuteAsync(args, CancellationToken.None).ConfigureAwait(false);
         }

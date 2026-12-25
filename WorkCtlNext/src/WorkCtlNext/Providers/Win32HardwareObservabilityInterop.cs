@@ -289,9 +289,21 @@ public static partial class Win32HardwareObservabilityInterop
             string luid = $"luid_0x{lm.Groups[1].Value.ToUpperInvariant()}_0x{lm.Groups[2].Value.ToUpperInvariant()}";
             long? dVal = ded.TryGetValue(inst, out long dv) ? dv : null;
             long? sVal = shr.TryGetValue(inst, out long sv) ? sv : null;
-            map[luid] = new RawWddmAdapterMemory(dVal, sVal);
+            if (map.TryGetValue(luid, out var existing))
+            {
+                long? mergedDed = existing.DedicatedUsageBytes.HasValue || dVal.HasValue ? (existing.DedicatedUsageBytes ?? 0) + (dVal ?? 0) : null;
+                long? mergedShr = existing.SharedUsageBytes.HasValue || sVal.HasValue ? (existing.SharedUsageBytes ?? 0) + (sVal ?? 0) : null;
+                map[luid] = new RawWddmAdapterMemory(mergedDed, mergedShr);
+            }
+            else
+            {
+                map[luid] = new RawWddmAdapterMemory(dVal, sVal);
+            }
         }
-        return (map, null);
+        string? partialErr = (err1 is not null || err2 is not null)
+            ? string.Join(";", new[] { err1, err2 }.Where(e => !string.IsNullOrWhiteSpace(e)))
+            : null;
+        return (map, partialErr);
     }
 
     public static (IReadOnlyList<RawWddmProcessGpu> Procs, string? Error) ReadWddmProcessGpu()
@@ -325,7 +337,10 @@ public static partial class Win32HardwareObservabilityInterop
                 kv.Value.HasShr ? kv.Value.Shr : null,
                 null, null, 0));
         }
-        return (list, null);
+        string? partialErr = (err1 is not null || err2 is not null)
+            ? string.Join(";", new[] { err1, err2 }.Where(e => !string.IsNullOrWhiteSpace(e)))
+            : null;
+        return (list, partialErr);
     }
 
     public static (IReadOnlyList<RawThermalZone> Zones, string? Error) ReadAcpiThermalZones()

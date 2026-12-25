@@ -35,7 +35,12 @@ public sealed record CapabilityInvocationRequest(
     int? Port = null,
     string? Protocol = null,
     string? StateFilter = null,
-    int? IntervalMs = null);
+    int? IntervalMs = null,
+    bool DryRun = false,
+    long? ExpectedCreationTimeUtcTicks = null,
+    string? PriorityLevel = null,
+    string? AddressFamily = null,
+    string? LocalAddress = null);
 
 public sealed record RegisteredCapability(
     string Id,

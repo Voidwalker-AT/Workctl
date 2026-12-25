@@ -129,6 +129,7 @@ public sealed class ConPtyHostTests
         public SafeFileHandle OutputRead { get; }
         private nint _pseudoConsole;
         private nint _processHandle;
+        private WorkCtlNext.Core.ManagedProcessLifecycle.DisposableProcessJob? _processJob;
         public int ProcessId { get; }
         private nint _attrList;
         private bool _disposed;
@@ -174,10 +175,18 @@ public sealed class ConPtyHostTests
             };
 
             var cmd = new StringBuilder(commandLine);
-            if (!CreateProcessW(null, cmd, nint.Zero, nint.Zero, false, ExtendedStartupInfoPresent, nint.Zero, workingDir, ref siEx, out ProcessInformation pi))
+            ProcessInformation pi;
+            bool ok;
+            using (WorkCtlNext.Core.ManagedProcessLifecycle.EnterChildErrorModeScope())
+            {
+                ok = CreateProcessW(null, cmd, nint.Zero, nint.Zero, false, ExtendedStartupInfoPresent, nint.Zero, workingDir, ref siEx, out pi);
+            }
+            if (!ok)
                 throw new Win32Exception(Marshal.GetLastWin32Error());
 
             _processHandle = pi.hProcess;
+            _processJob = WorkCtlNext.Core.ManagedProcessLifecycle.DisposableProcessJob.TryCreate();
+            if (_processHandle != nint.Zero) _processJob?.TryAssignProcess(_processHandle);
             ProcessId = pi.dwProcessId;
             if (pi.hThread != nint.Zero) CloseHandle(pi.hThread);
         }
@@ -230,13 +239,20 @@ public sealed class ConPtyHostTests
             if (_disposed) return;
             _disposed = true;
 
-            CloseConsole();
             if (_processHandle != nint.Zero)
             {
-                WaitForSingleObject(_processHandle, 500);
+                if (WaitForSingleObject(_processHandle, 0) != 0)
+                {
+                    _processJob?.TerminateAndClose(1);
+                    TerminateProcess(_processHandle, 1);
+                    WaitForSingleObject(_processHandle, 1500);
+                }
                 CloseHandle(_processHandle);
                 _processHandle = nint.Zero;
             }
+            _processJob?.Dispose();
+            _processJob = null;
+            CloseConsole();
             if (_attrList != nint.Zero)
             {
                 DeleteProcThreadAttributeList(_attrList);

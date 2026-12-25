@@ -66,7 +66,13 @@ public sealed class CapabilityDispatcher
 
     private static readonly HashSet<string> KnownMutatingCapabilities = new(StringComparer.OrdinalIgnoreCase)
     {
-        "fs.mkdir", "fs.copy", "fs.move", "fs.rename", "fs.delete", "tasks.terminate"
+        "fs.mkdir", "fs.copy", "fs.move", "fs.rename", "fs.delete", "tasks.terminate",
+        "proc.stop", "proc.kill", "proc.priority", "port.free"
+    };
+
+    private static readonly HashSet<string> GuardedSystemControlCapabilities = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "proc.stop", "proc.kill", "proc.priority", "port.free"
     };
 
     public WorkctlPathsConfig Config { get; }
@@ -75,6 +81,7 @@ public sealed class CapabilityDispatcher
     public WindowsMachineProvider Machine { get; }
     public WindowsTelemetryProvider Telemetry { get; }
     public ProcessTerminationService ProcessTermination { get; }
+    public SystemMutationService SystemMutation { get; }
     public WsctlProvider Wsctl { get; }
     public UlvoProvider Ulvo { get; }
     public UtavoProvider Utavo { get; }
@@ -94,15 +101,17 @@ public sealed class CapabilityDispatcher
         DispatcherPolicyMode policyMode = DispatcherPolicyMode.ReadOnly,
         FileSystemService? fileSystem = null,
         GitProvider? gitProvider = null,
-        WindowsTelemetryProvider? telemetryProvider = null)
+        WindowsTelemetryProvider? telemetryProvider = null,
+        SystemMutationService? systemMutation = null)
     {
         Config = config ?? throw new ArgumentNullException(nameof(config));
         Runner = runner ?? throw new ArgumentNullException(nameof(runner));
 
         PolicyMode = policyMode;
         Machine = new WindowsMachineProvider();
-        Telemetry = telemetryProvider ?? new WindowsTelemetryProvider(Config);
+        Telemetry = telemetryProvider ?? new WindowsTelemetryProvider(Config, runner);
         ProcessTermination = new ProcessTerminationService(Telemetry);
+        SystemMutation = systemMutation ?? new SystemMutationService();
         Wsctl = new WsctlProvider(runner, config);
         Ulvo = new UlvoProvider(runner, config);
         Utavo = new UtavoProvider(runner);
@@ -672,6 +681,57 @@ public sealed class CapabilityDispatcher
             "assist-context [--path <file>] [--query <text>] [--cwd <dir>] --json",
             ExecuteAssistContextAsync));
 
+        if (PolicyMode is DispatcherPolicyMode.InteractivePhase2 or DispatcherPolicyMode.GuardedSystemControl)
+        {
+            reg.Register(new RegisteredCapability(
+                "proc.stop",
+                "Graceful Process Stop (Guarded)",
+                "Preview, dry-run, or gracefully stop a handle-verified standard-user GUI process via WM_CLOSE.",
+                "windows",
+                RiskClassification.Destructive,
+                ["pid"],
+                formats,
+                "proc stop <pid> [--dry-run] [--confirm --expected-creation-ticks <ticks>] [--json]",
+                ExecuteProcStopAsync,
+                CanonicalCommand: "workctl proc stop <pid> [--dry-run] [--confirm --expected-creation-ticks <ticks>] [--json]"));
+
+            reg.Register(new RegisteredCapability(
+                "proc.kill",
+                "Force Terminate Process (Guarded)",
+                "Preview, dry-run, or force-terminate a handle-verified standard-user process after explicit identity-bound confirmation.",
+                "windows",
+                RiskClassification.Destructive,
+                ["pid"],
+                formats,
+                "proc kill <pid> [--dry-run] [--confirm --expected-creation-ticks <ticks>] [--json]",
+                ExecuteProcKillAsync,
+                CanonicalCommand: "workctl proc kill <pid> [--dry-run] [--confirm --expected-creation-ticks <ticks>] [--json]"));
+
+            reg.Register(new RegisteredCapability(
+                "proc.priority",
+                "Inspect or Set Process Priority (Guarded)",
+                "Read process priority class or safely adjust to Idle/BelowNormal/Normal/AboveNormal with identity-bound confirmation.",
+                "windows",
+                RiskClassification.Modifying,
+                ["pid"],
+                formats,
+                "proc priority <pid> [Idle|BelowNormal|Normal|AboveNormal] [--dry-run] [--confirm --expected-creation-ticks <ticks>] [--json]",
+                ExecuteProcPriorityAsync,
+                CanonicalCommand: "workctl proc priority <pid> [level] [--dry-run] [--confirm --expected-creation-ticks <ticks>] [--json]"));
+
+            reg.Register(new RegisteredCapability(
+                "port.free",
+                "Free Network Port (Guarded)",
+                "Preview, dry-run, or release a verified TCP LISTEN (or UDP BOUND) port by stopping/killing its handle-verified owner process.",
+                "windows",
+                RiskClassification.Destructive,
+                ["port"],
+                formats,
+                "port free <port> [--protocol tcp|udp] [--family ipv4|ipv6] [--address <ip>] [--pid <pid>] [--force] [--dry-run] [--confirm --expected-creation-ticks <ticks>] [--json]",
+                ExecutePortFreeAsync,
+                CanonicalCommand: "workctl port free <port> [--protocol tcp|udp] [--family ipv4|ipv6] [--address <ip>] [--pid <pid>] [--force] [--dry-run] [--confirm --expected-creation-ticks <ticks>] [--json]"));
+        }
+
         if (PolicyMode == DispatcherPolicyMode.InteractivePhase2)
         {
             reg.Register(new RegisteredCapability(
@@ -763,7 +823,10 @@ public sealed class CapabilityDispatcher
                 new ErrorDetail("UNKNOWN_CAPABILITY", $"Capability '{request.CapabilityId}' is not registered.", "core"));
         }
 
-        RiskClassification effectiveLimit = (PolicyMode == DispatcherPolicyMode.InteractivePhase2 && request.Caller == CallerSurface.HumanTui)
+        bool isGuardedSc3 = GuardedSystemControlCapabilities.Contains(cap.Id) &&
+            PolicyMode is DispatcherPolicyMode.GuardedSystemControl or DispatcherPolicyMode.InteractivePhase2;
+
+        RiskClassification effectiveLimit = (PolicyMode == DispatcherPolicyMode.InteractivePhase2 && request.Caller == CallerSurface.HumanTui) || isGuardedSc3
             ? RiskClassification.Destructive
             : Phase1MaxAllowedRisk;
 
@@ -773,7 +836,7 @@ public sealed class CapabilityDispatcher
                 new ErrorDetail("POLICY_BLOCKED", $"Capability '{cap.Id}' requires risk '{cap.Risk}', blocked on '{request.Caller}' under policy '{PolicyMode}' (max allowed: {effectiveLimit}).", "core"));
         }
 
-        if (cap.Risk > RiskClassification.ReadOnly && !request.Confirmed)
+        if (cap.Risk > RiskClassification.ReadOnly && !request.Confirmed && !isGuardedSc3)
         {
             return MakeError(2, cap.Id, now, sw.ElapsedMilliseconds,
                 new ErrorDetail("CONFIRMATION_REQUIRED", $"Capability '{cap.Id}' requires explicit human confirmation before execution.", "core"));
@@ -788,6 +851,7 @@ public sealed class CapabilityDispatcher
                 "path" => !string.IsNullOrWhiteSpace(request.TargetPath),
                 "newName" => !string.IsNullOrWhiteSpace(request.NewName),
                 "pid" => request.Pid is > 0,
+                "port" => request.Port is >= 1 and <= 65535,
                 _ => true
             };
             if (!present)
@@ -808,7 +872,7 @@ public sealed class CapabilityDispatcher
         catch (DispatchFailureException dfx)
         {
             sw.Stop();
-            return MakeError(dfx.ExitCode, cap.Id, now, sw.ElapsedMilliseconds, dfx.Detail);
+            return MakeError(dfx.ExitCode, cap.Id, now, sw.ElapsedMilliseconds, dfx.Detail, dfx.DataPayload);
         }
         catch (OperationCanceledException)
         {
@@ -1766,8 +1830,8 @@ public sealed class CapabilityDispatcher
         };
     }
 
-    private static DispatchOutcome MakeError(int exitCode, string capId, DateTimeOffset now, long durationMs, ErrorDetail err)
-        => new(exitCode, new CapabilityEnvelope<object?>(1, false, capId, now, "live", durationMs, null, err));
+    private static DispatchOutcome MakeError(int exitCode, string capId, DateTimeOffset now, long durationMs, ErrorDetail err, object? data = null)
+        => new(exitCode, new CapabilityEnvelope<object?>(1, false, capId, now, "live", durationMs, data, err));
 
     private static int MapProviderExitCode(ProviderStatus status, ErrorDetail? err)
         => status switch
@@ -1778,9 +1842,61 @@ public sealed class CapabilityDispatcher
             _ => 1
         };
 
-    private sealed class DispatchFailureException(int exitCode, ErrorDetail detail) : Exception(detail.Message)
+    private sealed class DispatchFailureException(int exitCode, ErrorDetail detail, object? dataPayload = null) : Exception(detail.Message)
     {
         public int ExitCode { get; } = exitCode;
         public ErrorDetail Detail { get; } = detail;
+        public object? DataPayload { get; } = dataPayload;
+    }
+
+    private async Task<object?> ExecuteProcStopAsync(CapabilityInvocationRequest req, CancellationToken ct)
+    {
+        ProcessMutationResult res = await SystemMutation.ExecuteProcStopAsync(
+            req.Pid!.Value, req.Confirmed, req.DryRun, req.ExpectedCreationTimeUtcTicks, ct).ConfigureAwait(false);
+        ThrowIfMutationFailed(res.Status, res.ErrorCode, res.Message, res);
+        return res;
+    }
+
+    private async Task<object?> ExecuteProcKillAsync(CapabilityInvocationRequest req, CancellationToken ct)
+    {
+        ProcessMutationResult res = await SystemMutation.ExecuteProcKillAsync(
+            req.Pid!.Value, req.Confirmed, req.DryRun, req.ExpectedCreationTimeUtcTicks, ct).ConfigureAwait(false);
+        ThrowIfMutationFailed(res.Status, res.ErrorCode, res.Message, res);
+        return res;
+    }
+
+    private async Task<object?> ExecuteProcPriorityAsync(CapabilityInvocationRequest req, CancellationToken ct)
+    {
+        ProcessMutationResult res = await SystemMutation.ExecuteProcPriorityAsync(
+            req.Pid!.Value, req.PriorityLevel, req.Confirmed, req.DryRun, req.ExpectedCreationTimeUtcTicks, ct).ConfigureAwait(false);
+        ThrowIfMutationFailed(res.Status, res.ErrorCode, res.Message, res);
+        return res;
+    }
+
+    private async Task<object?> ExecutePortFreeAsync(CapabilityInvocationRequest req, CancellationToken ct)
+    {
+        PortFreeResult res = await SystemMutation.ExecutePortFreeAsync(
+            req.Port!.Value, req.Protocol, req.AddressFamily, req.LocalAddress, req.Pid,
+            req.ForceTerminate, req.Confirmed, req.DryRun, req.ExpectedCreationTimeUtcTicks, ct).ConfigureAwait(false);
+        ThrowIfMutationFailed(res.Status, res.ErrorCode, res.Message, res);
+        return res;
+    }
+
+    private static void ThrowIfMutationFailed(string status, string? errorCode, string message, object payload)
+    {
+        if (status is NativeMutationStatus.PreviewOnly or NativeMutationStatus.DryRunOnly or NativeMutationStatus.ReadOnly
+            or NativeMutationStatus.Executed or NativeMutationStatus.ProcessExitedPortReleased)
+            return;
+
+        int exitCode = status switch
+        {
+            NativeMutationStatus.Blocked or NativeMutationStatus.AmbiguousTarget => 2,
+            NativeMutationStatus.NotFound or NativeMutationStatus.TargetChanged or NativeMutationStatus.GracefulStopUnsupported
+                or NativeMutationStatus.ProcessExitUnconfirmed or NativeMutationStatus.ProcessExitedPortRebound
+                or NativeMutationStatus.ProcessExitedPortStillPresent => 3,
+            NativeMutationStatus.Cancelled => 5,
+            _ => 1
+        };
+        throw new DispatchFailureException(exitCode, new ErrorDetail(errorCode ?? status, message, "windows"), payload);
     }
 }

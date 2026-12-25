@@ -425,7 +425,7 @@ public sealed partial class WindowsTelemetryProvider
             new DiskUsageObservationResult(target, resolved, volumeMountRoot, "volume_usage", isReparse, false, vol,
                 "Resolved via GetVolumePathNameW + GetDiskFreeSpaceExW; UsedBytes = TotalBytes - TotalFreeBytes (not quota-limited AvailableBytes). Volume-scoped, not a recursive directory scan.",
                 VolumeMountRoot: volumeMountRoot,
-                QuotaAccountingNote: "UsedBytes = TotalBytes - TotalFreeBytes; FreeBytes = AvailableBytes (user quota-limited); TotalFreeBytes = volume-wide free bytes."),
+                QuotaAccountingNote: "UsedBytes = TotalBytes - TotalFreeBytes (volume-wide, quota-independent); FreeBytes = AvailableBytes (caller-visible, user quota-limited); TotalFreeBytes = volume-wide free bytes (quota-independent)."),
             RequiredPrivilege: "standard_user", ActualExecutionPrivilege: actualPriv);
     }
 
@@ -586,7 +586,7 @@ public sealed partial class WindowsTelemetryProvider
             if (!rec.AccessDenied && createdUtc.HasValue)
             {
                 ownershipState = "VERIFIED_OWNED";
-                attributionLevel = "VERIFIED_IDENTITY";
+                attributionLevel = "OBSERVATIONAL_PID_JOIN";
             }
             else
             {
@@ -615,6 +615,7 @@ public sealed partial class WindowsTelemetryProvider
             ProcessCreationTimeUtc: createdUtc,
             OwnershipState: ownershipState,
             ScopeId: e.ScopeId,
-            AttributionLevel: attributionLevel);
+            AttributionLevel: attributionLevel,
+            MutationAuthoritative: false);
     }
 }

@@ -1,12 +1,14 @@
-# WorkCtl Native Windows System Control (SC.0 / SC.1 / SC.1.1)
+# WorkCtl Native Windows System Control (SC.0 - SC.3)
 
-This directory contains the canonical, sanitized System Control architecture, provider comparison, command contracts, ADRs, threat model, performance budget, master roadmap, SC.1 implemented capabilities, SC.1.1 observability hardening record, and SC.2 technical handoff.
+This directory contains the canonical, sanitized System Control architecture, provider comparison, command contracts, ADRs, threat model, performance budget, master roadmap, implemented capability records, and phase technical handoffs.
 
 - **Current Status**:
   - **SC.0 Architecture Foundation**: Complete (`c76333d9c601b8c6b269101adf906830c731d5f9`)
   - **SC.1 Native System Observability**: Published on experimental feature branch (`6d10f90f09e7532f1801628b8cee9e54d68c0386`)
-  - **SC.1.1 Observability Hardening**: Hardened & Qualified (`feat/workctl-r83-sc-1-1-observability-hardening`, strictly read-only, non-elevated)
-  - **SC.2 ? SC.7**: `IMPLEMENTATION_NOT_STARTED` / `PENDING_OPERATOR`
+  - **SC.1.1 Observability Hardening**: Published on experimental feature branch (`9d12e8ccc428410d88429a7773e4bb5544f6deba`)
+  - **SC.2 Hardware & System Observability**: Published & sealed (`ea950c9dc55bff2df22c0560b102a4030cc16d09`)
+  - **SC.3 Safe Native Process, Priority & Port Control**: Implemented on `feat/workctl-r83-sc-3-native-process-port-control` (strictly non-elevated, guarded standard-user mutations)
+  - **SC.4 - SC.7**: `IMPLEMENTATION_NOT_STARTED` / `PENDING_OPERATOR`
 - **Documents**:
   - [Provider Comparison](sc0_provider_comparison.md)
   - [Command Contracts](sc0_command_contracts.md)
@@ -22,6 +24,7 @@ This directory contains the canonical, sanitized System Control architecture, pr
   - [SC.1 Implemented Capabilities](sc1_implemented_capabilities.md)
   - [SC.1.1 Observability Hardening](sc1_1_observability_hardening.md)
   - [SC.2 Technical Handoff](sc1_sc2_technical_handoff.md)
-
-- [`sc2_implemented_capabilities.md`](sc2_implemented_capabilities.md) ? SC.2 native GPU, thermal, power, service, and network read-only observability + SC.1.1 entry-gate closure.
-- [`sc2_sc3_technical_handoff.md`](sc2_sc3_technical_handoff.md) ? SC.2 -> SC.3 handoff and explicit deferrals (SC.3 mutations, SC.6 OEM/OmenMon).
+  - [SC.2 Implemented Capabilities](sc2_implemented_capabilities.md)
+  - [SC.2 -> SC.3 Technical Handoff](sc2_sc3_technical_handoff.md)
+  - [SC.3 Implemented Capabilities](sc3_implemented_capabilities.md)
+  - [SC.3 -> SC.4 Technical Handoff](sc3_sc4_technical_handoff.md)

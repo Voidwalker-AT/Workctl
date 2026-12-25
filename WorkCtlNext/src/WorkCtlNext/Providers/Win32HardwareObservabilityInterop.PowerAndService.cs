@@ -318,20 +318,22 @@ public static partial class Win32HardwareObservabilityInterop
         return list;
     }
 
-    public static (IReadOnlyList<RawServiceRecord> Services, string? Error) EnumerateServicesReadOnly(bool includeConfig = false)
+    public static (IReadOnlyList<RawServiceRecord> Services, bool IsComplete, string? Error) EnumerateServicesReadOnly(bool includeConfig = false)
     {
         var list = new List<RawServiceRecord>();
-        if (!OperatingSystem.IsWindows()) return (list, "non_windows");
+        if (!OperatingSystem.IsWindows()) return (list, false, "non_windows");
         IntPtr scm = OpenSCManagerW(null, null, SC_MANAGER_CONNECT | SC_MANAGER_ENUMERATE_SERVICE);
-        if (scm == IntPtr.Zero) return (list, $"open_scm_win32:{Marshal.GetLastWin32Error()}");
+        if (scm == IntPtr.Zero) return (list, false, $"open_scm_win32:{Marshal.GetLastWin32Error()}");
         try
         {
             uint resume = 0;
             uint bufSize = 65536;
             IntPtr buf = Marshal.AllocHGlobal((int)bufSize);
+            bool isComplete = false;
+            string? finalError = null;
             try
             {
-                for (int attempt = 0; attempt < 8; attempt++)
+                for (int attempt = 0; attempt < 32; attempt++)
                 {
                     bool ok = EnumServicesStatusExW(scm, SC_ENUM_PROCESS_INFO, SERVICE_WIN32, SERVICE_STATE_ALL,
                         buf, bufSize, out uint needed, out uint returned, ref resume, null);
@@ -339,7 +341,7 @@ public static partial class Win32HardwareObservabilityInterop
                     if (!ok && err == ERROR_MORE_DATA && returned == 0 && needed > bufSize)
                     {
                         Marshal.FreeHGlobal(buf);
-                        bufSize = Math.Min(needed + 4096, 262144);
+                        bufSize = Math.Min(needed + 4096, 524288);
                         buf = Marshal.AllocHGlobal((int)bufSize);
                         continue;
                     }
@@ -363,11 +365,13 @@ public static partial class Win32HardwareObservabilityInterop
                         list.Add(new RawServiceRecord(sName, dName, item.ServiceStatusProcess.dwCurrentState,
                             item.ServiceStatusProcess.dwServiceType, pid, startType, deps, access));
                     }
-                    if (ok || err != ERROR_MORE_DATA) break;
+                    if (ok) { isComplete = true; break; }
+                    if (err != ERROR_MORE_DATA) { finalError = $"enum_services_win32:{err}"; break; }
                 }
+                if (!isComplete && finalError is null) finalError = "enum_services_incomplete_more_data";
             }
             finally { Marshal.FreeHGlobal(buf); }
-            return (list, null);
+            return (list, isComplete, finalError);
         }
         finally { CloseServiceHandle(scm); }
     }

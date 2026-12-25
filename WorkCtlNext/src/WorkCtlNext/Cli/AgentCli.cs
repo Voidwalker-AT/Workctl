@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Text.Json;
 using WorkCtlNext.Core;
+using WorkCtlNext.Providers;
 
 namespace WorkCtlNext.Cli;
 
@@ -105,8 +106,12 @@ public sealed class AgentCli
             "proc inspect" => "proc.inspect",
             "proc tree" => "proc.tree",
             "proc top" => "proc.top",
+            "proc stop" => "proc.stop",
+            "proc kill" => "proc.kill",
+            "proc priority" => "proc.priority",
             "port list" => "port.list",
             "port who" => "port.who",
+            "port free" => "port.free",
             "disk list" => "disk.list",
             "disk usage" => "disk.usage",
             "gpu status" => "gpu.status",
@@ -162,15 +167,29 @@ public sealed class AgentCli
             Compact: flags.Compact,
             CursorPosition: flags.CursorPosition,
             ShellName: flags.ShellName,
+            Confirmed: flags.Confirmed,
+            ForceTerminate: flags.Force,
             Port: flags.Port,
             Protocol: flags.Protocol,
             StateFilter: flags.StateFilter,
-            IntervalMs: flags.IntervalMs);
+            IntervalMs: flags.IntervalMs,
+            DryRun: flags.DryRun,
+            ExpectedCreationTimeUtcTicks: flags.ExpectedCreationTicks,
+            PriorityLevel: flags.PriorityLevel,
+            AddressFamily: flags.AddressFamily,
+            LocalAddress: flags.LocalAddress);
 
         DispatchOutcome outcome = await _dispatcher.DispatchAsync(req, cancellationToken).ConfigureAwait(false);
-        JsonSerializerOptions jsonOpts = flags.Pretty ? JsonDefaults.Readable : JsonDefaults.Compact;
-        string serialized = JsonSerializer.Serialize(outcome.Envelope, jsonOpts);
-        _stdout.WriteLine(serialized);
+        if (flags.ExplicitJson || flags.Pretty)
+        {
+            JsonSerializerOptions jsonOpts = flags.Pretty ? JsonDefaults.Readable : JsonDefaults.Compact;
+            string serialized = JsonSerializer.Serialize(outcome.Envelope, jsonOpts);
+            _stdout.WriteLine(serialized);
+        }
+        else
+        {
+            _stdout.WriteLine(FormatHumanReadable(outcome));
+        }
 
         if (!outcome.Envelope.Ok && outcome.Envelope.Error is not null)
         {
@@ -222,6 +241,14 @@ public sealed class AgentCli
         string? protocol = null;
         string? stateFilter = null;
         int? intervalMs = null;
+        bool explicitJson = false;
+        bool confirmed = false;
+        bool dryRun = false;
+        bool force = false;
+        long? expectedCreationTicks = null;
+        string? priorityLevel = null;
+        string? addressFamily = null;
+        string? localAddress = null;
 
         for (int i = 0; i < rest.Length; i++)
         {
@@ -229,7 +256,38 @@ public sealed class AgentCli
             switch (arg)
             {
                 case "--json":
-                    break; // Explicit default machine format
+                    explicitJson = true;
+                    break;
+                case "--confirm":
+                    confirmed = true;
+                    break;
+                case "--dry-run":
+                    dryRun = true;
+                    break;
+                case "--force":
+                    force = true;
+                    break;
+                case "--expected-creation-ticks":
+                    if (i + 1 >= rest.Length || !long.TryParse(rest[++i], NumberStyles.Integer, CultureInfo.InvariantCulture, out long parsedTicks) || parsedTicks <= 0)
+                    {
+                        error = "'--expected-creation-ticks' requires a positive 64-bit integer.";
+                        return false;
+                    }
+                    expectedCreationTicks = parsedTicks;
+                    break;
+                case "--family":
+                    if (i + 1 >= rest.Length) { error = "Missing value for '--family'."; return false; }
+                    addressFamily = rest[++i];
+                    if (!addressFamily.Equals("ipv4", StringComparison.OrdinalIgnoreCase) && !addressFamily.Equals("ipv6", StringComparison.OrdinalIgnoreCase))
+                    {
+                        error = "'--family' must be 'ipv4' or 'ipv6'.";
+                        return false;
+                    }
+                    break;
+                case "--address":
+                    if (i + 1 >= rest.Length) { error = "Missing value for '--address'."; return false; }
+                    localAddress = rest[++i];
+                    break;
                 case "--compact":
                     compact = true;
                     break;
@@ -342,7 +400,7 @@ public sealed class AgentCli
                         targetPath = arg;
                         break;
                     }
-                    if (!arg.StartsWith('-') && capabilityId is "tasks.inspect" or "proc.inspect" && pid is null)
+                    if (!arg.StartsWith('-') && capabilityId is "tasks.inspect" or "proc.inspect" or "proc.stop" or "proc.kill" or "proc.priority" && pid is null)
                     {
                         if (!int.TryParse(arg, NumberStyles.Integer, CultureInfo.InvariantCulture, out int posPid) || posPid <= 0)
                         {
@@ -352,7 +410,12 @@ public sealed class AgentCli
                         pid = posPid;
                         break;
                     }
-                    if (!arg.StartsWith('-') && capabilityId == "port.who" && port is null)
+                    if (!arg.StartsWith('-') && capabilityId == "proc.priority" && pid is not null && priorityLevel is null)
+                    {
+                        priorityLevel = arg;
+                        break;
+                    }
+                    if (!arg.StartsWith('-') && capabilityId is "port.who" or "port.free" && port is null)
                     {
                         if (!int.TryParse(arg, NumberStyles.Integer, CultureInfo.InvariantCulture, out int posPort) || posPort < 1 || posPort > 65535)
                         {
@@ -383,7 +446,7 @@ public sealed class AgentCli
             return false;
         }
 
-        parsed = new ParsedFlags(projectId, category, tag, query, targetPath, workingDir, detailed, compact, pretty, verbose, includeEnvStatus, includeProjects, limit, pid, cursorPosition, shellName, port, protocol, stateFilter, intervalMs);
+        parsed = new ParsedFlags(projectId, category, tag, query, targetPath, workingDir, detailed, compact, pretty, verbose, includeEnvStatus, includeProjects, limit, pid, cursorPosition, shellName, port, protocol, stateFilter, intervalMs, explicitJson, confirmed, dryRun, force, expectedCreationTicks, priorityLevel, addressFamily, localAddress);
         return true;
     }
 
@@ -418,6 +481,10 @@ public sealed class AgentCli
                 => new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "--json", "--pretty", "--compact", "--verbose", "--query" },
             "net.connections"
                 => new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "--json", "--pretty", "--compact", "--verbose", "--protocol", "--state", "--limit" },
+            "proc.stop" or "proc.kill" or "proc.priority"
+                => new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "--json", "--pretty", "--compact", "--verbose", "--pid", "--dry-run", "--confirm", "--expected-creation-ticks" },
+            "port.free"
+                => new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "--json", "--pretty", "--compact", "--verbose", "--port", "--protocol", "--family", "--address", "--pid", "--force", "--dry-run", "--confirm", "--expected-creation-ticks" },
             _ => null
         };
         if (allowed is null) return true;
@@ -522,6 +589,12 @@ public sealed class AgentCli
         "  workctl knowledge [--query <text>] [--detailed] [--limit <n>] --json",
         "  workctl assist-context [--path <file>] [--query <text>] [--cwd <dir>] [--limit <n>] --json",
         "",
+        "Guarded Native System Control (SC.3 ? preview by default; mutation requires --confirm --expected-creation-ticks):",
+        "  workctl proc stop <pid> [--dry-run] [--confirm --expected-creation-ticks <ticks>] [--json]",
+        "  workctl proc kill <pid> [--dry-run] [--confirm --expected-creation-ticks <ticks>] [--json]",
+        "  workctl proc priority <pid> [Idle|BelowNormal|Normal|AboveNormal] [--dry-run] [--confirm --expected-creation-ticks <ticks>] [--json]",
+        "  workctl port free <port> [--protocol tcp|udp] [--family ipv4|ipv6] [--address <ip>] [--pid <pid>] [--force] [--dry-run] [--confirm --expected-creation-ticks <ticks>] [--json]",
+        "",
         "Legacy Aliases (preserved): projects -> project list, project-inspect -> project inspect, workctl-next -> workctl",
         "Flags: --json (default on CLI commands), --compact (minimal agent payload), --pretty, --verbose (stderr diagnostics)",
         "Exit codes: 0=ok, 1=error, 2=usage/policy, 3=not_found/ambiguous, 4=provider_unavailable, 5=timeout/cancelled"
@@ -547,5 +620,62 @@ public sealed class AgentCli
         int? Port,
         string? Protocol,
         string? StateFilter,
-        int? IntervalMs);
+        int? IntervalMs,
+        bool ExplicitJson,
+        bool Confirmed,
+        bool DryRun,
+        bool Force,
+        long? ExpectedCreationTicks,
+        string? PriorityLevel,
+        string? AddressFamily,
+        string? LocalAddress);
+
+    private static string FormatHumanReadable(DispatchOutcome outcome)
+    {
+        var env = outcome.Envelope;
+        if (env.Data is ProcessMutationResult pm)
+        {
+            var lines = new List<string>
+            {
+                $"[{pm.Action}] status={pm.Status} mode={pm.Mode} mutated={pm.Mutated} dryRun={pm.DryRun}",
+                $"  message: {pm.Message}"
+            };
+            if (pm.Target is not null)
+                lines.Add($"  target: pid={pm.Target.Pid} name={pm.Target.Name ?? "unknown"} creationTicks={pm.Target.CreationTimeUtcTicks?.ToString() ?? "unknown"} priority={pm.Target.PriorityClass ?? "unknown"}");
+            if (pm.PreviousPriority is not null || pm.NewPriority is not null)
+                lines.Add($"  priority: previous={pm.PreviousPriority ?? "unknown"} new={pm.NewPriority ?? "unchanged"}");
+            if (!string.IsNullOrWhiteSpace(pm.Authorization.ConfirmationCommandHint))
+                lines.Add($"  confirm: {pm.Authorization.ConfirmationCommandHint}");
+            if (!string.IsNullOrWhiteSpace(pm.ReversibleRestoreCommand))
+                lines.Add($"  restore: {pm.ReversibleRestoreCommand}");
+            if (pm.ErrorCode is not null)
+                lines.Add($"  error: {pm.ErrorCode}");
+            return string.Join(Environment.NewLine, lines);
+        }
+
+        if (env.Data is PortFreeResult pf)
+        {
+            var lines = new List<string>
+            {
+                $"[{pf.Action}] port={pf.RequestedPort}/{pf.Protocol} status={pf.Status} mode={pf.Mode} mutated={pf.Mutated} dryRun={pf.DryRun}",
+                $"  message: {pf.Message}"
+            };
+            if (pf.TargetProcess is not null)
+                lines.Add($"  owner: pid={pf.TargetProcess.Pid} name={pf.TargetProcess.Name ?? "unknown"} creationTicks={pf.TargetProcess.CreationTimeUtcTicks?.ToString() ?? "unknown"}");
+            if (pf.PostActionPortState is not null)
+                lines.Add($"  postState: {pf.PostActionPortState}" + (pf.ReboundOwnerPid.HasValue ? $" (reboundPid={pf.ReboundOwnerPid})" : string.Empty));
+            if (!string.IsNullOrWhiteSpace(pf.Authorization.ConfirmationCommandHint))
+                lines.Add($"  confirm: {pf.Authorization.ConfirmationCommandHint}");
+            if (pf.ErrorCode is not null)
+                lines.Add($"  error: {pf.ErrorCode}");
+            return string.Join(Environment.NewLine, lines);
+        }
+
+        if (!env.Ok && env.Error is not null)
+            return $"[{env.Capability}] ERROR {env.Error.Code}: {env.Error.Message}";
+
+        string summaryJson = JsonSerializer.Serialize(env.Data, JsonDefaults.Compact);
+        if (summaryJson.Length > 400) summaryJson = summaryJson[..400] + "...";
+        return $"[{env.Capability}] ok=true durationMs={env.DurationMs} data={summaryJson}";
+    }
 }

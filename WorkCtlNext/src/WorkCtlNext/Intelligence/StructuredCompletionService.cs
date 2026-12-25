@@ -566,25 +566,70 @@ public sealed class StructuredCompletionService
                         IsDestructive: sub.Risk == CommandRiskLevel.Destructive));
                 }
 
-                // Offer positional argument completions (project IDs, UTAVO IDs, Git branches, npm scripts, files/dirs in TerminalCwd) when an exact subcommand matches.
-                if (exactSub is not null && exactSub.PositionalArgKinds.Count > 0)
+                // Offer positional argument completions (project IDs, UTAVO IDs, Git branches, npm scripts, files/dirs in TerminalCwd) when an exact or prefix subcommand matches.
+                CommandSubcommandSpec? posSub = exactSub;
+                if (posSub is null && subTokens.Count > 0)
                 {
-                    string argKind = exactSub.PositionalArgKinds[0];
+                    foreach (CommandSubcommandSpec cand in tool.Subcommands)
+                    {
+                        if (cand.Path.Count == 0 || cand.Path.Count > subTokens.Count) continue;
+                        bool prefixMatch = true;
+                        for (int pi = 0; pi < cand.Path.Count; pi++)
+                        {
+                            if (!string.Equals(cand.Path[pi], subTokens[pi], StringComparison.OrdinalIgnoreCase))
+                            {
+                                prefixMatch = false;
+                                break;
+                            }
+                        }
+                        if (prefixMatch && (posSub is null || cand.Path.Count > posSub.Path.Count))
+                            posSub = cand;
+                    }
+                }
+                int posArgIndex = posSub is not null ? subTokens.Count - posSub.Path.Count : -1;
+                if (posSub is not null && posArgIndex >= 0 && posArgIndex < posSub.PositionalArgKinds.Count)
+                {
+                    CommandSubcommandSpec activeSub = posSub;
+                    string argKind = activeSub.PositionalArgKinds[posArgIndex];
                     if (string.Equals(argKind, "project", StringComparison.OrdinalIgnoreCase))
                         CollectProjectIdCandidates(tool.ToolId, prefix, replaceStart, replaceLen, request, output);
                     else if (string.Equals(argKind, "utavo_project", StringComparison.OrdinalIgnoreCase))
                         CollectUtavoProjectIdCandidates(tool.ToolId, prefix, replaceStart, replaceLen, request, output);
                     else if (string.Equals(argKind, "branch", StringComparison.OrdinalIgnoreCase))
                         CollectGitBranchCandidates(tool.ToolId, prefix, replaceStart, replaceLen, request, output);
-                    else if (tool.ToolId == "npm" && string.Equals(exactSub.FullPath, "run", StringComparison.OrdinalIgnoreCase))
+                    else if (tool.ToolId == "npm" && string.Equals(activeSub.FullPath, "run", StringComparison.OrdinalIgnoreCase))
                         CollectDeclaredActionCandidates(tool.ToolId, prefix, replaceStart, replaceLen, request, output);
-                    else if (tool.ToolId == "dotnet" && exactSub.FullPath is "build" or "test" or "run")
+                    else if (tool.ToolId == "dotnet" && activeSub.FullPath is "build" or "test" or "run")
                         CollectManifestDotnetProjectCandidates(tool.ToolId, prefix, replaceStart, replaceLen, request, output);
-                    else if ((tool.ToolId == "uv" || tool.ToolId == "python") && string.Equals(exactSub.FullPath, "run", StringComparison.OrdinalIgnoreCase))
+                    else if ((tool.ToolId == "uv" || tool.ToolId == "python") && string.Equals(activeSub.FullPath, "run", StringComparison.OrdinalIgnoreCase))
                         CollectManifestPythonEntryCandidates(tool.ToolId, prefix, replaceStart, replaceLen, request, output);
                     else if (string.Equals(argKind, "pid", StringComparison.OrdinalIgnoreCase))
                         CollectPidHintCandidates(tool.ToolId, prefix, replaceStart, replaceLen, request, output);
-                    else if (string.Equals(argKind, "port", StringComparison.OrdinalIgnoreCase))
+                    else if (string.Equals(argKind, "priority_level", StringComparison.OrdinalIgnoreCase))
+        {
+            foreach (string lvl in new[] { "Idle", "BelowNormal", "Normal", "AboveNormal" })
+            {
+                double match = string.IsNullOrEmpty(prefix) ? 60.0 : ScoreTextMatch(lvl, prefix);
+                if (!string.IsNullOrEmpty(prefix) && match <= 0) continue;
+                var breakdown = BuildBreakdown(match, request.EnableContextualRanking ? 10.0 : 0.0, 0.0, 0.0,
+                    CommandRiskLevel.Mutating, CommandAvailabilityState.Available, !string.IsNullOrEmpty(prefix), request.EnableContextualRanking);
+                output.Add(new StructuredCompletionCandidate(
+                    Label: $"{lvl} (priority)",
+                    InsertText: lvl,
+                    ReplaceStart: replaceStart,
+                    ReplaceLength: replaceLen,
+                    Category: CompletionCategory.Command,
+                    ToolId: tool.ToolId,
+                    Score: breakdown.Total,
+                    Breakdown: breakdown,
+                    Provenance: CommandKnowledgeProvenance.BuiltInContract,
+                    Availability: CommandAvailabilityState.Available,
+                    Risk: CommandRiskLevel.Mutating,
+                    Reason: "Allowed standard-user priority level (High/RealTime disallowed)",
+                    Description: $"Set process priority class to {lvl}"));
+            }
+        }
+        else if (string.Equals(argKind, "port", StringComparison.OrdinalIgnoreCase))
                         CollectPortHintCandidates(tool.ToolId, prefix, replaceStart, replaceLen, request, output);
                     else if (string.Equals(argKind, "service_name", StringComparison.OrdinalIgnoreCase))
                         CollectNamedHintCandidates(_serviceHintsProvider, "service", tool.ToolId, prefix, replaceStart, replaceLen, request, output);

@@ -9,7 +9,8 @@ public enum CallerSurface
 public enum DispatcherPolicyMode
 {
     ReadOnly = 0,
-    InteractivePhase2 = 1
+    InteractivePhase2 = 1,
+    GuardedSystemControl = 2
 }
 
 public enum FocusRegion

@@ -24,8 +24,9 @@ public sealed partial class WindowsTelemetryProvider
         int clamped = Math.Clamp(limit, 1, 500);
         var degraded = new List<string>();
 
-        (var raw, string? err) = Win32HardwareObservabilityInterop.EnumerateServicesReadOnly(includeConfig: false);
+        (var raw, bool isComplete, string? err) = Win32HardwareObservabilityInterop.EnumerateServicesReadOnly(includeConfig: false);
         if (err is not null) degraded.Add(err);
+        if (!isComplete && !degraded.Contains("service_inventory_incomplete")) degraded.Add("service_inventory_incomplete");
 
         IEnumerable<WindowsServiceObservation> query = raw.Select(r => new WindowsServiceObservation(
             r.ServiceName, r.DisplayName,
@@ -250,7 +251,7 @@ public sealed partial class WindowsTelemetryProvider
     public IReadOnlyList<(string Value, string Label)> GetCachedServiceHints(int maxCount = 25)
         => GetCachedStringHints(ref _svcHintCache, ref _svcRefreshInFlight, () =>
         {
-            try { RefreshServiceHintsSync(50); }
+            try { RefreshServiceHintsSync(512); }
             finally { Volatile.Write(ref _svcRefreshInFlight, 0); }
         }, maxCount);
 
@@ -275,11 +276,11 @@ public sealed partial class WindowsTelemetryProvider
             finally { Volatile.Write(ref _powerPlanRefreshInFlight, 0); }
         }, maxCount);
 
-    public void RefreshServiceHintsSync(int maxCount = 50)
+    public void RefreshServiceHintsSync(int maxCount = 512)
     {
-        (var raw, _) = Win32HardwareObservabilityInterop.EnumerateServicesReadOnly(includeConfig: false);
+        (var raw, _, _) = Win32HardwareObservabilityInterop.EnumerateServicesReadOnly(includeConfig: false);
         var items = raw.OrderBy(s => s.ServiceName, StringComparer.OrdinalIgnoreCase)
-            .Take(Math.Clamp(maxCount, 1, 50))
+            .Take(Math.Clamp(maxCount, 1, 512))
             .Select(s => (s.ServiceName, $"{s.DisplayName} ({Win32HardwareObservabilityInterop.MapServiceState(s.CurrentState)})"))
             .ToList();
         _svcHintCache = new StringHintCache(Stopwatch.GetTimestamp(), items);

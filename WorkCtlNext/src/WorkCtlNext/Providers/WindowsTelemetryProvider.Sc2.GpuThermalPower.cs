@@ -2,6 +2,8 @@ using System.Diagnostics;
 using System.Globalization;
 using System.Text;
 
+using WorkCtlNext.Core;
+
 namespace WorkCtlNext.Providers;
 
 public sealed partial class WindowsTelemetryProvider
@@ -178,13 +180,23 @@ public sealed partial class WindowsTelemetryProvider
             UnavailableFields: unavail);
     }
 
-    public async Task<SystemObservationEnvelope<GpuDeepObservationResult>> GetGpuDeepAsync(CancellationToken cancellationToken = default)
+    public Task<SystemObservationEnvelope<GpuDeepObservationResult>> GetGpuDeepAsync(CancellationToken cancellationToken)
+        => GetGpuDeepAsync(
+            explicitExecutablePath: Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "nvidia-smi.exe"),
+            timeout: TimeSpan.FromSeconds(5),
+            maxOutputBytes: 65536,
+            cancellationToken: cancellationToken);
+
+    internal async Task<SystemObservationEnvelope<GpuDeepObservationResult>> GetGpuDeepAsync(
+        string explicitExecutablePath,
+        TimeSpan timeout,
+        int maxOutputBytes,
+        CancellationToken cancellationToken)
     {
         DateTimeOffset now = DateTimeOffset.UtcNow;
         string actualPriv = CurrentPrivilege();
-        const string wakeNote = "Explicit on-demand NVIDIA deep inspection may wake a suspended discrete GPU. Never invoked during routine status or completion.";
-
-        string smiPath = Path.Combine(Environment.SystemDirectory, "nvidia-smi.exe");
+        const string wakeNote = "Explicit user-requested gpu.deep invocation; nvidia-smi may wake a suspended discrete NVIDIA GPU.";
+        string smiPath = explicitExecutablePath;
         if (!File.Exists(smiPath))
         {
             return new SystemObservationEnvelope<GpuDeepObservationResult>(
@@ -207,66 +219,72 @@ public sealed partial class WindowsTelemetryProvider
 
         try
         {
-            using var cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            cts.CancelAfter(TimeSpan.FromSeconds(5));
+            string[] args =
+            [
+                "--query-gpu=name,driver_version,memory.total,memory.used,memory.free,utilization.gpu,utilization.memory,temperature.gpu,power.draw,power.limit,clocks.current.graphics,clocks.current.memory,pstate",
+                "--format=csv,noheader"
+            ];
 
-            var psi = new ProcessStartInfo
+            SubprocessResult res = await _processRunner.RunBoundedAsync(
+                smiPath, args, workingDirectory: null, timeout: timeout,
+                environmentOverrides: null, maxOutputBytes: Math.Clamp(maxOutputBytes, 1024, 65536),
+                cancellationToken: cancellationToken).ConfigureAwait(false);
+
+            if (res.TimedOut || res.Cancelled)
             {
-                FileName = smiPath,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-                UseShellExecute = false,
-                CreateNoWindow = true
-            };
-            psi.ArgumentList.Add("--query-gpu=name,driver_version,memory.total,memory.used,memory.free,utilization.gpu,utilization.memory,temperature.gpu,power.draw,power.limit,clocks.current.graphics,clocks.current.memory,pstate");
-            psi.ArgumentList.Add("--format=csv,noheader");
+                var reasons = new List<string> { res.TimedOut ? "nvidia_smi_timeout" : "nvidia_smi_cancelled" };
+                reasons.Add(res.TerminationConfirmed ? "child_termination_confirmed" : "child_termination_unconfirmed");
+                if (res.OutputTruncated) reasons.Add("nvidia_smi_output_truncated");
+                string msg = res.TimedOut
+                    ? $"nvidia-smi timed out after {timeout.TotalMilliseconds:F0} ms (terminationConfirmed={res.TerminationConfirmed})."
+                    : $"nvidia-smi was cancelled (terminationConfirmed={res.TerminationConfirmed}).";
+                return new SystemObservationEnvelope<GpuDeepObservationResult>(
+                    "1.0", "gpu.deep", now, "WindowsTelemetryProvider",
+                    SystemObservationProvenance.Timeout, "UNAVAILABLE", actualPriv,
+                    reasons,
+                    new GpuDeepObservationResult(smiPath, -1, msg, wakeNote, []),
+                    RequiredPrivilege: "standard_user", ActualExecutionPrivilege: actualPriv);
+            }
 
-            using var proc = Process.Start(psi);
-            if (proc is null)
+            if (res.StartFailed)
+            {
                 return new SystemObservationEnvelope<GpuDeepObservationResult>(
                     "1.0", "gpu.deep", now, "WindowsTelemetryProvider",
                     SystemObservationProvenance.Unavailable, "UNAVAILABLE", actualPriv,
                     ["nvidia_smi_spawn_failed"],
-                    new GpuDeepObservationResult(smiPath, -1, "Failed to start nvidia-smi.exe.", wakeNote, []),
+                    new GpuDeepObservationResult(smiPath, -1, res.StartError ?? "Failed to start nvidia-smi.exe.", wakeNote, []),
                     RequiredPrivilege: "standard_user", ActualExecutionPrivilege: actualPriv);
+            }
 
-            Task<string> outTask = proc.StandardOutput.ReadToEndAsync(cts.Token);
-            Task<string> errTask = proc.StandardError.ReadToEndAsync(cts.Token);
-            await proc.WaitForExitAsync(cts.Token).ConfigureAwait(false);
-            string stdout = (await outTask.ConfigureAwait(false)).Trim();
-            string stderr = (await errTask.ConfigureAwait(false)).Trim();
-            if (stdout.Length > 65536) stdout = stdout[..65536];
+            string stdout = res.Stdout.Trim();
+            string stderr = res.Stderr.Trim();
 
-            if (proc.ExitCode != 0)
+            if (res.ExitCode != 0)
             {
-                string errText = !string.IsNullOrWhiteSpace(stderr) ? stderr : (!string.IsNullOrWhiteSpace(stdout) ? stdout : $"exit_code:{proc.ExitCode}");
+                string errText = !string.IsNullOrWhiteSpace(stderr) ? stderr : (!string.IsNullOrWhiteSpace(stdout) ? stdout : $"exit_code:{res.ExitCode}");
+                var reasons = new List<string> { $"nvml_provider_error:{errText}" };
+                if (res.OutputTruncated) reasons.Add("nvidia_smi_output_truncated");
                 return new SystemObservationEnvelope<GpuDeepObservationResult>(
                     "1.0", "gpu.deep", now, "WindowsTelemetryProvider",
                     SystemObservationProvenance.Unavailable, "UNAVAILABLE", actualPriv,
-                    [$"nvml_provider_error:{errText}"],
-                    new GpuDeepObservationResult(smiPath, proc.ExitCode, errText, wakeNote, []),
+                    reasons,
+                    new GpuDeepObservationResult(smiPath, res.ExitCode, errText, wakeNote, []),
                     RequiredPrivilege: "standard_user", ActualExecutionPrivilege: actualPriv);
             }
 
             var devices = stdout.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries)
                 .Select(ParseNvidiaSmiCsvLine)
                 .ToList();
-            bool partial = devices.Any(d => d.UnavailableFields.Count > 0);
-            var degraded = partial ? new List<string> { "nvidia_mobile_partial_fields_na" } : new List<string>();
+            bool hasNa = devices.Any(d => d.UnavailableFields.Count > 0);
+            bool partial = hasNa || res.OutputTruncated;
+            var degraded = new List<string>();
+            if (hasNa) degraded.Add("nvidia_mobile_partial_fields_na");
+            if (res.OutputTruncated) degraded.Add("nvidia_smi_output_truncated");
             return new SystemObservationEnvelope<GpuDeepObservationResult>(
                 "1.0", "gpu.deep", now, "WindowsTelemetryProvider",
                 partial ? SystemObservationProvenance.Partial : SystemObservationProvenance.LiveProvider,
                 partial ? "PARTIAL" : "AVAILABLE", actualPriv, degraded,
                 new GpuDeepObservationResult(smiPath, 0, null, wakeNote, devices),
-                RequiredPrivilege: "standard_user", ActualExecutionPrivilege: actualPriv);
-        }
-        catch (OperationCanceledException)
-        {
-            return new SystemObservationEnvelope<GpuDeepObservationResult>(
-                "1.0", "gpu.deep", now, "WindowsTelemetryProvider",
-                SystemObservationProvenance.Timeout, "UNAVAILABLE", actualPriv,
-                ["nvidia_smi_timeout_or_cancelled"],
-                new GpuDeepObservationResult(smiPath, -1, "nvidia-smi timed out or was cancelled.", wakeNote, []),
                 RequiredPrivilege: "standard_user", ActualExecutionPrivilege: actualPriv);
         }
         finally { GpuDeepGate.Release(); }
@@ -320,11 +338,15 @@ public sealed partial class WindowsTelemetryProvider
         if (sErr is not null) degraded.Add(sErr);
 
         string ac = raw is null ? "Unknown" : raw.AcLineStatus switch { 0 => "Offline", 1 => "Online", _ => "Unknown" };
-        bool batPresent = raw is not null && (raw.BatteryFlag & 128) == 0 && raw.BatteryFlag != 255;
+        bool batStatusUnknown = raw is null || raw.BatteryFlag == 255;
+        bool confirmedNoBattery = raw is not null && raw.BatteryFlag != 255 && (raw.BatteryFlag & 128) != 0;
+        bool batPresent = !batStatusUnknown && !confirmedNoBattery;
+        if (batStatusUnknown && !degraded.Contains("battery_status_unknown"))
+            degraded.Add("battery_status_unknown");
         int? pct = (raw is not null && batPresent && raw.BatteryLifePercent <= 100) ? raw.BatteryLifePercent : null;
-        string charging = !batPresent ? "NoBattery"
-            : raw is null ? "Unknown"
-            : (raw.BatteryFlag & 8) != 0 ? "Charging"
+        string charging = batStatusUnknown ? "Unknown"
+            : confirmedNoBattery ? "NoBattery"
+            : (raw!.BatteryFlag & 8) != 0 ? "Charging"
             : raw.AcLineStatus == 1 && pct == 100 ? "FullyCharged"
             : raw.AcLineStatus == 0 ? "Discharging"
             : "Unknown";

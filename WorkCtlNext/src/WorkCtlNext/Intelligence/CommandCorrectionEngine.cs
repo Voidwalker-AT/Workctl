@@ -198,6 +198,10 @@ public static partial class CommandCorrectionEngine
             // Hard invariant: never allow AutoExecute=true.
             if (c.AutoExecute)
                 continue;
+            // SC.3 safety invariant: never inject --confirm or --force, and never escalate observational workctl commands into mutating/destructive commands.
+            if (!string.IsNullOrWhiteSpace(c.SuggestedCommand) &&
+                ViolatesSc3CorrectionSafety(rawCmd, c.SuggestedCommand, c.Risk))
+                continue;
             deduped.Add(c);
             if (deduped.Count >= 3)
                 break;
@@ -302,6 +306,28 @@ public static partial class CommandCorrectionEngine
         foreach (string marker in SecretPatterns)
         {
             if (text.Contains(marker, StringComparison.OrdinalIgnoreCase))
+                return true;
+        }
+        return false;
+    }
+
+    internal static bool ViolatesSc3CorrectionSafety(string rawCommand, string suggestedCommand, CommandRiskLevel suggestedRisk)
+    {
+        string rawLower = (rawCommand ?? string.Empty).ToLowerInvariant();
+        string sugLower = (suggestedCommand ?? string.Empty).ToLowerInvariant();
+
+        // Never inject --confirm or --force when not already present in the original command.
+        if (sugLower.Contains("--confirm", StringComparison.Ordinal) && !rawLower.Contains("--confirm", StringComparison.Ordinal))
+            return true;
+        if (sugLower.Contains("--force", StringComparison.Ordinal) && !rawLower.Contains("--force", StringComparison.Ordinal))
+            return true;
+
+        // Never convert an observational workctl command into a mutating or destructive command.
+        if (rawLower.StartsWith("workctl ", StringComparison.Ordinal) && suggestedRisk != CommandRiskLevel.ReadOnly)
+        {
+            bool rawIsMutating = rawLower.Contains(" stop") || rawLower.Contains(" kill")
+                || rawLower.Contains(" free") || rawLower.Contains(" priority");
+            if (!rawIsMutating)
                 return true;
         }
         return false;

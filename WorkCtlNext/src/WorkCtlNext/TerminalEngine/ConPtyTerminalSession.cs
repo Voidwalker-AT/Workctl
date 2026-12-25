@@ -76,6 +76,7 @@ public sealed class ConPtyTerminalSession : IDisposable
     private readonly CancellationTokenSource _readCts = new();
     private nint _hPc;
     private SafeProcessHandle? _hProcess;
+    private ManagedProcessLifecycle.DisposableProcessJob? _processJob;
     private SafeProcessHandle? _hThread;
     private SafeFileHandle? _inputWrite;
     private SafeFileHandle? _outputRead;
@@ -1099,23 +1100,34 @@ public sealed class ConPtyTerminalSession : IDisposable
                 envPtr = Marshal.StringToHGlobalUni(envBlock);
             }
 
-            if (!CreateProcessW(
-                null,
-                commandLine,
-                nint.Zero,
-                nint.Zero,
-                false,
-                flags,
-                envPtr,
-                InitialWorkingDirectory,
-                ref siEx,
-                out PROCESS_INFORMATION pi))
+            PROCESS_INFORMATION pi;
+            bool created;
+            using (ManagedProcessLifecycle.EnterChildErrorModeScope())
+            {
+                created = CreateProcessW(
+                    null,
+                    commandLine,
+                    nint.Zero,
+                    nint.Zero,
+                    false,
+                    flags,
+                    envPtr,
+                    InitialWorkingDirectory,
+                    ref siEx,
+                    out pi);
+            }
+            if (!created)
             {
                 throw new Win32Exception(Marshal.GetLastWin32Error(), $"CreateProcessW failed for '{commandLine}'.");
             }
 
             _hProcess = pi.hProcess != nint.Zero ? new SafeProcessHandle(pi.hProcess, ownsHandle: true) : null;
             _hThread = pi.hThread != nint.Zero ? new SafeProcessHandle(pi.hThread, ownsHandle: true) : null;
+            if (pi.hProcess != nint.Zero)
+            {
+                _processJob = ManagedProcessLifecycle.DisposableProcessJob.TryCreate();
+                _processJob?.TryAssignProcess(pi.hProcess);
+            }
             ProcessId = (int)pi.dwProcessId;
             if (Win32ProcessInterop.TryQueryProcessMetadata(ProcessId, includeOwner: false, out long createdTicks, out _, out _, out _))
                 ProcessCreationTimeUtcTicks = createdTicks;
@@ -1337,8 +1349,53 @@ public sealed class ConPtyTerminalSession : IDisposable
             _hPc = nint.Zero;
         }
 
-        // ClosePseudoConsole BEFORE cancelling _readCts so the read loop can drain any final
-        // ConPTY flush bytes and prevent Windows ConPTY ClosePseudoConsole pipe-drain deadlocks.
+        // SC.3 Lifecycle Remediation: terminate any still-running ConPTY child process tree BEFORE
+        // calling ClosePseudoConsole so tearing down the ConPTY server cannot race child DllMain
+        // initialization (which triggers STATUS_DLL_INIT_FAILED / 0xc0000142 dialogs on cmd.exe/powershell.exe).
+        ManagedProcessLifecycle.DisposableProcessJob? job = Interlocked.Exchange(ref _processJob, null);
+        SafeProcessHandle? proc = Interlocked.Exchange(ref _hProcess, null);
+        if (proc is not null)
+        {
+            bool addedRef = false;
+            try
+            {
+                if (!proc.IsInvalid && !proc.IsClosed)
+                {
+                    proc.DangerousAddRef(ref addedRef);
+                    if (addedRef)
+                    {
+                        nint handle = proc.DangerousGetHandle();
+                        if (WaitForSingleObject(handle, 0) != WaitObject0)
+                        {
+                            job?.TerminateAndClose(1);
+                            try
+                            {
+                                using Process p = Process.GetProcessById(ProcessId);
+                                p.Kill(entireProcessTree: true);
+                            }
+                            catch
+                            {
+                                TerminateProcess(handle, 1);
+                            }
+                            _ = WaitForSingleObject(handle, 1500);
+                        }
+                    }
+                }
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+            finally
+            {
+                if (addedRef)
+                    proc.DangerousRelease();
+                proc.Dispose();
+            }
+        }
+        job?.Dispose();
+
+        // ClosePseudoConsole AFTER child termination (or already-exited child) and BEFORE cancelling
+        // _readCts so the read loop drains any final flush bytes cleanly without deadlocking.
         if (hPcToClose != nint.Zero)
         {
             ClosePseudoConsole(hPcToClose);
@@ -1359,47 +1416,6 @@ public sealed class ConPtyTerminalSession : IDisposable
         _outputStream = null;
         try { _outputRead?.Dispose(); } catch { }
         _outputRead = null;
-
-        // Atomically take ownership of the ref-counted process/thread handles so concurrent
-        // ReadOutputLoopAsync / WaitForExit callers that already called DangerousAddRef()
-        // keep the OS handle alive until they call DangerousRelease().
-        SafeProcessHandle? proc = Interlocked.Exchange(ref _hProcess, null);
-        if (proc is not null)
-        {
-            bool addedRef = false;
-            try
-            {
-                if (!proc.IsInvalid && !proc.IsClosed)
-                {
-                    proc.DangerousAddRef(ref addedRef);
-                    if (addedRef)
-                    {
-                        nint handle = proc.DangerousGetHandle();
-                        if (WaitForSingleObject(handle, 500) != WaitObject0)
-                        {
-                            try
-                            {
-                                using Process p = Process.GetProcessById(ProcessId);
-                                p.Kill(entireProcessTree: true);
-                            }
-                            catch
-                            {
-                                TerminateProcess(handle, 1);
-                            }
-                        }
-                    }
-                }
-            }
-            catch (ObjectDisposedException)
-            {
-            }
-            finally
-            {
-                if (addedRef)
-                    proc.DangerousRelease();
-                proc.Dispose();
-            }
-        }
 
         SafeProcessHandle? thread = Interlocked.Exchange(ref _hThread, null);
         thread?.Dispose();

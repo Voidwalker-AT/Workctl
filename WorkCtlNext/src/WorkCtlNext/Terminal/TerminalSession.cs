@@ -179,7 +179,7 @@ public sealed class WindowsTerminalBackend : ITerminalBackend
             Arguments = arguments,
             WorkingDirectory = Directory.Exists(workingDirectory) ? workingDirectory : Environment.CurrentDirectory,
             UseShellExecute = false,
-            CreateNoWindow = false
+            CreateNoWindow = OperatingSystem.IsWindows() && !WorkCtlNext.Core.ManagedProcessLifecycle.HasConsoleWindow()
         };
         using Process? proc = Process.Start(psi);
         if (proc is null)

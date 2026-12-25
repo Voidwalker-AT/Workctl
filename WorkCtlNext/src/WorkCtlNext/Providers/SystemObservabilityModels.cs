@@ -163,7 +163,8 @@ public sealed record PortEndpointObservation(
     DateTimeOffset? ProcessCreationTimeUtc = null,
     string? OwnershipState = null,
     uint? ScopeId = null,
-    string? AttributionLevel = null);
+    string? AttributionLevel = null,
+    bool MutationAuthoritative = false);
 
 public sealed record PortListObservationResult(
     int TotalEndpoints,
