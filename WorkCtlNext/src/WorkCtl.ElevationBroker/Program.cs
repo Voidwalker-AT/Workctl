@@ -216,8 +216,14 @@ public static class Program
         try
         {
             int n = await pipe.ReadAsync(probe.AsMemory(0, 1), monitorStop).ConfigureAwait(false);
-            if (n == 0 && !monitorStop.IsCancellationRequested)
+            if (!monitorStop.IsCancellationRequested)
+            {
+                // PF-04: Single-request protocol ? EOF (n == 0) indicates client disconnect, while any
+                // unexpected additional bytes (n > 0) are a protocol violation. Either aborts pre-dispatch authorization.
+                if (n > 0)
+                    Console.Error.WriteLine("IPC_PROTOCOL_VIOLATION_UNEXPECTED_DATA: Unexpected additional bytes received on single-request pipe; aborting pre-dispatch authorization.");
                 opCts.Cancel();
+            }
         }
         catch (OperationCanceledException)
         {

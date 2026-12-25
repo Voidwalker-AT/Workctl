@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Text;
 using WorkCtlNext.Core;
@@ -91,19 +92,31 @@ public sealed class Win32TrustedElevatedConfirmationProvider : IElevatedConfirma
     private readonly TimeSpan _maxConfirmationLifetime;
     private readonly int _closeJoinTimeoutMs;
     private readonly Action<uint>? _onCloseRequested;
+    private readonly Func<long> _monotonicTimestamp;
+    private readonly double _monotonicFrequency;
 
     public Win32TrustedElevatedConfirmationProvider(
         Func<string, string, int>? dialogInvoker = null,
         Func<DateTimeOffset>? clock = null,
         TimeSpan? maxConfirmationLifetime = null,
         int closeJoinTimeoutMs = DefaultCloseJoinTimeoutMs,
-        Action<uint>? onCloseRequested = null)
+        Action<uint>? onCloseRequested = null,
+        Func<long>? monotonicTimestampProvider = null,
+        double? monotonicFrequency = null)
     {
         _dialogInvoker = dialogInvoker;
         _clock = clock ?? (() => DateTimeOffset.UtcNow);
         _maxConfirmationLifetime = maxConfirmationLifetime ?? DefaultMaxConfirmationLifetime;
         _closeJoinTimeoutMs = Math.Clamp(closeJoinTimeoutMs, 50, 5000);
         _onCloseRequested = onCloseRequested;
+        _monotonicTimestamp = monotonicTimestampProvider ?? Stopwatch.GetTimestamp;
+        _monotonicFrequency = monotonicFrequency is > 0 ? monotonicFrequency.Value : Stopwatch.Frequency;
+    }
+
+    private TimeSpan GetMonotonicElapsed(long startTimestamp)
+    {
+        long delta = _monotonicTimestamp() - startTimestamp;
+        return delta <= 0 ? TimeSpan.Zero : TimeSpan.FromSeconds(delta / _monotonicFrequency);
     }
 
     public ConfirmationWindowLifecycleState? LastLifecycleState { get; private set; }
@@ -172,6 +185,7 @@ public sealed class Win32TrustedElevatedConfirmationProvider : IElevatedConfirma
 
         var (caption, body) = AuthoritativeConfirmationPromptBuilder.Build(request, liveService, consequences);
 
+        long startMonotonic = _monotonicTimestamp();
         uint dialogThreadId = 0;
         int windowCreationAttempted = 0;
         var dialogTcs = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -179,7 +193,7 @@ public sealed class Win32TrustedElevatedConfirmationProvider : IElevatedConfirma
         var thread = new Thread(() =>
         {
             Volatile.Write(ref dialogThreadId, OperatingSystem.IsWindows() ? GetCurrentThreadId() : 0u);
-            if (ct.IsCancellationRequested)
+            if (ct.IsCancellationRequested || GetMonotonicElapsed(startMonotonic) >= _maxConfirmationLifetime)
             {
                 dialogTcs.TrySetResult(0);
                 return;
@@ -247,20 +261,28 @@ public sealed class Win32TrustedElevatedConfirmationProvider : IElevatedConfirma
         }
 
         int result = await dialogTcs.Task.ConfigureAwait(false);
+        TimeSpan monotonicElapsed = GetMonotonicElapsed(startMonotonic);
+        bool localDeadlineExceeded = monotonicElapsed >= _maxConfirmationLifetime;
+        bool preWindowOnNormal = Volatile.Read(ref windowCreationAttempted) == 0;
         bool normalThreadExited = thread.Join(500);
         LastLifecycleState = new ConfirmationWindowLifecycleState(
             ConfirmationDecisionCompleted: true,
-            ConfirmationWindowClosed: true,
+            ConfirmationWindowClosed: preWindowOnNormal || normalThreadExited,
             ConfirmationThreadTerminated: normalThreadExited,
             CloseRequested: false,
-            CancelledBeforeWindowCreation: false,
-            LocalDeadlineEnforced: false,
-            LifecycleNote: normalThreadExited
-                ? "Operator completed confirmation dialog and dialog thread terminated."
-                : "Operator completed confirmation dialog; dialog thread exit pending.");
+            CancelledBeforeWindowCreation: preWindowOnNormal,
+            LocalDeadlineEnforced: localDeadlineExceeded,
+            LifecycleNote: localDeadlineExceeded
+                ? "Monotonic local confirmation deadline elapsed before decision could be authorized."
+                : (normalThreadExited
+                    ? "Operator completed confirmation dialog and dialog thread terminated."
+                    : "Operator completed confirmation dialog; dialog thread exit pending."));
 
         if (ct.IsCancellationRequested)
             return new ElevatedConfirmationDecision(false, "ELEVATED_CONFIRMATION_CANCELLED", "Confirmation cancelled during operator prompt.");
+        // PF-05: Enforce BOTH monotonic local confirmation deadline AND absolute request expiry on normal completion path.
+        if (localDeadlineExceeded)
+            return new ElevatedConfirmationDecision(false, "ELEVATED_CONFIRMATION_TIMEOUT", "Broker-owned monotonic local confirmation deadline elapsed before approval could be accepted.");
         if (_clock() >= request.ExpiresAtUtc)
             return new ElevatedConfirmationDecision(false, "REQUEST_EXPIRED", "Broker request expired while waiting for elevated confirmation.");
         if (result == IDYES)

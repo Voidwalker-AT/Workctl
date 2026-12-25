@@ -313,6 +313,15 @@ public sealed class NativeWin32BrokerProcessSpawner : IBrokerProcessSpawner
 /// - Non-elevated ControlledNonElevatedTest mode (real child process + real Named Pipe IPC + controlled mock backend).
 /// - Immediate ownership registration upon spawn and verified child exit before marking ExitConfirmed.
 /// </summary>
+public enum BrokerTransmissionStage
+{
+    NoTransmissionAttempted = 0,
+    TransmissionStarted = 1,
+    CompleteTransmissionObserved = 2,
+    BrokerResponseVerified = 3,
+    OutcomeUnknown = 4
+}
+
 public sealed class NativeScopedBrokerLauncher : IScopedBrokerLauncher
 {
     private readonly BrokerExecutionMode _mode;
@@ -325,6 +334,7 @@ public sealed class NativeScopedBrokerLauncher : IScopedBrokerLauncher
     private readonly IBrokerPipePeerVerifier _peerVerifier;
     private readonly IReadOnlyDictionary<string, string?>? _environmentOverride;
     private readonly string? _workingDirectoryOverride;
+    private readonly Func<NamedPipeClientStream, byte[], CancellationToken, Task>? _requestWriterOverride;
 
     public NativeScopedBrokerLauncher(
         BrokerExecutionMode mode = BrokerExecutionMode.ProductionBlocked,
@@ -336,7 +346,8 @@ public sealed class NativeScopedBrokerLauncher : IScopedBrokerLauncher
         BrokerDeploymentTrustHardening.IBrokerDeploymentProbe? deploymentProbe = null,
         IBrokerPipePeerVerifier? peerVerifier = null,
         IReadOnlyDictionary<string, string?>? environmentOverride = null,
-        string? workingDirectoryOverride = null)
+        string? workingDirectoryOverride = null,
+        Func<NamedPipeClientStream, byte[], CancellationToken, Task>? requestWriterOverride = null)
     {
         _mode = mode;
         _spawner = spawner ?? new NativeWin32BrokerProcessSpawner();
@@ -348,12 +359,14 @@ public sealed class NativeScopedBrokerLauncher : IScopedBrokerLauncher
         _peerVerifier = peerVerifier ?? new NativeWin32BrokerPipePeerVerifier();
         _environmentOverride = environmentOverride;
         _workingDirectoryOverride = workingDirectoryOverride;
+        _requestWriterOverride = requestWriterOverride;
     }
 
     public BrokerExecutionMode Mode => _mode;
     public int ConnectTimeoutMs => _connectTimeoutMs;
     public int ResponseTimeoutMs => _responseTimeoutMs;
     public int ExitWaitTimeoutMs => _exitWaitTimeoutMs;
+    public BrokerTransmissionStage LastTransmissionStage { get; private set; } = BrokerTransmissionStage.NoTransmissionAttempted;
 
     public async Task<BrokerLaunchOutcome> LaunchAndExecuteAsync(
         string brokerExecutablePath,
@@ -471,9 +484,10 @@ public sealed class NativeScopedBrokerLauncher : IScopedBrokerLauncher
         string finalStatus = ServiceMutationOutcomeStatus.VerificationUnavailable;
         string finalMessage = ledgerError ?? "Broker IPC did not return a response.";
 
+        LastTransmissionStage = BrokerTransmissionStage.NoTransmissionAttempted;
         if (ledgerRegistered)
         {
-            bool requestTransmitted = false;
+            BrokerTransmissionStage transmissionStage = BrokerTransmissionStage.NoTransmissionAttempted;
             try
             {
                 using var pipeClient = new NamedPipeClientStream(
@@ -507,14 +521,28 @@ public sealed class NativeScopedBrokerLauncher : IScopedBrokerLauncher
                     respCts.CancelAfter(_responseTimeoutMs);
 
                     byte[] reqBytes = JsonSerializer.SerializeToUtf8Bytes(request);
-                    await BrokerIpcFraming.WriteFramedMessageAsync(pipeClient, reqBytes, respCts.Token).ConfigureAwait(false);
-                    await pipeClient.FlushAsync(respCts.Token).ConfigureAwait(false);
-                    requestTransmitted = true;
+                    // PF-04: Record TransmissionStarted BEFORE writing request bytes so flush/transport failure
+                    // after delivery conservatively reports OUTCOME_UNKNOWN with zero silent retries.
+                    transmissionStage = BrokerTransmissionStage.TransmissionStarted;
+                    LastTransmissionStage = transmissionStage;
+                    if (_requestWriterOverride is not null)
+                    {
+                        await _requestWriterOverride(pipeClient, reqBytes, respCts.Token).ConfigureAwait(false);
+                    }
+                    else
+                    {
+                        await BrokerIpcFraming.WriteFramedMessageAsync(pipeClient, reqBytes, respCts.Token).ConfigureAwait(false);
+                        await pipeClient.FlushAsync(respCts.Token).ConfigureAwait(false);
+                    }
+                    transmissionStage = BrokerTransmissionStage.CompleteTransmissionObserved;
+                    LastTransmissionStage = transmissionStage;
 
                     var (respBytes, readErr, readMsg) = await BrokerIpcFraming.ReadFramedMessageAsync(pipeClient, respCts.Token).ConfigureAwait(false);
                     if (respBytes is null || readErr is not null)
                     {
-                        // OP-01: Response loss after request transmission can never be assumed unmutated; never silently retry.
+                        // OP-01 / PF-04: Response loss after transmission started can never be assumed unmutated; never silently retry.
+                        transmissionStage = BrokerTransmissionStage.OutcomeUnknown;
+                        LastTransmissionStage = transmissionStage;
                         finalStatus = ServiceMutationOutcomeStatus.OutcomeUnknown;
                         finalMessage = $"OUTCOME_UNKNOWN: Broker IPC response lost after request transmission ({readErr}: {readMsg}); inspect live SCM state before any retry.";
                     }
@@ -523,6 +551,8 @@ public sealed class NativeScopedBrokerLauncher : IScopedBrokerLauncher
                         BrokerResponse? resp = JsonSerializer.Deserialize<BrokerResponse>(respBytes, BrokerIpcFraming.StrictJsonOptions);
                         if (resp is null)
                         {
+                            transmissionStage = BrokerTransmissionStage.OutcomeUnknown;
+                            LastTransmissionStage = transmissionStage;
                             finalStatus = ServiceMutationOutcomeStatus.OutcomeUnknown;
                             finalMessage = "OUTCOME_UNKNOWN: Broker returned a null response payload after request transmission.";
                         }
@@ -543,6 +573,8 @@ public sealed class NativeScopedBrokerLauncher : IScopedBrokerLauncher
                         }
                         else
                         {
+                            transmissionStage = BrokerTransmissionStage.BrokerResponseVerified;
+                            LastTransmissionStage = transmissionStage;
                             parsedResponse = resp;
                             finalStatus = resp.Status;
                             finalMessage = resp.Message;
@@ -552,10 +584,10 @@ public sealed class NativeScopedBrokerLauncher : IScopedBrokerLauncher
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
-                if (requestTransmitted)
+                if (transmissionStage >= BrokerTransmissionStage.TransmissionStarted)
                 {
-                    // OP-01: Pipe is closed by using-block so broker disconnect monitor aborts pre-dispatch confirmation,
-                    // but without a broker response we never claim cancellation proves zero mutation occurred.
+                    transmissionStage = BrokerTransmissionStage.OutcomeUnknown;
+                    LastTransmissionStage = transmissionStage;
                     finalStatus = ServiceMutationOutcomeStatus.OutcomeUnknown;
                     finalMessage = "OUTCOME_UNKNOWN: Caller cancelled after broker request transmission; pipe closed to abort pre-dispatch confirmation, inspect live SCM state before retrying.";
                 }
@@ -567,8 +599,10 @@ public sealed class NativeScopedBrokerLauncher : IScopedBrokerLauncher
             }
             catch (OperationCanceledException)
             {
-                if (requestTransmitted)
+                if (transmissionStage >= BrokerTransmissionStage.TransmissionStarted)
                 {
+                    transmissionStage = BrokerTransmissionStage.OutcomeUnknown;
+                    LastTransmissionStage = transmissionStage;
                     finalStatus = ServiceMutationOutcomeStatus.OutcomeUnknown;
                     finalMessage = $"OUTCOME_UNKNOWN: BROKER_IPC_RESPONSE_TIMEOUT after {_responseTimeoutMs}ms waiting for broker IPC response; pipe closed, inspect live SCM state before retrying.";
                 }
@@ -580,12 +614,18 @@ public sealed class NativeScopedBrokerLauncher : IScopedBrokerLauncher
             }
             catch (Exception ex)
             {
-                finalStatus = requestTransmitted
-                    ? ServiceMutationOutcomeStatus.OutcomeUnknown
-                    : ServiceMutationOutcomeStatus.VerificationUnavailable;
-                finalMessage = requestTransmitted
-                    ? $"OUTCOME_UNKNOWN: Broker IPC transport error after request transmission: {ex.Message}"
-                    : $"Broker IPC transport error: {ex.Message}";
+                if (transmissionStage >= BrokerTransmissionStage.TransmissionStarted)
+                {
+                    transmissionStage = BrokerTransmissionStage.OutcomeUnknown;
+                    LastTransmissionStage = transmissionStage;
+                    finalStatus = ServiceMutationOutcomeStatus.OutcomeUnknown;
+                    finalMessage = $"OUTCOME_UNKNOWN: Broker IPC transport error after request transmission began: {ex.Message}";
+                }
+                else
+                {
+                    finalStatus = ServiceMutationOutcomeStatus.VerificationUnavailable;
+                    finalMessage = $"Broker IPC transport error: {ex.Message}";
+                }
             }
         }
 
