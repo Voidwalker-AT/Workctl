@@ -591,6 +591,69 @@ public sealed class CapabilityDispatcher
             "windows", RiskClassification.ReadOnly, [], formats, "elevate doctor --json",
             (req, ct) => Task.FromResult<object?>(ServiceControl.GetElevationDoctor())));
 
+        // SC.5A ? Windows Sudo & Power Management Read-Only Foundation
+        reg.Register(new RegisteredCapability(
+            "sudo.status", "Windows Sudo Status",
+            "Read-only Windows Sudo executable, version, registry/policy state, OS build eligibility, and UAC boundary inspection (never enables Sudo).",
+            "windows", RiskClassification.ReadOnly, [], formats, "elevate sudo --json",
+            async (req, ct) => (object?)await Telemetry.GetSudoStatusAsync(ct).ConfigureAwait(false)));
+
+        reg.Register(new RegisteredCapability(
+            "sudo.doctor", "Windows Sudo Diagnostics",
+            "Read-only diagnostic checks for Windows Sudo eligibility, binary presence, and safety boundaries.",
+            "windows", RiskClassification.ReadOnly, [], formats, "elevate sudo-doctor --json",
+            async (req, ct) => (object?)await Telemetry.GetSudoDoctorAsync(ct).ConfigureAwait(false)));
+
+        reg.Register(new RegisteredCapability(
+            "power.inspect", "Power Plan Setting Inspection",
+            "Read-only inspection of active or queried Windows power scheme settings and sleep states (never mutates power plans).",
+            "windows", RiskClassification.ReadOnly, [], formats, "power inspect [plan] --json",
+            async (req, ct) =>
+            {
+                string? q = req.Query ?? req.TargetPath;
+                var env = await Telemetry.GetPowerInspectAsync(q, ct).ConfigureAwait(false);
+                if (env.Availability == "NOT_FOUND")
+                    throw new DispatchFailureException(1, new ErrorDetail("NOT_FOUND", $"Power scheme '{q}' not found.", "windows"));
+                return (object?)env;
+            }));
+
+        reg.Register(new RegisteredCapability(
+            "power.capabilities", "Power Capability Discovery",
+            "Read-only Modern Standby (S0 vs S3), OEM scheme restriction, and power capability matrix discovery.",
+            "windows", RiskClassification.ReadOnly, [], formats, "power capabilities --json",
+            async (req, ct) => (object?)await Telemetry.GetPowerCapabilitiesAsync(ct).ConfigureAwait(false)));
+
+        // SC.6A ? Dynamic Hardware, GPU, Thermal & Fan Capability Discovery
+        reg.Register(new RegisteredCapability(
+            "gpu.capabilities", "GPU Capability Discovery",
+            "Read-only DXGI adapter and NVIDIA/vendor telemetry capability discovery (never wakes idle discrete GPU).",
+            "windows", RiskClassification.ReadOnly, [], formats, "gpu capabilities --json",
+            (req, ct) => Task.FromResult<object?>(Telemetry.GetGpuCapabilities())));
+
+        reg.Register(new RegisteredCapability(
+            "fan.status", "Fan Telemetry Status",
+            "Read-only fan sensor observation with honest availability and permission classification (never fabricates RPM).",
+            "windows", RiskClassification.ReadOnly, [], formats, "hardware fan --json",
+            (req, ct) => Task.FromResult<object?>(Telemetry.GetFanStatus())));
+
+        reg.Register(new RegisteredCapability(
+            "hardware.capabilities", "Hardware Capability Matrix",
+            "Read-only unified capability discovery across Sudo, Power, GPU, Thermal, Fan, and OEM hardware interfaces.",
+            "windows", RiskClassification.ReadOnly, [], formats, "hardware capabilities --json",
+            async (req, ct) => (object?)await Telemetry.GetHardwareCapabilitiesAsync(ct).ConfigureAwait(false)));
+
+        reg.Register(new RegisteredCapability(
+            "hardware.providers", "Hardware Provider Inventory",
+            "Read-only inventory of native Win32, WMI, NVIDIA, OEM service, kernel driver, and external CLI hardware providers (never launches OmenMon).",
+            "windows", RiskClassification.ReadOnly, [], formats, "hardware providers --json",
+            (req, ct) => Task.FromResult<object?>(Telemetry.GetHardwareProviders())));
+
+        reg.Register(new RegisteredCapability(
+            "hardware.doctor", "Hardware Discovery Diagnostics",
+            "Read-only diagnostic checks for platform identity, snapshot freshness, OEM/driver conflicts, and read-only safety boundaries.",
+            "windows", RiskClassification.ReadOnly, [], formats, "hardware doctor --json",
+            async (req, ct) => (object?)await Telemetry.GetHardwareDoctorAsync(ct).ConfigureAwait(false)));
+
         reg.Register(new RegisteredCapability(
             "net.interfaces", "Network Interface Inventory",
             "Read-only Windows network interface classification, link speed, MTU, and IPv4/IPv6 addresses (MAC omitted).",

@@ -1,6 +1,6 @@
 # WorkCtl Canonical Master Roadmap (SC.0-SC.7 + Preserved F2-F12 & R8.2)
 
-- **Provenance**: `OBSERVED` for SC.0-SC.3; `ARCHITECTURE_DESIGNED`, `IMPLEMENTATION_NOT_STARTED` for SC.4-SC.7; `ROADMAP_PROPOSAL_ONLY` for SC.8-SC.9.
+- **Provenance**: `OBSERVED` for SC.0-SC.4, SC.5A, and SC.6A; `DESIGN_CONTRACT_ONLY` (`IMPLEMENTATION_NOT_STARTED`) for SC.5B, SC.6B, and SC.7; `ROADMAP_PROPOSAL_ONLY` for SC.8-SC.9.
 - **Preservation Invariant**: Preserves WorkCtl's Quiet Graphite design, plain terminal default, native PowerShell/PSReadLine and Neovim authority, existing R8.3 F0/F1/F1.1/NI.1 foundations, and the broader F2-F12 & R8.2 roadmap.
 
 ## System Control Track (SC.0-SC.7)
@@ -11,13 +11,30 @@
 | **SC.1** | Read-Only Native System Observability | Non-elevated `sys`, `proc` (read), `port` (read), `disk` + unified intelligence | **PUBLISHED (Feature Branch, `6d10f90f`)** |
 | **SC.1.1** | Observability Hardening | Non-elevated performance, IPv4/IPv6 sockets, cross-volume junctions, fail-closed intelligence | **PUBLISHED (Feature Branch, `9d12e8cc`)** |
 | **SC.2** | GPU, Network, Service & Power Inspection | Non-elevated WDDM GPU (zero dGPU wake), bounded on-demand NVML, read-only `svc`/`net`/`power`/`thermal` | **PUBLISHED (Feature Branch, `ea950c9d`)** |
-| **SC.3** | Safe Native Process, Priority & Port Control | Non-elevated guarded `proc stop/kill/priority`, `port free`, handle-verified identity, dry-run/confirm auth, protected denylist, audit log, human-readable CLI (`ENTRY-10`) | **IMPLEMENTED (Feature Branch `feat/workctl-r83-sc-3-native-process-port-control`)** |
-| **SC.4** | Service & Config Control (Elevated Broker) | Short-lived UAC `WorkCtl.ElevationBroker`, allowlisted `svc start/stop/restart`, rollback snapshot | `IMPLEMENTATION_NOT_STARTED` |
-| **SC.5** | Windows Sudo & Power Plan Integration | `sudo status/run/audit` (never auto-enables), reversible `power plan set` | `IMPLEMENTATION_NOT_STARTED` |
-| **SC.6** | Optional OEM Thermal/Fan Adapter | External opt-in `OmenMon` CLI adapter (GPL-3.0 boundary), `HPOmenCap` conflict detection, dead-man restore, EC writes forbidden | `IMPLEMENTATION_NOT_STARTED` |
+| **SC.3** | Safe Native Process, Priority & Port Control | Non-elevated guarded `proc stop/kill/priority`, `port free`, handle-verified identity, dry-run/confirm auth, protected denylist, audit log, human-readable CLI (`ENTRY-10`) | **PUBLISHED (Feature Branch `feat/workctl-r83-sc-3-native-process-port-control`)** |
+| **SC.4** | Service & Config Control (Elevated Broker) | Short-lived UAC `WorkCtl.ElevationBroker`, allowlisted `svc start/stop/restart`, rollback snapshot, Retained Operator Bundle | **FROZEN (`4824a7db`) ? `SC4_EXPERIMENTAL_PUBLISHED`, `SC4_CONTROLLED_REHEARSAL_VERIFIED`, `SC4_LIVE_PRIVILEGED_QUALIFICATION_BLOCKED` (`TC-01`..`TC-06`)** |
+| **SC.5A** | Windows Sudo & Power Management Foundation (Read-Only) | Non-elevated read-only `elevate sudo`/`elevate sudo-doctor`, `power inspect/capabilities`, Modern Standby (`S0`) & OEM restriction discovery, unified completion & catalog integration (zero UAC, zero Sudo enablement, zero power mutation) | **IMPLEMENTED & VERIFIED (Feature Branch `feat/workctl-r83-sc-5a-6a-power-hardware-foundation`)** |
+| **SC.5B** | Guarded Power Plan & Sudo Execution | Explicit reversible power scheme switching & governed Sudo execution | `DESIGN_CONTRACT_ONLY` (`IMPLEMENTATION_NOT_STARTED`) |
+| **SC.6A** | Dynamic Hardware, GPU, Thermal & Fan Capability Discovery (Read-Only) | Non-elevated `gpu capabilities` (zero dGPU wake), `hardware fan`, `hardware capabilities/providers/doctor`, `HPOmenCap` conflict detection, read-only OmenMon `0.61.1` binary metadata inspection (never launches OmenMon, zero EC writes) | **IMPLEMENTED & VERIFIED (Feature Branch `feat/workctl-r83-sc-5a-6a-power-hardware-foundation`)** |
+| **SC.6B** | Optional OEM Thermal/Fan & GPU Control Adapter | Opt-in out-of-process `OmenMon` / `OmenMon-Reborn` CLI adapter (GPL-3.0 boundary), `HPOmenCap` conflict gate, dead-man restore, EC writes forbidden | `DESIGN_CONTRACT_ONLY` (`IMPLEMENTATION_NOT_STARTED`) |
 | **SC.7** | Unified Intelligence & System Control Closure | Correlate command/build failures with live `port`/`proc`/`disk`/`gpu` diagnostics (read-only advice, never auto-mutate) | `IMPLEMENTATION_NOT_STARTED` |
 | **SC.8** | Explicit Reversible System Profiles (Proposed) | Reversible gaming, development, battery, quiet, and custom profiles | `ROADMAP_PROPOSAL_ONLY` |
 | **SC.9** | Security, Compatibility, Upgrade & Dogfood (Proposed) | System-control security hardening, install/upgrade/rollback, and dogfooding | `ROADMAP_PROPOSAL_ONLY` |
+
+## SC.4 Freeze Record & External Audit Findings (`TC-01`?`TC-06`)
+
+SC.4 (`feat/workctl-r83-sc-4-operator-tooling-trust-closure`, commit `4824a7db5393caa37bc29e78aaa32225288618e3`, Retained Operator Bundle at `E:\Workspace\Audits\WorkCtl\Operator_Bundles\WorkCtl_R8_3_SC_4`, Evidence ZIP SHA-256 `63578705529c6a62e74d9629d432eb65244d23f2a4ada776d2b56f3fa3e55796`) is **frozen without further indefinite hardening**. Its status classifications are:
+- `SC4_EXPERIMENTAL_PUBLISHED`
+- `SC4_CONTROLLED_REHEARSAL_VERIFIED`
+- `SC4_LIVE_PRIVILEGED_QUALIFICATION_BLOCKED`
+
+Recorded external audit findings retained for any future operator-supervised live qualification:
+- **`TC-01`**: Live privileged UAC qualification has never been executed; all SC.4 verification to date is controlled non-privileged rehearsal and automated testing.
+- **`TC-02`**: Privileged deployment and ACL hardening of `Program Files\WorkCtl` require an elevated human operator executing the Retained Operator Bundle outside agent autonomy.
+- **`TC-03`**: End-to-end UAC broker IPC handoff under real `SYSTEM`/High-IL token elevation remains unverified until human-supervised qualification.
+- **`TC-04`**: Real Windows SCM `StartService`/`ControlService` mutation against a disposable Windows service has not been executed live.
+- **`TC-05`**: Post-qualification cleanup of elevated Program Files deployment and disposable service state must be executed and verified by the human operator.
+- **`TC-06`**: SC.4 remains strictly gated from merging to `main` or replacing installed `WorkCtl 1.0.0-rc.3` until live privileged qualification is explicitly completed and approved.
 
 ## Preserved Roadmap Tracks
 - **R8.3 NI.1**: Native intelligence stabilization & verified command correction ? **PUBLISHED & SEALED**.
@@ -25,9 +42,11 @@
 - **F2-F12 & R8.2**: Visual preview surfaces, workspace ergonomics, and downstream release milestones remain intact and unblocked; SC phases integrate through `CapabilityDispatcher` without parallel engines.
 
 ## Durable Checkpoint Protocol
-Every SC phase must maintain a machine-readable `checkpoint.json` in its audit staging directory recording: phase ID, predecessor commit SHA, verified baseline hashes, artifact inventory, explicit provenance tags, and `HARD_STOP` boundary before any next phase begins.
+Every SC phase must maintain a machine-readable `checkpoint.json` in its audit staging directory (and external checkpoint archive post-seal) recording: phase ID, predecessor commit SHA, verified baseline hashes, artifact inventory, explicit provenance tags, and `HARD_STOP` boundary before any next phase begins.
 
 ## Completed System Control Milestones
 - **SC.1.1 (`feat/workctl-r83-sc-1-1-observability-hardening`, `9d12e8cc`)**: Completed prerequisite hardening before SC.2 (`14/15 CLOSED`, `SC11-14 PARTIALLY_CLOSED` with root-cause audit and zero assertion weakening).
-- **SC.2 (`feat/workctl-r83-sc-2-hardware-system-observability`, `ea950c9d`)**: Published and sealed (11 read-only hardware/OS commands + `ENTRY-01`..`ENTRY-09` closure; `OMENMON_TELEMETRY_DEFERRED_TO_SC6`; strictly non-elevated).
-- **SC.3 (`feat/workctl-r83-sc-3-native-process-port-control`)**: Implemented and qualified (SC.2 entry-gate hardening `ENTRY-SC3-01`..`ENTRY-SC3-14`, guarded native `proc stop/kill/priority` and `port free`, handle-verified identity, dry-run/confirm authorization, fail-closed protected-process denylist, privacy-safe audit logging, and human-readable CLI default closing SC.2 `ENTRY-10`). **HARD STOP before SC.4** until explicit operator authorization.
+- **SC.2 (`feat/workctl-r83-sc-2-hardware-system-observability`, `ea950c9d`)**: Published and sealed (11 read-only hardware/OS commands + `ENTRY-01`..`ENTRY-09` closure; strictly non-elevated).
+- **SC.3 (`feat/workctl-r83-sc-3-native-process-port-control`)**: Implemented and qualified (guarded native `proc stop/kill/priority` and `port free`, handle-verified identity, dry-run/confirm authorization, fail-closed protected-process denylist, privacy-safe audit logging, human-readable CLI default).
+- **SC.4 (`feat/workctl-r83-sc-4-operator-tooling-trust-closure`, `4824a7db`)**: Frozen as `SC4_EXPERIMENTAL_PUBLISHED` / `SC4_CONTROLLED_REHEARSAL_VERIFIED` / `SC4_LIVE_PRIVILEGED_QUALIFICATION_BLOCKED` with Retained Operator Bundle and `TC-01`..`TC-06` audit record.
+- **SC.5A & SC.6A (`feat/workctl-r83-sc-5a-6a-power-hardware-foundation`)**: Strictly read-only Windows Sudo, Power Management, GPU, Thermal, Fan, and OEM Hardware Capability Discovery foundation + unified `CapabilityRegistry`/`CommandKnowledgeCatalog`/`StructuredCompletionService` integration + SC.5B/SC.6B design contracts only. **HARD STOP before SC.5B/SC.6B**.
