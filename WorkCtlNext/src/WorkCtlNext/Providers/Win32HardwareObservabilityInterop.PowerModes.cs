@@ -30,7 +30,20 @@ public static partial class Win32HardwareObservabilityInterop
         string? EffectiveModeName,
         uint AccessActiveSchemeCode,
         uint AccessCreateSchemeCode,
-        uint? AccessSchemeCode);
+        uint? AccessSchemeCode,
+        int EffectiveModeUnregisterHResult = 0);
+
+    public static bool IsSupportedRestorableModeGuid(Guid? guid) =>
+        guid.HasValue && (guid.Value == PowerModeBestEfficiencyGuid
+                       || guid.Value == PowerModeBalancedGuid
+                       || guid.Value == PowerModeBestPerformanceGuid);
+
+    private sealed class EffectiveModeCallbackState
+    {
+        public readonly ManualResetEventSlim Signal = new(false);
+        public int Captured = -1;
+        public int Closed;
+    }
 
     [DllImport("powrprof.dll", SetLastError = true)]
     private static extern uint PowerGetUserConfiguredACPowerMode(out Guid powerModeGuid);
@@ -178,37 +191,69 @@ public static partial class Win32HardwareObservabilityInterop
         }
 
         int effHr = unchecked((int)0x80004001);
+        int effUnregHr = 0;
         int? effVal = null;
         string? effName = null;
         if (hasEff)
         {
+            var cbState = new EffectiveModeCallbackState();
+            IntPtr handle = IntPtr.Zero;
+            bool unregisteredCleanly = false;
             try
             {
-                int captured = -1;
-                using var ev = new ManualResetEventSlim(false);
                 EffectivePowerModeCallback cb = (mode, _) =>
                 {
-                    captured = mode;
-                    ev.Set();
+                    if (Volatile.Read(ref cbState.Closed) != 0) return;
+                    Volatile.Write(ref cbState.Captured, mode);
+                    try { cbState.Signal.Set(); } catch (ObjectDisposedException) { }
                 };
-                IntPtr handle = IntPtr.Zero;
                 effHr = PowerRegisterForEffectivePowerModeNotifications(2, cb, IntPtr.Zero, out handle);
                 if (effHr == 0)
                 {
-                    ev.Wait(500);
+                    cbState.Signal.Wait(500);
                     if (handle != IntPtr.Zero)
-                        PowerUnregisterFromEffectivePowerModeNotifications(handle);
-                    if (captured >= 0)
                     {
-                        effVal = captured;
-                        effName = MapEffectivePowerModeValue(captured);
+                        try
+                        {
+                            effUnregHr = PowerUnregisterFromEffectivePowerModeNotifications(handle);
+                            unregisteredCleanly = effUnregHr == 0;
+                        }
+                        catch
+                        {
+                            effUnregHr = unchecked((int)0x80004005);
+                            unregisteredCleanly = false;
+                        }
                     }
+                    else
+                    {
+                        unregisteredCleanly = true;
+                    }
+                    Interlocked.Exchange(ref cbState.Closed, 1);
+                    int cap = Volatile.Read(ref cbState.Captured);
+                    if (cap >= 0)
+                    {
+                        effVal = cap;
+                        effName = MapEffectivePowerModeValue(cap);
+                    }
+                }
+                else
+                {
+                    Interlocked.Exchange(ref cbState.Closed, 1);
+                    unregisteredCleanly = true;
                 }
                 GC.KeepAlive(cb);
             }
             catch
             {
+                Interlocked.Exchange(ref cbState.Closed, 1);
                 effHr = unchecked((int)0x80004005);
+            }
+            finally
+            {
+                if (unregisteredCleanly)
+                {
+                    try { cbState.Signal.Dispose(); } catch { }
+                }
             }
         }
 
@@ -232,7 +277,7 @@ public static partial class Win32HardwareObservabilityInterop
             hasGetAc, hasGetDc, hasSetAc, hasSetDc, hasEff,
             acRc, acGuid, dcRc, dcGuid,
             effHr, effVal, effName,
-            activeAccess, createAccess, schemeAccess);
+            activeAccess, createAccess, schemeAccess, effUnregHr);
     }
 
     /// <summary>

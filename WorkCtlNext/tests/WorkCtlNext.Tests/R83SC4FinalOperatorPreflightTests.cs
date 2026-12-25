@@ -117,13 +117,19 @@ public sealed class R83SC4FinalOperatorPreflightTests
                     $"--controlled-mock-binary \"{qualExe}\" --controlled-approved-exe-path \"{qualExe}\" " +
                     $"--controlled-expected-exe-sha256 {sha} --controlled-mutation-count-file \"{countFile}\"",
                 exitWaitTimeoutMs: 6000);
-            using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(400));
-            var outcome = await launcher.LaunchAndExecuteAsync(brokerExe,
+            using var cts = new CancellationTokenSource();
+            var launchTask = launcher.LaunchAndExecuteAsync(brokerExe,
                 CreateLiveCallerRequest("svc.start", "start", "Stopped", qualExe, sha, TimeSpan.FromSeconds(30)), cts.Token);
+            DateTime syncDeadline = DateTime.UtcNow.AddSeconds(5);
+            while (launcher.LastTransmissionStage < BrokerTransmissionStage.CompleteTransmissionObserved && !launchTask.IsCompleted && DateTime.UtcNow < syncDeadline)
+                await Task.Delay(15, TestContext.Current.CancellationToken);
+            cts.Cancel();
+            var outcome = await launchTask;
+            int actualMutationCalls = ReadMutationCallCount(countFile);
+            Assert.Equal(0, actualMutationCalls);
             Assert.True(outcome.Launched);
             Assert.Equal(ServiceMutationOutcomeStatus.OutcomeUnknown, outcome.StatusCode);
             Assert.True(outcome.ExitVerified);
-            Assert.Equal(0, ReadMutationCallCount(countFile));
         }
         finally { try { Directory.Delete(tmpDir, true); } catch { } }
     }

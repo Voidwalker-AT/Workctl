@@ -241,22 +241,24 @@ public sealed partial class WindowsTelemetryProvider
             RequiredPrivilege: "standard_user", ActualExecutionPrivilege: actualPriv);
     }
 
+    internal static IReadOnlyList<PowerModeDefinition> BuildDocumentedPowerModeCatalog(PowerModeStatusObservation s) =>
+        [
+            new("best-efficiency", "Best Power Efficiency", Win32HardwareObservabilityInterop.PowerModeBestEfficiencyGuid.ToString("D"),
+                s.ConfiguredAcModeKey == "best-efficiency", s.ConfiguredDcModeKey == "best-efficiency",
+                "Documented Windows power mode biasing toward energy efficiency (GUID_POWER_MODE_BEST_EFFICIENCY); writable capability requires operator qualification."),
+            new("balanced", "Balanced", Win32HardwareObservabilityInterop.PowerModeBalancedGuid.ToString("D"),
+                s.ConfiguredAcModeKey == "balanced", s.ConfiguredDcModeKey == "balanced",
+                "Documented Windows power mode balancing performance and efficiency (GUID_POWER_MODE_NONE); writable capability requires operator qualification."),
+            new("best-performance", "Best Performance", Win32HardwareObservabilityInterop.PowerModeBestPerformanceGuid.ToString("D"),
+                s.ConfiguredAcModeKey == "best-performance", s.ConfiguredDcModeKey == "best-performance",
+                "Documented Windows power mode biasing toward performance (GUID_POWER_MODE_BEST_PERFORMANCE); writable capability requires operator qualification.")
+        ];
+
     public SystemObservationEnvelope<PowerModeListObservation> GetPowerModeList()
     {
         var statusEnv = GetPowerModeStatus();
         var s = statusEnv.Data;
-        var modes = new List<PowerModeDefinition>
-        {
-            new("best-efficiency", "Best Power Efficiency", Win32HardwareObservabilityInterop.PowerModeBestEfficiencyGuid.ToString("D"),
-                s.ConfiguredAcModeKey == "best-efficiency", s.ConfiguredDcModeKey == "best-efficiency",
-                "Biases Windows power management toward energy efficiency (GUID_POWER_MODE_BEST_EFFICIENCY)."),
-            new("balanced", "Balanced", Win32HardwareObservabilityInterop.PowerModeBalancedGuid.ToString("D"),
-                s.ConfiguredAcModeKey == "balanced", s.ConfiguredDcModeKey == "balanced",
-                "Balances performance and energy efficiency (GUID_POWER_MODE_NONE)."),
-            new("best-performance", "Best Performance", Win32HardwareObservabilityInterop.PowerModeBestPerformanceGuid.ToString("D"),
-                s.ConfiguredAcModeKey == "best-performance", s.ConfiguredDcModeKey == "best-performance",
-                "Biases Windows power management toward performance (GUID_POWER_MODE_BEST_PERFORMANCE).")
-        };
+        var modes = BuildDocumentedPowerModeCatalog(s);
 
         var data = new PowerModeListObservation(modes.Count, s.ConfiguredAcModeKey, s.ConfiguredDcModeKey, s.EffectivePowerMode, s.SupplyState, s.GetApiAvailable, modes);
         return new SystemObservationEnvelope<PowerModeListObservation>(
@@ -267,8 +269,14 @@ public sealed partial class WindowsTelemetryProvider
 
     public SystemObservationEnvelope<PowerModeInspectObservation> GetPowerModeInspect(string? requestedMode)
     {
-        var listEnv = GetPowerModeList();
         var statusEnv = GetPowerModeStatus();
+        var modes = BuildDocumentedPowerModeCatalog(statusEnv.Data);
+        var listEnv = new SystemObservationEnvelope<PowerModeListObservation>(
+            "1.0", "power.mode.list", statusEnv.ObservedAtUtc, "WindowsTelemetryProvider",
+            statusEnv.Provenance, statusEnv.Availability, statusEnv.PrivilegeLevel, statusEnv.DegradedReasons,
+            new PowerModeListObservation(modes.Count, statusEnv.Data.ConfiguredAcModeKey, statusEnv.Data.ConfiguredDcModeKey,
+                statusEnv.Data.EffectivePowerMode, statusEnv.Data.SupplyState, statusEnv.Data.GetApiAvailable, modes),
+            RequiredPrivilege: "standard_user", ActualExecutionPrivilege: statusEnv.ActualExecutionPrivilege);
         var degraded = new List<string>(statusEnv.DegradedReasons);
 
         PowerModeDefinition? target = null;

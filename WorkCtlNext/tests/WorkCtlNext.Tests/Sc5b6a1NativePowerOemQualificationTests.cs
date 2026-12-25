@@ -291,9 +291,14 @@ public sealed class Sc5b6a1NativePowerOemQualificationTests
         var missing = p.GetPowerModeInspect("nonexistent-mode");
         Assert.Equal("NOT_FOUND", missing.Availability);
 
-        // PH-09: CapabilityDispatcher wires real powerPlanHintsProvider and powerModeHintsProvider
+        // PH-09 + NI-P01: Cold call returns non-blocking while scheduling background refresh; warm call returns live cached power modes
         var dispatcher = new CapabilityDispatcher(new WorkctlPathsConfig(Path.GetTempPath(), "pwsh", "", "", TimeSpan.FromSeconds(5), TimeSpan.FromSeconds(5), TimeSpan.FromSeconds(5)), new ProcessRunner());
         var modeComp = dispatcher.StructuredCompletion.Complete(new StructuredCompletionRequest("workctl power mode inspect ", 27, CompletionShellKind.PowerShell7));
+        for (int attempt = 0; attempt < 25 && !modeComp.Candidates.Any(c => c.InsertText == "balanced"); attempt++)
+        {
+            Thread.Sleep(25);
+            modeComp = dispatcher.StructuredCompletion.Complete(new StructuredCompletionRequest("workctl power mode inspect ", 27, CompletionShellKind.PowerShell7));
+        }
         Assert.Contains(modeComp.Candidates, c => c.InsertText == "best-efficiency");
         Assert.Contains(modeComp.Candidates, c => c.InsertText == "balanced");
         Assert.Contains(modeComp.Candidates, c => c.InsertText == "best-performance");

@@ -211,7 +211,16 @@ public sealed partial class WindowsTelemetryProvider
                 : (omenBin.Exists ? "Not auto-launched; strict out-of-process CLI boundary and compatibility qualification required." : null),
                 "GPL-3.0 license boundary: strict out-of-process invocation only; never linked or embedded in WorkCtl.", false,
                 omenBin.Exists ? $"Local binary metadata inspected read-only via bounded discovery (FileVersion {omenBin.FileVersion ?? "unknown"}); never executed." : "OmenMon.exe not found in bounded search paths.",
-                VerificationStage: omenBin.Exists ? "DETECTED" : "KNOWN", Known: true, Detected: omenBin.Exists, Accessible: false, Probed: false, OperationVerified: false, HardwareCompatible: false, ExecutionAuthorized: false)
+                VerificationStage: omenBin.Exists ? "DETECTED" : "KNOWN", Known: true, Detected: omenBin.Exists, Accessible: false, Probed: false, OperationVerified: false, HardwareCompatible: false, ExecutionAuthorized: false),
+
+            new("oem.omenmon_fandata_pipe", "OmenMon-Reborn FanData Named-Pipe Consumer (Read-Only)", "oem_telemetry", "OUT_OF_PROCESS_NAMED_PIPE_READ_ONLY",
+                !isHp ? HardwareCapabilityStatus.HardwareUnsupported : HardwareCapabilityStatus.ProviderUnavailable,
+                @"\.\pipe\OmenMon_FanData", null,
+                hpOmenRunning ? "HPOmenCap is running; WorkCtl never auto-launches OmenMon or stops HPOmenCap." : null,
+                "Clean-room out-of-process read-only JSON-line pipe consumer (zero GPL code copied); requires explicit opt-in configuration.", false,
+                isHp ? $"Board {board ?? "unknown"} compatibility={OmenMonFanPipeTelemetryAdapter.EvaluateBoardCompatibility(board, null)}; explicit opt-in required; LIVE_OEM_PROVIDER_NOT_CONNECTED." : "Non-HP hardware.",
+                VerificationStage: "CONFIG_GATED", Known: true, Detected: false, Accessible: false, Probed: false, OperationVerified: false,
+                HardwareCompatible: OmenMonFanPipeTelemetryAdapter.EvaluateBoardCompatibility(board, null) == "VERIFIED_COMPATIBLE", ExecutionAuthorized: false)
         };
 
         if (hpOmenCap.QueryStatus is "QUERY_FAILED" or "ACCESS_DENIED") degraded.Add("hp_omencap_service_query_degraded");

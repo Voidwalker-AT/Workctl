@@ -16,6 +16,14 @@ public sealed partial class WindowsTelemetryProvider
     private int _svcRefreshInFlight;
     private int _gpuRefreshInFlight;
     private int _netRefreshInFlight;
+    private int _powerPlanRefreshInFlight;
+    private int _powerModeRefreshInFlight;
+    private int _powerPlanBackgroundRefreshesStarted;
+    private int _powerModeBackgroundRefreshesStarted;
+    private long _powerPlanLastObservedUtcTicks;
+    private long _powerModeLastObservedUtcTicks;
+    internal Action? PowerPlanRefreshHookForTests;
+    internal Action? PowerModeRefreshHookForTests;
 
     public SystemObservationEnvelope<ServiceListObservationResult> GetServiceList(string? stateFilter = null, int limit = 100)
     {
@@ -232,7 +240,7 @@ public sealed partial class WindowsTelemetryProvider
         var current = Volatile.Read(ref cache);
         int clamped = Math.Clamp(maxCount, 1, 50);
         bool fresh = IsCacheFresh(current.CapturedTimestamp);
-        if (!fresh || current.Items.Count == 0)
+        if (!fresh)
         {
             if (Interlocked.CompareExchange(ref inFlight, 1, 0) == 0)
             {
@@ -243,7 +251,7 @@ public sealed partial class WindowsTelemetryProvider
                     finally { /* cleared by caller lambda */ }
                 });
             }
-            if (!fresh) return [];
+            return [];
         }
         return current.Items.Count <= clamped ? current.Items : current.Items.Take(clamped).ToList();
     }
@@ -270,36 +278,66 @@ public sealed partial class WindowsTelemetryProvider
         }, maxCount);
 
     public IReadOnlyList<(string Value, string Label)> GetCachedPowerPlanHints(int maxCount = 10)
-    {
-        var current = Volatile.Read(ref _powerPlanHintCache);
-        int clamped = Math.Clamp(maxCount, 1, 50);
-        if (!IsCacheFresh(current.CapturedTimestamp) || current.Items.Count == 0)
+        => GetCachedStringHints(ref _powerPlanHintCache, ref _powerPlanRefreshInFlight, () =>
         {
-            try { RefreshPowerPlanHintsSync(Math.Max(10, clamped)); }
-            catch { }
-            current = Volatile.Read(ref _powerPlanHintCache);
-        }
-        return current.Items.Count <= clamped ? current.Items : current.Items.Take(clamped).ToList();
-    }
+            Interlocked.Increment(ref _powerPlanBackgroundRefreshesStarted);
+            try
+            {
+                if (PowerPlanRefreshHookForTests is not null) PowerPlanRefreshHookForTests();
+                else RefreshPowerPlanHintsSync(10);
+            }
+            catch
+            {
+                var cur = Volatile.Read(ref _powerPlanHintCache);
+                Volatile.Write(ref _powerPlanLastObservedUtcTicks, DateTimeOffset.UtcNow.UtcTicks);
+                Volatile.Write(ref _powerPlanHintCache, new StringHintCache(Stopwatch.GetTimestamp(), cur.Items));
+            }
+            finally { Volatile.Write(ref _powerPlanRefreshInFlight, 0); }
+        }, maxCount);
 
     public IReadOnlyList<(string Value, string Label)> GetCachedPowerModeHints(int maxCount = 10)
-    {
-        var current = Volatile.Read(ref _powerModeHintCache);
-        int clamped = Math.Clamp(maxCount, 1, 50);
-        if (!IsCacheFresh(current.CapturedTimestamp) || current.Items.Count == 0)
+        => GetCachedStringHints(ref _powerModeHintCache, ref _powerModeRefreshInFlight, () =>
         {
-            try { RefreshPowerModeHintsSync(); }
-            catch { }
-            current = Volatile.Read(ref _powerModeHintCache);
-        }
-        return current.Items.Count <= clamped ? current.Items : current.Items.Take(clamped).ToList();
+            Interlocked.Increment(ref _powerModeBackgroundRefreshesStarted);
+            try
+            {
+                if (PowerModeRefreshHookForTests is not null) PowerModeRefreshHookForTests();
+                else RefreshPowerModeHintsSync();
+            }
+            catch
+            {
+                var cur = Volatile.Read(ref _powerModeHintCache);
+                Volatile.Write(ref _powerModeLastObservedUtcTicks, DateTimeOffset.UtcNow.UtcTicks);
+                Volatile.Write(ref _powerModeHintCache, new StringHintCache(Stopwatch.GetTimestamp(), cur.Items));
+            }
+            finally { Volatile.Write(ref _powerModeRefreshInFlight, 0); }
+        }, maxCount);
+
+    internal (int PlanRefreshesStarted, int ModeRefreshesStarted, DateTimeOffset? PlanObservedUtc, DateTimeOffset? ModeObservedUtc, bool PlanInFlight, bool ModeInFlight) GetPowerHintCacheDiagnostics()
+    {
+        long pTicks = Volatile.Read(ref _powerPlanLastObservedUtcTicks);
+        long mTicks = Volatile.Read(ref _powerModeLastObservedUtcTicks);
+        return (
+            Volatile.Read(ref _powerPlanBackgroundRefreshesStarted),
+            Volatile.Read(ref _powerModeBackgroundRefreshesStarted),
+            pTicks > 0 ? new DateTimeOffset(pTicks, TimeSpan.Zero) : null,
+            mTicks > 0 ? new DateTimeOffset(mTicks, TimeSpan.Zero) : null,
+            Volatile.Read(ref _powerPlanRefreshInFlight) != 0,
+            Volatile.Read(ref _powerModeRefreshInFlight) != 0);
+    }
+
+    internal void ExpirePowerHintCachesForTests()
+    {
+        Volatile.Write(ref _powerPlanHintCache, new StringHintCache(0, []));
+        Volatile.Write(ref _powerModeHintCache, new StringHintCache(0, []));
     }
 
     public void RefreshPowerModeHintsSync()
     {
-        var status = GetPowerModeStatus().Data;
+        var statusEnv = GetPowerModeStatus();
+        var status = statusEnv.Data;
         var items = new List<(string Value, string Label)>();
-        foreach (var m in GetPowerModeList().Data.Modes)
+        foreach (var m in BuildDocumentedPowerModeCatalog(status))
         {
             var tags = new List<string>();
             if (string.Equals(status.ConfiguredAcModeKey, m.ModeKey, StringComparison.OrdinalIgnoreCase)) tags.Add("AC configured");
@@ -307,7 +345,8 @@ public sealed partial class WindowsTelemetryProvider
             string suffix = tags.Count > 0 ? $" ({string.Join(", ", tags)})" : string.Empty;
             items.Add((m.ModeKey, $"{m.DisplayName}{suffix}"));
         }
-        _powerModeHintCache = new StringHintCache(Stopwatch.GetTimestamp(), items);
+        Volatile.Write(ref _powerModeLastObservedUtcTicks, statusEnv.ObservedAtUtc.UtcTicks);
+        Volatile.Write(ref _powerModeHintCache, new StringHintCache(Stopwatch.GetTimestamp(), items));
     }
 
     public void RefreshServiceHintsSync(int maxCount = 512)
@@ -344,7 +383,8 @@ public sealed partial class WindowsTelemetryProvider
         var items = raw.Take(Math.Clamp(maxCount, 1, 10))
             .Select(p => (p.PlanGuid.ToString("D"), p.IsActive ? $"{p.DisplayName} (active)" : p.DisplayName))
             .ToList();
-        _powerPlanHintCache = new StringHintCache(Stopwatch.GetTimestamp(), items);
+        Volatile.Write(ref _powerPlanLastObservedUtcTicks, DateTimeOffset.UtcNow.UtcTicks);
+        Volatile.Write(ref _powerPlanHintCache, new StringHintCache(Stopwatch.GetTimestamp(), items));
     }
 
     /// <summary>
