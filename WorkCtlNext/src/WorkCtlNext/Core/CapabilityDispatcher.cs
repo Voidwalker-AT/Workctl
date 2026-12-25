@@ -72,6 +72,7 @@ public sealed class CapabilityDispatcher
 
     private static readonly HashSet<string> GuardedSystemControlCapabilities = new(StringComparer.OrdinalIgnoreCase)
     {
+        "power.mode.qualify",
         "proc.stop", "proc.kill", "proc.priority", "port.free", "svc.start", "svc.stop", "svc.restart"
     };
 
@@ -80,6 +81,8 @@ public sealed class CapabilityDispatcher
     public DispatcherPolicyMode PolicyMode { get; }
     public WindowsMachineProvider Machine { get; }
     public WindowsTelemetryProvider Telemetry { get; }
+    internal Func<bool, IPowerModeMutationProvider>? PowerModeProviderFactoryForTests { get; set; }
+    internal IPowerModeInteractionHost? PowerModeInteractionHostForTests { get; set; }
     public ProcessTerminationService ProcessTermination { get; }
     public SystemMutationService SystemMutation { get; }
     public NativeServiceControlService ServiceControl { get; }
@@ -650,6 +653,48 @@ public sealed class CapabilityDispatcher
                 string? q = req.Query ?? req.TargetPath;
                 return Task.FromResult<object?>(Telemetry.GetPowerModeInspect(q));
             }));
+
+        reg.Register(new RegisteredCapability(
+            "power.mode.preview", "Windows Power Mode Preview",
+            "Read-only preview of a reversible Windows power mode change with supply state, restoration plan, and OS race disclosure (0 native writes).",
+            "windows", RiskClassification.ReadOnly, [], formats, "power mode preview balanced --ac --json",
+            async (req, ct) =>
+            {
+                string? target = req.Query ?? req.TargetPath;
+                PowerSupplyScope scope = PowerModeOperatorWorkflow.ParseScope(req.PowerScope);
+                IPowerModeMutationProvider provider = PowerModeProviderFactoryForTests is not null
+                    ? PowerModeProviderFactoryForTests(req.Rehearsal)
+                    : (req.Rehearsal ? new ControlledRehearsalPowerModeProvider() : new NativeWin32PowerModeMutationProvider(productionMutationEnabled: false, allowBothScopeProductionMutation: false));
+                var svc = new PowerModeMutationService(provider);
+                var pwr = Telemetry.GetPowerStatus().Data;
+                string supply = string.Equals(pwr.PowerSource, "AC", StringComparison.OrdinalIgnoreCase) ? "AC Online" : (string.Equals(pwr.PowerSource, "Battery", StringComparison.OrdinalIgnoreCase) || string.Equals(pwr.PowerSource, "DC", StringComparison.OrdinalIgnoreCase) ? "DC Battery" : (pwr.AcConnectionState ?? "Unknown"));
+                return (object?)await PowerModeOperatorWorkflow.RunPreviewAsync(svc, target, scope, supply, false, false, ct).ConfigureAwait(false);
+            }));
+
+        if (PolicyMode is DispatcherPolicyMode.InteractivePhase2 or DispatcherPolicyMode.GuardedSystemControl)
+        {
+        reg.Register(new RegisteredCapability(
+            "power.mode.qualify", "Windows Power Mode Operator Qualification",
+            "Single-session executable power-mode preview, explicit interactive confirmation, verification, and restoration workflow (production writes disabled by default; use --rehearsal for controlled simulation).",
+            "windows", RiskClassification.Modifying, [], formats, "power mode qualify balanced --ac --rehearsal --json",
+            async (req, ct) =>
+            {
+                string? target = req.Query ?? req.TargetPath;
+                PowerSupplyScope scope = PowerModeOperatorWorkflow.ParseScope(req.PowerScope);
+                IPowerModeMutationProvider provider = PowerModeProviderFactoryForTests is not null
+                    ? PowerModeProviderFactoryForTests(req.Rehearsal)
+                    : (req.Rehearsal ? new ControlledRehearsalPowerModeProvider() : new NativeWin32PowerModeMutationProvider(productionMutationEnabled: false, allowBothScopeProductionMutation: false));
+                IPowerModeInteractionHost host = PowerModeInteractionHostForTests ?? new ConsolePowerModeInteractionHost();
+                var svc = new PowerModeMutationService(provider);
+                var pwr = Telemetry.GetPowerStatus().Data;
+                string supply = string.Equals(pwr.PowerSource, "AC", StringComparison.OrdinalIgnoreCase) ? "AC Online" : (string.Equals(pwr.PowerSource, "Battery", StringComparison.OrdinalIgnoreCase) || string.Equals(pwr.PowerSource, "DC", StringComparison.OrdinalIgnoreCase) ? "DC Battery" : (pwr.AcConnectionState ?? "Unknown"));
+                bool isProd = provider.IsProductionProvider;
+                bool prodEnabled = provider is NativeWin32PowerModeMutationProvider np && np.ProductionMutationEnabled;
+                bool allowBoth = provider is NativeWin32PowerModeMutationProvider np2 && np2.AllowBothScopeProductionMutation;
+                return (object?)await PowerModeOperatorWorkflow.RunQualifySessionAsync(
+                    svc, host, target, scope, supply, isProd, prodEnabled, allowBoth, req.SilentYesFlag, ct).ConfigureAwait(false);
+            }));
+        }
 
         // SC.6A ? Dynamic Hardware, GPU, Thermal & Fan Capability Discovery
         reg.Register(new RegisteredCapability(

@@ -44,7 +44,10 @@ public sealed record CapabilityInvocationRequest(
     string? ApprovalId = null,
     string? ApprovalToken = null,
     string? ExpectedCurrentPriority = null,
-    bool QualifyDisposableService = false);
+    bool QualifyDisposableService = false,
+    string? PowerScope = null,
+    bool Rehearsal = false,
+    bool SilentYesFlag = false);
 
 public sealed record RegisteredCapability(
     string Id,

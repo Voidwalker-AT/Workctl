@@ -1,3 +1,4 @@
+using System.Security.Cryptography;
 using System.Diagnostics;
 using System.IO.Pipes;
 using System.Text;
@@ -22,10 +23,16 @@ public sealed class Sc6a2OmenMonPipeAndProcessRunnerTests
         CancellationToken ct = default)
     {
         string pipeName = $"WorkCtl_Test_OmenMonPipe_{Guid.NewGuid():N}";
+        string hostExe = Process.GetCurrentProcess().MainModule!.FileName!;
+        string hostSha;
+        using (var fs = File.OpenRead(hostExe))
+            hostSha = Convert.ToHexString(SHA256.HashData(fs)).ToLowerInvariant();
         var opts = (overrideOptions ?? new OmenMonPipeAdapterOptions(Enabled: true, ObservedBoardId: "8C3F")) with
         {
             PipeName = pipeName,
-            Enabled = overrideOptions?.Enabled ?? true
+            Enabled = overrideOptions?.Enabled ?? true,
+            TrustedServerExecutablePath = overrideOptions?.TrustedServerExecutablePath ?? hostExe,
+            TrustedServerSha256 = overrideOptions?.TrustedServerSha256 ?? hostSha
         };
 
         using var server = new NamedPipeServerStream(pipeName, PipeDirection.Out, 1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous);

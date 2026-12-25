@@ -613,6 +613,24 @@ public sealed class ObservabilitySettings
     public long MaxTotalLogBytes { get; set; } = 25 * 1024 * 1024;
     public bool RedactPaths { get; set; }
     public bool TrainingDataCaptureEnabled { get; set; }
+    /// <summary>
+    /// SC.6A.3 opt-in read-only OmenMon-Reborn named-pipe fan telemetry configuration (disabled by default).
+    /// </summary>
+    public OmenMonFanPipeSettings OmenMonFanPipe { get; set; } = new();
+
+    [JsonExtensionData]
+    public Dictionary<string, JsonElement>? UnknownFields { get; set; }
+}
+
+public sealed class OmenMonFanPipeSettings
+{
+    public bool Enabled { get; set; }
+    public string PipeName { get; set; } = "OmenMon_FanData";
+    public string? TrustedServerExecutablePath { get; set; }
+    public string? TrustedServerSha256 { get; set; }
+    public int ConnectTimeoutMs { get; set; } = 500;
+    public int ReadTimeoutMs { get; set; } = 1000;
+    public double StaleThresholdSeconds { get; set; } = 30.0;
 
     [JsonExtensionData]
     public Dictionary<string, JsonElement>? UnknownFields { get; set; }

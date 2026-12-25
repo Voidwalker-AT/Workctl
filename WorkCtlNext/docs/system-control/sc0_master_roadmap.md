@@ -58,3 +58,9 @@ et_interface), and SC.6A.1 OEM compatibility qualification (PawnIO.sys, HPOmenCa
 - **Status:** Implemented and qualified in controlled/read-only scope on `feat/workctl-r83-sc-5b1-6a2-power-control-oem-telemetry` (see `sc5b1_6a2_power_control_oem_telemetry.md`).
 - **Closures:** `PM-01`..`PM-06` power-mode mutation/rollback hardening, `NI-P01`/`NI-P02` non-blocking completion hot-path & single-snapshot power mode reads, `EV-01`/`EV-02` evidence & deterministic `OP01` synchronization, clean-room `OmenMon_FanData` read-only named-pipe telemetry consumer (controlled fixture verified; live provider not connected), and `ProcessRunner` real descendant process-tree cleanup qualification.
 - **Active Gates:** `productionMutationEnabled = false` and `allowBothScopeProductionMutation = false`; live single-scope AC power-mode qualification and live OEM provider connection remain gated behind separate explicit operator approval.
+
+
+## SC.5B.2 & SC.6A.3 ? Executable Native Power Control & Production OEM Telemetry Integration
+- Status: Qualified (Experimental Feature Branch `feat/workctl-r83-sc-5b2-6a3-executable-power-oem-integration`; `LIVE_POWER_MUTATION_PENDING_OPERATOR`, `LIVE_OEM_PROVIDER_NOT_CONNECTED`).
+- Preserved Boundaries: SC.4 (`TC-01`..`TC-06`, `SC4_LIVE_PRIVILEGED_QUALIFICATION_BLOCKED`), SC.6B, SC.7, and R8.2/F2?F12 remain intact and unmodified.
+- Canonical Reference: `sc5b2_6a3_executable_power_oem_integration.md`.

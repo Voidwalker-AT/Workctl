@@ -262,7 +262,7 @@ public sealed partial class WindowsTelemetryProvider
             if (res.ExitCode != 0)
             {
                 string errText = !string.IsNullOrWhiteSpace(stderr) ? stderr : (!string.IsNullOrWhiteSpace(stdout) ? stdout : $"exit_code:{res.ExitCode}");
-                var reasons = new List<string> { $"nvml_provider_error:{errText}" };
+                var reasons = new List<string> { $"nvml_provider_error:{errText}", "nvml_diagnostic_scope:driver_device_hybrid_power_state_not_inferred_from_exit_code_alone", "GPU_WAKE_STATE_NOT_MEASURED" };
                 if (res.OutputTruncated) reasons.Add("nvidia_smi_output_truncated");
                 return new SystemObservationEnvelope<GpuDeepObservationResult>(
                     "1.0", "gpu.deep", now, "WindowsTelemetryProvider",

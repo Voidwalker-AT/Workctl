@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 ﻿using System.Runtime.InteropServices;
 
 namespace WorkCtlNext.Providers;
@@ -38,6 +39,8 @@ public static partial class Win32HardwareObservabilityInterop
                        || guid.Value == PowerModeBalancedGuid
                        || guid.Value == PowerModeBestPerformanceGuid);
 
+    private static readonly ConcurrentBag<object> LeakedEffectiveCallbackPins = new();
+    internal static int LeakedEffectiveCallbackPinCount => LeakedEffectiveCallbackPins.Count;
     private sealed class EffectiveModeCallbackState
     {
         public readonly ManualResetEventSlim Signal = new(false);
@@ -199,9 +202,10 @@ public static partial class Win32HardwareObservabilityInterop
             var cbState = new EffectiveModeCallbackState();
             IntPtr handle = IntPtr.Zero;
             bool unregisteredCleanly = false;
+            EffectivePowerModeCallback? cb = null;
             try
             {
-                EffectivePowerModeCallback cb = (mode, _) =>
+                cb = (mode, _) =>
                 {
                     if (Volatile.Read(ref cbState.Closed) != 0) return;
                     Volatile.Write(ref cbState.Captured, mode);
@@ -253,6 +257,10 @@ public static partial class Win32HardwareObservabilityInterop
                 if (unregisteredCleanly)
                 {
                     try { cbState.Signal.Dispose(); } catch { }
+                }
+                else
+                {
+                    if (cb is not null) LeakedEffectiveCallbackPins.Add((cb, cbState));
                 }
             }
         }

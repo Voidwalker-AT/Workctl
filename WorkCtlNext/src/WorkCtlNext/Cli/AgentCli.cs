@@ -73,7 +73,9 @@ public sealed class AgentCli
             flagArgs = flagArgs[1..];
             if (lowerCmd == "power mode" && flagArgs.Length > 0 &&
                 (string.Equals(flagArgs[0], "list", StringComparison.OrdinalIgnoreCase) ||
-                 string.Equals(flagArgs[0], "inspect", StringComparison.OrdinalIgnoreCase)))
+                 string.Equals(flagArgs[0], "inspect", StringComparison.OrdinalIgnoreCase) ||
+                 string.Equals(flagArgs[0], "preview", StringComparison.OrdinalIgnoreCase) ||
+                 string.Equals(flagArgs[0], "qualify", StringComparison.OrdinalIgnoreCase)))
             {
                 lowerCmd = $"power mode {flagArgs[0].ToLowerInvariant()}";
                 flagArgs = flagArgs[1..];
@@ -143,6 +145,8 @@ public sealed class AgentCli
             "power mode" => "power.mode",
             "power mode list" => "power.mode.list",
             "power mode inspect" => "power.mode.inspect",
+            "power mode preview" => "power.mode.preview",
+            "power mode qualify" => "power.mode.qualify",
             "gpu capabilities" => "gpu.capabilities",
             "hardware fan" => "fan.status",
             "hardware capabilities" => "hardware.capabilities",
@@ -206,7 +210,10 @@ public sealed class AgentCli
             ApprovalId: flags.ApprovalId,
             ApprovalToken: flags.ApprovalToken,
             ExpectedCurrentPriority: flags.ExpectedCurrentPriority,
-            QualifyDisposableService: flags.QualifyDisposableService);
+            QualifyDisposableService: flags.QualifyDisposableService,
+            PowerScope: flags.PowerScope,
+            Rehearsal: flags.Rehearsal,
+            SilentYesFlag: flags.SilentYesFlag);
 
         DispatchOutcome outcome = await _dispatcher.DispatchAsync(req, cancellationToken).ConfigureAwait(false);
         if (flags.ExplicitJson || flags.Pretty)
@@ -282,6 +289,9 @@ public sealed class AgentCli
         string? approvalToken = null;
         string? expectedCurrentPriority = null;
         bool qualifyDisposableService = false;
+        string? powerScope = null;
+        bool rehearsal = false;
+        bool silentYesFlag = false;
 
         for (int i = 0; i < rest.Length; i++)
         {
@@ -300,6 +310,22 @@ public sealed class AgentCli
                     break;
                 case "--qualify-disposable-service":
                     qualifyDisposableService = true;
+                    break;
+                case "--ac":
+                    powerScope = "ac";
+                    break;
+                case "--dc":
+                    powerScope = "dc";
+                    break;
+                case "--both":
+                    powerScope = "both";
+                    break;
+                case "--rehearsal":
+                    rehearsal = true;
+                    break;
+                case "--yes":
+                case "-y":
+                    silentYesFlag = true;
                     break;
                 case "--force":
                     force = true;
@@ -479,7 +505,7 @@ public sealed class AgentCli
                         targetPath = arg;
                         break;
                     }
-                    if (!arg.StartsWith('-') && capabilityId is "workctl.guide" or "packages.list" or "workctl.knowledge" or "workctl.complete" or "svc.inspect" or "svc.dependencies" or "svc.start" or "svc.stop" or "svc.restart" or "power.inspect" or "power.mode.inspect" && query is null)
+                    if (!arg.StartsWith('-') && capabilityId is "workctl.guide" or "packages.list" or "workctl.knowledge" or "workctl.complete" or "svc.inspect" or "svc.dependencies" or "svc.start" or "svc.stop" or "svc.restart" or "power.inspect" or "power.mode.inspect" or "power.mode.preview" or "power.mode.qualify" && query is null)
                     {
                         query = arg;
                         break;
@@ -501,7 +527,7 @@ public sealed class AgentCli
             return false;
         }
 
-        parsed = new ParsedFlags(projectId, category, tag, query, targetPath, workingDir, detailed, compact, pretty, verbose, includeEnvStatus, includeProjects, limit, pid, cursorPosition, shellName, port, protocol, stateFilter, intervalMs, explicitJson, confirmed, dryRun, force, expectedCreationTicks, priorityLevel, addressFamily, localAddress, approvalId, approvalToken, expectedCurrentPriority, qualifyDisposableService);
+        parsed = new ParsedFlags(projectId, category, tag, query, targetPath, workingDir, detailed, compact, pretty, verbose, includeEnvStatus, includeProjects, limit, pid, cursorPosition, shellName, port, protocol, stateFilter, intervalMs, explicitJson, confirmed, dryRun, force, expectedCreationTicks, priorityLevel, addressFamily, localAddress, approvalId, approvalToken, expectedCurrentPriority, qualifyDisposableService, powerScope, rehearsal, silentYesFlag);
         return true;
     }
 
@@ -540,6 +566,10 @@ public sealed class AgentCli
                 => new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "--json", "--pretty", "--compact", "--verbose" },
             "power.inspect" or "power.mode.inspect"
                 => new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "--json", "--pretty", "--compact", "--verbose", "--query" },
+            "power.mode.preview"
+                => new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "--json", "--pretty", "--compact", "--verbose", "--query", "--ac", "--dc", "--both", "--rehearsal" },
+            "power.mode.qualify"
+                => new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "--json", "--pretty", "--compact", "--verbose", "--query", "--ac", "--dc", "--both", "--rehearsal", "--yes", "-y" },
             "net.connections"
                 => new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "--json", "--pretty", "--compact", "--verbose", "--protocol", "--state", "--limit" },
             "proc.stop" or "proc.kill"
@@ -695,7 +725,10 @@ public sealed class AgentCli
         string? ApprovalId,
         string? ApprovalToken,
         string? ExpectedCurrentPriority,
-        bool QualifyDisposableService = false);
+        bool QualifyDisposableService = false,
+        string? PowerScope = null,
+        bool Rehearsal = false,
+        bool SilentYesFlag = false);
 
     private static string FormatHumanReadable(DispatchOutcome outcome)
     {

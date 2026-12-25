@@ -6,7 +6,24 @@ namespace WorkCtlNext.Providers;
 
 public sealed partial class WindowsTelemetryProvider
 {
-    private sealed record StringHintCache(long CapturedTimestamp, IReadOnlyList<(string Value, string Label)> Items);
+    public sealed record PowerHintCacheState(
+        DateTimeOffset? LastRefreshAttemptUtc,
+        DateTimeOffset? LastSuccessfulObservationUtc,
+        double? CachedObservationAgeSeconds,
+        bool InRetryBackoff,
+        bool LastRefreshFailed,
+        string? LastRefreshError,
+        int RetainedItemCount,
+        bool IsFresh);
+
+    private sealed record StringHintCache(
+        long CapturedTimestamp,
+        IReadOnlyList<(string Value, string Label)> Items,
+        long LastRefreshAttemptTimestamp = 0,
+        long LastRefreshAttemptUtcTicks = 0,
+        long BackoffUntilTimestamp = 0,
+        bool LastRefreshFailed = false,
+        string? LastRefreshError = null);
 
     private StringHintCache _svcHintCache = new(0, []);
     private StringHintCache _gpuHintCache = new(0, []);
@@ -242,7 +259,9 @@ public sealed partial class WindowsTelemetryProvider
         bool fresh = IsCacheFresh(current.CapturedTimestamp);
         if (!fresh)
         {
-            if (Interlocked.CompareExchange(ref inFlight, 1, 0) == 0)
+            long nowTs = Stopwatch.GetTimestamp();
+            bool inBackoff = current.BackoffUntilTimestamp > 0 && nowTs < current.BackoffUntilTimestamp;
+            if (!inBackoff && Interlocked.CompareExchange(ref inFlight, 1, 0) == 0)
             {
                 _ = Task.Run(() =>
                 {
@@ -286,11 +305,19 @@ public sealed partial class WindowsTelemetryProvider
                 if (PowerPlanRefreshHookForTests is not null) PowerPlanRefreshHookForTests();
                 else RefreshPowerPlanHintsSync(10);
             }
-            catch
+            catch (Exception ex)
             {
+                // NI-P03: Never refresh observation freshness timestamp on failure; record attempt + retry backoff while retaining old items/age.
                 var cur = Volatile.Read(ref _powerPlanHintCache);
-                Volatile.Write(ref _powerPlanLastObservedUtcTicks, DateTimeOffset.UtcNow.UtcTicks);
-                Volatile.Write(ref _powerPlanHintCache, new StringHintCache(Stopwatch.GetTimestamp(), cur.Items));
+                long nowTs = Stopwatch.GetTimestamp();
+                long backoffUntil = nowTs + (long)(Stopwatch.Frequency * 5.0);
+                Volatile.Write(ref _powerPlanHintCache, new StringHintCache(
+                    cur.CapturedTimestamp, cur.Items,
+                    LastRefreshAttemptTimestamp: nowTs,
+                    LastRefreshAttemptUtcTicks: DateTimeOffset.UtcNow.UtcTicks,
+                    BackoffUntilTimestamp: backoffUntil,
+                    LastRefreshFailed: true,
+                    LastRefreshError: ex.GetType().Name));
             }
             finally { Volatile.Write(ref _powerPlanRefreshInFlight, 0); }
         }, maxCount);
@@ -304,11 +331,19 @@ public sealed partial class WindowsTelemetryProvider
                 if (PowerModeRefreshHookForTests is not null) PowerModeRefreshHookForTests();
                 else RefreshPowerModeHintsSync();
             }
-            catch
+            catch (Exception ex)
             {
+                // NI-P03: Never refresh observation freshness timestamp on failure; record attempt + retry backoff while retaining old items/age.
                 var cur = Volatile.Read(ref _powerModeHintCache);
-                Volatile.Write(ref _powerModeLastObservedUtcTicks, DateTimeOffset.UtcNow.UtcTicks);
-                Volatile.Write(ref _powerModeHintCache, new StringHintCache(Stopwatch.GetTimestamp(), cur.Items));
+                long nowTs = Stopwatch.GetTimestamp();
+                long backoffUntil = nowTs + (long)(Stopwatch.Frequency * 5.0);
+                Volatile.Write(ref _powerModeHintCache, new StringHintCache(
+                    cur.CapturedTimestamp, cur.Items,
+                    LastRefreshAttemptTimestamp: nowTs,
+                    LastRefreshAttemptUtcTicks: DateTimeOffset.UtcNow.UtcTicks,
+                    BackoffUntilTimestamp: backoffUntil,
+                    LastRefreshFailed: true,
+                    LastRefreshError: ex.GetType().Name));
             }
             finally { Volatile.Write(ref _powerModeRefreshInFlight, 0); }
         }, maxCount);
@@ -324,6 +359,23 @@ public sealed partial class WindowsTelemetryProvider
             mTicks > 0 ? new DateTimeOffset(mTicks, TimeSpan.Zero) : null,
             Volatile.Read(ref _powerPlanRefreshInFlight) != 0,
             Volatile.Read(ref _powerModeRefreshInFlight) != 0);
+    }
+
+    public PowerHintCacheState GetPowerHintCacheState(string kind)
+    {
+        bool isPlan = string.Equals(kind, "plan", StringComparison.OrdinalIgnoreCase);
+        var cur = Volatile.Read(ref isPlan ? ref _powerPlanHintCache : ref _powerModeHintCache);
+        long obsTicks = Volatile.Read(ref isPlan ? ref _powerPlanLastObservedUtcTicks : ref _powerModeLastObservedUtcTicks);
+        DateTimeOffset? obsUtc = obsTicks > 0 ? new DateTimeOffset(obsTicks, TimeSpan.Zero) : null;
+        DateTimeOffset? attemptUtc = cur.LastRefreshAttemptUtcTicks > 0
+            ? new DateTimeOffset(cur.LastRefreshAttemptUtcTicks, TimeSpan.Zero)
+            : obsUtc;
+        double? ageSec = obsUtc.HasValue ? Math.Max(0, (DateTimeOffset.UtcNow - obsUtc.Value).TotalSeconds) : null;
+        bool inBackoff = cur.BackoffUntilTimestamp > 0 && Stopwatch.GetTimestamp() < cur.BackoffUntilTimestamp;
+        return new PowerHintCacheState(
+            attemptUtc, obsUtc, ageSec, inBackoff,
+            cur.LastRefreshFailed, cur.LastRefreshError,
+            cur.Items.Count, IsCacheFresh(cur.CapturedTimestamp));
     }
 
     internal void ExpirePowerHintCachesForTests()

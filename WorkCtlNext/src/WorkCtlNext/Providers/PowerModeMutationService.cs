@@ -208,7 +208,10 @@ public sealed record PowerModeRollbackAuthorization(
     bool OperatorConfirmed,
     string ConfirmationReference,
     DateTimeOffset ExpiresAtUtc,
-    string TicketDigest);
+    string TicketDigest,
+    PowerSupplyScope Scope = PowerSupplyScope.Ac,
+    Guid? TargetModeGuid = null,
+    string OutcomeKind = PowerModeOutcomeKind.AppliedVerified);
 
 public sealed record PowerModeMutationOutcome(
     bool Succeeded,
@@ -257,8 +260,51 @@ public sealed class PowerModeMutationService
     private readonly Func<DateTimeOffset> _utcNow;
     private readonly TimeSpan _previewTtl;
     private readonly byte[] _hmacKey = RandomNumberGenerator.GetBytes(32);
-    private readonly ConcurrentDictionary<string, byte> _consumedOperations = new(StringComparer.Ordinal);
-    private readonly ConcurrentDictionary<string, byte> _consumedRollbacks = new(StringComparer.Ordinal);
+    public const string ReconciliationDeadlineSemantics = "COOPERATIVE_CANCELLATION_2000MS_NO_ABANDONED_NATIVE_THREADS";
+
+    private sealed record AuthoritativeOperationRecord(
+        string OperationId, string ProviderIdentity, PowerSupplyScope Scope, Guid TargetModeGuid,
+        Guid? OriginalAcModeGuid, Guid? OriginalDcModeGuid, Guid? VerifiedAcModeGuid, Guid? VerifiedDcModeGuid,
+        string OutcomeKind, bool OwnershipVerified, bool RollbackAvailable, DateTimeOffset RestorationWindowExpiresAtUtc);
+
+    private readonly ConcurrentDictionary<string, DateTimeOffset> _consumedOperations = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, DateTimeOffset> _consumedRollbacks = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, AuthoritativeOperationRecord> _authoritativeOperations = new(StringComparer.Ordinal);
+
+    internal int TrackedConsumedOperationsCount => _consumedOperations.Count;
+    internal int TrackedConsumedRollbacksCount => _consumedRollbacks.Count;
+    internal int TrackedAuthoritativeOperationsCount => _authoritativeOperations.Count;
+
+    private void PruneExpiredEntries(DateTimeOffset now)
+    {
+        foreach (var kv in _consumedOperations) if (now > kv.Value) _consumedOperations.TryRemove(kv.Key, out _);
+        foreach (var kv in _consumedRollbacks) if (now > kv.Value) _consumedRollbacks.TryRemove(kv.Key, out _);
+        foreach (var kv in _authoritativeOperations) if (now > kv.Value.RestorationWindowExpiresAtUtc) _authoritativeOperations.TryRemove(kv.Key, out _);
+    }
+
+    private void RecordAuthoritativeOutcome(PowerModeMutationOutcome outcome)
+    {
+        if (!outcome.OwnershipVerified || !outcome.RollbackAvailable || !outcome.TargetModeGuid.HasValue || string.IsNullOrWhiteSpace(outcome.OperationId)) return;
+        DateTimeOffset now = _utcNow();
+        PruneExpiredEntries(now);
+        TimeSpan win = _previewTtl > TimeSpan.FromMinutes(10) ? _previewTtl : TimeSpan.FromMinutes(10);
+        _authoritativeOperations[outcome.OperationId] = new AuthoritativeOperationRecord(
+            outcome.OperationId, outcome.ProviderIdentity, outcome.Scope, outcome.TargetModeGuid.Value,
+            outcome.OriginalAcModeGuid, outcome.OriginalDcModeGuid, outcome.VerifiedAcModeGuid, outcome.VerifiedDcModeGuid,
+            outcome.OutcomeKind, outcome.OwnershipVerified, outcome.RollbackAvailable, now.Add(win));
+    }
+
+    private bool TryVerifyAuthoritativeOutcome(PowerModeMutationOutcome? outcome, out AuthoritativeOperationRecord? record, out string? error)
+    {
+        record = null; error = null;
+        if (outcome is null || string.IsNullOrWhiteSpace(outcome.OperationId)) { error = "outcome_missing_or_empty_operation_id"; return false; }
+        if (!_authoritativeOperations.TryGetValue(outcome.OperationId, out var rec)) { error = "unknown_or_unrecorded_operation_id"; return false; }
+        if (_utcNow() > rec.RestorationWindowExpiresAtUtc) { error = "authoritative_restoration_window_expired"; return false; }
+        if (!rec.OwnershipVerified || !rec.RollbackAvailable) { error = "authoritative_record_not_rollback_eligible"; return false; }
+        if (!string.Equals(rec.ProviderIdentity, outcome.ProviderIdentity, StringComparison.Ordinal) || !string.Equals(rec.ProviderIdentity, _provider.ProviderIdentity, StringComparison.Ordinal)) { error = "authoritative_provider_mismatch"; return false; }
+        if (rec.Scope != outcome.Scope || rec.TargetModeGuid != outcome.TargetModeGuid || rec.OriginalAcModeGuid != outcome.OriginalAcModeGuid || rec.OriginalDcModeGuid != outcome.OriginalDcModeGuid || rec.VerifiedAcModeGuid != outcome.VerifiedAcModeGuid || rec.VerifiedDcModeGuid != outcome.VerifiedDcModeGuid || !string.Equals(rec.OutcomeKind, outcome.OutcomeKind, StringComparison.Ordinal)) { error = "outcome_does_not_match_authoritative_record"; return false; }
+        record = rec; return true;
+    }
 
     public PowerModeMutationService(
         IPowerModeMutationProvider? provider = null,
@@ -389,23 +435,24 @@ public sealed class PowerModeMutationService
 
     public PowerModeRollbackAuthorization AuthorizeRollback(PowerModeMutationOutcome outcome, string confirmationReference, TimeSpan? ttl = null)
     {
-        if (outcome is null || !outcome.RollbackAvailable || !outcome.OwnershipVerified || string.IsNullOrWhiteSpace(outcome.OperationId))
-            throw new InvalidOperationException("Cannot authorize rollback for an outcome without verified WorkCtl ownership.");
         if (string.IsNullOrWhiteSpace(confirmationReference))
             throw new ArgumentException("Operator rollback confirmation reference is required.", nameof(confirmationReference));
+        if (!TryVerifyAuthoritativeOutcome(outcome, out AuthoritativeOperationRecord? rec, out string? err) || rec is null)
+            throw new InvalidOperationException($"Cannot authorize rollback without an authoritative service-recorded owned outcome ({err ?? "unverified_outcome"}).");
 
         DateTimeOffset expiresAt = _utcNow().Add(ttl ?? _previewTtl);
+        if (expiresAt > rec.RestorationWindowExpiresAtUtc)
+            _authoritativeOperations[rec.OperationId] = rec with { RestorationWindowExpiresAtUtc = expiresAt };
+
         string digest = ComputeRollbackDigest(
-            outcome.OperationId, outcome.ProviderIdentity,
-            outcome.VerifiedAcModeGuid, outcome.VerifiedDcModeGuid,
-            outcome.OriginalAcModeGuid, outcome.OriginalDcModeGuid,
-            true, confirmationReference.Trim(), expiresAt);
+            rec.OperationId, rec.ProviderIdentity, rec.VerifiedAcModeGuid, rec.VerifiedDcModeGuid,
+            rec.OriginalAcModeGuid, rec.OriginalDcModeGuid, true, confirmationReference.Trim(), expiresAt,
+            rec.Scope, rec.TargetModeGuid, rec.OutcomeKind);
 
         return new PowerModeRollbackAuthorization(
-            outcome.OperationId, outcome.ProviderIdentity,
-            outcome.VerifiedAcModeGuid, outcome.VerifiedDcModeGuid,
-            outcome.OriginalAcModeGuid, outcome.OriginalDcModeGuid,
-            true, confirmationReference.Trim(), expiresAt, digest);
+            rec.OperationId, rec.ProviderIdentity, rec.VerifiedAcModeGuid, rec.VerifiedDcModeGuid,
+            rec.OriginalAcModeGuid, rec.OriginalDcModeGuid, true, confirmationReference.Trim(), expiresAt, digest,
+            rec.Scope, rec.TargetModeGuid, rec.OutcomeKind);
     }
 
     public async Task<PowerModeMutationOutcome> ExecuteAsync(
@@ -486,7 +533,13 @@ public sealed class PowerModeMutationService
         if (drifted)
             return NotDispatched(preview, simulated, provId, "STATE_CHANGED_AFTER_PREVIEW", "precondition_state_drift", recheck);
 
-        if (!_consumedOperations.TryAdd(preview.OperationId, 0))
+        DateTimeOffset dispatchNow = _utcNow();
+        PruneExpiredEntries(dispatchNow);
+        if (dispatchNow > preview.ExpiresAtUtc || (!preview.IsNoOp && authorization is not null && dispatchNow > authorization.ExpiresAtUtc))
+            return NotDispatched(preview, simulated, provId, "PREVIEW_EXPIRED", "authorization_expired_before_dispatch", recheck);
+        if (ct.IsCancellationRequested)
+            return NotDispatched(preview, simulated, provId, "CANCELLED_BEFORE_DISPATCH", "cancelled_before_native_dispatch", recheck);
+        if (!_consumedOperations.TryAdd(preview.OperationId, preview.ExpiresAtUtc))
             return NotDispatched(preview, simulated, provId, "OPERATION_REPLAY_REJECTED", "operation_id_already_consumed", recheck);
 
         if (preview.IsNoOp)
@@ -563,7 +616,7 @@ public sealed class PowerModeMutationService
 
         if (matchesTarget)
         {
-            return new PowerModeMutationOutcome(
+            var appliedOutcome = new PowerModeMutationOutcome(
                 true, simulated ? "VERIFIED_CONTROLLED_SIMULATION" : "VERIFIED_APPLIED", simulated, preview.Scope,
                 preview.ObservedAcModeGuid, preview.ObservedDcModeGuid, preview.TargetModeGuid,
                 verified.AcModeGuid, verified.DcModeGuid, verified.EffectivePowerMode,
@@ -571,6 +624,8 @@ public sealed class PowerModeMutationService
                 OperationId: preview.OperationId, ProviderIdentity: provId,
                 OutcomeKind: PowerModeOutcomeKind.AppliedVerified, OwnershipVerified: true,
                 AcWriteResult: writeRes.AcResult, DcWriteResult: writeRes.DcResult);
+            RecordAuthoritativeOutcome(appliedOutcome);
+            return appliedOutcome;
         }
 
         bool stillOriginal = preview.Scope switch
@@ -598,7 +653,7 @@ public sealed class PowerModeMutationService
              || (dcMatchesTarget && verified.AcModeGuid == preview.ObservedAcModeGuid));
         if (partialApplied)
         {
-            return new PowerModeMutationOutcome(
+            var partialOutcome = new PowerModeMutationOutcome(
                 false, "PARTIALLY_APPLIED", simulated, preview.Scope,
                 preview.ObservedAcModeGuid, preview.ObservedDcModeGuid, preview.TargetModeGuid,
                 verified.AcModeGuid, verified.DcModeGuid, verified.EffectivePowerMode,
@@ -607,6 +662,8 @@ public sealed class PowerModeMutationService
                 OperationId: preview.OperationId, ProviderIdentity: provId,
                 OutcomeKind: PowerModeOutcomeKind.PartiallyApplied, OwnershipVerified: true, PartiallyApplied: true,
                 AcWriteResult: writeRes.AcResult, DcWriteResult: writeRes.DcResult);
+            RecordAuthoritativeOutcome(partialOutcome);
+            return partialOutcome;
         }
 
         return new PowerModeMutationOutcome(
@@ -625,87 +682,113 @@ public sealed class PowerModeMutationService
         PowerModeRollbackAuthorization? rollbackAuthorization,
         CancellationToken ct = default)
     {
-        if (appliedOutcome is null || !appliedOutcome.RollbackAvailable || !appliedOutcome.OwnershipVerified || !appliedOutcome.TargetModeGuid.HasValue)
-            return new PowerModeRollbackOutcome(false, "ROLLBACK_NOT_AVAILABLE", false, appliedOutcome?.VerifiedAcModeGuid, appliedOutcome?.VerifiedDcModeGuid, null, null, null, null, "rollback_not_eligible_or_unowned", appliedOutcome?.OperationId ?? string.Empty, PowerModeOutcomeKind.NotDispatched);
-
+        DateTimeOffset now = _utcNow();
+        PruneExpiredEntries(now);
+        if (!TryVerifyAuthoritativeOutcome(appliedOutcome, out AuthoritativeOperationRecord? authRec, out string? recErr) || authRec is null)
+            return new PowerModeRollbackOutcome(false, "ROLLBACK_NOT_AVAILABLE", false, appliedOutcome?.VerifiedAcModeGuid, appliedOutcome?.VerifiedDcModeGuid, null, null, null, null, recErr ?? "rollback_not_eligible_or_unowned", appliedOutcome?.OperationId ?? string.Empty, PowerModeOutcomeKind.NotDispatched);
         if (rollbackAuthorization is null || !rollbackAuthorization.OperatorConfirmed || string.IsNullOrWhiteSpace(rollbackAuthorization.ConfirmationReference))
-            return new PowerModeRollbackOutcome(false, "ROLLBACK_AUTHORIZATION_REQUIRED", false, appliedOutcome.VerifiedAcModeGuid, appliedOutcome.VerifiedDcModeGuid, null, null, null, null, "rollback_authorization_missing", appliedOutcome.OperationId, PowerModeOutcomeKind.NotDispatched);
-
-        if (!ValidateRollbackAuthorization(appliedOutcome, rollbackAuthorization, _utcNow(), out string? authErr))
-            return new PowerModeRollbackOutcome(false, "ROLLBACK_AUTHORIZATION_INVALID", false, appliedOutcome.VerifiedAcModeGuid, appliedOutcome.VerifiedDcModeGuid, null, null, null, null, authErr ?? "rollback_authorization_invalid", appliedOutcome.OperationId, PowerModeOutcomeKind.NotDispatched);
-
+            return new PowerModeRollbackOutcome(false, "ROLLBACK_AUTHORIZATION_REQUIRED", false, authRec.VerifiedAcModeGuid, authRec.VerifiedDcModeGuid, null, null, null, null, "rollback_authorization_missing", authRec.OperationId, PowerModeOutcomeKind.NotDispatched);
+        if (!ValidateRollbackAuthorization(authRec, rollbackAuthorization, now, out string? authErr))
+            return new PowerModeRollbackOutcome(false, "ROLLBACK_AUTHORIZATION_INVALID", false, authRec.VerifiedAcModeGuid, authRec.VerifiedDcModeGuid, null, null, null, null, authErr ?? "rollback_authorization_invalid", authRec.OperationId, PowerModeOutcomeKind.NotDispatched);
         if (ct.IsCancellationRequested)
-            return new PowerModeRollbackOutcome(false, "CANCELLED_BEFORE_DISPATCH", false, appliedOutcome.VerifiedAcModeGuid, appliedOutcome.VerifiedDcModeGuid, null, null, null, null, "cancelled_before_rollback_dispatch", appliedOutcome.OperationId, PowerModeOutcomeKind.NotDispatched);
+            return new PowerModeRollbackOutcome(false, "CANCELLED_BEFORE_DISPATCH", false, authRec.VerifiedAcModeGuid, authRec.VerifiedDcModeGuid, null, null, null, null, "cancelled_before_rollback_dispatch", authRec.OperationId, PowerModeOutcomeKind.NotDispatched);
+        if (_consumedRollbacks.ContainsKey(authRec.OperationId))
+            return new PowerModeRollbackOutcome(false, "ROLLBACK_REPLAY_REJECTED", false, authRec.VerifiedAcModeGuid, authRec.VerifiedDcModeGuid, null, null, null, null, "rollback_already_executed_for_operation", authRec.OperationId, PowerModeOutcomeKind.NotDispatched);
 
-        bool needAc = appliedOutcome.Scope is PowerSupplyScope.Ac or PowerSupplyScope.Both
-            && appliedOutcome.VerifiedAcModeGuid == appliedOutcome.TargetModeGuid
-            && appliedOutcome.OriginalAcModeGuid != appliedOutcome.VerifiedAcModeGuid;
-        bool needDc = appliedOutcome.Scope is PowerSupplyScope.Dc or PowerSupplyScope.Both
-            && appliedOutcome.VerifiedDcModeGuid == appliedOutcome.TargetModeGuid
-            && appliedOutcome.OriginalDcModeGuid != appliedOutcome.VerifiedDcModeGuid;
-
-        if ((needAc && !_provider.IsSupportedRestorableMode(appliedOutcome.OriginalAcModeGuid))
-         || (needDc && !_provider.IsSupportedRestorableMode(appliedOutcome.OriginalDcModeGuid)))
-            return new PowerModeRollbackOutcome(false, "UNSUPPORTED_ORIGINAL_MODE", false, appliedOutcome.VerifiedAcModeGuid, appliedOutcome.VerifiedDcModeGuid, null, null, null, null, "original_mode_not_restorable", appliedOutcome.OperationId, PowerModeOutcomeKind.NotDispatched);
+        bool needAc = authRec.Scope is PowerSupplyScope.Ac or PowerSupplyScope.Both && authRec.VerifiedAcModeGuid == authRec.TargetModeGuid && authRec.OriginalAcModeGuid != authRec.VerifiedAcModeGuid;
+        bool needDc = authRec.Scope is PowerSupplyScope.Dc or PowerSupplyScope.Both && authRec.VerifiedDcModeGuid == authRec.TargetModeGuid && authRec.OriginalDcModeGuid != authRec.VerifiedDcModeGuid;
+        if ((needAc && !_provider.IsSupportedRestorableMode(authRec.OriginalAcModeGuid)) || (needDc && !_provider.IsSupportedRestorableMode(authRec.OriginalDcModeGuid)))
+            return new PowerModeRollbackOutcome(false, "UNSUPPORTED_ORIGINAL_MODE", false, authRec.VerifiedAcModeGuid, authRec.VerifiedDcModeGuid, null, null, null, null, "original_mode_not_restorable", authRec.OperationId, PowerModeOutcomeKind.NotDispatched);
 
         PowerModeProviderReadResult current;
         try { current = await _provider.ReadCurrentStateAsync(ct).ConfigureAwait(false); }
-        catch (OperationCanceledException)
-        {
-            return new PowerModeRollbackOutcome(false, "CANCELLED_BEFORE_DISPATCH", false, appliedOutcome.VerifiedAcModeGuid, appliedOutcome.VerifiedDcModeGuid, null, null, null, null, "cancelled_during_rollback_precheck", appliedOutcome.OperationId, PowerModeOutcomeKind.NotDispatched);
-        }
-        catch (Exception ex)
-        {
-            return new PowerModeRollbackOutcome(false, "ROLLBACK_PRECHECK_FAILED", false, appliedOutcome.VerifiedAcModeGuid, appliedOutcome.VerifiedDcModeGuid, null, null, null, null, $"rollback_precheck_exception:{ex.GetType().Name}", appliedOutcome.OperationId, PowerModeOutcomeKind.NotDispatched);
-        }
+        catch (OperationCanceledException) { return new PowerModeRollbackOutcome(false, "CANCELLED_BEFORE_DISPATCH", false, authRec.VerifiedAcModeGuid, authRec.VerifiedDcModeGuid, null, null, null, null, "cancelled_during_rollback_precheck", authRec.OperationId, PowerModeOutcomeKind.NotDispatched); }
+        catch (Exception ex) { return new PowerModeRollbackOutcome(false, "ROLLBACK_PRECHECK_FAILED", false, authRec.VerifiedAcModeGuid, authRec.VerifiedDcModeGuid, null, null, null, null, $"rollback_precheck_exception:{ex.GetType().Name}", authRec.OperationId, PowerModeOutcomeKind.NotDispatched); }
 
-        if (!current.Success)
-            return new PowerModeRollbackOutcome(false, "ROLLBACK_PRECHECK_FAILED", false, appliedOutcome.VerifiedAcModeGuid, appliedOutcome.VerifiedDcModeGuid, current.AcModeGuid, current.DcModeGuid, null, null, current.Error ?? "rollback_precheck_failed", appliedOutcome.OperationId, PowerModeOutcomeKind.NotDispatched);
+        if (current.PolicyRestricted) return new PowerModeRollbackOutcome(false, "POLICY_RESTRICTED", false, authRec.VerifiedAcModeGuid, authRec.VerifiedDcModeGuid, current.AcModeGuid, current.DcModeGuid, null, null, current.Error ?? "rollback_precheck_policy_restricted", authRec.OperationId, PowerModeOutcomeKind.NotDispatched);
+        if (current.PermissionDenied) return new PowerModeRollbackOutcome(false, "PERMISSION_DENIED", false, authRec.VerifiedAcModeGuid, authRec.VerifiedDcModeGuid, current.AcModeGuid, current.DcModeGuid, null, null, current.Error ?? "rollback_precheck_permission_denied", authRec.OperationId, PowerModeOutcomeKind.NotDispatched);
+        if (!current.Success) return new PowerModeRollbackOutcome(false, "ROLLBACK_PRECHECK_FAILED", false, authRec.VerifiedAcModeGuid, authRec.VerifiedDcModeGuid, current.AcModeGuid, current.DcModeGuid, null, null, current.Error ?? "rollback_precheck_failed", authRec.OperationId, PowerModeOutcomeKind.NotDispatched);
 
-        bool externalChange = (needAc && current.AcModeGuid != appliedOutcome.VerifiedAcModeGuid)
-                           || (needDc && current.DcModeGuid != appliedOutcome.VerifiedDcModeGuid);
-        if (externalChange)
+        if ((needAc && current.AcModeGuid != authRec.VerifiedAcModeGuid) || (needDc && current.DcModeGuid != authRec.VerifiedDcModeGuid))
+            return new PowerModeRollbackOutcome(false, "CONCURRENT_EXTERNAL_CHANGE_DETECTED", true, authRec.VerifiedAcModeGuid, authRec.VerifiedDcModeGuid, current.AcModeGuid, current.DcModeGuid, null, null, "Refusing to overwrite newer external power-mode change during rollback.", authRec.OperationId, PowerModeOutcomeKind.ExternalChangeDetected);
+
+        if (_utcNow() > rollbackAuthorization.ExpiresAtUtc)
+            return new PowerModeRollbackOutcome(false, "ROLLBACK_AUTHORIZATION_EXPIRED", false, authRec.VerifiedAcModeGuid, authRec.VerifiedDcModeGuid, current.AcModeGuid, current.DcModeGuid, null, null, "rollback_authorization_expired_before_dispatch", authRec.OperationId, PowerModeOutcomeKind.NotDispatched);
+        if (ct.IsCancellationRequested)
+            return new PowerModeRollbackOutcome(false, "CANCELLED_BEFORE_DISPATCH", false, authRec.VerifiedAcModeGuid, authRec.VerifiedDcModeGuid, current.AcModeGuid, current.DcModeGuid, null, null, "cancelled_before_rollback_dispatch", authRec.OperationId, PowerModeOutcomeKind.NotDispatched);
+        if (!_consumedRollbacks.TryAdd(authRec.OperationId, rollbackAuthorization.ExpiresAtUtc))
+            return new PowerModeRollbackOutcome(false, "ROLLBACK_REPLAY_REJECTED", false, authRec.VerifiedAcModeGuid, authRec.VerifiedDcModeGuid, current.AcModeGuid, current.DcModeGuid, null, null, "rollback_already_executed_for_operation", authRec.OperationId, PowerModeOutcomeKind.NotDispatched);
+
+        PowerModeScopeWriteResult? acRb = null, dcRb = null;
+        if (needAc && authRec.OriginalAcModeGuid.HasValue)
         {
-            return new PowerModeRollbackOutcome(false, "CONCURRENT_EXTERNAL_CHANGE_DETECTED", true,
-                appliedOutcome.VerifiedAcModeGuid, appliedOutcome.VerifiedDcModeGuid, current.AcModeGuid, current.DcModeGuid, null, null,
-                "Refusing to overwrite newer external power-mode change during rollback.", appliedOutcome.OperationId, PowerModeOutcomeKind.ExternalChangeDetected);
-        }
-
-        if (!_consumedRollbacks.TryAdd(appliedOutcome.OperationId, 0))
-            return new PowerModeRollbackOutcome(false, "ROLLBACK_REPLAY_REJECTED", false, appliedOutcome.VerifiedAcModeGuid, appliedOutcome.VerifiedDcModeGuid, current.AcModeGuid, current.DcModeGuid, null, null, "rollback_already_executed_for_operation", appliedOutcome.OperationId, PowerModeOutcomeKind.NotDispatched);
-
-        PowerModeScopeWriteResult? acRb = null;
-        PowerModeScopeWriteResult? dcRb = null;
-        if (needAc && appliedOutcome.OriginalAcModeGuid.HasValue)
-        {
-            var r = await _provider.SetPowerModeAsync(PowerSupplyScope.Ac, appliedOutcome.OriginalAcModeGuid.Value, ct).ConfigureAwait(false);
-            acRb = r.AcResult ?? new PowerModeScopeWriteResult(PowerSupplyScope.Ac, true, r.Success, PermissionDenied: r.PermissionDenied, PolicyRestricted: r.PolicyRestricted, Cancelled: r.Cancelled, UnknownOutcome: r.UnknownOutcome, Error: r.Error);
+            PowerModeProviderWriteResult r;
+            try { r = await _provider.SetPowerModeAsync(PowerSupplyScope.Ac, authRec.OriginalAcModeGuid.Value, ct).ConfigureAwait(false); }
+            catch (OperationCanceledException)
+            {
+                acRb = new(PowerSupplyScope.Ac, true, false, Cancelled: true, UnknownOutcome: true, Error: "rollback_ac_cancelled_during_dispatch");
+                return await ReconcileRollbackAfterUncertainDispatchAsync(authRec, current, needAc, needDc, "CANCELLED_AFTER_DISPATCH", "rollback_ac_cancelled_during_dispatch", acRb, dcRb).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                string em = $"rollback_provider_exception:{ex.GetType().Name}";
+                acRb = new(PowerSupplyScope.Ac, true, false, UnknownOutcome: true, Error: em);
+                return await ReconcileRollbackAfterUncertainDispatchAsync(authRec, current, needAc, needDc, "ROLLBACK_PROVIDER_EXCEPTION", em, acRb, dcRb).ConfigureAwait(false);
+            }
+            acRb = r.AcResult ?? new(PowerSupplyScope.Ac, true, r.Success, PermissionDenied: r.PermissionDenied, PolicyRestricted: r.PolicyRestricted, Cancelled: r.Cancelled, UnknownOutcome: r.UnknownOutcome, Error: r.Error);
             if (!r.Success)
             {
-                var rec = await BoundedReconciliationReadAsync().ConfigureAwait(false);
-                return new PowerModeRollbackOutcome(false, "ROLLBACK_FAILED", false, appliedOutcome.VerifiedAcModeGuid, appliedOutcome.VerifiedDcModeGuid, current.AcModeGuid, current.DcModeGuid, rec.AcModeGuid, rec.DcModeGuid, r.Error ?? "rollback_ac_failed", appliedOutcome.OperationId, PowerModeOutcomeKind.UnknownOutcome, AcRollbackResult: acRb);
+                string st = r.UnknownOutcome ? "UNKNOWN_NATIVE_OUTCOME" : r.Cancelled ? "CANCELLED_AFTER_DISPATCH" : r.PolicyRestricted ? "POLICY_RESTRICTED" : r.PermissionDenied ? "PERMISSION_DENIED" : "ROLLBACK_FAILED";
+                return await ReconcileRollbackAfterUncertainDispatchAsync(authRec, current, needAc, needDc, st, r.Error ?? "rollback_ac_failed", acRb, dcRb).ConfigureAwait(false);
             }
         }
-        if (needDc && appliedOutcome.OriginalDcModeGuid.HasValue)
+        if (needDc && authRec.OriginalDcModeGuid.HasValue)
         {
-            var r = await _provider.SetPowerModeAsync(PowerSupplyScope.Dc, appliedOutcome.OriginalDcModeGuid.Value, ct).ConfigureAwait(false);
-            dcRb = r.DcResult ?? new PowerModeScopeWriteResult(PowerSupplyScope.Dc, true, r.Success, PermissionDenied: r.PermissionDenied, PolicyRestricted: r.PolicyRestricted, Cancelled: r.Cancelled, UnknownOutcome: r.UnknownOutcome, Error: r.Error);
+            PowerModeProviderWriteResult r;
+            try { r = await _provider.SetPowerModeAsync(PowerSupplyScope.Dc, authRec.OriginalDcModeGuid.Value, ct).ConfigureAwait(false); }
+            catch (OperationCanceledException)
+            {
+                dcRb = new(PowerSupplyScope.Dc, true, false, Cancelled: true, UnknownOutcome: true, Error: "rollback_dc_cancelled_during_dispatch");
+                return await ReconcileRollbackAfterUncertainDispatchAsync(authRec, current, needAc, needDc, "CANCELLED_AFTER_DISPATCH", "rollback_dc_cancelled_during_dispatch", acRb, dcRb).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                string em = $"rollback_provider_exception:{ex.GetType().Name}";
+                dcRb = new(PowerSupplyScope.Dc, true, false, UnknownOutcome: true, Error: em);
+                return await ReconcileRollbackAfterUncertainDispatchAsync(authRec, current, needAc, needDc, "ROLLBACK_PROVIDER_EXCEPTION", em, acRb, dcRb).ConfigureAwait(false);
+            }
+            dcRb = r.DcResult ?? new(PowerSupplyScope.Dc, true, r.Success, PermissionDenied: r.PermissionDenied, PolicyRestricted: r.PolicyRestricted, Cancelled: r.Cancelled, UnknownOutcome: r.UnknownOutcome, Error: r.Error);
             if (!r.Success)
             {
-                var rec = await BoundedReconciliationReadAsync().ConfigureAwait(false);
-                bool partialRb = needAc && acRb?.Succeeded == true;
-                return new PowerModeRollbackOutcome(false, partialRb ? "ROLLBACK_PARTIALLY_APPLIED" : "ROLLBACK_FAILED", false, appliedOutcome.VerifiedAcModeGuid, appliedOutcome.VerifiedDcModeGuid, current.AcModeGuid, current.DcModeGuid, rec.AcModeGuid, rec.DcModeGuid, r.Error ?? "rollback_dc_failed", appliedOutcome.OperationId, partialRb ? PowerModeOutcomeKind.PartiallyApplied : PowerModeOutcomeKind.UnknownOutcome, PartiallyRolledBack: partialRb, AcRollbackResult: acRb, DcRollbackResult: dcRb);
+                string st = r.UnknownOutcome ? "UNKNOWN_NATIVE_OUTCOME" : r.Cancelled ? "CANCELLED_AFTER_DISPATCH" : r.PolicyRestricted ? "POLICY_RESTRICTED" : r.PermissionDenied ? "PERMISSION_DENIED" : "ROLLBACK_FAILED";
+                return await ReconcileRollbackAfterUncertainDispatchAsync(authRec, current, needAc, needDc, st, r.Error ?? "rollback_dc_failed", acRb, dcRb).ConfigureAwait(false);
             }
         }
+        if (ct.IsCancellationRequested)
+            return await ReconcileRollbackAfterUncertainDispatchAsync(authRec, current, needAc, needDc, "CANCELLED_AFTER_DISPATCH", "rollback_cancelled_before_post_verification", acRb, dcRb).ConfigureAwait(false);
 
         PowerModeProviderReadResult after = await BoundedReconciliationReadAsync().ConfigureAwait(false);
-        bool restored = after.Success
-            && (!needAc || after.AcModeGuid == appliedOutcome.OriginalAcModeGuid)
-            && (!needDc || after.DcModeGuid == appliedOutcome.OriginalDcModeGuid);
-
+        bool restored = after.Success && (!needAc || after.AcModeGuid == authRec.OriginalAcModeGuid) && (!needDc || after.DcModeGuid == authRec.OriginalDcModeGuid);
         return restored
-            ? new PowerModeRollbackOutcome(true, "ROLLBACK_VERIFIED", false, appliedOutcome.VerifiedAcModeGuid, appliedOutcome.VerifiedDcModeGuid, current.AcModeGuid, current.DcModeGuid, after.AcModeGuid, after.DcModeGuid, OperationId: appliedOutcome.OperationId, OutcomeKind: PowerModeOutcomeKind.AppliedVerified, AcRollbackResult: acRb, DcRollbackResult: dcRb)
-            : new PowerModeRollbackOutcome(false, "ROLLBACK_VERIFICATION_FAILED", false, appliedOutcome.VerifiedAcModeGuid, appliedOutcome.VerifiedDcModeGuid, current.AcModeGuid, current.DcModeGuid, after.AcModeGuid, after.DcModeGuid, after.Error ?? "rollback_reread_mismatch", appliedOutcome.OperationId, after.Success ? PowerModeOutcomeKind.ExternalChangeDetected : PowerModeOutcomeKind.UnknownOutcome, AcRollbackResult: acRb, DcRollbackResult: dcRb);
+            ? new PowerModeRollbackOutcome(true, "ROLLBACK_VERIFIED", false, authRec.VerifiedAcModeGuid, authRec.VerifiedDcModeGuid, current.AcModeGuid, current.DcModeGuid, after.AcModeGuid, after.DcModeGuid, OperationId: authRec.OperationId, OutcomeKind: PowerModeOutcomeKind.AppliedVerified, AcRollbackResult: acRb, DcRollbackResult: dcRb)
+            : new PowerModeRollbackOutcome(false, after.Success ? "ROLLBACK_VERIFICATION_FAILED" : "ROLLBACK_VERIFICATION_UNAVAILABLE", false, authRec.VerifiedAcModeGuid, authRec.VerifiedDcModeGuid, current.AcModeGuid, current.DcModeGuid, after.AcModeGuid, after.DcModeGuid, after.Error ?? "rollback_reread_mismatch", authRec.OperationId, after.Success ? PowerModeOutcomeKind.ExternalChangeDetected : PowerModeOutcomeKind.UnknownOutcome, AcRollbackResult: acRb, DcRollbackResult: dcRb);
+    }
+
+    private async Task<PowerModeRollbackOutcome> ReconcileRollbackAfterUncertainDispatchAsync(
+        AuthoritativeOperationRecord authRec, PowerModeProviderReadResult precheck, bool needAc, bool needDc,
+        string status, string error, PowerModeScopeWriteResult? acRb, PowerModeScopeWriteResult? dcRb)
+    {
+        PowerModeProviderReadResult rec = await BoundedReconciliationReadAsync().ConfigureAwait(false);
+        bool partialRb = needAc && needDc && ((acRb?.Succeeded == true && dcRb?.Succeeded != true) || (dcRb?.Succeeded == true && acRb?.Succeeded != true));
+        if (!rec.Success)
+            return new PowerModeRollbackOutcome(false, status, false, authRec.VerifiedAcModeGuid, authRec.VerifiedDcModeGuid, precheck.AcModeGuid, precheck.DcModeGuid, rec.AcModeGuid, rec.DcModeGuid, error, authRec.OperationId, PowerModeOutcomeKind.UnknownOutcome, PartiallyRolledBack: partialRb, AcRollbackResult: acRb, DcRollbackResult: dcRb);
+        if ((!needAc || rec.AcModeGuid == authRec.VerifiedAcModeGuid) && (!needDc || rec.DcModeGuid == authRec.VerifiedDcModeGuid))
+            return new PowerModeRollbackOutcome(false, status, false, authRec.VerifiedAcModeGuid, authRec.VerifiedDcModeGuid, precheck.AcModeGuid, precheck.DcModeGuid, rec.AcModeGuid, rec.DcModeGuid, error, authRec.OperationId, PowerModeOutcomeKind.NotAppliedVerified, PartiallyRolledBack: false, AcRollbackResult: acRb, DcRollbackResult: dcRb);
+        if ((!needAc || rec.AcModeGuid == authRec.OriginalAcModeGuid) && (!needDc || rec.DcModeGuid == authRec.OriginalDcModeGuid))
+            return new PowerModeRollbackOutcome(false, status, false, authRec.VerifiedAcModeGuid, authRec.VerifiedDcModeGuid, precheck.AcModeGuid, precheck.DcModeGuid, rec.AcModeGuid, rec.DcModeGuid, error, authRec.OperationId, PowerModeOutcomeKind.UnknownOutcome, PartiallyRolledBack: false, AcRollbackResult: acRb, DcRollbackResult: dcRb);
+        if (partialRb && ((acRb?.Succeeded == true && rec.AcModeGuid == authRec.OriginalAcModeGuid) || (dcRb?.Succeeded == true && rec.DcModeGuid == authRec.OriginalDcModeGuid)))
+            return new PowerModeRollbackOutcome(false, "ROLLBACK_PARTIALLY_APPLIED", false, authRec.VerifiedAcModeGuid, authRec.VerifiedDcModeGuid, precheck.AcModeGuid, precheck.DcModeGuid, rec.AcModeGuid, rec.DcModeGuid, error, authRec.OperationId, PowerModeOutcomeKind.PartiallyApplied, PartiallyRolledBack: true, AcRollbackResult: acRb, DcRollbackResult: dcRb);
+        return new PowerModeRollbackOutcome(false, status, true, authRec.VerifiedAcModeGuid, authRec.VerifiedDcModeGuid, precheck.AcModeGuid, precheck.DcModeGuid, rec.AcModeGuid, rec.DcModeGuid, error, authRec.OperationId, PowerModeOutcomeKind.ExternalChangeDetected, PartiallyRolledBack: partialRb, AcRollbackResult: acRb, DcRollbackResult: dcRb);
     }
 
     private async Task<PowerModeMutationOutcome> ReconcileAfterUncertainDispatchAsync(
@@ -749,17 +832,23 @@ public sealed class PowerModeMutationService
                 PartiallyApplied: false, AcWriteResult: writeRes?.AcResult, DcWriteResult: writeRes?.DcResult);
         }
 
+        bool acConfirmed = writeRes?.AcResult?.Attempted == true && writeRes.AcResult.Succeeded;
+        bool dcConfirmed = writeRes?.DcResult?.Attempted == true && writeRes.DcResult.Succeeded;
         bool partialBoth = preview.Scope == PowerSupplyScope.Both && ((acTarget && dcOrig) || (dcTarget && acOrig));
         if (partialBoth)
         {
-            return new PowerModeMutationOutcome(
-                false, "PARTIALLY_APPLIED", simulated, preview.Scope,
+            bool confirmedOwn = (acTarget && dcOrig && acConfirmed) || (dcTarget && acOrig && dcConfirmed);
+            var po = new PowerModeMutationOutcome(
+                false, confirmedOwn ? "PARTIALLY_APPLIED" : status, simulated, preview.Scope,
                 preview.ObservedAcModeGuid, preview.ObservedDcModeGuid, preview.TargetModeGuid,
                 rec.AcModeGuid, rec.DcModeGuid, rec.EffectivePowerMode,
-                VerificationPassed: false, RollbackAvailable: true, Error: error,
+                VerificationPassed: false, RollbackAvailable: confirmedOwn, Error: error,
                 OperationId: preview.OperationId, ProviderIdentity: provId,
-                OutcomeKind: PowerModeOutcomeKind.PartiallyApplied, OwnershipVerified: true,
-                PartiallyApplied: true, AcWriteResult: writeRes?.AcResult, DcWriteResult: writeRes?.DcResult);
+                OutcomeKind: confirmedOwn ? PowerModeOutcomeKind.PartiallyApplied : PowerModeOutcomeKind.UnknownOutcome,
+                OwnershipVerified: confirmedOwn, PartiallyApplied: confirmedOwn,
+                AcWriteResult: writeRes?.AcResult, DcWriteResult: writeRes?.DcResult);
+            if (confirmedOwn) RecordAuthoritativeOutcome(po);
+            return po;
         }
 
         bool allTarget = preview.Scope switch
@@ -823,15 +912,18 @@ public sealed class PowerModeMutationService
         return true;
     }
 
-    private bool ValidateRollbackAuthorization(PowerModeMutationOutcome outcome, PowerModeRollbackAuthorization auth, DateTimeOffset now, out string? error)
+    private bool ValidateRollbackAuthorization(AuthoritativeOperationRecord rec, PowerModeRollbackAuthorization auth, DateTimeOffset now, out string? error)
     {
         error = null;
-        if (!string.Equals(auth.OperationId, outcome.OperationId, StringComparison.Ordinal)) { error = "rollback_operation_id_mismatch"; return false; }
-        if (!string.Equals(auth.ProviderIdentity, outcome.ProviderIdentity, StringComparison.Ordinal)) { error = "rollback_provider_mismatch"; return false; }
-        if (auth.ExpectedAppliedAcGuid != outcome.VerifiedAcModeGuid || auth.ExpectedAppliedDcGuid != outcome.VerifiedDcModeGuid) { error = "rollback_applied_state_mismatch"; return false; }
-        if (auth.OriginalAcModeGuid != outcome.OriginalAcModeGuid || auth.OriginalDcModeGuid != outcome.OriginalDcModeGuid) { error = "rollback_original_state_mismatch"; return false; }
+        if (!string.Equals(auth.OperationId, rec.OperationId, StringComparison.Ordinal)) { error = "rollback_operation_id_mismatch"; return false; }
+        if (!string.Equals(auth.ProviderIdentity, rec.ProviderIdentity, StringComparison.Ordinal)) { error = "rollback_provider_mismatch"; return false; }
+        if (auth.Scope != rec.Scope) { error = "rollback_scope_mismatch"; return false; }
+        if (auth.TargetModeGuid != rec.TargetModeGuid) { error = "rollback_target_mismatch"; return false; }
+        if (!string.Equals(auth.OutcomeKind, rec.OutcomeKind, StringComparison.Ordinal)) { error = "rollback_outcome_kind_mismatch"; return false; }
+        if (auth.ExpectedAppliedAcGuid != rec.VerifiedAcModeGuid || auth.ExpectedAppliedDcGuid != rec.VerifiedDcModeGuid) { error = "rollback_applied_state_mismatch"; return false; }
+        if (auth.OriginalAcModeGuid != rec.OriginalAcModeGuid || auth.OriginalDcModeGuid != rec.OriginalDcModeGuid) { error = "rollback_original_state_mismatch"; return false; }
         if (now > auth.ExpiresAtUtc) { error = "rollback_authorization_expired"; return false; }
-        string expected = ComputeRollbackDigest(auth.OperationId, auth.ProviderIdentity, auth.ExpectedAppliedAcGuid, auth.ExpectedAppliedDcGuid, auth.OriginalAcModeGuid, auth.OriginalDcModeGuid, auth.OperatorConfirmed, auth.ConfirmationReference, auth.ExpiresAtUtc);
+        string expected = ComputeRollbackDigest(auth.OperationId, auth.ProviderIdentity, auth.ExpectedAppliedAcGuid, auth.ExpectedAppliedDcGuid, auth.OriginalAcModeGuid, auth.OriginalDcModeGuid, auth.OperatorConfirmed, auth.ConfirmationReference, auth.ExpiresAtUtc, auth.Scope, auth.TargetModeGuid, auth.OutcomeKind);
         if (!CryptographicOperations.FixedTimeEquals(Encoding.UTF8.GetBytes(auth.TicketDigest ?? string.Empty), Encoding.UTF8.GetBytes(expected))) { error = "rollback_digest_invalid"; return false; }
         return true;
     }
@@ -842,8 +934,8 @@ public sealed class PowerModeMutationService
     private string ComputeTicketDigest(string opId, Guid target, PowerSupplyScope scope, Guid? ac, Guid? dc, string prov, DateTimeOffset created, DateTimeOffset expires, bool confirmed, string confRef)
         => ComputeHmac($"auth|{opId}|{target:D}|{scope}|{ac?.ToString("D")}|{dc?.ToString("D")}|{prov}|{created.UtcTicks}|{expires.UtcTicks}|{confirmed}|{confRef}");
 
-    private string ComputeRollbackDigest(string opId, string prov, Guid? expAc, Guid? expDc, Guid? origAc, Guid? origDc, bool confirmed, string confRef, DateTimeOffset expires)
-        => ComputeHmac($"rollback|{opId}|{prov}|{expAc?.ToString("D")}|{expDc?.ToString("D")}|{origAc?.ToString("D")}|{origDc?.ToString("D")}|{confirmed}|{confRef}|{expires.UtcTicks}");
+    private string ComputeRollbackDigest(string opId, string prov, Guid? expAc, Guid? expDc, Guid? origAc, Guid? origDc, bool confirmed, string confRef, DateTimeOffset expires, PowerSupplyScope scope, Guid? target, string outcomeKind)
+        => ComputeHmac($"rollback|{opId}|{prov}|{scope}|{target?.ToString("D")}|{outcomeKind}|{expAc?.ToString("D")}|{expDc?.ToString("D")}|{origAc?.ToString("D")}|{origDc?.ToString("D")}|{confirmed}|{confRef}|{expires.UtcTicks}");
 
     private string ComputeHmac(string payload)
     {

@@ -90,7 +90,18 @@ public sealed partial class WindowsTelemetryProvider
         string actualPriv = CurrentPrivilege();
         var degraded = new List<string>();
 
-        Sc5a6aFanProbeResult probe = adapters.ProbeFanSensors();
+        Sc5a6aFanProbeResult probe;
+        OmenMonPipeAdapterOptions? oemOpts = adapters.ResolveOmenMonPipeOptions is not null
+            ? adapters.ResolveOmenMonPipeOptions()
+            : Sc5a6aProbeAdapters.LoadOmenMonPipeOptionsFromSettings(ReadBoardProductIdSafe());
+        if (oemOpts is not null && oemOpts.Enabled)
+        {
+            probe = Sc5a6aProbeAdapters.ProbeOmenMonPipeSync(oemOpts);
+        }
+        else
+        {
+            probe = adapters.ProbeFanSensors();
+        }
         var fans = probe.Sensors;
         var hpOmenCap = adapters.InspectServiceState("HPOmenCap");
         bool omenConflict = hpOmenCap.Exists && string.Equals(hpOmenCap.State, "Running", StringComparison.OrdinalIgnoreCase);
@@ -382,5 +393,16 @@ public sealed partial class WindowsTelemetryProvider
             capsEnv.Provenance, capsEnv.Availability, capsEnv.PrivilegeLevel, degraded,
             new HardwareDoctorObservation(overall, capsEnv.Data.SystemManufacturer, capsEnv.Data.SystemModel, capsEnv.Data.BaseBoardProduct, conflicts, checks),
             RequiredPrivilege: "standard_user", ActualExecutionPrivilege: capsEnv.ActualExecutionPrivilege);
+    }
+
+    private static string? ReadBoardProductIdSafe()
+    {
+        try
+        {
+            if (!OperatingSystem.IsWindows()) return null;
+            using var key = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(@"HARDWARE\DESCRIPTION\System\BIOS");
+            return key?.GetValue("BaseBoardProduct")?.ToString()?.Trim();
+        }
+        catch { return null; }
     }
 }

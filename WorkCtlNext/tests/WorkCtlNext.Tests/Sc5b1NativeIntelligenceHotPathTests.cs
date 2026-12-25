@@ -99,8 +99,14 @@ public sealed class Sc5b1NativeIntelligenceHotPathTests
         _ = provider.GetCachedPowerModeHints();
         var after = provider.GetPowerHintCacheDiagnostics();
 
-        Assert.NotNull(before.PlanObservedUtc);
-        Assert.NotNull(before.ModeObservedUtc);
+        var planState = provider.GetPowerHintCacheState("plan");
+        var modeState = provider.GetPowerHintCacheState("mode");
+        Assert.NotNull(planState.LastRefreshAttemptUtc);
+        Assert.NotNull(modeState.LastRefreshAttemptUtc);
+        Assert.True(planState.InRetryBackoff);
+        Assert.True(modeState.InRetryBackoff);
+        Assert.Null(before.PlanObservedUtc);
+        Assert.Null(before.ModeObservedUtc);
         Assert.Equal(before.PlanRefreshesStarted, after.PlanRefreshesStarted);
         Assert.Equal(before.ModeRefreshesStarted, after.ModeRefreshesStarted);
     }

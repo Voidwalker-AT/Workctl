@@ -61,6 +61,7 @@ internal sealed record Sc5a6aProbeAdapters
     public Func<(bool Exists, string? Path, string? FileVersion)> InspectLocalOmenMonBinaryReadOnly { get; init; } = InspectLocalOmenMonReadOnlyDefault;
     public Func<bool> DetectHpAcpiRegistryHint { get; init; } = DetectHpAcpiRegistryHintDefault;
     public Func<Sc5a6aFanProbeResult> ProbeFanSensors { get; init; } = ProbeFanSensorsDefault;
+    public Func<OmenMonPipeAdapterOptions?>? ResolveOmenMonPipeOptions { get; init; }
     public Func<SystemObservationEnvelope<GpuStatusObservationResult>>? GetGpuStatusOverride { get; init; }
     public Func<SystemObservationEnvelope<ThermalStatusObservationResult>>? GetThermalStatusOverride { get; init; }
     public Func<DateTimeOffset> GetUtcNow { get; init; } = static () => DateTimeOffset.UtcNow;
@@ -276,6 +277,44 @@ internal sealed record Sc5a6aProbeAdapters
     /// </summary>
     internal static Sc5a6aFanProbeResult ProbeFanSensorsDefault() =>
         new([], HardwareCapabilityStatus.NotImplemented, "no_native_standard_user_fan_tachometer_provider_implemented");
+
+    internal static OmenMonPipeAdapterOptions? LoadOmenMonPipeOptionsFromSettings(string? observedBoardId)
+    {
+        try
+        {
+            var settings = new WorkCtlNext.Core.WorkCtlSettingsStore().Load().Settings;
+            var cfg = settings.Observability?.OmenMonFanPipe;
+            if (cfg is null || !cfg.Enabled) return null;
+            return new OmenMonPipeAdapterOptions(
+                Enabled: true,
+                PipeName: string.IsNullOrWhiteSpace(cfg.PipeName) ? "OmenMon_FanData" : cfg.PipeName.Trim(),
+                ConnectTimeoutMs: cfg.ConnectTimeoutMs,
+                ReadTimeoutMs: cfg.ReadTimeoutMs,
+                StaleThresholdSeconds: cfg.StaleThresholdSeconds,
+                ObservedBoardId: observedBoardId,
+                IsControlledFixture: false,
+                TrustedServerExecutablePath: cfg.TrustedServerExecutablePath,
+                TrustedServerSha256: cfg.TrustedServerSha256,
+                RequireVerifiedServerIdentity: true);
+        }
+        catch { return null; }
+    }
+
+    internal static Sc5a6aFanProbeResult ProbeOmenMonPipeSync(OmenMonPipeAdapterOptions opts, CancellationToken ct = default)
+    {
+        OmenMonPipeTelemetryResult res = OmenMonFanPipeTelemetryAdapter.ReadSingleSampleAsync(opts, ct: ct).GetAwaiter().GetResult();
+        if (res.Succeeded && res.TelemetryAvailable && res.FanSensors.Count > 0)
+        {
+            return new Sc5a6aFanProbeResult(res.FanSensors, HardwareCapabilityStatus.SupportedAndVerified, $"{res.ProvenanceTag}; freshness={res.FreshnessStatus}; compat={res.CompatibilityStage}; server_pid_verified={res.ProviderIdentityVerified}");
+        }
+        string capStatus = res.Status switch
+        {
+            "PROVIDER_NOT_CONFIGURED" => HardwareCapabilityStatus.NotImplemented,
+            "UNKNOWN_BOARD_REJECTED" or "UNSUPPORTED_BOARD_REJECTED" => HardwareCapabilityStatus.HardwareUnsupported,
+            _ => HardwareCapabilityStatus.ProviderUnavailable
+        };
+        return new Sc5a6aFanProbeResult([], capStatus, $"{res.Status}:{res.Error ?? res.ProvenanceTag}");
+    }
 }
 
 public sealed partial class WindowsTelemetryProvider

@@ -1,15 +1,31 @@
+using System.Diagnostics;
 using System.IO.Pipes;
+using System.Runtime.InteropServices;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using Microsoft.Win32.SafeHandles;
 
 namespace WorkCtlNext.Providers;
 
 /// <summary>
-/// SC.6A.2 clean-room out-of-process read-only consumer for the documented OmenMon-Reborn v1.5.0+
-/// JSON-line named-pipe telemetry protocol (\\.\pipe\OmenMon_FanData, format: {"cpu":4022,"gpu":3623}\n).
+/// SC.6A.2/SC.6A.3 clean-room out-of-process read-only consumer for the documented OmenMon-Reborn
+/// v1.5.0+ (commit 5a2636e / v1.6.2 435df1c) JSON-line named-pipe telemetry protocol
+/// (\\.\pipe\OmenMon_FanData, format: {"cpu":4022,"gpu":3623}\n).
 /// Never launches OmenMon, never writes to the pipe (PipeDirection.In only), never loads drivers,
-/// never touches EC registers, and treats all pipe input as untrusted.
+/// never touches EC registers, authenticates pipe server PID/executable/hash via Win32
+/// GetNamedPipeServerProcessId, and treats all pipe input as untrusted.
 /// </summary>
+public sealed record OmenMonServerIdentityObservation(
+    bool IdentityChecked,
+    uint? ServerPid,
+    string? ExecutablePath,
+    DateTimeOffset? ProcessCreationUtc,
+    string? ExecutableSha256,
+    bool Trusted,
+    string TrustStatus,
+    string ResidualRaceDisclosure = "Server PID identity is checked post-connect via GetNamedPipeServerProcessId + executable path/SHA-256; residual PID-reuse TOCTOU exists if the server exits and its PID is recycled before process inspection.");
+
 public sealed record OmenMonPipeAdapterOptions(
     bool Enabled = false,
     string PipeName = "OmenMon_FanData",
@@ -20,7 +36,12 @@ public sealed record OmenMonPipeAdapterOptions(
     string? ExpectedProviderIdentity = null,
     string? ObservedBoardId = null,
     IReadOnlyCollection<string>? SupportedBoards = null,
-    bool IsControlledFixture = false);
+    bool IsControlledFixture = false,
+    string? TrustedServerExecutablePath = null,
+    string? TrustedServerSha256 = null,
+    bool RequireVerifiedServerIdentity = true,
+    Func<SafePipeHandle, OmenMonServerIdentityObservation>? ServerIdentityVerifier = null,
+    bool RequireNewlineTerminator = true);
 
 public sealed record OmenMonPipeTelemetryResult(
     bool Succeeded,
@@ -38,7 +59,13 @@ public sealed record OmenMonPipeTelemetryResult(
     double? GpuTempCelsius = null,
     string? ObservedProviderIdentity = null,
     DateTimeOffset? SampleTimestampUtc = null,
-    string? Error = null);
+    string? Error = null,
+    DateTimeOffset? LocalReceiptUtc = null,
+    double? ObservationAgeSeconds = null,
+    string FreshnessStatus = "UNKNOWN_OBSERVATION_FRESHNESS",
+    string CompatibilityStage = "DOCUMENTED_BOARD_MATCH_ONLY",
+    bool LiveTelemetryVerified = false,
+    OmenMonServerIdentityObservation? ServerIdentity = null);
 
 public static class OmenMonFanPipeTelemetryAdapter
 {
@@ -51,6 +78,77 @@ public static class OmenMonFanPipeTelemetryAdapter
         "8C3F"
     };
 
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool GetNamedPipeServerProcessId(SafePipeHandle pipe, out uint serverProcessId);
+
+    public static string EvaluateBoardCompatibility(string? observedBoardId, IReadOnlyCollection<string>? supportedBoards = null)
+    {
+        if (string.IsNullOrWhiteSpace(observedBoardId)) return "UNKNOWN_BOARD";
+        var allow = supportedBoards is { Count: > 0 }
+            ? new HashSet<string>(supportedBoards, StringComparer.OrdinalIgnoreCase)
+            : DefaultDocumentedVictusBoards;
+        return allow.Contains(observedBoardId.Trim()) ? "DOCUMENTED_BOARD_MATCH" : "UNSUPPORTED_BOARD";
+    }
+
+    public static OmenMonServerIdentityObservation VerifyConnectedPipeServerIdentity(SafePipeHandle pipeHandle, OmenMonPipeAdapterOptions options)
+    {
+        if (options.ServerIdentityVerifier is not null)
+            return options.ServerIdentityVerifier(pipeHandle);
+
+        if (!OperatingSystem.IsWindows() || pipeHandle is null || pipeHandle.IsInvalid)
+            return new OmenMonServerIdentityObservation(false, null, null, null, null, false, "PIPE_HANDLE_INVALID_OR_NON_WINDOWS");
+
+        if (!GetNamedPipeServerProcessId(pipeHandle, out uint serverPid) || serverPid == 0)
+            return new OmenMonServerIdentityObservation(true, null, null, null, null, false, $"GET_NAMED_PIPE_SERVER_PID_FAILED:{Marshal.GetLastWin32Error()}");
+
+        string? exePath = null;
+        DateTimeOffset? createdUtc = null;
+        string? exeSha = null;
+        try
+        {
+            using Process proc = Process.GetProcessById((int)serverPid);
+            try { createdUtc = new DateTimeOffset(proc.StartTime.ToUniversalTime(), TimeSpan.Zero); } catch { }
+            try { exePath = proc.MainModule?.FileName; } catch { }
+        }
+        catch (Exception ex)
+        {
+            return new OmenMonServerIdentityObservation(true, serverPid, null, null, null, false, $"SERVER_PROCESS_INSPECTION_FAILED:{ex.GetType().Name}");
+        }
+
+        bool hasPathTrust = !string.IsNullOrWhiteSpace(options.TrustedServerExecutablePath);
+        bool hasHashTrust = !string.IsNullOrWhiteSpace(options.TrustedServerSha256);
+        if (!hasPathTrust && !hasHashTrust)
+            return new OmenMonServerIdentityObservation(true, serverPid, exePath, createdUtc, null, false, "NO_TRUSTED_SERVER_IDENTITY_CONFIGURED");
+
+        if (string.IsNullOrWhiteSpace(exePath) || !File.Exists(exePath))
+            return new OmenMonServerIdentityObservation(true, serverPid, exePath, createdUtc, null, false, "SERVER_EXECUTABLE_PATH_UNAVAILABLE");
+
+        if (hasPathTrust)
+        {
+            string normActual = Path.GetFullPath(exePath);
+            string normExpected = Path.GetFullPath(options.TrustedServerExecutablePath!.Trim());
+            if (!string.Equals(normActual, normExpected, StringComparison.OrdinalIgnoreCase))
+                return new OmenMonServerIdentityObservation(true, serverPid, exePath, createdUtc, null, false, "SERVER_EXECUTABLE_PATH_MISMATCH");
+        }
+
+        if (hasHashTrust)
+        {
+            try
+            {
+                using FileStream fs = new(exePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                exeSha = Convert.ToHexString(SHA256.HashData(fs)).ToLowerInvariant();
+            }
+            catch (Exception ex)
+            {
+                return new OmenMonServerIdentityObservation(true, serverPid, exePath, createdUtc, null, false, $"SERVER_EXECUTABLE_HASH_READ_FAILED:{ex.GetType().Name}");
+            }
+            if (!string.Equals(exeSha, options.TrustedServerSha256!.Trim(), StringComparison.OrdinalIgnoreCase))
+                return new OmenMonServerIdentityObservation(true, serverPid, exePath, createdUtc, exeSha, false, "SERVER_EXECUTABLE_SHA256_MISMATCH");
+        }
+
+        return new OmenMonServerIdentityObservation(true, serverPid, exePath, createdUtc, exeSha, true, "SERVER_IDENTITY_VERIFIED");
+    }
+
     public static async Task<OmenMonPipeTelemetryResult> ReadSingleSampleAsync(
         OmenMonPipeAdapterOptions options,
         Func<DateTimeOffset>? utcNow = null,
@@ -61,62 +159,15 @@ public static class OmenMonFanPipeTelemetryAdapter
         string compat = EvaluateBoardCompatibility(options.ObservedBoardId, options.SupportedBoards);
 
         if (!options.Enabled)
-        {
-            return new OmenMonPipeTelemetryResult(
-                false, "PROVIDER_NOT_CONFIGURED", "LIVE_OEM_PROVIDER_NOT_CONNECTED",
-                ProviderDetected: false, ProviderConfigured: false, ProviderConnected: false,
-                ProviderIdentityVerified: false, TelemetryAvailable: false, TelemetryStale: false,
-                HardwareCompatibilityStatus: compat, FanSensors: [],
-                Error: "oem_pipe_adapter_disabled_explicit_configuration_required");
-        }
-
+            return new(false, "PROVIDER_NOT_CONFIGURED", "LIVE_OEM_PROVIDER_NOT_CONNECTED", false, false, false, false, false, false, compat, [], Error: "oem_pipe_adapter_disabled_explicit_configuration_required", LocalReceiptUtc: now);
         if (compat == "UNKNOWN_BOARD")
-        {
-            return new OmenMonPipeTelemetryResult(
-                false, "UNKNOWN_BOARD_REJECTED",
-                options.IsControlledFixture ? "CONTROLLED_OEM_TELEMETRY_REJECTED" : "LIVE_OEM_PROVIDER_NOT_CONNECTED",
-                ProviderDetected: false, ProviderConfigured: true, ProviderConnected: false,
-                ProviderIdentityVerified: false, TelemetryAvailable: false, TelemetryStale: false,
-                HardwareCompatibilityStatus: compat, FanSensors: [],
-                Error: "hardware_board_identity_unknown");
-        }
-
+            return new(false, "UNKNOWN_BOARD_REJECTED", options.IsControlledFixture ? "CONTROLLED_OEM_TELEMETRY_REJECTED" : "LIVE_OEM_PROVIDER_NOT_CONNECTED", false, true, false, false, false, false, compat, [], Error: "hardware_board_identity_unknown", LocalReceiptUtc: now);
         if (compat == "UNSUPPORTED_BOARD")
-        {
-            return new OmenMonPipeTelemetryResult(
-                false, "UNSUPPORTED_BOARD_REJECTED",
-                options.IsControlledFixture ? "CONTROLLED_OEM_TELEMETRY_REJECTED" : "LIVE_OEM_PROVIDER_NOT_CONNECTED",
-                ProviderDetected: false, ProviderConfigured: true, ProviderConnected: false,
-                ProviderIdentityVerified: false, TelemetryAvailable: false, TelemetryStale: false,
-                HardwareCompatibilityStatus: compat, FanSensors: [],
-                Error: $"board_not_in_supported_list:{options.ObservedBoardId}");
-        }
+            return new(false, "UNSUPPORTED_BOARD_REJECTED", options.IsControlledFixture ? "CONTROLLED_OEM_TELEMETRY_REJECTED" : "LIVE_OEM_PROVIDER_NOT_CONNECTED", false, true, false, false, false, false, compat, [], Error: $"hardware_board_not_in_allowlist:{options.ObservedBoardId}", LocalReceiptUtc: now);
 
-        if (string.IsNullOrWhiteSpace(options.PipeName) || options.PipeName.Contains("..", StringComparison.Ordinal)
-            || options.PipeName.Contains('\\') || options.PipeName.Contains('/'))
-        {
-            return new OmenMonPipeTelemetryResult(
-                false, "INVALID_PIPE_NAME", "LIVE_OEM_PROVIDER_NOT_CONNECTED",
-                ProviderDetected: false, ProviderConfigured: true, ProviderConnected: false,
-                ProviderIdentityVerified: false, TelemetryAvailable: false, TelemetryStale: false,
-                HardwareCompatibilityStatus: compat, FanSensors: [],
-                Error: "invalid_named_pipe_identifier");
-        }
-
-        if (ct.IsCancellationRequested)
-        {
-            return new OmenMonPipeTelemetryResult(
-                false, "CANCELLED",
-                options.IsControlledFixture ? "CONTROLLED_OEM_TELEMETRY_CANCELLED" : "LIVE_FAN_TELEMETRY_NOT_EXECUTED",
-                ProviderDetected: false, ProviderConfigured: true, ProviderConnected: false,
-                ProviderIdentityVerified: false, TelemetryAvailable: false, TelemetryStale: false,
-                HardwareCompatibilityStatus: compat, FanSensors: [],
-                Error: "cancelled_before_connect");
-        }
-
-        int connectMs = Math.Clamp(options.ConnectTimeoutMs, 50, 3000);
-        int readMs = Math.Clamp(options.ReadTimeoutMs, 50, 3000);
-        int maxBytes = Math.Clamp(options.MaxFrameBytes, 64, 4096);
+        int connectMs = Math.Clamp(options.ConnectTimeoutMs, 50, 5000);
+        int readMs = Math.Clamp(options.ReadTimeoutMs, 50, 5000);
+        int maxBytes = Math.Clamp(options.MaxFrameBytes, 32, 8192);
 
         using var pipe = new NamedPipeClientStream(".", options.PipeName, PipeDirection.In, PipeOptions.Asynchronous);
         try
@@ -127,23 +178,28 @@ public static class OmenMonFanPipeTelemetryAdapter
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
-            return new OmenMonPipeTelemetryResult(
-                false, "CANCELLED",
-                options.IsControlledFixture ? "CONTROLLED_OEM_TELEMETRY_CANCELLED" : "LIVE_FAN_TELEMETRY_NOT_EXECUTED",
-                ProviderDetected: false, ProviderConfigured: true, ProviderConnected: false,
-                ProviderIdentityVerified: false, TelemetryAvailable: false, TelemetryStale: false,
-                HardwareCompatibilityStatus: compat, FanSensors: [],
-                Error: "cancelled_during_connect");
+            return new(false, "CANCELLED", options.IsControlledFixture ? "CONTROLLED_OEM_TELEMETRY_CANCELLED" : "LIVE_FAN_TELEMETRY_NOT_EXECUTED", false, true, false, false, false, false, compat, [], Error: "cancelled_during_connect", LocalReceiptUtc: now);
         }
         catch (Exception ex) when (ex is TimeoutException or OperationCanceledException or IOException)
         {
-            return new OmenMonPipeTelemetryResult(
-                false, "CONNECT_TIMEOUT_OR_UNAVAILABLE",
-                options.IsControlledFixture ? "CONTROLLED_OEM_TELEMETRY_TIMEOUT" : "LIVE_OEM_PROVIDER_NOT_CONNECTED",
-                ProviderDetected: false, ProviderConfigured: true, ProviderConnected: false,
+            return new(false, "CONNECT_TIMEOUT_OR_UNAVAILABLE", options.IsControlledFixture ? "CONTROLLED_OEM_TELEMETRY_TIMEOUT" : "LIVE_OEM_PROVIDER_NOT_CONNECTED", false, true, false, false, false, false, compat, [], Error: $"pipe_connect_failed:{ex.GetType().Name}", LocalReceiptUtc: now);
+        }
+
+        // OEM-02: Verify connected named-pipe server process identity via Win32 GetNamedPipeServerProcessId.
+        OmenMonServerIdentityObservation serverId = VerifyConnectedPipeServerIdentity(pipe.SafePipeHandle, options);
+        bool enforceServerTrust = !options.IsControlledFixture
+            || options.ServerIdentityVerifier is not null
+            || !string.IsNullOrWhiteSpace(options.TrustedServerExecutablePath)
+            || !string.IsNullOrWhiteSpace(options.TrustedServerSha256);
+        if (options.RequireVerifiedServerIdentity && enforceServerTrust && !serverId.Trusted)
+        {
+            return new(false, "PROVIDER_IDENTITY_UNVERIFIED", "PROVIDER_IDENTITY_UNVERIFIED",
+                ProviderDetected: true, ProviderConfigured: true, ProviderConnected: true,
                 ProviderIdentityVerified: false, TelemetryAvailable: false, TelemetryStale: false,
                 HardwareCompatibilityStatus: compat, FanSensors: [],
-                Error: $"pipe_connect_failed:{ex.GetType().Name}");
+                Error: $"server_identity_unverified:{serverId.TrustStatus}",
+                LocalReceiptUtc: now, CompatibilityStage: "DOCUMENTED_BOARD_MATCH_ONLY",
+                LiveTelemetryVerified: false, ServerIdentity: serverId);
         }
 
         byte[] buffer = new byte[maxBytes + 1];
@@ -151,7 +207,6 @@ public static class OmenMonFanPipeTelemetryAdapter
         bool sawNewline = false;
         using var readCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         readCts.CancelAfter(readMs);
-
         try
         {
             while (totalRead <= maxBytes)
@@ -160,58 +215,26 @@ public static class OmenMonFanPipeTelemetryAdapter
                 if (n == 0)
                 {
                     if (totalRead == 0)
-                    {
-                        return new OmenMonPipeTelemetryResult(
-                            false, "PROVIDER_DISCONNECTED",
-                            options.IsControlledFixture ? "CONTROLLED_OEM_TELEMETRY_DISCONNECTED" : "LIVE_OEM_PROVIDER_NOT_CONNECTED",
-                            ProviderDetected: true, ProviderConfigured: true, ProviderConnected: true,
-                            ProviderIdentityVerified: false, TelemetryAvailable: false, TelemetryStale: false,
-                            HardwareCompatibilityStatus: compat, FanSensors: [],
-                            Error: "pipe_closed_before_frame");
-                    }
+                        return new(false, "PROVIDER_DISCONNECTED", options.IsControlledFixture ? "CONTROLLED_OEM_TELEMETRY_DISCONNECTED" : "LIVE_OEM_PROVIDER_NOT_CONNECTED", true, true, true, serverId.Trusted, false, false, compat, [], Error: "pipe_closed_before_frame", LocalReceiptUtc: now, ServerIdentity: serverId);
                     break;
                 }
-                if (buffer[totalRead] == (byte)'\n')
-                {
-                    sawNewline = true;
-                    break;
-                }
+                if (buffer[totalRead] == (byte)'\n') { sawNewline = true; break; }
                 totalRead++;
                 if (totalRead > maxBytes)
-                {
-                    return new OmenMonPipeTelemetryResult(
-                        false, "OVERSIZED_FRAME",
-                        options.IsControlledFixture ? "CONTROLLED_OEM_TELEMETRY_REJECTED" : "LIVE_OEM_PROVIDER_NOT_CONNECTED",
-                        ProviderDetected: true, ProviderConfigured: true, ProviderConnected: true,
-                        ProviderIdentityVerified: false, TelemetryAvailable: false, TelemetryStale: false,
-                        HardwareCompatibilityStatus: compat, FanSensors: [],
-                        Error: $"frame_exceeded_max_bytes:{maxBytes}");
-                }
+                    return new(false, "OVERSIZED_FRAME", options.IsControlledFixture ? "CONTROLLED_OEM_TELEMETRY_REJECTED" : "LIVE_OEM_PROVIDER_NOT_CONNECTED", true, true, true, serverId.Trusted, false, false, compat, [], Error: $"frame_exceeded_max_bytes:{maxBytes}", LocalReceiptUtc: now, ServerIdentity: serverId);
             }
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
-            return new OmenMonPipeTelemetryResult(
-                false, "CANCELLED",
-                options.IsControlledFixture ? "CONTROLLED_OEM_TELEMETRY_CANCELLED" : "LIVE_FAN_TELEMETRY_NOT_EXECUTED",
-                ProviderDetected: true, ProviderConfigured: true, ProviderConnected: true,
-                ProviderIdentityVerified: false, TelemetryAvailable: false, TelemetryStale: false,
-                HardwareCompatibilityStatus: compat, FanSensors: [],
-                Error: "cancelled_during_read");
+            return new(false, "CANCELLED", options.IsControlledFixture ? "CONTROLLED_OEM_TELEMETRY_CANCELLED" : "LIVE_FAN_TELEMETRY_NOT_EXECUTED", true, true, true, serverId.Trusted, false, false, compat, [], Error: "cancelled_during_read", LocalReceiptUtc: now, ServerIdentity: serverId);
         }
         catch (Exception ex) when (ex is OperationCanceledException or IOException)
         {
-            return new OmenMonPipeTelemetryResult(
-                false, "READ_TIMEOUT_OR_DISCONNECT",
-                options.IsControlledFixture ? "CONTROLLED_OEM_TELEMETRY_TIMEOUT" : "LIVE_OEM_PROVIDER_NOT_CONNECTED",
-                ProviderDetected: true, ProviderConfigured: true, ProviderConnected: true,
-                ProviderIdentityVerified: false, TelemetryAvailable: false, TelemetryStale: false,
-                HardwareCompatibilityStatus: compat, FanSensors: [],
-                Error: $"pipe_read_failed:{ex.GetType().Name}");
+            return new(false, "READ_TIMEOUT_OR_DISCONNECT", options.IsControlledFixture ? "CONTROLLED_OEM_TELEMETRY_TIMEOUT" : "LIVE_OEM_PROVIDER_NOT_CONNECTED", true, true, true, serverId.Trusted, false, false, compat, [], Error: $"pipe_read_failed:{ex.GetType().Name}", LocalReceiptUtc: now, ServerIdentity: serverId);
         }
 
         string line = Encoding.UTF8.GetString(buffer, 0, totalRead).TrimEnd('\r', ' ');
-        return ParseUntrustedJsonFrame(line, sawNewline, options, compat, now);
+        return ParseUntrustedJsonFrame(line, sawNewline, options, compat, now, serverId);
     }
 
     public static OmenMonPipeTelemetryResult ParseUntrustedJsonFrame(
@@ -219,164 +242,142 @@ public static class OmenMonFanPipeTelemetryAdapter
         bool hadNewlineTerminator,
         OmenMonPipeAdapterOptions options,
         string hardwareCompatibilityStatus,
-        DateTimeOffset nowUtc)
+        DateTimeOffset nowUtc,
+        OmenMonServerIdentityObservation? serverIdentity = null)
     {
+        bool serverTrusted = serverIdentity?.Trusted == true;
         string rejectProv = options.IsControlledFixture ? "CONTROLLED_OEM_TELEMETRY_REJECTED" : "LIVE_OEM_PROVIDER_NOT_CONNECTED";
+        if (options.RequireNewlineTerminator && !hadNewlineTerminator)
+            return new(false, "MALFORMED_FRAME", rejectProv, true, true, true, serverTrusted, false, false, hardwareCompatibilityStatus, [], Error: "missing_newline_terminator", LocalReceiptUtc: nowUtc, ServerIdentity: serverIdentity);
         if (string.IsNullOrWhiteSpace(jsonLine))
-        {
-            return new OmenMonPipeTelemetryResult(
-                false, "MALFORMED_FRAME", rejectProv, true, true, true, false, false, false,
-                hardwareCompatibilityStatus, [], Error: "empty_json_frame");
-        }
+            return new(false, "MALFORMED_FRAME", rejectProv, true, true, true, serverTrusted, false, false, hardwareCompatibilityStatus, [], Error: "empty_json_frame", LocalReceiptUtc: nowUtc, ServerIdentity: serverIdentity);
+
+        // OEM-03: Reject duplicate top-level JSON keys before JsonDocument materialization.
+        if (HasDuplicateTopLevelJsonKeys(jsonLine, out string? dupKey))
+            return new(false, "MALFORMED_FRAME", rejectProv, true, true, true, serverTrusted, false, false, hardwareCompatibilityStatus, [], Error: $"duplicate_json_key:{dupKey}", LocalReceiptUtc: nowUtc, ServerIdentity: serverIdentity);
 
         JsonDocument doc;
-        try
-        {
-            doc = JsonDocument.Parse(jsonLine, new JsonDocumentOptions { AllowTrailingCommas = false, CommentHandling = JsonCommentHandling.Disallow });
-        }
-        catch (JsonException)
-        {
-            return new OmenMonPipeTelemetryResult(
-                false, "MALFORMED_FRAME", rejectProv, true, true, true, false, false, false,
-                hardwareCompatibilityStatus, [], Error: "invalid_json_syntax");
-        }
+        try { doc = JsonDocument.Parse(jsonLine, new JsonDocumentOptions { AllowTrailingCommas = false, CommentHandling = JsonCommentHandling.Disallow }); }
+        catch (JsonException) { return new(false, "MALFORMED_FRAME", rejectProv, true, true, true, serverTrusted, false, false, hardwareCompatibilityStatus, [], Error: "invalid_json_syntax", LocalReceiptUtc: nowUtc, ServerIdentity: serverIdentity); }
 
         using (doc)
         {
             if (doc.RootElement.ValueKind != JsonValueKind.Object)
-            {
-                return new OmenMonPipeTelemetryResult(
-                    false, "MALFORMED_FRAME", rejectProv, true, true, true, false, false, false,
-                    hardwareCompatibilityStatus, [], Error: "json_root_must_be_object");
-            }
+                return new(false, "MALFORMED_FRAME", rejectProv, true, true, true, serverTrusted, false, false, hardwareCompatibilityStatus, [], Error: "json_root_must_be_object", LocalReceiptUtc: nowUtc, ServerIdentity: serverIdentity);
 
             JsonElement root = doc.RootElement;
-
-            // Optional provider identity check
-            string? observedProvider = null;
-            if (root.TryGetProperty("provider", out JsonElement provEl) && provEl.ValueKind == JsonValueKind.String)
-                observedProvider = provEl.GetString();
-
-            bool identityVerified = false;
-            if (!string.IsNullOrWhiteSpace(options.ExpectedProviderIdentity))
+            string? selfReportedProvider = null;
+            if (root.TryGetProperty("provider", out JsonElement provEl))
             {
-                if (!string.Equals(observedProvider, options.ExpectedProviderIdentity, StringComparison.Ordinal))
-                {
-                    return new OmenMonPipeTelemetryResult(
-                        false, "UNEXPECTED_PROVIDER_IDENTITY", rejectProv, true, true, true, false, false, false,
-                        hardwareCompatibilityStatus, [], ObservedProviderIdentity: observedProvider,
-                        Error: $"expected_provider:{options.ExpectedProviderIdentity},observed:{observedProvider ?? "absent"}");
-                }
-                identityVerified = true;
+                if (provEl.ValueKind != JsonValueKind.String)
+                    return new(false, "MALFORMED_FRAME", rejectProv, true, true, true, serverTrusted, false, false, hardwareCompatibilityStatus, [], Error: "invalid_provider_field_type", LocalReceiptUtc: nowUtc, ServerIdentity: serverIdentity);
+                selfReportedProvider = provEl.GetString();
             }
 
-            // Optional unit validation (must be rpm if specified)
+            if (!string.IsNullOrWhiteSpace(options.ExpectedProviderIdentity) &&
+                !string.Equals(selfReportedProvider, options.ExpectedProviderIdentity, StringComparison.Ordinal))
+            {
+                return new(false, "UNEXPECTED_PROVIDER_IDENTITY", rejectProv, true, true, true, false, false, false, hardwareCompatibilityStatus, [], ObservedProviderIdentity: selfReportedProvider, Error: $"expected_self_reported_provider:{options.ExpectedProviderIdentity},observed:{selfReportedProvider ?? "none"}", LocalReceiptUtc: nowUtc, ServerIdentity: serverIdentity);
+            }
+
             if (root.TryGetProperty("unit", out JsonElement unitEl) || root.TryGetProperty("units", out unitEl))
             {
-                if (unitEl.ValueKind != JsonValueKind.String || !string.Equals(unitEl.GetString()?.Trim(), "rpm", StringComparison.OrdinalIgnoreCase))
-                {
-                    return new OmenMonPipeTelemetryResult(
-                        false, "INVALID_UNITS", rejectProv, true, true, true, identityVerified, false, false,
-                        hardwareCompatibilityStatus, [], ObservedProviderIdentity: observedProvider,
-                        Error: $"unsupported_fan_unit:{unitEl}");
-                }
+                if (unitEl.ValueKind != JsonValueKind.String || !string.Equals(unitEl.GetString(), "rpm", StringComparison.OrdinalIgnoreCase))
+                    return new(false, "INVALID_UNITS", rejectProv, true, true, true, serverTrusted, false, false, hardwareCompatibilityStatus, [], ObservedProviderIdentity: selfReportedProvider, Error: $"unsupported_fan_units:{unitEl}", LocalReceiptUtc: nowUtc, ServerIdentity: serverIdentity);
             }
 
-            // Optional freshness timestamp validation
-            DateTimeOffset sampleTime = nowUtc;
-            if ((root.TryGetProperty("timestamp_utc", out JsonElement tsEl) || root.TryGetProperty("timestamp", out tsEl)) && tsEl.ValueKind == JsonValueKind.String)
+            // OEM-03: Distinguish LocalReceiptUtc vs ProviderObservationUtc (SampleTimestampUtc).
+            // Missing provider timestamp MUST NOT become FRESH.
+            DateTimeOffset? providerObsUtc = null;
+            double? obsAgeSec = null;
+            string freshness = "UNKNOWN_OBSERVATION_FRESHNESS";
+            if (root.TryGetProperty("timestamp_utc", out JsonElement tsEl) || root.TryGetProperty("timestamp", out tsEl))
             {
+                if (tsEl.ValueKind != JsonValueKind.String)
+                    return new(false, "MALFORMED_FRAME", rejectProv, true, true, true, serverTrusted, false, false, hardwareCompatibilityStatus, [], ObservedProviderIdentity: selfReportedProvider, Error: $"invalid_timestamp_type:{tsEl.ValueKind}", LocalReceiptUtc: nowUtc, ServerIdentity: serverIdentity);
                 if (!DateTimeOffset.TryParse(tsEl.GetString(), out DateTimeOffset parsedTs))
-                {
-                    return new OmenMonPipeTelemetryResult(
-                        false, "MALFORMED_FRAME", rejectProv, true, true, true, identityVerified, false, false,
-                        hardwareCompatibilityStatus, [], ObservedProviderIdentity: observedProvider,
-                        Error: "invalid_timestamp_utc");
-                }
-                sampleTime = parsedTs.ToUniversalTime();
-                double ageSec = (nowUtc - sampleTime).TotalSeconds;
-                if (ageSec > Math.Max(1.0, options.StaleThresholdSeconds) || ageSec < -60.0)
-                {
-                    return new OmenMonPipeTelemetryResult(
-                        false, "STALE_OBSERVATION", rejectProv, true, true, true, identityVerified, false, true,
-                        hardwareCompatibilityStatus, [], ObservedProviderIdentity: observedProvider,
-                        SampleTimestampUtc: sampleTime, Error: $"stale_sample_age_seconds:{ageSec:F1}");
-                }
+                    return new(false, "MALFORMED_FRAME", rejectProv, true, true, true, serverTrusted, false, false, hardwareCompatibilityStatus, [], ObservedProviderIdentity: selfReportedProvider, Error: "invalid_timestamp_utc", LocalReceiptUtc: nowUtc, ServerIdentity: serverIdentity);
+                providerObsUtc = parsedTs.ToUniversalTime();
+                obsAgeSec = (nowUtc - providerObsUtc.Value).TotalSeconds;
+                if (obsAgeSec.Value > options.StaleThresholdSeconds)
+                    return new(false, "STALE_OBSERVATION", options.IsControlledFixture ? "CONTROLLED_OEM_TELEMETRY_STALE" : "LIVE_OEM_TELEMETRY_STALE", true, true, true, serverTrusted, false, true, hardwareCompatibilityStatus, [], ObservedProviderIdentity: selfReportedProvider, SampleTimestampUtc: providerObsUtc, Error: $"stale_sample_age_seconds:{obsAgeSec.Value:F1}", LocalReceiptUtc: nowUtc, ObservationAgeSeconds: obsAgeSec, FreshnessStatus: "STALE", ServerIdentity: serverIdentity);
+                freshness = "FRESH";
             }
 
             var sensors = new List<FanSensorObservation>();
-            string provSource = options.IsControlledFixture ? "controlled_oem_fandata_pipe_fixture" : "omenmon_fandata_pipe";
+            string provTag = options.IsControlledFixture ? "CONTROLLED_OEM_TELEMETRY_VERIFIED" : (serverTrusted ? "LIVE_OEM_TELEMETRY_VERIFIED" : "PROVIDER_IDENTITY_UNVERIFIED");
 
-            bool TryReadRpm(string propName, string sensorId, string displayName, out string? err)
+            bool TryReadRpm(string propName, string fanId, string displayName, out string? err)
             {
                 err = null;
                 if (!root.TryGetProperty(propName, out JsonElement el)) return true; // Missing sensor is NOT 0 RPM
                 if (el.ValueKind == JsonValueKind.Null) return true;
-                if (el.ValueKind != JsonValueKind.Number || !el.TryGetInt32(out int rpm))
-                {
-                    err = $"invalid_rpm_type:{propName}";
-                    return false;
-                }
-                if (rpm < 0 || rpm > MaxValidFanRpm)
-                {
-                    err = $"rpm_out_of_range:{propName}={rpm}";
-                    return false;
-                }
+                if (el.ValueKind != JsonValueKind.Number || !el.TryGetInt32(out int rpm)) { err = $"invalid_rpm_value:{propName}"; return false; }
+                if (rpm < 0 || rpm > MaxValidFanRpm) { err = $"rpm_out_of_range:{propName}={rpm}"; return false; }
                 sensors.Add(new FanSensorObservation(
-                    FanId: sensorId,
+                    FanId: fanId,
                     DisplayName: displayName,
-                    Provider: "oem.omenmon_fandata_pipe",
+                    Provider: options.IsControlledFixture ? "oem.omenmon_fandata_pipe.fixture" : "oem.omenmon_fandata_pipe",
                     Rpm: rpm,
                     DutyCyclePercent: null,
-                    Availability: HardwareCapabilityStatus.SupportedAndVerified,
+                    Availability: "AVAILABLE",
                     RequiredPrivilege: "standard_user_ipc_consumer",
-                    Freshness: "FRESH",
-                    Note: $"Read-only named-pipe telemetry ({provSource}; {(hadNewlineTerminator ? "jsonl" : "eof")}; units=RPM)."));
+                    Freshness: freshness,
+                    Note: $"{provTag}; board={hardwareCompatibilityStatus}; server_pid_verified={serverTrusted}; local_receipt_utc={nowUtc:O}; provider_ts={(providerObsUtc?.ToString("O") ?? "absent")}"));
                 return true;
             }
 
             if (!TryReadRpm("cpu", "oem.fan.cpu", "CPU Fan", out string? cpuErr))
-                return new OmenMonPipeTelemetryResult(false, "MALFORMED_FRAME", rejectProv, true, true, true, identityVerified, false, false, hardwareCompatibilityStatus, [], ObservedProviderIdentity: observedProvider, Error: cpuErr);
+                return new(false, "MALFORMED_FRAME", rejectProv, true, true, true, serverTrusted, false, false, hardwareCompatibilityStatus, [], ObservedProviderIdentity: selfReportedProvider, Error: cpuErr, LocalReceiptUtc: nowUtc, ServerIdentity: serverIdentity);
             if (!TryReadRpm("gpu", "oem.fan.gpu", "GPU Fan", out string? gpuErr))
-                return new OmenMonPipeTelemetryResult(false, "MALFORMED_FRAME", rejectProv, true, true, true, identityVerified, false, false, hardwareCompatibilityStatus, [], ObservedProviderIdentity: observedProvider, Error: gpuErr);
+                return new(false, "MALFORMED_FRAME", rejectProv, true, true, true, serverTrusted, false, false, hardwareCompatibilityStatus, [], ObservedProviderIdentity: selfReportedProvider, Error: gpuErr, LocalReceiptUtc: nowUtc, ServerIdentity: serverIdentity);
 
-            // Optional temperature fields if present in extended frames
-            double? cpuTemp = null;
-            double? gpuTemp = null;
+            double? cpuTemp = null, gpuTemp = null;
             if (root.TryGetProperty("cpu_temp_c", out JsonElement ctEl) && ctEl.ValueKind == JsonValueKind.Number && ctEl.TryGetDouble(out double ctVal))
             {
                 if (ctVal < MinValidTempCelsius || ctVal > MaxValidTempCelsius)
-                    return new OmenMonPipeTelemetryResult(false, "MALFORMED_FRAME", rejectProv, true, true, true, identityVerified, false, false, hardwareCompatibilityStatus, [], ObservedProviderIdentity: observedProvider, Error: $"temp_out_of_range:cpu_temp_c={ctVal}");
+                    return new(false, "MALFORMED_FRAME", rejectProv, true, true, true, serverTrusted, false, false, hardwareCompatibilityStatus, [], ObservedProviderIdentity: selfReportedProvider, Error: $"temp_out_of_range:cpu_temp_c={ctVal}", LocalReceiptUtc: nowUtc, ServerIdentity: serverIdentity);
                 cpuTemp = ctVal;
             }
             if (root.TryGetProperty("gpu_temp_c", out JsonElement gtEl) && gtEl.ValueKind == JsonValueKind.Number && gtEl.TryGetDouble(out double gtVal))
             {
                 if (gtVal < MinValidTempCelsius || gtVal > MaxValidTempCelsius)
-                    return new OmenMonPipeTelemetryResult(false, "MALFORMED_FRAME", rejectProv, true, true, true, identityVerified, false, false, hardwareCompatibilityStatus, [], ObservedProviderIdentity: observedProvider, Error: $"temp_out_of_range:gpu_temp_c={gtVal}");
+                    return new(false, "MALFORMED_FRAME", rejectProv, true, true, true, serverTrusted, false, false, hardwareCompatibilityStatus, [], ObservedProviderIdentity: selfReportedProvider, Error: $"temp_out_of_range:gpu_temp_c={gtVal}", LocalReceiptUtc: nowUtc, ServerIdentity: serverIdentity);
                 gpuTemp = gtVal;
             }
 
             if (sensors.Count == 0)
-            {
-                return new OmenMonPipeTelemetryResult(
-                    false, "NO_SUPPORTED_SENSORS", rejectProv, true, true, true, identityVerified, false, false,
-                    hardwareCompatibilityStatus, [], cpuTemp, gpuTemp, observedProvider, sampleTime,
-                    Error: "frame_contained_no_supported_fan_sensors");
-            }
+                return new(false, "NO_SUPPORTED_SENSORS", rejectProv, true, true, true, serverTrusted, false, false, hardwareCompatibilityStatus, [], cpuTemp, gpuTemp, selfReportedProvider, providerObsUtc, "no_valid_cpu_or_gpu_fan_rpm_fields", nowUtc, obsAgeSec, freshness, ServerIdentity: serverIdentity);
 
-            string okProv = options.IsControlledFixture ? "CONTROLLED_OEM_TELEMETRY_VERIFIED" : "LIVE_OEM_PROVIDER_CONNECTED";
-            return new OmenMonPipeTelemetryResult(
-                true, "AVAILABLE", okProv, true, true, true, identityVerified, true, false,
-                hardwareCompatibilityStatus, sensors, cpuTemp, gpuTemp, observedProvider, sampleTime);
+            bool liveVerified = !options.IsControlledFixture && serverTrusted;
+            string compatStage = liveVerified ? "LIVE_TELEMETRY_VERIFIED" : (options.IsControlledFixture ? "CONTROLLED_FIXTURE_VERIFIED" : "DOCUMENTED_BOARD_MATCH_ONLY");
+            return new(true, "AVAILABLE", provTag, true, true, true, serverTrusted, true, false, hardwareCompatibilityStatus, sensors, cpuTemp, gpuTemp, selfReportedProvider, providerObsUtc, null, nowUtc, obsAgeSec, freshness, compatStage, liveVerified, serverIdentity);
         }
     }
 
-    public static string EvaluateBoardCompatibility(string? observedBoardId, IReadOnlyCollection<string>? supportedBoards)
+    private static bool HasDuplicateTopLevelJsonKeys(string json, out string? duplicateKey)
     {
-        if (string.IsNullOrWhiteSpace(observedBoardId)) return "UNKNOWN_BOARD";
-        IReadOnlyCollection<string> allow = supportedBoards ?? DefaultDocumentedVictusBoards;
-        return allow.Any(b => string.Equals(b, observedBoardId.Trim(), StringComparison.OrdinalIgnoreCase))
-            ? "VERIFIED_COMPATIBLE"
-            : "UNSUPPORTED_BOARD";
+        duplicateKey = null;
+        try
+        {
+            byte[] utf8 = Encoding.UTF8.GetBytes(json);
+            var reader = new Utf8JsonReader(utf8, new JsonReaderOptions { AllowTrailingCommas = false, CommentHandling = JsonCommentHandling.Disallow });
+            if (!reader.Read() || reader.TokenType != JsonTokenType.StartObject) return false;
+            var seen = new HashSet<string>(StringComparer.Ordinal);
+            while (reader.Read())
+            {
+                if (reader.TokenType == JsonTokenType.EndObject) break;
+                if (reader.TokenType == JsonTokenType.PropertyName)
+                {
+                    string name = reader.GetString() ?? string.Empty;
+                    if (!seen.Add(name)) { duplicateKey = name; return true; }
+                    if (!reader.Read()) break;
+                    if (reader.TokenType is JsonTokenType.StartObject or JsonTokenType.StartArray)
+                        reader.Skip();
+                }
+            }
+            return false;
+        }
+        catch { return false; }
     }
 }
