@@ -67,12 +67,12 @@ public sealed class CapabilityDispatcher
     private static readonly HashSet<string> KnownMutatingCapabilities = new(StringComparer.OrdinalIgnoreCase)
     {
         "fs.mkdir", "fs.copy", "fs.move", "fs.rename", "fs.delete", "tasks.terminate",
-        "proc.stop", "proc.kill", "proc.priority", "port.free"
+        "proc.stop", "proc.kill", "proc.priority", "port.free", "svc.start", "svc.stop", "svc.restart"
     };
 
     private static readonly HashSet<string> GuardedSystemControlCapabilities = new(StringComparer.OrdinalIgnoreCase)
     {
-        "proc.stop", "proc.kill", "proc.priority", "port.free"
+        "proc.stop", "proc.kill", "proc.priority", "port.free", "svc.start", "svc.stop", "svc.restart"
     };
 
     public WorkctlPathsConfig Config { get; }
@@ -82,6 +82,7 @@ public sealed class CapabilityDispatcher
     public WindowsTelemetryProvider Telemetry { get; }
     public ProcessTerminationService ProcessTermination { get; }
     public SystemMutationService SystemMutation { get; }
+    public NativeServiceControlService ServiceControl { get; }
     public WsctlProvider Wsctl { get; }
     public UlvoProvider Ulvo { get; }
     public UtavoProvider Utavo { get; }
@@ -112,6 +113,7 @@ public sealed class CapabilityDispatcher
         Telemetry = telemetryProvider ?? new WindowsTelemetryProvider(Config, runner);
         ProcessTermination = new ProcessTerminationService(Telemetry);
         SystemMutation = systemMutation ?? new SystemMutationService();
+        ServiceControl = new NativeServiceControlService();
         Wsctl = new WsctlProvider(runner, config);
         Ulvo = new UlvoProvider(runner, config);
         Utavo = new UtavoProvider(runner);
@@ -560,6 +562,35 @@ public sealed class CapabilityDispatcher
             }));
 
         reg.Register(new RegisteredCapability(
+            "svc.dependencies", "Windows Service Dependencies",
+            "Read-only SCM service dependencies, dependent services, accepted controls, checkpoints, and wait hints.",
+            "windows", RiskClassification.ReadOnly, ["name"], formats, "svc dependencies <name> --json",
+            (req, ct) =>
+            {
+                string? svcName = req.Query ?? req.TargetPath;
+                if (string.IsNullOrWhiteSpace(svcName))
+                    throw new DispatchFailureException(2, new ErrorDetail("INVALID_ARGUMENTS", "Service name is required for 'svc dependencies'.", "windows"));
+                var res = ServiceControl.GetServiceDependencies(svcName);
+                if (!res.Found && res.ErrorCode == "SERVICE_NOT_FOUND")
+                    throw new DispatchFailureException(1, new ErrorDetail("NOT_FOUND", res.Message, "windows"));
+                if (!res.Found && res.ErrorCode is "INVALID_ARGUMENTS" or "INVALID_SERVICE_NAME")
+                    throw new DispatchFailureException(2, new ErrorDetail(res.ErrorCode, res.Message, "windows"));
+                return Task.FromResult<object?>(res);
+            }));
+
+        reg.Register(new RegisteredCapability(
+            "elevate.status", "Elevation & Broker Status",
+            "Read-only Win32 token elevation, integrity level, admin-group membership, broker trust, and Windows Sudo status.",
+            "windows", RiskClassification.ReadOnly, [], formats, "elevate status --json",
+            (req, ct) => Task.FromResult<object?>(ServiceControl.GetElevationStatus())));
+
+        reg.Register(new RegisteredCapability(
+            "elevate.doctor", "Elevation & Broker Diagnostics",
+            "Read-only diagnostic checks and prerequisites for SC.4 scoped elevation broker trust and readiness.",
+            "windows", RiskClassification.ReadOnly, [], formats, "elevate doctor --json",
+            (req, ct) => Task.FromResult<object?>(ServiceControl.GetElevationDoctor())));
+
+        reg.Register(new RegisteredCapability(
             "net.interfaces", "Network Interface Inventory",
             "Read-only Windows network interface classification, link speed, MTU, and IPv4/IPv6 addresses (MAC omitted).",
             "windows", RiskClassification.ReadOnly, [], formats, "net interfaces --json",
@@ -730,6 +761,42 @@ public sealed class CapabilityDispatcher
                 "port free <port> [--protocol tcp|udp] [--family ipv4|ipv6] [--address <ip>] [--pid <pid>] [--force] [--dry-run] [--confirm --expected-creation-ticks <ticks>] [--json]",
                 ExecutePortFreeAsync,
                 CanonicalCommand: "workctl port free <port> [--protocol tcp|udp] [--family ipv4|ipv6] [--address <ip>] [--pid <pid>] [--force] [--dry-run] [--confirm --expected-creation-ticks <ticks>] [--json]"));
+
+            reg.Register(new RegisteredCapability(
+                "svc.start",
+                "Start Windows Service (Preview / Scoped Broker)",
+                "Preview, dry-run, or request scoped-broker start of a non-protected Windows service (no automatic elevation).",
+                "windows",
+                RiskClassification.Modifying,
+                ["name"],
+                formats,
+                "svc start <name> [--dry-run] [--execute] [--json]",
+                (req, ct) => Task.FromResult<object?>(ServiceControl.EvaluateServiceMutation("svc.start", req.Query ?? req.TargetPath, req.DryRun, req.Confirmed)),
+                CanonicalCommand: "workctl svc start <name> [--dry-run] [--execute] [--json]"));
+
+            reg.Register(new RegisteredCapability(
+                "svc.stop",
+                "Stop Windows Service (Preview / Scoped Broker)",
+                "Preview, dry-run, or request scoped-broker stop of a non-protected Windows service (blocks active dependents).",
+                "windows",
+                RiskClassification.Destructive,
+                ["name"],
+                formats,
+                "svc stop <name> [--dry-run] [--execute] [--json]",
+                (req, ct) => Task.FromResult<object?>(ServiceControl.EvaluateServiceMutation("svc.stop", req.Query ?? req.TargetPath, req.DryRun, req.Confirmed)),
+                CanonicalCommand: "workctl svc stop <name> [--dry-run] [--execute] [--json]"));
+
+            reg.Register(new RegisteredCapability(
+                "svc.restart",
+                "Restart Windows Service (Preview / Scoped Broker)",
+                "Preview, dry-run, or request scoped-broker restart of a non-protected Windows service with explicit partial-failure accounting.",
+                "windows",
+                RiskClassification.Destructive,
+                ["name"],
+                formats,
+                "svc restart <name> [--dry-run] [--execute] [--json]",
+                (req, ct) => Task.FromResult<object?>(ServiceControl.EvaluateServiceMutation("svc.restart", req.Query ?? req.TargetPath, req.DryRun, req.Confirmed)),
+                CanonicalCommand: "workctl svc restart <name> [--dry-run] [--execute] [--json]"));
         }
 
         if (PolicyMode == DispatcherPolicyMode.InteractivePhase2)

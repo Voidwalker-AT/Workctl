@@ -321,6 +321,11 @@ public static partial class CommandCorrectionEngine
         ProcessKill,
         PortInspect,
         PortRelease,
+        ServiceInspect,
+        ServiceMutation,
+        ElevationInspect,
+        PowerInspect,
+        PowerMutation,
         UnknownOrAmbiguous
     }
 
@@ -332,7 +337,8 @@ public static partial class CommandCorrectionEngine
 
         string exe = Path.GetFileNameWithoutExtension(tokens[0]);
         if (!string.Equals(exe, "workctl", StringComparison.OrdinalIgnoreCase) &&
-            !string.Equals(exe, "workctl-next", StringComparison.OrdinalIgnoreCase))
+            !string.Equals(exe, "workctl-next", StringComparison.OrdinalIgnoreCase) &&
+            !string.Equals(exe, "wctl", StringComparison.OrdinalIgnoreCase))
             return WorkCtlCommandIntent.NotWorkCtl;
 
         if (tokens.Count < 2)
@@ -371,7 +377,24 @@ public static partial class CommandCorrectionEngine
             return WorkCtlCommandIntent.UnknownOrAmbiguous;
         }
 
-        if (group is "sys" or "disk" or "gpu" or "thermal" or "power" or "svc" or "net" or "status" or "list" or "inspect" or "health" or "help")
+        if (group == "svc")
+        {
+            if (sub is "list" or "inspect" or "dependencies") return WorkCtlCommandIntent.ServiceInspect;
+            if (sub is "start" or "stop" or "restart") return WorkCtlCommandIntent.ServiceMutation;
+            return WorkCtlCommandIntent.UnknownOrAmbiguous;
+        }
+        if (group == "elevate")
+        {
+            if (sub is "status" or "doctor") return WorkCtlCommandIntent.ElevationInspect;
+            return WorkCtlCommandIntent.UnknownOrAmbiguous;
+        }
+        if (group == "power")
+        {
+            if (sub is "status" or "plans" or "battery" or "list" or "inspect") return WorkCtlCommandIntent.PowerInspect;
+            if (sub is "set" or "plan" or "profile" or "sleep" or "hibernate" or "shutdown" or "restart") return WorkCtlCommandIntent.PowerMutation;
+            return WorkCtlCommandIntent.UnknownOrAmbiguous;
+        }
+        if (group is "sys" or "disk" or "gpu" or "thermal" or "net" or "status" or "list" or "inspect" or "health" or "help")
             return WorkCtlCommandIntent.ReadOnlyObservability;
 
         return WorkCtlCommandIntent.UnknownOrAmbiguous;
@@ -442,7 +465,7 @@ public static partial class CommandCorrectionEngine
         List<string> sugTokens = TokenizeCommand(suggestedCommand);
 
         // Never inject --confirm, --force, --approval-id, or --approval-token when not already present in rawCommand.
-        string[] protectedFlags = ["--confirm", "--force", "--approval-id", "--approval-token"];
+        string[] protectedFlags = ["--confirm", "--force", "--approval-id", "--approval-token", "--execute", "--elevate"];
         foreach (string flag in protectedFlags)
         {
             if (HasFlagToken(sugTokens, flag) && !HasFlagToken(rawTokens, flag))
@@ -456,15 +479,26 @@ public static partial class CommandCorrectionEngine
             or WorkCtlCommandIntent.ProcessStop
             or WorkCtlCommandIntent.ProcessKill
             or WorkCtlCommandIntent.PortRelease
+            or WorkCtlCommandIntent.ServiceMutation
+            or WorkCtlCommandIntent.PowerMutation
             || suggestedRisk != CommandRiskLevel.ReadOnly;
 
-        // Never convert any read-only, priority-inspect, port-inspect, or unknown/ambiguous workctl command into a mutating command.
         if (rawIntent is WorkCtlCommandIntent.ReadOnlyObservability
             or WorkCtlCommandIntent.ReadOnlyPriorityInspect
             or WorkCtlCommandIntent.PortInspect
+            or WorkCtlCommandIntent.ServiceInspect
+            or WorkCtlCommandIntent.ElevationInspect
+            or WorkCtlCommandIntent.PowerInspect
             or WorkCtlCommandIntent.UnknownOrAmbiguous)
         {
-            if (sugIsMutating)
+            if (sugIsMutating) return true;
+        }
+
+        if (rawIntent == WorkCtlCommandIntent.ServiceMutation && sugIntent == WorkCtlCommandIntent.ServiceMutation)
+        {
+            string rawVerb = rawTokens.Count >= 3 ? rawTokens[2] : string.Empty;
+            string sugVerb = sugTokens.Count >= 3 ? sugTokens[2] : string.Empty;
+            if (!string.Equals(rawVerb, sugVerb, StringComparison.OrdinalIgnoreCase))
                 return true;
         }
 

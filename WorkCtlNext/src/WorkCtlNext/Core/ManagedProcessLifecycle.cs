@@ -167,11 +167,50 @@ public static class ManagedProcessLifecycle
         private readonly string _ledgerPath;
         private readonly object _sync = new();
         private readonly List<OwnedResourceEntry> _entries = [];
+        private readonly string _mutexName;
 
         public ProcessOwnershipLedger(string ledgerPath)
         {
             _ledgerPath = ledgerPath;
-            LoadIfExists();
+            byte[] h = System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes(Path.GetFullPath(ledgerPath).ToLowerInvariant()));
+            _mutexName = $"Local\\WorkCtlNext_ProcessLedger_{Convert.ToHexString(h)[..24]}";
+            WithCrossProcessLock(LoadIfExistsLocked);
+        }
+
+        private void WithCrossProcessLock(Action action)
+        {
+            lock (_sync)
+            {
+                Mutex? mutex = null;
+                bool acquired = false;
+                try
+                {
+                    mutex = new Mutex(false, _mutexName);
+                    try { acquired = mutex.WaitOne(TimeSpan.FromSeconds(5)); }
+                    catch (AbandonedMutexException) { acquired = true; }
+                    action();
+                }
+                finally
+                {
+                    if (acquired && mutex is not null) { try { mutex.ReleaseMutex(); } catch { } }
+                    mutex?.Dispose();
+                }
+            }
+        }
+
+        public static bool IsUnresolvedState(string? state) =>
+            string.Equals(state, LedgerStates.Active, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(state, LedgerStates.CleanupPending, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(state, LedgerStates.TerminationUnconfirmed, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(state, LedgerStates.AccessDenied, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(state, LedgerStates.IdentityUnverified, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(state, LedgerStates.LedgerCorrupt, StringComparison.OrdinalIgnoreCase);
+
+        public IReadOnlyList<OwnedResourceEntry> GetUnresolvedResources()
+        {
+            List<OwnedResourceEntry> snapshot = [];
+            WithCrossProcessLock(() => { ReloadMergedLocked(); snapshot = _entries.Where(e => IsUnresolvedState(e.State)).ToList(); });
+            return snapshot;
         }
 
         public string LedgerPath => _ledgerPath;
@@ -187,28 +226,31 @@ public static class ManagedProcessLifecycle
 
         public void Register(OwnedResourceEntry entry)
         {
-            lock (_sync)
+            WithCrossProcessLock(() =>
             {
+                ReloadMergedLocked();
                 _entries.RemoveAll(e => e.Pid == entry.Pid && e.CreationTimeUtcTicks == entry.CreationTimeUtcTicks && e.FixtureId == entry.FixtureId);
                 _entries.Add(entry);
                 PersistLocked();
-            }
+            });
         }
 
-        public void MarkCleaned(string fixtureId, int pid, long creationTicks, string finalState = "CLEANED")
+        public void MarkState(string fixtureId, int pid, long creationTicks, string newState)
         {
-            lock (_sync)
+            WithCrossProcessLock(() =>
             {
+                ReloadMergedLocked();
                 for (int i = 0; i < _entries.Count; i++)
                 {
                     if (_entries[i].FixtureId == fixtureId && _entries[i].Pid == pid && _entries[i].CreationTimeUtcTicks == creationTicks)
-                    {
-                        _entries[i] = _entries[i] with { State = finalState };
-                    }
+                        _entries[i] = _entries[i] with { State = newState };
                 }
                 PersistLocked();
-            }
+            });
         }
+
+        public void MarkCleaned(string fixtureId, int pid, long creationTicks, string finalState = "CLEANED")
+            => MarkState(fixtureId, pid, creationTicks, finalState);
 
         public static class LedgerStates
         {
@@ -225,19 +267,24 @@ public static class ManagedProcessLifecycle
 
         public IReadOnlyList<LedgerCleanupItemResult> CleanupAllActive(
             INativeProcessControlBackend? backend = null,
-            int waitTimeoutMs = 1500)
+            int waitTimeoutMs = 1500,
+            bool retryUnresolved = true)
         {
             backend ??= new Win32NativeProcessControlBackend();
             var results = new List<LedgerCleanupItemResult>();
-            List<OwnedResourceEntry> toClean;
-            lock (_sync)
+            List<OwnedResourceEntry> toClean = [];
+            WithCrossProcessLock(() =>
             {
+                ReloadMergedLocked();
                 toClean = _entries.Where(e =>
                     string.Equals(e.State, LedgerStates.Active, StringComparison.OrdinalIgnoreCase)
                     || string.Equals(e.State, LedgerStates.CleanupPending, StringComparison.OrdinalIgnoreCase)
-                    || string.Equals(e.State, LedgerStates.TerminationUnconfirmed, StringComparison.OrdinalIgnoreCase))
+                    || string.Equals(e.State, LedgerStates.TerminationUnconfirmed, StringComparison.OrdinalIgnoreCase)
+                    || (retryUnresolved && (
+                        string.Equals(e.State, LedgerStates.AccessDenied, StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(e.State, LedgerStates.IdentityUnverified, StringComparison.OrdinalIgnoreCase))))
                     .ToList();
-            }
+            });
 
             foreach (OwnedResourceEntry entry in toClean)
             {
@@ -305,7 +352,22 @@ public static class ManagedProcessLifecycle
             return results;
         }
 
-        private void LoadIfExists()
+        private void ReloadMergedLocked()
+        {
+            if (IsCorrupt || !File.Exists(_ledgerPath)) return;
+            try
+            {
+                string raw = File.ReadAllText(_ledgerPath, Encoding.UTF8);
+                if (string.IsNullOrWhiteSpace(raw)) return;
+                List<OwnedResourceEntry>? loaded = JsonSerializer.Deserialize<List<OwnedResourceEntry>>(raw, LedgerJsonOptions);
+                if (loaded is null) return;
+                _entries.Clear();
+                _entries.AddRange(loaded);
+            }
+            catch { }
+        }
+
+        private void LoadIfExistsLocked()
         {
             if (!File.Exists(_ledgerPath))
                 return;

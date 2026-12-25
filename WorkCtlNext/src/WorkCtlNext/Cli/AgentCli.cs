@@ -67,7 +67,7 @@ public sealed class AgentCli
             lowerCmd = $"project {flagArgs[0].ToLowerInvariant()}";
             flagArgs = flagArgs[1..];
         }
-        else if (lowerCmd is "sys" or "proc" or "port" or "disk" or "gpu" or "thermal" or "power" or "svc" or "net" && flagArgs.Length > 0 && !flagArgs[0].StartsWith('-'))
+        else if (lowerCmd is "sys" or "proc" or "port" or "disk" or "gpu" or "thermal" or "power" or "svc" or "net" or "elevate" && flagArgs.Length > 0 && !flagArgs[0].StartsWith('-'))
         {
             lowerCmd = $"{lowerCmd} {flagArgs[0].ToLowerInvariant()}";
             flagArgs = flagArgs[1..];
@@ -123,6 +123,12 @@ public sealed class AgentCli
             "power battery" => "power.battery",
             "svc list" => "svc.list",
             "svc inspect" => "svc.inspect",
+            "svc dependencies" => "svc.dependencies",
+            "svc start" => "svc.start",
+            "svc stop" => "svc.stop",
+            "svc restart" => "svc.restart",
+            "elevate status" => "elevate.status",
+            "elevate doctor" => "elevate.doctor",
             "net interfaces" => "net.interfaces",
             "net connections" => "net.connections",
             "rm" or "delete" or "del" => "fs.delete",
@@ -265,6 +271,7 @@ public sealed class AgentCli
                     explicitJson = true;
                     break;
                 case "--confirm":
+                case "--execute":
                     confirmed = true;
                     break;
                 case "--dry-run":
@@ -448,7 +455,7 @@ public sealed class AgentCli
                         targetPath = arg;
                         break;
                     }
-                    if (!arg.StartsWith('-') && capabilityId is "workctl.guide" or "packages.list" or "workctl.knowledge" or "workctl.complete" or "svc.inspect" && query is null)
+                    if (!arg.StartsWith('-') && capabilityId is "workctl.guide" or "packages.list" or "workctl.knowledge" or "workctl.complete" or "svc.inspect" or "svc.dependencies" or "svc.start" or "svc.stop" or "svc.restart" && query is null)
                     {
                         query = arg;
                         break;
@@ -495,8 +502,12 @@ public sealed class AgentCli
                 => new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "--json", "--pretty", "--compact", "--verbose", "--limit" },
             "svc.list"
                 => new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "--json", "--pretty", "--compact", "--verbose", "--state", "--limit" },
-            "svc.inspect"
+            "svc.inspect" or "svc.dependencies"
                 => new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "--json", "--pretty", "--compact", "--verbose", "--query" },
+            "svc.start" or "svc.stop" or "svc.restart"
+                => new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "--json", "--pretty", "--compact", "--verbose", "--query", "--dry-run", "--execute", "--confirm" },
+            "elevate.status" or "elevate.doctor"
+                => new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "--json", "--pretty", "--compact", "--verbose" },
             "net.connections"
                 => new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "--json", "--pretty", "--compact", "--verbose", "--protocol", "--state", "--limit" },
             "proc.stop" or "proc.kill"

@@ -180,7 +180,7 @@ public sealed partial class SystemMutationService
                 }
 
                 string expCurFlag = !string.IsNullOrWhiteSpace(canonicalExpectedCurrent) ? $" --expected-current-priority {canonicalExpectedCurrent}" : "";
-                confirmHint = $"workctl proc priority {pid} {requestedPriority}{expCurFlag} --confirm --expected-creation-ticks {identity.CreationTimeUtcTicks.Value} --approval-id {issued.ApprovalId} --approval-token {issued.ApprovalToken}";
+                confirmHint = $"workctl proc priority {pid} {requestedPriority}{expCurFlag} --confirm --expected-creation-ticks {identity.CreationTimeUtcTicks.Value} --approval-id {issued.ApprovalId} --approval-token <approval-token>";
             }
 
             var prevAuth = new MutationAuthorizationRecord(authId, actionName, mode, pid, identity.CreationTimeUtcTicks, null, null, null, null, requestedPriority, false, false, now, confirmHint,
@@ -251,11 +251,14 @@ public sealed partial class SystemMutationService
 
         string? observedAfter = _backend.ReadPriorityClassOnHandle(insp.Handle);
         string? restoreCmd = null;
-        if (!string.IsNullOrWhiteSpace(prevPriority) &&
+        if (liveTicks.HasValue && liveTicks.Value > 0 &&
+            !string.IsNullOrWhiteSpace(prevPriority) &&
             Win32ProcessControlInterop.TryMapAllowedPriorityNameToWin32(prevPriority, out string canonicalPrev, out _) &&
-            !string.IsNullOrWhiteSpace(observedAfter))
+            !string.IsNullOrWhiteSpace(observedAfter) &&
+            string.Equals(observedAfter, requestedPriority, StringComparison.OrdinalIgnoreCase) &&
+            !string.IsNullOrWhiteSpace(consumption.ApprovalId))
         {
-            restoreCmd = $"workctl proc priority {pid} {canonicalPrev} --expected-current-priority {observedAfter}";
+            restoreCmd = $"workctl proc priority {pid} {canonicalPrev} --expected-creation-ticks {liveTicks.Value} --expected-current-priority {observedAfter}";
         }
 
         var okAuth = new MutationAuthorizationRecord(authId, actionName, mode, pid, expectedCreationTicks, null, null, null, null, requestedPriority, false, true, now, null,
@@ -395,7 +398,7 @@ public sealed partial class SystemMutationService
                     return Task.FromResult(errRes);
                 }
 
-                confirmHint = $"workctl {(isKill ? "proc kill" : "proc stop")} {pid} --confirm --expected-creation-ticks {identity.CreationTimeUtcTicks.Value} --approval-id {issued.ApprovalId} --approval-token {issued.ApprovalToken}";
+                confirmHint = $"workctl {(isKill ? "proc kill" : "proc stop")} {pid} --confirm --expected-creation-ticks {identity.CreationTimeUtcTicks.Value} --approval-id {issued.ApprovalId} --approval-token <approval-token>";
             }
 
             string msg = isKill

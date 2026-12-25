@@ -267,7 +267,7 @@ public sealed partial class SystemMutationService
                 string filterFlags = (proto != "tcp" ? $" --protocol {proto}" : "")
                     + $" --family {boundFam} --address {boundAddr} --pid {ownerPid}"
                     + (force ? " --force" : "");
-                confirmHint = $"workctl port free {port}{filterFlags} --confirm --expected-creation-ticks {identity.CreationTimeUtcTicks.Value} --approval-id {issued.ApprovalId} --approval-token {issued.ApprovalToken}";
+                confirmHint = $"workctl port free {port}{filterFlags} --confirm --expected-creation-ticks {identity.CreationTimeUtcTicks.Value} --approval-id {issued.ApprovalId} --approval-token <approval-token>";
             }
 
             string collateralNote = collateralEndpoints.Count > 0

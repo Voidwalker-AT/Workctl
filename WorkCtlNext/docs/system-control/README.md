@@ -30,3 +30,5 @@ This directory contains the canonical, sanitized System Control architecture, pr
   - [SC.3 -> SC.4 Technical Handoff](sc3_sc4_technical_handoff.md)
 
 - [SC.3.1 Mutation Authorization, Process Protection, Verified Outcomes & Lifecycle Safety Closure](sc3_1_mutation_safety_closure.md)
+- [SC.4 Scoped Elevation Broker & Native Service Control](sc4_scoped_elevation_and_service_control.md)
+- [SC.4 Operator Elevation Qualification Plan](sc4_operator_elevation_qualification_plan.md)

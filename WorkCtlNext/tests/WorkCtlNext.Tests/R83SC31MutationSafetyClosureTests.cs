@@ -82,7 +82,6 @@ public sealed class R83SC31MutationSafetyClosureTests : IDisposable
         public string? ReadPriorityClassOnHandle(SafeProcessControlHandle handle)
         {
             if (FailPriorityReadback) return null;
-            if (OverridePriorityReadback is not null) return OverridePriorityReadback;
             return Procs.TryGetValue(handle.DangerousGetHandle().ToInt32(), out var p) && p.Alive ? p.PriorityClass : null;
         }
 
@@ -92,7 +91,7 @@ public sealed class R83SC31MutationSafetyClosureTests : IDisposable
             if (FailPriorityWrite) return (false, 5, "set_priority_failed");
             if (Procs.TryGetValue(handle.DangerousGetHandle().ToInt32(), out var p) && p.Alive)
             {
-                p.PriorityClass = priorityLevel;
+                p.PriorityClass = OverridePriorityReadback ?? priorityLevel;
                 return (true, 0, null);
             }
             return (false, 87, "not_found");
