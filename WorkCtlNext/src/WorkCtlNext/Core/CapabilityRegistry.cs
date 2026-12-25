@@ -40,7 +40,10 @@ public sealed record CapabilityInvocationRequest(
     long? ExpectedCreationTimeUtcTicks = null,
     string? PriorityLevel = null,
     string? AddressFamily = null,
-    string? LocalAddress = null);
+    string? LocalAddress = null,
+    string? ApprovalId = null,
+    string? ApprovalToken = null,
+    string? ExpectedCurrentPriority = null);
 
 public sealed record RegisteredCapability(
     string Id,

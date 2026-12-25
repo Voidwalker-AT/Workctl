@@ -28,3 +28,5 @@ This directory contains the canonical, sanitized System Control architecture, pr
   - [SC.2 -> SC.3 Technical Handoff](sc2_sc3_technical_handoff.md)
   - [SC.3 Implemented Capabilities](sc3_implemented_capabilities.md)
   - [SC.3 -> SC.4 Technical Handoff](sc3_sc4_technical_handoff.md)
+
+- [SC.3.1 Mutation Authorization, Process Protection, Verified Outcomes & Lifecycle Safety Closure](sc3_1_mutation_safety_closure.md)

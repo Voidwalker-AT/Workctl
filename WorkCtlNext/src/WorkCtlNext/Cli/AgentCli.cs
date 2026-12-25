@@ -177,7 +177,10 @@ public sealed class AgentCli
             ExpectedCreationTimeUtcTicks: flags.ExpectedCreationTicks,
             PriorityLevel: flags.PriorityLevel,
             AddressFamily: flags.AddressFamily,
-            LocalAddress: flags.LocalAddress);
+            LocalAddress: flags.LocalAddress,
+            ApprovalId: flags.ApprovalId,
+            ApprovalToken: flags.ApprovalToken,
+            ExpectedCurrentPriority: flags.ExpectedCurrentPriority);
 
         DispatchOutcome outcome = await _dispatcher.DispatchAsync(req, cancellationToken).ConfigureAwait(false);
         if (flags.ExplicitJson || flags.Pretty)
@@ -249,6 +252,9 @@ public sealed class AgentCli
         string? priorityLevel = null;
         string? addressFamily = null;
         string? localAddress = null;
+        string? approvalId = null;
+        string? approvalToken = null;
+        string? expectedCurrentPriority = null;
 
         for (int i = 0; i < rest.Length; i++)
         {
@@ -287,6 +293,18 @@ public sealed class AgentCli
                 case "--address":
                     if (i + 1 >= rest.Length) { error = "Missing value for '--address'."; return false; }
                     localAddress = rest[++i];
+                    break;
+                case "--approval-id":
+                    if (i + 1 >= rest.Length) { error = "Missing value for '--approval-id'."; return false; }
+                    approvalId = rest[++i];
+                    break;
+                case "--approval-token":
+                    if (i + 1 >= rest.Length) { error = "Missing value for '--approval-token'."; return false; }
+                    approvalToken = rest[++i];
+                    break;
+                case "--expected-current-priority":
+                    if (i + 1 >= rest.Length) { error = "Missing value for '--expected-current-priority'."; return false; }
+                    expectedCurrentPriority = rest[++i];
                     break;
                 case "--compact":
                     compact = true;
@@ -446,7 +464,7 @@ public sealed class AgentCli
             return false;
         }
 
-        parsed = new ParsedFlags(projectId, category, tag, query, targetPath, workingDir, detailed, compact, pretty, verbose, includeEnvStatus, includeProjects, limit, pid, cursorPosition, shellName, port, protocol, stateFilter, intervalMs, explicitJson, confirmed, dryRun, force, expectedCreationTicks, priorityLevel, addressFamily, localAddress);
+        parsed = new ParsedFlags(projectId, category, tag, query, targetPath, workingDir, detailed, compact, pretty, verbose, includeEnvStatus, includeProjects, limit, pid, cursorPosition, shellName, port, protocol, stateFilter, intervalMs, explicitJson, confirmed, dryRun, force, expectedCreationTicks, priorityLevel, addressFamily, localAddress, approvalId, approvalToken, expectedCurrentPriority);
         return true;
     }
 
@@ -481,10 +499,12 @@ public sealed class AgentCli
                 => new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "--json", "--pretty", "--compact", "--verbose", "--query" },
             "net.connections"
                 => new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "--json", "--pretty", "--compact", "--verbose", "--protocol", "--state", "--limit" },
-            "proc.stop" or "proc.kill" or "proc.priority"
-                => new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "--json", "--pretty", "--compact", "--verbose", "--pid", "--dry-run", "--confirm", "--expected-creation-ticks" },
+            "proc.stop" or "proc.kill"
+                => new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "--json", "--pretty", "--compact", "--verbose", "--pid", "--dry-run", "--confirm", "--expected-creation-ticks", "--approval-id", "--approval-token" },
+            "proc.priority"
+                => new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "--json", "--pretty", "--compact", "--verbose", "--pid", "--dry-run", "--confirm", "--expected-creation-ticks", "--approval-id", "--approval-token", "--expected-current-priority" },
             "port.free"
-                => new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "--json", "--pretty", "--compact", "--verbose", "--port", "--protocol", "--family", "--address", "--pid", "--force", "--dry-run", "--confirm", "--expected-creation-ticks" },
+                => new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "--json", "--pretty", "--compact", "--verbose", "--port", "--protocol", "--family", "--address", "--pid", "--force", "--dry-run", "--confirm", "--expected-creation-ticks", "--approval-id", "--approval-token" },
             _ => null
         };
         if (allowed is null) return true;
@@ -628,7 +648,10 @@ public sealed class AgentCli
         long? ExpectedCreationTicks,
         string? PriorityLevel,
         string? AddressFamily,
-        string? LocalAddress);
+        string? LocalAddress,
+        string? ApprovalId,
+        string? ApprovalToken,
+        string? ExpectedCurrentPriority);
 
     private static string FormatHumanReadable(DispatchOutcome outcome)
     {

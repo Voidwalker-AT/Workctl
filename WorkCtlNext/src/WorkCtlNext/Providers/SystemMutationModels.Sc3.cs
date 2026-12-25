@@ -1,4 +1,4 @@
-namespace WorkCtlNext.Providers;
+﻿namespace WorkCtlNext.Providers;
 
 public enum NativeMutationActionKind
 {
@@ -15,6 +15,10 @@ public static class NativeMutationStatus
     public const string DryRunOnly = "DRY_RUN_ONLY";
     public const string ReadOnly = "READ_ONLY";
     public const string Executed = "EXECUTED";
+    public const string VerifiedApplied = "VERIFIED_APPLIED";
+    public const string AppliedReadbackUnavailable = "APPLIED_READBACK_UNAVAILABLE";
+    public const string AppliedReadbackMismatch = "APPLIED_READBACK_MISMATCH";
+    public const string MutationFailed = "MUTATION_FAILED";
     public const string Blocked = "BLOCKED";
     public const string Failed = "FAILED";
     public const string NotFound = "NOT_FOUND";
@@ -25,6 +29,7 @@ public static class NativeMutationStatus
     public const string ProcessExitedPortRebound = "PROCESS_EXITED_PORT_REBOUND";
     public const string ProcessExitedPortStillPresent = "PROCESS_EXITED_PORT_STILL_PRESENT";
     public const string ProcessExitUnconfirmed = "PROCESS_EXIT_UNCONFIRMED";
+    public const string PortVerificationUnavailable = "PORT_VERIFICATION_UNAVAILABLE";
     public const string Cancelled = "CANCELLED";
 }
 
@@ -66,7 +71,13 @@ public sealed record MutationAuthorizationRecord(
     bool Force,
     bool SingleUseConsumed,
     DateTimeOffset EvaluatedAtUtc,
-    string? ConfirmationCommandHint);
+    string? ConfirmationCommandHint,
+    string? ApprovalId = null,
+    DateTimeOffset? ExpiresAtUtc = null,
+    string? ApprovalToken = null,
+    string? CallerBoundary = null,
+    string? ExpectedCurrentPriority = null,
+    uint? ScopeId = null);
 
 public sealed record ProcessMutationResult(
     string SchemaVersion,
@@ -87,7 +98,8 @@ public sealed record ProcessMutationResult(
     string? ErrorCode,
     string Message,
     long ElapsedMs,
-    DateTimeOffset ObservedAtUtc);
+    DateTimeOffset ObservedAtUtc,
+    string? PriorityVerificationStatus = null);
 
 public sealed record PortFreeEndpointSummary(
     string Protocol,
@@ -126,4 +138,6 @@ public sealed record PortFreeResult(
     string? ErrorCode,
     string Message,
     long ElapsedMs,
-    DateTimeOffset ObservedAtUtc);
+    DateTimeOffset ObservedAtUtc,
+    IReadOnlyList<PortFreeEndpointSummary>? CollateralEndpoints = null,
+    string? PostActionVerificationError = null);

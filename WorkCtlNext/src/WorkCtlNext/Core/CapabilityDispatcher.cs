@@ -1852,7 +1852,8 @@ public sealed class CapabilityDispatcher
     private async Task<object?> ExecuteProcStopAsync(CapabilityInvocationRequest req, CancellationToken ct)
     {
         ProcessMutationResult res = await SystemMutation.ExecuteProcStopAsync(
-            req.Pid!.Value, req.Confirmed, req.DryRun, req.ExpectedCreationTimeUtcTicks, ct).ConfigureAwait(false);
+            req.Pid!.Value, req.Confirmed, req.DryRun, req.ExpectedCreationTimeUtcTicks, ct,
+            req.ApprovalId, req.ApprovalToken).ConfigureAwait(false);
         ThrowIfMutationFailed(res.Status, res.ErrorCode, res.Message, res);
         return res;
     }
@@ -1860,7 +1861,8 @@ public sealed class CapabilityDispatcher
     private async Task<object?> ExecuteProcKillAsync(CapabilityInvocationRequest req, CancellationToken ct)
     {
         ProcessMutationResult res = await SystemMutation.ExecuteProcKillAsync(
-            req.Pid!.Value, req.Confirmed, req.DryRun, req.ExpectedCreationTimeUtcTicks, ct).ConfigureAwait(false);
+            req.Pid!.Value, req.Confirmed, req.DryRun, req.ExpectedCreationTimeUtcTicks, ct,
+            req.ApprovalId, req.ApprovalToken).ConfigureAwait(false);
         ThrowIfMutationFailed(res.Status, res.ErrorCode, res.Message, res);
         return res;
     }
@@ -1868,7 +1870,8 @@ public sealed class CapabilityDispatcher
     private async Task<object?> ExecuteProcPriorityAsync(CapabilityInvocationRequest req, CancellationToken ct)
     {
         ProcessMutationResult res = await SystemMutation.ExecuteProcPriorityAsync(
-            req.Pid!.Value, req.PriorityLevel, req.Confirmed, req.DryRun, req.ExpectedCreationTimeUtcTicks, ct).ConfigureAwait(false);
+            req.Pid!.Value, req.PriorityLevel, req.Confirmed, req.DryRun, req.ExpectedCreationTimeUtcTicks, ct,
+            req.ApprovalId, req.ApprovalToken, req.ExpectedCurrentPriority).ConfigureAwait(false);
         ThrowIfMutationFailed(res.Status, res.ErrorCode, res.Message, res);
         return res;
     }
@@ -1877,7 +1880,8 @@ public sealed class CapabilityDispatcher
     {
         PortFreeResult res = await SystemMutation.ExecutePortFreeAsync(
             req.Port!.Value, req.Protocol, req.AddressFamily, req.LocalAddress, req.Pid,
-            req.ForceTerminate, req.Confirmed, req.DryRun, req.ExpectedCreationTimeUtcTicks, ct).ConfigureAwait(false);
+            req.ForceTerminate, req.Confirmed, req.DryRun, req.ExpectedCreationTimeUtcTicks, ct,
+            req.ApprovalId, req.ApprovalToken).ConfigureAwait(false);
         ThrowIfMutationFailed(res.Status, res.ErrorCode, res.Message, res);
         return res;
     }
@@ -1885,7 +1889,7 @@ public sealed class CapabilityDispatcher
     private static void ThrowIfMutationFailed(string status, string? errorCode, string message, object payload)
     {
         if (status is NativeMutationStatus.PreviewOnly or NativeMutationStatus.DryRunOnly or NativeMutationStatus.ReadOnly
-            or NativeMutationStatus.Executed or NativeMutationStatus.ProcessExitedPortReleased)
+            or NativeMutationStatus.Executed or NativeMutationStatus.VerifiedApplied or NativeMutationStatus.ProcessExitedPortReleased)
             return;
 
         int exitCode = status switch
@@ -1893,7 +1897,8 @@ public sealed class CapabilityDispatcher
             NativeMutationStatus.Blocked or NativeMutationStatus.AmbiguousTarget => 2,
             NativeMutationStatus.NotFound or NativeMutationStatus.TargetChanged or NativeMutationStatus.GracefulStopUnsupported
                 or NativeMutationStatus.ProcessExitUnconfirmed or NativeMutationStatus.ProcessExitedPortRebound
-                or NativeMutationStatus.ProcessExitedPortStillPresent => 3,
+                or NativeMutationStatus.ProcessExitedPortStillPresent or NativeMutationStatus.PortVerificationUnavailable
+                or NativeMutationStatus.AppliedReadbackUnavailable or NativeMutationStatus.AppliedReadbackMismatch => 3,
             NativeMutationStatus.Cancelled => 5,
             _ => 1
         };

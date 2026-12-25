@@ -223,7 +223,7 @@ public sealed class R83SC3NativeProcessPortControlTests
         backend.Procs[4001] = new FakeNativeBackend.FakeProc { Pid = 4001 }; // headless (0 windows)
         backend.Procs[4002] = new FakeNativeBackend.FakeProc { Pid = 4002 };
         backend.Procs[4002].Windows.Add(new IntPtr(0x1001));
-        var svc = new SystemMutationService(backend);
+        var svc = new SystemMutationService(backend, approvalStore: new MutationApprovalStore(Path.Combine(Path.GetTempPath(), $"workctl_sc3_test_{Guid.NewGuid():N}.json")));
 
         // Preview & dry-run never mutate
         var prev = await svc.ExecuteProcKillAsync(4001, confirmed: false, dryRun: false, expectedCreationTicks: null, TestContext.Current.CancellationToken);
@@ -243,20 +243,24 @@ public sealed class R83SC3NativeProcessPortControlTests
         Assert.Equal(0, backend.TerminateCalls);
 
         // PID reuse / creation ticks mismatch rejected
-        var mismatch = await svc.ExecuteProcKillAsync(4001, confirmed: true, dryRun: false, expectedCreationTicks: TargetTicks + 999, TestContext.Current.CancellationToken);
+        var mismatch = await svc.ExecuteProcKillAsync(4001, confirmed: true, dryRun: false, expectedCreationTicks: TargetTicks + 999, TestContext.Current.CancellationToken, prev.Authorization.ApprovalId, prev.Authorization.ApprovalToken);
         Assert.Equal(NativeMutationStatus.TargetChanged, mismatch.Status);
         Assert.Equal("TARGET_IDENTITY_MISMATCH", mismatch.ErrorCode);
         Assert.Equal(0, backend.TerminateCalls);
 
         // Non-GUI graceful stop returns GRACEFUL_STOP_UNSUPPORTED and NEVER escalates to kill
-        var nonGui = await svc.ExecuteProcStopAsync(4001, confirmed: true, dryRun: false, expectedCreationTicks: TargetTicks, TestContext.Current.CancellationToken);
+        var nonGuiPrev = await svc.ExecuteProcStopAsync(4001, confirmed: false, dryRun: false, expectedCreationTicks: null, TestContext.Current.CancellationToken);
+        Assert.Equal(NativeMutationStatus.PreviewOnly, nonGuiPrev.Status);
+        var nonGui = await svc.ExecuteProcStopAsync(4001, confirmed: true, dryRun: false, expectedCreationTicks: TargetTicks, TestContext.Current.CancellationToken, nonGuiPrev.Authorization.ApprovalId, nonGuiPrev.Authorization.ApprovalToken);
         Assert.Equal(NativeMutationStatus.GracefulStopUnsupported, nonGui.Status);
         Assert.False(nonGui.Mutated);
         Assert.Equal(0, backend.WmCloseCalls);
         Assert.Equal(0, backend.TerminateCalls);
 
         // GUI graceful stop posts WM_CLOSE and confirms exit
-        var guiStop = await svc.ExecuteProcStopAsync(4002, confirmed: true, dryRun: false, expectedCreationTicks: TargetTicks, TestContext.Current.CancellationToken);
+        var guiPrev = await svc.ExecuteProcStopAsync(4002, confirmed: false, dryRun: false, expectedCreationTicks: null, TestContext.Current.CancellationToken);
+        Assert.Equal(NativeMutationStatus.PreviewOnly, guiPrev.Status);
+        var guiStop = await svc.ExecuteProcStopAsync(4002, confirmed: true, dryRun: false, expectedCreationTicks: TargetTicks, TestContext.Current.CancellationToken, guiPrev.Authorization.ApprovalId, guiPrev.Authorization.ApprovalToken);
         Assert.Equal(NativeMutationStatus.Executed, guiStop.Status);
         Assert.True(guiStop.Mutated);
         Assert.True(guiStop.ExitConfirmed);
@@ -264,12 +268,13 @@ public sealed class R83SC3NativeProcessPortControlTests
         Assert.Equal(0, backend.TerminateCalls);
 
         // Single-use replay rejected
-        var replay = await svc.ExecuteProcStopAsync(4002, confirmed: true, dryRun: false, expectedCreationTicks: TargetTicks, TestContext.Current.CancellationToken);
+        var replay = await svc.ExecuteProcStopAsync(4002, confirmed: true, dryRun: false, expectedCreationTicks: TargetTicks, TestContext.Current.CancellationToken, guiPrev.Authorization.ApprovalId, guiPrev.Authorization.ApprovalToken);
         Assert.Equal(NativeMutationStatus.Blocked, replay.Status);
-        Assert.Equal("AUTHORIZATION_ALREADY_CONSUMED", replay.ErrorCode);
+        Assert.Equal("APPROVAL_ALREADY_CONSUMED", replay.ErrorCode);
 
         // Confirmed forced kill succeeds and closes handles cleanly
-        var kill = await svc.ExecuteProcKillAsync(4001, confirmed: true, dryRun: false, expectedCreationTicks: TargetTicks, TestContext.Current.CancellationToken);
+        var killPrev = await svc.ExecuteProcKillAsync(4001, confirmed: false, dryRun: false, expectedCreationTicks: null, TestContext.Current.CancellationToken);
+        var kill = await svc.ExecuteProcKillAsync(4001, confirmed: true, dryRun: false, expectedCreationTicks: TargetTicks, TestContext.Current.CancellationToken, killPrev.Authorization.ApprovalId, killPrev.Authorization.ApprovalToken);
         Assert.Equal(NativeMutationStatus.Executed, kill.Status);
         Assert.True(kill.Mutated);
         Assert.Equal(1, backend.TerminateCalls);
@@ -281,7 +286,7 @@ public sealed class R83SC3NativeProcessPortControlTests
     {
         var backend = new FakeNativeBackend();
         backend.Procs[4100] = new FakeNativeBackend.FakeProc { Pid = 4100, PriorityClass = "Normal" };
-        var svc = new SystemMutationService(backend);
+        var svc = new SystemMutationService(backend, approvalStore: new MutationApprovalStore(Path.Combine(Path.GetTempPath(), $"workctl_sc3_test_{Guid.NewGuid():N}.json")));
 
         var ro = await svc.ExecuteProcPriorityAsync(4100, null, false, false, null, TestContext.Current.CancellationToken);
         Assert.Equal(NativeMutationStatus.ReadOnly, ro.Status);
@@ -297,12 +302,16 @@ public sealed class R83SC3NativeProcessPortControlTests
         Assert.Equal(NativeMutationStatus.Blocked, rt.Status);
         Assert.Equal("PRIORITY_LEVEL_DISALLOWED", rt.ErrorCode);
 
-        var set = await svc.ExecuteProcPriorityAsync(4100, "BelowNormal", true, false, TargetTicks, TestContext.Current.CancellationToken);
+        var setPrev = await svc.ExecuteProcPriorityAsync(4100, "BelowNormal", false, false, null, TestContext.Current.CancellationToken);
+        Assert.Equal(NativeMutationStatus.PreviewOnly, setPrev.Status);
+        var set = await svc.ExecuteProcPriorityAsync(4100, "BelowNormal", true, false, TargetTicks, TestContext.Current.CancellationToken, setPrev.Authorization.ApprovalId, setPrev.Authorization.ApprovalToken);
         Assert.Equal(NativeMutationStatus.Executed, set.Status);
         Assert.True(set.Mutated);
         Assert.Equal("Normal", set.PreviousPriority);
         Assert.Equal("BelowNormal", set.NewPriority);
-        Assert.Contains("Normal --confirm --expected-creation-ticks", set.ReversibleRestoreCommand);
+        Assert.Equal("VERIFIED_APPLIED", set.PriorityVerificationStatus);
+        Assert.Contains("proc priority 4100 Normal", set.ReversibleRestoreCommand);
+        Assert.DoesNotContain("--confirm", set.ReversibleRestoreCommand);
         Assert.Equal(1, backend.SetPriorityCalls);
     }
 
@@ -312,7 +321,7 @@ public sealed class R83SC3NativeProcessPortControlTests
         var backend = new FakeNativeBackend();
         backend.Procs[4201] = new FakeNativeBackend.FakeProc { Pid = 4201 };
         backend.Procs[4202] = new FakeNativeBackend.FakeProc { Pid = 4202 };
-        var svc = new SystemMutationService(backend);
+        var svc = new SystemMutationService(backend, approvalStore: new MutationApprovalStore(Path.Combine(Path.GetTempPath(), $"workctl_sc3_test_{Guid.NewGuid():N}.json")));
 
         // TIME_WAIT rejected
         backend.DefaultPorts = [new("tcp", "ipv4", "127.0.0.1", 8100, "127.0.0.1", 55000, "TIME_WAIT", 0, "loopback", null)];
@@ -332,8 +341,12 @@ public sealed class R83SC3NativeProcessPortControlTests
 
         // Handle-held socket revalidation detects moved port -> TARGET_CHANGED (zero mutation)
         backend.PortSnapshots.Enqueue([new("tcp", "ipv4", "127.0.0.1", 8102, "0.0.0.0", 0, "LISTEN", 4201, "loopback", null)]);
+        backend.PortSnapshots.Enqueue([new("tcp", "ipv4", "127.0.0.1", 8102, "0.0.0.0", 0, "LISTEN", 4201, "loopback", null)]);
+        var movedPrev = await svc.ExecutePortFreeAsync(8102, "tcp", "ipv4", "127.0.0.1", null, true, false, false, null, TestContext.Current.CancellationToken);
+        Assert.Equal(NativeMutationStatus.PreviewOnly, movedPrev.Status);
+        backend.PortSnapshots.Enqueue([new("tcp", "ipv4", "127.0.0.1", 8102, "0.0.0.0", 0, "LISTEN", 4201, "loopback", null)]);
         backend.PortSnapshots.Enqueue([]); // vanished before recheck
-        var moved = await svc.ExecutePortFreeAsync(8102, "tcp", "ipv4", "127.0.0.1", null, true, true, false, TargetTicks, TestContext.Current.CancellationToken);
+        var moved = await svc.ExecutePortFreeAsync(8102, "tcp", "ipv4", "127.0.0.1", null, true, true, false, TargetTicks, TestContext.Current.CancellationToken, movedPrev.Authorization.ApprovalId, movedPrev.Authorization.ApprovalToken);
         Assert.Equal(NativeMutationStatus.TargetChanged, moved.Status);
         Assert.Equal("PORT_OWNER_CHANGED", moved.ErrorCode);
         Assert.Equal(0, backend.TerminateCalls);
@@ -341,8 +354,12 @@ public sealed class R83SC3NativeProcessPortControlTests
         // Confirmed force port free -> PROCESS_EXITED_PORT_RELEASED
         backend.PortSnapshots.Enqueue([new("tcp", "ipv4", "127.0.0.1", 8103, "0.0.0.0", 0, "LISTEN", 4201, "loopback", null)]);
         backend.PortSnapshots.Enqueue([new("tcp", "ipv4", "127.0.0.1", 8103, "0.0.0.0", 0, "LISTEN", 4201, "loopback", null)]);
+        var freedPrev = await svc.ExecutePortFreeAsync(8103, "tcp", "ipv4", "127.0.0.1", null, true, false, false, null, TestContext.Current.CancellationToken);
+        Assert.Equal(NativeMutationStatus.PreviewOnly, freedPrev.Status);
+        backend.PortSnapshots.Enqueue([new("tcp", "ipv4", "127.0.0.1", 8103, "0.0.0.0", 0, "LISTEN", 4201, "loopback", null)]);
+        backend.PortSnapshots.Enqueue([new("tcp", "ipv4", "127.0.0.1", 8103, "0.0.0.0", 0, "LISTEN", 4201, "loopback", null)]);
         backend.PortSnapshots.Enqueue([]);
-        var freed = await svc.ExecutePortFreeAsync(8103, "tcp", "ipv4", "127.0.0.1", null, true, true, false, TargetTicks, TestContext.Current.CancellationToken);
+        var freed = await svc.ExecutePortFreeAsync(8103, "tcp", "ipv4", "127.0.0.1", null, true, true, false, TargetTicks, TestContext.Current.CancellationToken, freedPrev.Authorization.ApprovalId, freedPrev.Authorization.ApprovalToken);
         Assert.Equal(NativeMutationStatus.ProcessExitedPortReleased, freed.Status);
         Assert.True(freed.Mutated);
         Assert.True(freed.ExitConfirmed);
@@ -351,8 +368,12 @@ public sealed class R83SC3NativeProcessPortControlTests
         // Post-action rebound by another PID -> PROCESS_EXITED_PORT_REBOUND
         backend.PortSnapshots.Enqueue([new("tcp", "ipv4", "127.0.0.1", 8104, "0.0.0.0", 0, "LISTEN", 4202, "loopback", null)]);
         backend.PortSnapshots.Enqueue([new("tcp", "ipv4", "127.0.0.1", 8104, "0.0.0.0", 0, "LISTEN", 4202, "loopback", null)]);
+        var reboundPrev = await svc.ExecutePortFreeAsync(8104, "tcp", "ipv4", "127.0.0.1", null, true, false, false, null, TestContext.Current.CancellationToken);
+        Assert.Equal(NativeMutationStatus.PreviewOnly, reboundPrev.Status);
+        backend.PortSnapshots.Enqueue([new("tcp", "ipv4", "127.0.0.1", 8104, "0.0.0.0", 0, "LISTEN", 4202, "loopback", null)]);
+        backend.PortSnapshots.Enqueue([new("tcp", "ipv4", "127.0.0.1", 8104, "0.0.0.0", 0, "LISTEN", 4202, "loopback", null)]);
         backend.PortSnapshots.Enqueue([new("tcp", "ipv4", "127.0.0.1", 8104, "0.0.0.0", 0, "LISTEN", 4999, "loopback", null)]);
-        var rebound = await svc.ExecutePortFreeAsync(8104, "tcp", "ipv4", "127.0.0.1", null, true, true, false, TargetTicks, TestContext.Current.CancellationToken);
+        var rebound = await svc.ExecutePortFreeAsync(8104, "tcp", "ipv4", "127.0.0.1", null, true, true, false, TargetTicks, TestContext.Current.CancellationToken, reboundPrev.Authorization.ApprovalId, reboundPrev.Authorization.ApprovalToken);
         Assert.Equal(NativeMutationStatus.ProcessExitedPortRebound, rebound.Status);
         Assert.Equal(4999, rebound.ReboundOwnerPid);
     }
@@ -362,7 +383,7 @@ public sealed class R83SC3NativeProcessPortControlTests
     {
         var backend = new FakeNativeBackend();
         backend.Procs[4300] = new FakeNativeBackend.FakeProc { Pid = 4300, PriorityClass = "Normal" };
-        var mutSvc = new SystemMutationService(backend);
+        var mutSvc = new SystemMutationService(backend, approvalStore: new MutationApprovalStore(Path.Combine(Path.GetTempPath(), $"workctl_sc3_cli_{Guid.NewGuid():N}.json")));
         var cfg = WorkctlPathsConfig.FromEnvironment();
         var disp = new CapabilityDispatcher(cfg, new StubProcessRunner(), policyMode: DispatcherPolicyMode.GuardedSystemControl, systemMutation: mutSvc);
 

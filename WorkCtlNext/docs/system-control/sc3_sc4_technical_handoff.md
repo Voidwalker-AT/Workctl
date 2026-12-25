@@ -19,3 +19,13 @@ Every future WorkCtl milestone (SC.4–SC.7) MUST preserve and re-verify the SC.
 - Zero residual mission-owned processes, console/terminal windows, `#32770` error dialogs, or socket fixtures verified via before/after desktop inventories.
 - Zero modifications to unrelated operator terminals, shared `WindowsTerminal.exe` hosts, IDE windows, Windows Registry, WER configuration, or global `PATH`.
 - All new child-spawning or ConPTY code paths must use `ManagedProcessLifecycle.EnterChildErrorModeScope()` and `ManagedProcessLifecycle.DisposableProcessJob`.
+
+
+## SC.3.1 Mandatory Prerequisite Closure (Completed Prior to SC.4)
+- All 10 SC.3.1 safety findings (`SC31-01`..`SC31-10`) are closed on `feat/workctl-r83-sc-3-1-mutation-safety-closure` (standard-user boundary strictly preserved; elevated callers explicitly rejected with `ELEVATED_CALLER_DISALLOWED_IN_SC3`).
+- Cross-process expiring single-use approval store (`Core/MutationApprovalStore.cs`), fail-closed process protection, exact port endpoint binding, honest priority readback, pre-dispatch window revalidation, atomic 9-state `ProcessOwnershipLedger`, strict `OwnedErrorDialogGuard`, and structured `WorkCtlCommandIntent` contract classification are in place as the foundation for SC.4 elevation brokering.
+- Roadmap continuity preserved untouched: **SC.4** (Elevation & Privilege Broker), **SC.5** (Windows Services & Startup Control), **SC.6** (Power, Thermal, Cooling & OEM Hardware Control ? including deferred GPL-3.0 OmenMon isolation), **SC.7** (GPU & Local AI Resource Control), **SC.8** (Unified Policy, Audit & Rollback), **SC.9** (Release Hardening & Packaging).
+
+## Required Future SC.4 Elevation Boundaries (Not Implemented in SC.3.1)
+- Elevated broker MUST NOT blindly trust authorization records created or modified by an unprivileged client.
+- Required boundaries: explicit UAC-mediated user authorization, short-lived privileged execution, strict capability allowlist, canonical argument binding, caller identity verification, independent target revalidation, replay resistance, service dependency awareness, protected-service policy, post-action state verification, no arbitrary elevated shell execution, no persistent privileged daemon by default, and no automatic privilege escalation.

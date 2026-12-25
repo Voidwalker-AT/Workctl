@@ -176,6 +176,10 @@ public static class ManagedProcessLifecycle
 
         public string LedgerPath => _ledgerPath;
 
+        public bool IsCorrupt { get; private set; }
+        public string? CorruptBackupPath { get; private set; }
+        public string? LastLoadError { get; private set; }
+
         public IReadOnlyList<OwnedResourceEntry> Snapshot()
         {
             lock (_sync) { return _entries.ToList(); }
@@ -206,6 +210,19 @@ public static class ManagedProcessLifecycle
             }
         }
 
+        public static class LedgerStates
+        {
+            public const string Active = "ACTIVE";
+            public const string ExitConfirmed = "EXIT_CONFIRMED";
+            public const string TerminationUnconfirmed = "TERMINATION_UNCONFIRMED";
+            public const string AccessDenied = "ACCESS_DENIED";
+            public const string IdentityUnverified = "IDENTITY_UNVERIFIED";
+            public const string PidReused = "PID_REUSED";
+            public const string ProtectedResource = "PROTECTED_RESOURCE";
+            public const string CleanupPending = "CLEANUP_PENDING";
+            public const string LedgerCorrupt = "LEDGER_CORRUPT";
+        }
+
         public IReadOnlyList<LedgerCleanupItemResult> CleanupAllActive(
             INativeProcessControlBackend? backend = null,
             int waitTimeoutMs = 1500)
@@ -215,33 +232,61 @@ public static class ManagedProcessLifecycle
             List<OwnedResourceEntry> toClean;
             lock (_sync)
             {
-                toClean = _entries.Where(e => string.Equals(e.State, "ACTIVE", StringComparison.OrdinalIgnoreCase)).ToList();
+                toClean = _entries.Where(e =>
+                    string.Equals(e.State, LedgerStates.Active, StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(e.State, LedgerStates.CleanupPending, StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(e.State, LedgerStates.TerminationUnconfirmed, StringComparison.OrdinalIgnoreCase))
+                    .ToList();
             }
 
             foreach (OwnedResourceEntry entry in toClean)
             {
                 if (IsSharedTerminalOrOperatorHost(entry.ProcessName) || entry.Pid <= 4)
                 {
-                    MarkCleaned(entry.FixtureId, entry.Pid, entry.CreationTimeUtcTicks, "SKIPPED_PROTECTED_HOST");
+                    MarkCleaned(entry.FixtureId, entry.Pid, entry.CreationTimeUtcTicks, LedgerStates.ProtectedResource);
                     results.Add(new LedgerCleanupItemResult(entry.FixtureId, entry.Pid, entry.CreationTimeUtcTicks,
-                        "SKIPPED_PROTECTED_HOST", false, $"Refused to terminate shared/protected host '{entry.ProcessName}' (PID {entry.Pid})."));
+                        LedgerStates.ProtectedResource, false, $"Refused to terminate shared/protected host '{entry.ProcessName}' (PID {entry.Pid})."));
+                    continue;
+                }
+
+                if (entry.CreationTimeUtcTicks <= 0)
+                {
+                    MarkCleaned(entry.FixtureId, entry.Pid, entry.CreationTimeUtcTicks, LedgerStates.IdentityUnverified);
+                    results.Add(new LedgerCleanupItemResult(entry.FixtureId, entry.Pid, entry.CreationTimeUtcTicks,
+                        LedgerStates.IdentityUnverified, false, $"PID {entry.Pid} ledger entry lacks valid creation ticks; refused termination."));
                     continue;
                 }
 
                 using NativeProcessHandleInspection insp = backend.OpenAndInspectProcess(entry.Pid, ProcessControlAccess.Terminate);
-                if (insp.NotFound || insp.Handle is null || !insp.Handle.IsValid)
+                if (insp.AccessDenied)
                 {
-                    MarkCleaned(entry.FixtureId, entry.Pid, entry.CreationTimeUtcTicks, "ALREADY_EXITED");
+                    MarkCleaned(entry.FixtureId, entry.Pid, entry.CreationTimeUtcTicks, LedgerStates.AccessDenied);
                     results.Add(new LedgerCleanupItemResult(entry.FixtureId, entry.Pid, entry.CreationTimeUtcTicks,
-                        "ALREADY_EXITED", false, $"PID {entry.Pid} already exited or stale."));
+                        LedgerStates.AccessDenied, false, $"Access denied opening PID {entry.Pid} ({insp.ErrorMessage}); NOT misclassified as exited."));
                     continue;
                 }
 
-                if (!insp.CreationTimeUtcTicks.HasValue || insp.CreationTimeUtcTicks.Value != entry.CreationTimeUtcTicks)
+                if (insp.NotFound)
                 {
-                    MarkCleaned(entry.FixtureId, entry.Pid, entry.CreationTimeUtcTicks, "SKIPPED_PID_REUSED");
+                    MarkCleaned(entry.FixtureId, entry.Pid, entry.CreationTimeUtcTicks, LedgerStates.ExitConfirmed);
                     results.Add(new LedgerCleanupItemResult(entry.FixtureId, entry.Pid, entry.CreationTimeUtcTicks,
-                        "SKIPPED_PID_REUSED", false, $"PID {entry.Pid} creation ticks mismatch (expected {entry.CreationTimeUtcTicks}, actual {insp.CreationTimeUtcTicks}); refused termination."));
+                        LedgerStates.ExitConfirmed, false, $"PID {entry.Pid} confirmed not found / already exited."));
+                    continue;
+                }
+
+                if (insp.Handle is null || !insp.Handle.IsValid || !insp.CreationTimeUtcTicks.HasValue)
+                {
+                    MarkCleaned(entry.FixtureId, entry.Pid, entry.CreationTimeUtcTicks, LedgerStates.IdentityUnverified);
+                    results.Add(new LedgerCleanupItemResult(entry.FixtureId, entry.Pid, entry.CreationTimeUtcTicks,
+                        LedgerStates.IdentityUnverified, false, $"PID {entry.Pid} handle or creation ticks could not be verified ({insp.ErrorMessage}); refused termination."));
+                    continue;
+                }
+
+                if (insp.CreationTimeUtcTicks.Value != entry.CreationTimeUtcTicks)
+                {
+                    MarkCleaned(entry.FixtureId, entry.Pid, entry.CreationTimeUtcTicks, LedgerStates.PidReused);
+                    results.Add(new LedgerCleanupItemResult(entry.FixtureId, entry.Pid, entry.CreationTimeUtcTicks,
+                        LedgerStates.PidReused, false, $"PID {entry.Pid} creation ticks mismatch (expected {entry.CreationTimeUtcTicks}, actual {insp.CreationTimeUtcTicks}); refused termination."));
                     continue;
                 }
 
@@ -249,10 +294,12 @@ public static class ManagedProcessLifecycle
                 var wait = term.Success
                     ? backend.WaitForExitOnHandle(insp.Handle, TimeSpan.FromMilliseconds(waitTimeoutMs), CancellationToken.None)
                     : (Exited: false, ExitCode: (int?)null, Cancelled: false);
-                string outcome = wait.Exited ? "TERMINATED_CONFIRMED" : "TERMINATION_UNCONFIRMED";
+                string outcome = wait.Exited ? LedgerStates.ExitConfirmed : LedgerStates.TerminationUnconfirmed;
                 MarkCleaned(entry.FixtureId, entry.Pid, entry.CreationTimeUtcTicks, outcome);
                 results.Add(new LedgerCleanupItemResult(entry.FixtureId, entry.Pid, entry.CreationTimeUtcTicks,
-                    outcome, term.Success, wait.Exited ? $"PID {entry.Pid} terminated and exit confirmed." : $"PID {entry.Pid} exit unconfirmed (win32Err={term.Win32Error})."));
+                    outcome, term.Success, wait.Exited
+                        ? $"PID {entry.Pid} terminated and exit confirmed."
+                        : $"PID {entry.Pid} exit unconfirmed (win32Err={term.Win32Error}); entry retained as recoverable TERMINATION_UNCONFIRMED."));
             }
 
             return results;
@@ -262,17 +309,54 @@ public static class ManagedProcessLifecycle
         {
             if (!File.Exists(_ledgerPath))
                 return;
+            string raw = string.Empty;
             try
             {
-                string raw = File.ReadAllText(_ledgerPath, Encoding.UTF8);
+                raw = File.ReadAllText(_ledgerPath, Encoding.UTF8);
+                if (string.IsNullOrWhiteSpace(raw))
+                    return;
                 List<OwnedResourceEntry>? loaded = JsonSerializer.Deserialize<List<OwnedResourceEntry>>(raw, LedgerJsonOptions);
-                if (loaded is not null)
-                    _entries.AddRange(loaded);
+                if (loaded is null)
+                {
+                    MarkCorruptLoad(raw, "deserialized_null");
+                    return;
+                }
+                _entries.AddRange(loaded);
+            }
+            catch (Exception ex)
+            {
+                MarkCorruptLoad(raw, ex.GetType().Name + ": " + ex.Message);
+            }
+        }
+
+        private void MarkCorruptLoad(string rawContent, string errorDetail)
+        {
+            IsCorrupt = true;
+            LastLoadError = errorDetail;
+            try
+            {
+                string stamp = DateTimeOffset.UtcNow.ToString("yyyyMMddHHmmssfff");
+                string backup = $"{_ledgerPath}.corrupt.{stamp}.json";
+                File.WriteAllText(backup, rawContent, Encoding.UTF8);
+                CorruptBackupPath = backup;
             }
             catch
             {
-                // Keep empty if corrupt; caller can re-register.
+                CorruptBackupPath = null;
             }
+
+            _entries.Add(new OwnedResourceEntry(
+                RunId: "ledger-corrupt",
+                FixtureId: "ledger-corrupt-sentinel",
+                Pid: 0,
+                CreationTimeUtcTicks: 0,
+                ExecutablePath: _ledgerPath,
+                ProcessName: "ledger_corrupt",
+                ExpectedCleanupAction: "MANUAL_INSPECTION_REQUIRED",
+                RegisteredAtUtc: DateTimeOffset.UtcNow,
+                WindowHandle: null,
+                SocketEndpoint: null,
+                State: LedgerStates.LedgerCorrupt));
         }
 
         private void PersistLocked()
@@ -280,7 +364,16 @@ public static class ManagedProcessLifecycle
             string? dir = Path.GetDirectoryName(_ledgerPath);
             if (!string.IsNullOrWhiteSpace(dir))
                 Directory.CreateDirectory(dir);
-            File.WriteAllText(_ledgerPath, JsonSerializer.Serialize(_entries, LedgerJsonOptions), Encoding.UTF8);
+
+            string payload = JsonSerializer.Serialize(_entries, LedgerJsonOptions);
+            string tempPath = $"{_ledgerPath}.{Guid.NewGuid():N}.tmp";
+            using (var fs = new FileStream(tempPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            {
+                byte[] bytes = Encoding.UTF8.GetBytes(payload);
+                fs.Write(bytes, 0, bytes.Length);
+                fs.Flush(flushToDisk: true);
+            }
+            File.Move(tempPath, _ledgerPath, overwrite: true);
         }
     }
 
@@ -290,7 +383,16 @@ public static class ManagedProcessLifecycle
         string ClassName,
         string Title,
         IReadOnlyList<string> ChildTexts,
-        DateTimeOffset CapturedAtUtc);
+        DateTimeOffset CapturedAtUtc,
+        long? OwnerCreationTimeUtcTicks = null,
+        string? OwnerProcessName = null,
+        string? FixtureId = null);
+
+    public sealed record OwnedDialogIdentity(
+        int Pid,
+        long CreationTimeUtcTicks,
+        string FixtureId,
+        long? ExpectedHwnd = null);
 
     public sealed record ErrorDialogDismissalReceipt(
         ObservedErrorDialog Dialog,
@@ -298,13 +400,17 @@ public static class ManagedProcessLifecycle
         bool DismissalAttempted,
         bool ClosedVerified,
         string Outcome,
-        string Message);
+        string Message,
+        string? SanitizedDiagnostics = null,
+        bool PreDispatchRevalidated = false);
 
     public interface IDialogWindowOperations
     {
         IReadOnlyList<ObservedErrorDialog> EnumerateVisibleErrorDialogs();
         bool PostCloseToDialog(long hwnd);
         bool IsWindowAlive(long hwnd);
+        bool VerifyDialogIdentity(long hwnd, int expectedPid, long expectedCreationTicks, string expectedClassName)
+            => IsWindowAlive(hwnd);
     }
 
     public sealed class Win32DialogWindowOperations : IDialogWindowOperations
@@ -325,6 +431,14 @@ public static class ManagedProcessLifecycle
                     || title.Contains("Application Error", StringComparison.OrdinalIgnoreCase))
                 {
                     GetWindowThreadProcessId(hwnd, out uint pid);
+                    long? ownerTicks = null;
+                    string? ownerName = null;
+                    if (pid > 4)
+                    {
+                        using var insp = Win32ProcessControlInterop.OpenAndInspect((int)pid, ProcessControlAccess.QueryLimitedAndSync);
+                        ownerTicks = insp.CreationTimeUtcTicks;
+                        ownerName = insp.Name;
+                    }
                     var texts = new List<string>();
                     EnumChildWindows(hwnd, (ch, _) =>
                     {
@@ -333,11 +447,27 @@ public static class ManagedProcessLifecycle
                             texts.Add(t);
                         return true;
                     }, nint.Zero);
-                    found.Add(new ObservedErrorDialog(hwnd.ToInt64(), (int)pid, cls, title, texts, DateTimeOffset.UtcNow));
+                    found.Add(new ObservedErrorDialog(hwnd.ToInt64(), (int)pid, cls, title, texts, DateTimeOffset.UtcNow, ownerTicks, ownerName));
                 }
                 return true;
             }, nint.Zero);
             return found;
+        }
+
+        public bool VerifyDialogIdentity(long hwnd, int expectedPid, long expectedCreationTicks, string expectedClassName)
+        {
+            if (!OperatingSystem.IsWindows() || hwnd == 0 || expectedPid <= 4 || expectedCreationTicks <= 0)
+                return false;
+            nint h = new(hwnd);
+            if (!IsWindow(h) || !IsWindowVisible(h))
+                return false;
+            if (!string.Equals(ReadClassName(h), expectedClassName, StringComparison.OrdinalIgnoreCase))
+                return false;
+            _ = GetWindowThreadProcessId(h, out uint livePid);
+            if ((int)livePid != expectedPid)
+                return false;
+            using var insp = Win32ProcessControlInterop.OpenAndInspect(expectedPid, ProcessControlAccess.QueryLimitedAndSync);
+            return insp.CreationTimeUtcTicks.HasValue && insp.CreationTimeUtcTicks.Value == expectedCreationTicks;
         }
 
         public bool PostCloseToDialog(long hwnd)
@@ -345,11 +475,7 @@ public static class ManagedProcessLifecycle
             if (!OperatingSystem.IsWindows() || hwnd == 0)
                 return false;
             nint h = new(hwnd);
-            // Target-specific WM_COMMAND(IDCANCEL/IDOK) and WM_CLOSE directly to the verified dialog HWND.
-            // Never sends global Enter or Alt+F4.
             bool sent = SendMessageTimeoutW(h, WM_COMMAND, new nint(IDCANCEL), nint.Zero, SMTO_ABORTIFHUNG, 500, out _) != nint.Zero;
-            if (IsWindow(h))
-                sent |= SendMessageTimeoutW(h, WM_COMMAND, new nint(IDOK), nint.Zero, SMTO_ABORTIFHUNG, 500, out _) != nint.Zero;
             if (IsWindow(h))
                 sent |= PostMessageW(h, WM_CLOSE, nint.Zero, nint.Zero);
             return sent;
@@ -375,14 +501,52 @@ public static class ManagedProcessLifecycle
         }
     }
 
-    /// <summary>
-    /// Inspects visible #32770 error dialogs and dismisses ONLY dialogs whose ownership is
-    /// positively verified against the registered mission-owned PID set or explicit owned HWND set.
-    /// Ambiguous or unrelated dialogs are left untouched and reported explicitly.
-    /// </summary>
-    public static IReadOnlyList<ErrorDialogDismissalReceipt> InspectAndDismissOwnedErrorDialogs(
-        IReadOnlySet<int> ownedPids,
-        IReadOnlySet<long>? ownedHwnds = null,
+    private static readonly string[] DisallowedDialogKeywords =
+    [
+        "User Account Control", "Windows Security", "Credential", "Sign in", "Password",
+        "Installer", "Setup", "Uninstall", "Save", "Save As", "Overwrite", "Replace",
+        "Delete", "Confirm", "Permission", "Certificate", "SmartScreen", "BitLocker", "Firewall"
+    ];
+
+    private static readonly string[] NarrowApplicationErrorKeywords =
+    [
+        "Application Error", "0xc0000142", "unable to start correctly",
+        "stopped working", "Runtime Error", "STATUS_DLL_INIT_FAILED"
+    ];
+
+    public static bool IsNarrowApplicationErrorDialog(ObservedErrorDialog dlg, out string classificationReason)
+    {
+        if (!string.Equals(dlg.ClassName, "#32770", StringComparison.OrdinalIgnoreCase))
+        {
+            classificationReason = $"class_not_32770:{dlg.ClassName}";
+            return false;
+        }
+
+        string combined = dlg.Title + " " + string.Join(" ", dlg.ChildTexts);
+        foreach (string denied in DisallowedDialogKeywords)
+        {
+            if (combined.Contains(denied, StringComparison.OrdinalIgnoreCase))
+            {
+                classificationReason = $"disallowed_prompt_keyword:{denied}";
+                return false;
+            }
+        }
+
+        foreach (string errKw in NarrowApplicationErrorKeywords)
+        {
+            if (combined.Contains(errKw, StringComparison.OrdinalIgnoreCase))
+            {
+                classificationReason = $"matched_application_error:{errKw}";
+                return true;
+            }
+        }
+
+        classificationReason = "not_classified_as_application_error";
+        return false;
+    }
+
+    public static IReadOnlyList<ErrorDialogDismissalReceipt> InspectAndDismissOwnedErrorDialogsStrict(
+        IReadOnlyList<OwnedDialogIdentity> ownedIdentities,
         IDialogWindowOperations? ops = null,
         int verifyTimeoutMs = 1000)
     {
@@ -392,18 +556,53 @@ public static class ManagedProcessLifecycle
 
         foreach (ObservedErrorDialog dlg in dialogs)
         {
-            // Never dismiss UAC, security, or unrelated operator prompts.
-            bool isSecurityPrompt = dlg.Title.Contains("User Account Control", StringComparison.OrdinalIgnoreCase)
-                || dlg.Title.Contains("Windows Security", StringComparison.OrdinalIgnoreCase);
-            bool verifiedOwned = !isSecurityPrompt && (ownedPids.Contains(dlg.OwningPid)
-                || (ownedHwnds is not null && ownedHwnds.Contains(dlg.Hwnd)));
+            string diag = $"hwnd=0x{dlg.Hwnd:X};pid={dlg.OwningPid};ticks={dlg.OwnerCreationTimeUtcTicks?.ToString() ?? "null"};cls={dlg.ClassName};title={dlg.Title};texts={string.Join(" | ", dlg.ChildTexts.Take(4))}";
 
-            if (!verifiedOwned)
+            if (!IsNarrowApplicationErrorDialog(dlg, out string classReason))
             {
                 receipts.Add(new ErrorDialogDismissalReceipt(
                     dlg, OwnershipVerified: false, DismissalAttempted: false, ClosedVerified: false,
-                    Outcome: "UNOWNED_LEFT_UNTOUCHED",
-                    Message: $"Dialog HWND 0x{dlg.Hwnd:X} ('{dlg.Title}', PID {dlg.OwningPid}) is not positively mission-owned; left untouched."));
+                    Outcome: "DO_NOT_CLOSE",
+                    Message: $"Dialog HWND 0x{dlg.Hwnd:X} ('{dlg.Title}', PID {dlg.OwningPid}) rejected by narrow error classifier ({classReason}); left untouched.",
+                    SanitizedDiagnostics: diag, PreDispatchRevalidated: false));
+                continue;
+            }
+
+            if (!dlg.OwnerCreationTimeUtcTicks.HasValue || dlg.OwnerCreationTimeUtcTicks.Value <= 0)
+            {
+                receipts.Add(new ErrorDialogDismissalReceipt(
+                    dlg, OwnershipVerified: false, DismissalAttempted: false, ClosedVerified: false,
+                    Outcome: "DO_NOT_CLOSE",
+                    Message: $"Dialog HWND 0x{dlg.Hwnd:X} (PID {dlg.OwningPid}) lacks verified owner creation ticks; refusing to dismiss.",
+                    SanitizedDiagnostics: diag, PreDispatchRevalidated: false));
+                continue;
+            }
+
+            OwnedDialogIdentity? matchedOwner = ownedIdentities.FirstOrDefault(o =>
+                o.Pid == dlg.OwningPid
+                && o.CreationTimeUtcTicks > 0
+                && o.CreationTimeUtcTicks == dlg.OwnerCreationTimeUtcTicks.Value
+                && !string.IsNullOrWhiteSpace(o.FixtureId)
+                && (!o.ExpectedHwnd.HasValue || o.ExpectedHwnd.Value == dlg.Hwnd));
+
+            if (matchedOwner is null)
+            {
+                receipts.Add(new ErrorDialogDismissalReceipt(
+                    dlg, OwnershipVerified: false, DismissalAttempted: false, ClosedVerified: false,
+                    Outcome: "DO_NOT_CLOSE",
+                    Message: $"Dialog HWND 0x{dlg.Hwnd:X} (PID {dlg.OwningPid}, ticks {dlg.OwnerCreationTimeUtcTicks}) did not match any ledger/fixture identity; left untouched.",
+                    SanitizedDiagnostics: diag, PreDispatchRevalidated: false));
+                continue;
+            }
+
+            bool revalidated = ops.VerifyDialogIdentity(dlg.Hwnd, matchedOwner.Pid, matchedOwner.CreationTimeUtcTicks, "#32770");
+            if (!revalidated)
+            {
+                receipts.Add(new ErrorDialogDismissalReceipt(
+                    dlg, OwnershipVerified: false, DismissalAttempted: false, ClosedVerified: false,
+                    Outcome: "DO_NOT_CLOSE",
+                    Message: $"Pre-dispatch identity revalidation failed for HWND 0x{dlg.Hwnd:X} (PID {matchedOwner.Pid}); refusing to dismiss.",
+                    SanitizedDiagnostics: diag, PreDispatchRevalidated: false));
                 continue;
             }
 
@@ -423,10 +622,33 @@ public static class ManagedProcessLifecycle
                 ClosedVerified: closed,
                 Outcome: closed ? "DISMISSED_VERIFIED" : "DISMISSAL_FAILED",
                 Message: closed
-                    ? $"Owned dialog HWND 0x{dlg.Hwnd:X} ('{dlg.Title}') dismissed and closure verified."
-                    : $"Owned dialog HWND 0x{dlg.Hwnd:X} ('{dlg.Title}') remained alive after targeted close attempt."));
+                    ? $"Owned error dialog HWND 0x{dlg.Hwnd:X} (fixture={matchedOwner.FixtureId}, PID {matchedOwner.Pid}) dismissed via IDCANCEL/WM_CLOSE and verified closed."
+                    : $"Owned error dialog HWND 0x{dlg.Hwnd:X} (fixture={matchedOwner.FixtureId}, PID {matchedOwner.Pid}) remained alive after targeted close.",
+                SanitizedDiagnostics: diag,
+                PreDispatchRevalidated: true));
         }
 
+        return receipts;
+    }
+
+    public static IReadOnlyList<ErrorDialogDismissalReceipt> InspectAndDismissOwnedErrorDialogs(
+        IReadOnlySet<int> ownedPids,
+        IReadOnlySet<long>? ownedHwnds = null,
+        IDialogWindowOperations? ops = null,
+        int verifyTimeoutMs = 1000)
+    {
+        ops ??= new Win32DialogWindowOperations();
+        var dialogs = ops.EnumerateVisibleErrorDialogs();
+        var receipts = new List<ErrorDialogDismissalReceipt>();
+        foreach (ObservedErrorDialog dlg in dialogs)
+        {
+            string diag = $"hwnd=0x{dlg.Hwnd:X};pid={dlg.OwningPid};ticks={dlg.OwnerCreationTimeUtcTicks?.ToString() ?? "null"};cls={dlg.ClassName};title={dlg.Title}";
+            receipts.Add(new ErrorDialogDismissalReceipt(
+                dlg, OwnershipVerified: false, DismissalAttempted: false, ClosedVerified: false,
+                Outcome: "DO_NOT_CLOSE",
+                Message: $"PID-only/HWND-only dialog dismissal is disabled under SC31-08; use InspectAndDismissOwnedErrorDialogsStrict with verified (Pid, CreationTicks, FixtureId). Left HWND 0x{dlg.Hwnd:X} untouched.",
+                SanitizedDiagnostics: diag, PreDispatchRevalidated: false));
+        }
         return receipts;
     }
 

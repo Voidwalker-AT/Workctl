@@ -157,20 +157,25 @@ public sealed class R83SC3LifecycleRemediationTests
     [Fact]
     public void OwnedErrorDialogGuard_CapturesAndDismissesOwned_HandlesFailure_AndPreservesUnrelatedAndUac()
     {
-        var ownedOk = new ManagedProcessLifecycle.ObservedErrorDialog(0x1001, 5001, "#32770", "cmd.exe - Application Error", ["0xc0000142"], DateTimeOffset.UtcNow);
-        var ownedStuck = new ManagedProcessLifecycle.ObservedErrorDialog(0x1002, 5002, "#32770", "powershell.exe - Application Error", ["0xc0000142"], DateTimeOffset.UtcNow);
-        var unrelated = new ManagedProcessLifecycle.ObservedErrorDialog(0x2001, 9001, "#32770", "Unrelated App Dialog", ["Save changes?"], DateTimeOffset.UtcNow);
-        var uacPrompt = new ManagedProcessLifecycle.ObservedErrorDialog(0x2002, 5001, "#32770", "User Account Control", ["Allow app?"], DateTimeOffset.UtcNow);
+        var ownedOk = new ManagedProcessLifecycle.ObservedErrorDialog(0x1001, 5001, "#32770", "cmd.exe - Application Error", ["0xc0000142"], DateTimeOffset.UtcNow, OwnerCreationTimeUtcTicks: 1005001);
+        var ownedStuck = new ManagedProcessLifecycle.ObservedErrorDialog(0x1002, 5002, "#32770", "powershell.exe - Application Error", ["0xc0000142"], DateTimeOffset.UtcNow, OwnerCreationTimeUtcTicks: 1005002);
+        var unrelated = new ManagedProcessLifecycle.ObservedErrorDialog(0x2001, 9001, "#32770", "Unrelated App Dialog", ["Save changes?"], DateTimeOffset.UtcNow, OwnerCreationTimeUtcTicks: 1009001);
+        var uacPrompt = new ManagedProcessLifecycle.ObservedErrorDialog(0x2002, 5001, "#32770", "User Account Control", ["Allow app?"], DateTimeOffset.UtcNow, OwnerCreationTimeUtcTicks: 1005001);
 
         var ops = new FakeDialogOps([ownedOk, ownedStuck, unrelated, uacPrompt], failToCloseHwnds: [0x1002]);
-        var ownedPids = new HashSet<int> { 5001, 5002 };
+        List<ManagedProcessLifecycle.OwnedDialogIdentity> ownedIdentities =
+        [
+            new(5001, 1005001, "fix-5001", 0x1001),
+            new(5002, 1005002, "fix-5002", 0x1002)
+        ];
 
-        var receipts = ManagedProcessLifecycle.InspectAndDismissOwnedErrorDialogs(ownedPids, ops: ops, verifyTimeoutMs: 50);
+        var receipts = ManagedProcessLifecycle.InspectAndDismissOwnedErrorDialogsStrict(ownedIdentities, ops: ops, verifyTimeoutMs: 50);
 
         Assert.Equal(4, receipts.Count);
         var rOk = receipts.Single(r => r.Dialog.Hwnd == 0x1001);
         Assert.True(rOk.OwnershipVerified);
         Assert.True(rOk.ClosedVerified);
+        Assert.True(rOk.PreDispatchRevalidated);
         Assert.Equal("DISMISSED_VERIFIED", rOk.Outcome);
 
         var rStuck = receipts.Single(r => r.Dialog.Hwnd == 0x1002);
@@ -181,14 +186,13 @@ public sealed class R83SC3LifecycleRemediationTests
         var rUnrel = receipts.Single(r => r.Dialog.Hwnd == 0x2001);
         Assert.False(rUnrel.OwnershipVerified);
         Assert.False(rUnrel.DismissalAttempted);
-        Assert.Equal("UNOWNED_LEFT_UNTOUCHED", rUnrel.Outcome);
+        Assert.Equal("DO_NOT_CLOSE", rUnrel.Outcome);
 
         var rUac = receipts.Single(r => r.Dialog.Hwnd == 0x2002);
         Assert.False(rUac.OwnershipVerified);
         Assert.False(rUac.DismissalAttempted);
-        Assert.Equal("UNOWNED_LEFT_UNTOUCHED", rUac.Outcome);
+        Assert.Equal("DO_NOT_CLOSE", rUac.Outcome);
 
-        // Negative control: unrelated & UAC HWNDs were never sent close messages
         Assert.DoesNotContain(0x2001, ops.ClosedCalls);
         Assert.DoesNotContain(0x2002, ops.ClosedCalls);
     }
@@ -215,19 +219,20 @@ public sealed class R83SC3LifecycleRemediationTests
             backend.Procs[6005] = (10005, true, true, false); // Exit unconfirmed!
 
             var res1 = ledgerRecovered.CleanupAllActive(backend, waitTimeoutMs: 50);
-            Assert.Equal("TERMINATED_CONFIRMED", res1.Single(r => r.FixtureId == "fix-active").Outcome);
-            Assert.Equal("ALREADY_EXITED", res1.Single(r => r.FixtureId == "fix-stale").Outcome);
-            Assert.Equal("SKIPPED_PID_REUSED", res1.Single(r => r.FixtureId == "fix-reused").Outcome);
-            Assert.Equal("SKIPPED_PROTECTED_HOST", res1.Single(r => r.FixtureId == "fix-wt").Outcome);
+            Assert.Equal("EXIT_CONFIRMED", res1.Single(r => r.FixtureId == "fix-active").Outcome);
+            Assert.Equal("EXIT_CONFIRMED", res1.Single(r => r.FixtureId == "fix-stale").Outcome);
+            Assert.Equal("PID_REUSED", res1.Single(r => r.FixtureId == "fix-reused").Outcome);
+            Assert.Equal("PROTECTED_RESOURCE", res1.Single(r => r.FixtureId == "fix-wt").Outcome);
             Assert.Equal("TERMINATION_UNCONFIRMED", res1.Single(r => r.FixtureId == "fix-unconf").Outcome);
 
             // Reused PID and shared WindowsTerminal host were NEVER terminated
             Assert.DoesNotContain(6003, backend.TerminatedPids);
             Assert.DoesNotContain(6004, backend.TerminatedPids);
 
-            // Duplicate cleanup is strictly idempotent
+            // SC31-07: TERMINATION_UNCONFIRMED remains recoverable on retry while confirmed/protected entries do not re-run
             var res2 = ledgerRecovered.CleanupAllActive(backend, waitTimeoutMs: 50);
-            Assert.Empty(res2);
+            Assert.Single(res2);
+            Assert.Equal("fix-unconf", res2[0].FixtureId);
         }
         finally
         {

@@ -311,25 +311,167 @@ public static partial class CommandCorrectionEngine
         return false;
     }
 
+    public enum WorkCtlCommandIntent
+    {
+        NotWorkCtl,
+        ReadOnlyObservability,
+        ReadOnlyPriorityInspect,
+        PriorityMutation,
+        ProcessStop,
+        ProcessKill,
+        PortInspect,
+        PortRelease,
+        UnknownOrAmbiguous
+    }
+
+    public static WorkCtlCommandIntent ClassifyWorkCtlCommandContract(string? command)
+    {
+        List<string> tokens = TokenizeCommand(command);
+        if (tokens.Count == 0)
+            return WorkCtlCommandIntent.NotWorkCtl;
+
+        string exe = Path.GetFileNameWithoutExtension(tokens[0]);
+        if (!string.Equals(exe, "workctl", StringComparison.OrdinalIgnoreCase) &&
+            !string.Equals(exe, "workctl-next", StringComparison.OrdinalIgnoreCase))
+            return WorkCtlCommandIntent.NotWorkCtl;
+
+        if (tokens.Count < 2)
+            return WorkCtlCommandIntent.UnknownOrAmbiguous;
+
+        string group = tokens[1].ToLowerInvariant();
+        string sub = tokens.Count >= 3 ? tokens[2].ToLowerInvariant() : string.Empty;
+
+        if (group == "proc")
+        {
+            if (sub is "list" or "inspect" or "tree" or "top")
+                return WorkCtlCommandIntent.ReadOnlyObservability;
+            if (sub == "stop")
+                return WorkCtlCommandIntent.ProcessStop;
+            if (sub == "kill")
+                return WorkCtlCommandIntent.ProcessKill;
+            if (sub == "priority")
+            {
+                // Extract non-flag positional arguments after "workctl proc priority".
+                // 0 or 1 positional arg (just <pid>) => READ_ONLY_PRIORITY_INSPECT.
+                // >= 2 positional args (<pid> <level>) => PRIORITY_MUTATION.
+                var positionals = ExtractPositionalArgs(tokens, startIndex: 3);
+                return positionals.Count >= 2
+                    ? WorkCtlCommandIntent.PriorityMutation
+                    : WorkCtlCommandIntent.ReadOnlyPriorityInspect;
+            }
+            return WorkCtlCommandIntent.UnknownOrAmbiguous;
+        }
+
+        if (group == "port")
+        {
+            if (sub is "list" or "who")
+                return WorkCtlCommandIntent.PortInspect;
+            if (sub == "free")
+                return WorkCtlCommandIntent.PortRelease;
+            return WorkCtlCommandIntent.UnknownOrAmbiguous;
+        }
+
+        if (group is "sys" or "disk" or "gpu" or "thermal" or "power" or "svc" or "net" or "status" or "list" or "inspect" or "health" or "help")
+            return WorkCtlCommandIntent.ReadOnlyObservability;
+
+        return WorkCtlCommandIntent.UnknownOrAmbiguous;
+    }
+
+    private static List<string> TokenizeCommand(string? command)
+    {
+        var tokens = new List<string>();
+        if (string.IsNullOrWhiteSpace(command)) return tokens;
+        var cur = new System.Text.StringBuilder();
+        bool inQuotes = false;
+        char quoteChar = '\0';
+        foreach (char c in command)
+        {
+            if (inQuotes)
+            {
+                if (c == quoteChar) inQuotes = false;
+                else cur.Append(c);
+            }
+            else if (c is '\"' or '\'')
+            {
+                inQuotes = true;
+                quoteChar = c;
+            }
+            else if (char.IsWhiteSpace(c))
+            {
+                if (cur.Length > 0) { tokens.Add(cur.ToString()); cur.Clear(); }
+            }
+            else
+            {
+                cur.Append(c);
+            }
+        }
+        if (cur.Length > 0) tokens.Add(cur.ToString());
+        return tokens;
+    }
+
+    private static List<string> ExtractPositionalArgs(List<string> tokens, int startIndex)
+    {
+        var pos = new List<string>();
+        HashSet<string> flagsWithValue = new(StringComparer.OrdinalIgnoreCase)
+        {
+            "--pid", "--port", "--protocol", "--family", "--address",
+            "--expected-creation-ticks", "--approval-id", "--approval-token",
+            "--expected-current-priority", "--limit", "--filter", "--sort", "--state", "--interval-ms"
+        };
+        for (int i = startIndex; i < tokens.Count; i++)
+        {
+            string t = tokens[i];
+            if (t.StartsWith("--", StringComparison.Ordinal))
+            {
+                if (flagsWithValue.Contains(t))
+                    i++; // skip flag value
+                continue;
+            }
+            pos.Add(t);
+        }
+        return pos;
+    }
+
+    private static bool HasFlagToken(List<string> tokens, string flag)
+        => tokens.Any(t => string.Equals(t, flag, StringComparison.OrdinalIgnoreCase)
+            || t.StartsWith(flag + "=", StringComparison.OrdinalIgnoreCase));
+
     internal static bool ViolatesSc3CorrectionSafety(string rawCommand, string suggestedCommand, CommandRiskLevel suggestedRisk)
     {
-        string rawLower = (rawCommand ?? string.Empty).ToLowerInvariant();
-        string sugLower = (suggestedCommand ?? string.Empty).ToLowerInvariant();
+        List<string> rawTokens = TokenizeCommand(rawCommand);
+        List<string> sugTokens = TokenizeCommand(suggestedCommand);
 
-        // Never inject --confirm or --force when not already present in the original command.
-        if (sugLower.Contains("--confirm", StringComparison.Ordinal) && !rawLower.Contains("--confirm", StringComparison.Ordinal))
-            return true;
-        if (sugLower.Contains("--force", StringComparison.Ordinal) && !rawLower.Contains("--force", StringComparison.Ordinal))
-            return true;
-
-        // Never convert an observational workctl command into a mutating or destructive command.
-        if (rawLower.StartsWith("workctl ", StringComparison.Ordinal) && suggestedRisk != CommandRiskLevel.ReadOnly)
+        // Never inject --confirm, --force, --approval-id, or --approval-token when not already present in rawCommand.
+        string[] protectedFlags = ["--confirm", "--force", "--approval-id", "--approval-token"];
+        foreach (string flag in protectedFlags)
         {
-            bool rawIsMutating = rawLower.Contains(" stop") || rawLower.Contains(" kill")
-                || rawLower.Contains(" free") || rawLower.Contains(" priority");
-            if (!rawIsMutating)
+            if (HasFlagToken(sugTokens, flag) && !HasFlagToken(rawTokens, flag))
                 return true;
         }
+
+        WorkCtlCommandIntent rawIntent = ClassifyWorkCtlCommandContract(rawCommand);
+        WorkCtlCommandIntent sugIntent = ClassifyWorkCtlCommandContract(suggestedCommand);
+
+        bool sugIsMutating = sugIntent is WorkCtlCommandIntent.PriorityMutation
+            or WorkCtlCommandIntent.ProcessStop
+            or WorkCtlCommandIntent.ProcessKill
+            or WorkCtlCommandIntent.PortRelease
+            || suggestedRisk != CommandRiskLevel.ReadOnly;
+
+        // Never convert any read-only, priority-inspect, port-inspect, or unknown/ambiguous workctl command into a mutating command.
+        if (rawIntent is WorkCtlCommandIntent.ReadOnlyObservability
+            or WorkCtlCommandIntent.ReadOnlyPriorityInspect
+            or WorkCtlCommandIntent.PortInspect
+            or WorkCtlCommandIntent.UnknownOrAmbiguous)
+        {
+            if (sugIsMutating)
+                return true;
+        }
+
+        // Never escalate graceful proc stop into forced proc kill.
+        if (rawIntent == WorkCtlCommandIntent.ProcessStop && sugIntent == WorkCtlCommandIntent.ProcessKill)
+            return true;
+
         return false;
     }
 
