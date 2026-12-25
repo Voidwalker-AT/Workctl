@@ -48,7 +48,13 @@ public sealed class R83SC4OperatorGateClosureTests
         var tok = Win32ElevationAndServiceInterop.InspectCurrentTokenReadOnly();
         using Process cur = Process.GetCurrentProcess();
         long creationTicks = cur.StartTime.ToUniversalTime().Ticks;
-        string binPath = expectedBinary ?? $@"C:\Program Files\WorkCtl\Qualification\{BrokerProtocolConstants.QualificationServiceExeName}";
+        string binPath = expectedBinary ?? ResolveCompiledBinary("QualDisposableTestSvc", "QualDisposableTestSvc.exe");
+        string? exeSha = null;
+        if (File.Exists(binPath))
+        {
+            using var fs = File.OpenRead(binPath);
+            exeSha = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(fs)).ToLowerInvariant();
+        }
         string fp = expectedFingerprint ?? Win32ElevationAndServiceInterop.ComputeServiceConfigFingerprint(
             serviceName, binPath, expectedAccount, "Manual", "WIN32_OWN_PROCESS", expectedLaunchProtection ?? "NONE", Array.Empty<string>());
 
@@ -75,13 +81,15 @@ public sealed class R83SC4OperatorGateClosureTests
             ExpectedServiceAccount: expectedAccount,
             ExpectedLaunchProtectionStatus: expectedLaunchProtection,
             ExpectedConfigFingerprint: fp,
-            QualificationMode: qualificationMode);
+            QualificationMode: qualificationMode,
+            ExpectedExecutableSha256: exeSha);
     }
 
     [Fact]
     public async Task GATE01_GATE07_DecisiveVerticalSlice_RealBrokerChildProcess_StopStartRestart_AndLifecycleVerification()
     {
         string brokerExe = ResolveCompiledBinary("WorkCtl.ElevationBroker", "WorkCtl.ElevationBroker.exe");
+        string qualSvcExe = ResolveCompiledBinary("QualDisposableTestSvc", "QualDisposableTestSvc.exe");
         string tempDir = Path.Combine(Path.GetTempPath(), $"workctl_opgate_vs_{Guid.NewGuid():N}");
         Directory.CreateDirectory(tempDir);
         try
@@ -95,7 +103,7 @@ public sealed class R83SC4OperatorGateClosureTests
             var stopLauncher = new NativeScopedBrokerLauncher(
                 mode: BrokerExecutionMode.ControlledNonElevatedTest,
                 controlledTestArgsFactory: pipe =>
-                    $"--controlled-test-pipe {pipe} --controlled-confirm approve --controlled-nonce-store \"{noncePath}\" --controlled-mock-state Running");
+                    $"--controlled-test-pipe {pipe} --controlled-confirm approve --controlled-nonce-store \"{noncePath}\" --controlled-mock-state Running --controlled-mock-binary \"{qualSvcExe}\"");
 
             BrokerRequest stopReq = MakeQualificationRequest("svc.stop", "stop", expectedState: "Running");
             BrokerLaunchOutcome stopOut = await stopLauncher.LaunchAndExecuteAsync(brokerExe, stopReq, TestContext.Current.CancellationToken, lifecycle, "opgate-vs");
@@ -116,7 +124,7 @@ public sealed class R83SC4OperatorGateClosureTests
             var startLauncher = new NativeScopedBrokerLauncher(
                 mode: BrokerExecutionMode.ControlledNonElevatedTest,
                 controlledTestArgsFactory: pipe =>
-                    $"--controlled-test-pipe {pipe} --controlled-confirm approve --controlled-nonce-store \"{noncePath}\" --controlled-mock-state Stopped");
+                    $"--controlled-test-pipe {pipe} --controlled-confirm approve --controlled-nonce-store \"{noncePath}\" --controlled-mock-state Stopped --controlled-mock-binary \"{qualSvcExe}\"");
 
             BrokerRequest startReq = MakeQualificationRequest("svc.start", "start", expectedState: "Stopped");
             BrokerLaunchOutcome startOut = await startLauncher.LaunchAndExecuteAsync(brokerExe, startReq, TestContext.Current.CancellationToken, lifecycle, "opgate-vs");
@@ -144,6 +152,7 @@ public sealed class R83SC4OperatorGateClosureTests
     public async Task GATE01_DecisiveVerticalSlice_NegativeControls_DenyCancelExpiryReplayDriftEarlyExitHang()
     {
         string brokerExe = ResolveCompiledBinary("WorkCtl.ElevationBroker", "WorkCtl.ElevationBroker.exe");
+        string qualSvcExe = ResolveCompiledBinary("QualDisposableTestSvc", "QualDisposableTestSvc.exe");
         string tempDir = Path.Combine(Path.GetTempPath(), $"workctl_opgate_neg_{Guid.NewGuid():N}");
         Directory.CreateDirectory(tempDir);
         try
@@ -157,7 +166,7 @@ public sealed class R83SC4OperatorGateClosureTests
             var denyLauncher = new NativeScopedBrokerLauncher(
                 BrokerExecutionMode.ControlledNonElevatedTest,
                 controlledTestArgsFactory: pipe =>
-                    $"--controlled-test-pipe {pipe} --controlled-confirm deny --controlled-nonce-store \"{noncePath}\"");
+                    $"--controlled-test-pipe {pipe} --controlled-confirm deny --controlled-nonce-store \"{noncePath}\" --controlled-mock-binary \"{qualSvcExe}\"");
             BrokerLaunchOutcome denyOut = await denyLauncher.LaunchAndExecuteAsync(brokerExe, MakeQualificationRequest(), TestContext.Current.CancellationToken, lifecycle);
             Assert.True(denyOut.Launched);
             Assert.True(denyOut.ExitVerified);
@@ -170,7 +179,7 @@ public sealed class R83SC4OperatorGateClosureTests
             var cancelLauncher = new NativeScopedBrokerLauncher(
                 BrokerExecutionMode.ControlledNonElevatedTest,
                 controlledTestArgsFactory: pipe =>
-                    $"--controlled-test-pipe {pipe} --controlled-confirm cancel --controlled-nonce-store \"{noncePath}\"");
+                    $"--controlled-test-pipe {pipe} --controlled-confirm cancel --controlled-nonce-store \"{noncePath}\" --controlled-mock-binary \"{qualSvcExe}\"");
             BrokerLaunchOutcome cancelOut = await cancelLauncher.LaunchAndExecuteAsync(brokerExe, MakeQualificationRequest(), TestContext.Current.CancellationToken, lifecycle);
             Assert.True(cancelOut.ExitVerified);
             Assert.Equal(ServiceMutationOutcomeStatus.Blocked, cancelOut.Response!.Status);
@@ -180,7 +189,7 @@ public sealed class R83SC4OperatorGateClosureTests
             var approveLauncher = new NativeScopedBrokerLauncher(
                 BrokerExecutionMode.ControlledNonElevatedTest,
                 controlledTestArgsFactory: pipe =>
-                    $"--controlled-test-pipe {pipe} --controlled-confirm approve --controlled-nonce-store \"{noncePath}\"");
+                    $"--controlled-test-pipe {pipe} --controlled-confirm approve --controlled-nonce-store \"{noncePath}\" --controlled-mock-binary \"{qualSvcExe}\"");
             BrokerRequest expiredReq = MakeQualificationRequest(expiresAtUtc: DateTimeOffset.UtcNow.AddSeconds(-5));
             BrokerLaunchOutcome expiredOut = await approveLauncher.LaunchAndExecuteAsync(brokerExe, expiredReq, TestContext.Current.CancellationToken, lifecycle);
             Assert.True(expiredOut.ExitVerified);

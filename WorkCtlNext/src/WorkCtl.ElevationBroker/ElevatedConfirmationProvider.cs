@@ -5,10 +5,6 @@ using WorkCtlNext.Providers;
 
 namespace WorkCtl.ElevationBroker;
 
-/// <summary>
-/// Builds broker-authoritative confirmation text exclusively from verified live SCM metadata
-/// and broker-validated request parameters (never trusting unverified client-supplied preview text).
-/// </summary>
 public static class AuthoritativeConfirmationPromptBuilder
 {
     public static (string Caption, string Body) Build(
@@ -17,7 +13,7 @@ public static class AuthoritativeConfirmationPromptBuilder
         IReadOnlyList<string> consequences)
     {
         string modeLabel = request.QualificationMode ? "RESTRICTED QUALIFICATION" : "SCOPED ELEVATION";
-        string caption = $"WorkCtl Elevation Broker — {modeLabel} Confirmation";
+        string caption = $"WorkCtl Elevation Broker - {modeLabel} Confirmation";
 
         var sb = new StringBuilder();
         sb.AppendLine("Authorize single native Windows service control operation?");
@@ -47,9 +43,9 @@ public static class AuthoritativeConfirmationPromptBuilder
 }
 
 /// <summary>
-/// Native Win32 elevated-side interactive confirmation provider (GATE-02).
-/// Displays a topmost warning MessageBoxW with default button = NO (MB_DEFBUTTON2),
-/// enforces request expiry both before and after user interaction, and fails closed on any non-IDYES result.
+/// Bounded, broker-owned Win32 elevated confirmation provider (OG-06).
+/// Actively closes ONLY the broker's own confirmation dialog thread window upon expiry or cancellation
+/// (never interacting with UAC or Windows security dialogs), defaults to NO, and fails closed.
 /// </summary>
 public sealed class Win32TrustedElevatedConfirmationProvider : IElevatedConfirmationProvider
 {
@@ -58,17 +54,38 @@ public sealed class Win32TrustedElevatedConfirmationProvider : IElevatedConfirma
     private const uint MB_DEFBUTTON2 = 0x00000100;
     private const uint MB_TOPMOST = 0x00040000;
     private const uint MB_SETFOREGROUND = 0x00010000;
+    private const uint WM_CLOSE = 0x0010;
     private const int IDYES = 6;
     private const int IDNO = 7;
+
+    public static readonly TimeSpan DefaultMaxConfirmationLifetime = TimeSpan.FromSeconds(45);
+
+    private delegate bool EnumThreadWndProc(nint hwnd, nint lParam);
 
     [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern int MessageBoxW(nint hWnd, string lpText, string lpCaption, uint uType);
 
-    private readonly Func<string, string, int>? _dialogInvoker;
+    [DllImport("kernel32.dll")]
+    private static extern uint GetCurrentThreadId();
 
-    public Win32TrustedElevatedConfirmationProvider(Func<string, string, int>? dialogInvoker = null)
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool EnumThreadWindows(uint dwThreadId, EnumThreadWndProc lpfn, nint lParam);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool PostMessageW(nint hWnd, uint msg, nint wParam, nint lParam);
+
+    private readonly Func<string, string, int>? _dialogInvoker;
+    private readonly Func<DateTimeOffset> _clock;
+    private readonly TimeSpan _maxConfirmationLifetime;
+
+    public Win32TrustedElevatedConfirmationProvider(
+        Func<string, string, int>? dialogInvoker = null,
+        Func<DateTimeOffset>? clock = null,
+        TimeSpan? maxConfirmationLifetime = null)
     {
         _dialogInvoker = dialogInvoker;
+        _clock = clock ?? (() => DateTimeOffset.UtcNow);
+        _maxConfirmationLifetime = maxConfirmationLifetime ?? DefaultMaxConfirmationLifetime;
     }
 
     public async Task<ElevatedConfirmationDecision> ConfirmAsync(
@@ -80,70 +97,144 @@ public sealed class Win32TrustedElevatedConfirmationProvider : IElevatedConfirma
         if (ct.IsCancellationRequested)
             return new ElevatedConfirmationDecision(false, "ELEVATED_CONFIRMATION_CANCELLED", "Confirmation cancelled before display.");
 
-        if (DateTimeOffset.UtcNow > request.ExpiresAtUtc)
+        DateTimeOffset now = _clock();
+        if (now >= request.ExpiresAtUtc)
             return new ElevatedConfirmationDecision(false, "REQUEST_EXPIRED", "Broker request expired before elevated confirmation.");
 
         if (!OperatingSystem.IsWindows() && _dialogInvoker is null)
             return new ElevatedConfirmationDecision(false, "ELEVATED_CONFIRMATION_UNAVAILABLE", "Native Win32 confirmation requires Windows.");
 
+        TimeSpan remaining = request.ExpiresAtUtc - now;
+        TimeSpan effectiveTimeout = remaining < _maxConfirmationLifetime ? remaining : _maxConfirmationLifetime;
+        if (effectiveTimeout <= TimeSpan.Zero)
+            return new ElevatedConfirmationDecision(false, "REQUEST_EXPIRED", "Broker request expired before elevated confirmation.");
+
         var (caption, body) = AuthoritativeConfirmationPromptBuilder.Build(request, liveService, consequences);
 
-        int result = await Task.Run(() =>
-        {
-            if (_dialogInvoker is not null)
-                return _dialogInvoker(caption, body);
-            return MessageBoxW(nint.Zero, body, caption, MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2 | MB_TOPMOST | MB_SETFOREGROUND);
-        }, CancellationToken.None).ConfigureAwait(false);
+        uint dialogThreadId = 0;
+        var dialogTcs = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
 
+        var thread = new Thread(() =>
+        {
+            Volatile.Write(ref dialogThreadId, OperatingSystem.IsWindows() ? GetCurrentThreadId() : 0u);
+            try
+            {
+                int r = _dialogInvoker is not null
+                    ? _dialogInvoker(caption, body)
+                    : MessageBoxW(nint.Zero, body, caption, MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2 | MB_TOPMOST | MB_SETFOREGROUND);
+                dialogTcs.TrySetResult(r);
+            }
+            catch (Exception ex)
+            {
+                dialogTcs.TrySetException(ex);
+            }
+        })
+        {
+            IsBackground = true,
+            Name = "WorkCtlBrokerConfirmationDialog"
+        };
+        thread.Start();
+
+        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeoutCts.CancelAfter(effectiveTimeout);
+
+        bool timedOutOrCancelled = false;
+        try
+        {
+            var delayTask = Task.Delay(Timeout.InfiniteTimeSpan, timeoutCts.Token);
+            Task completed = await Task.WhenAny(dialogTcs.Task, delayTask).ConfigureAwait(false);
+            if (completed != dialogTcs.Task)
+            {
+                timedOutOrCancelled = true;
+                uint tid = Volatile.Read(ref dialogThreadId);
+                if (OperatingSystem.IsWindows() && tid != 0)
+                    CloseOwnDialogThreadWindows(tid);
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            timedOutOrCancelled = true;
+            uint tid = Volatile.Read(ref dialogThreadId);
+            if (OperatingSystem.IsWindows() && tid != 0)
+                CloseOwnDialogThreadWindows(tid);
+        }
+
+        if (timedOutOrCancelled)
+        {
+            if (ct.IsCancellationRequested)
+                return new ElevatedConfirmationDecision(false, "ELEVATED_CONFIRMATION_CANCELLED", "Broker-owned confirmation was cancelled before approval.");
+            return new ElevatedConfirmationDecision(false, "REQUEST_EXPIRED", "Broker-owned confirmation timed out or request expired before approval.");
+        }
+
+        int result = await dialogTcs.Task.ConfigureAwait(false);
         if (ct.IsCancellationRequested)
             return new ElevatedConfirmationDecision(false, "ELEVATED_CONFIRMATION_CANCELLED", "Confirmation cancelled during operator prompt.");
-
-        if (DateTimeOffset.UtcNow > request.ExpiresAtUtc)
+        if (_clock() >= request.ExpiresAtUtc)
             return new ElevatedConfirmationDecision(false, "REQUEST_EXPIRED", "Broker request expired while waiting for elevated confirmation.");
-
         if (result == IDYES)
             return new ElevatedConfirmationDecision(true, "ELEVATED_CONFIRMATION_APPROVED", "Operator explicitly confirmed operation in elevated broker dialog.");
-
         if (result == IDNO)
             return new ElevatedConfirmationDecision(false, "ELEVATED_CONFIRMATION_DENIED", "Operator denied operation in elevated broker dialog.");
-
         return new ElevatedConfirmationDecision(false, "ELEVATED_CONFIRMATION_CANCELLED", $"Elevated confirmation failed closed (dialog result {result}).");
+    }
+
+    private static void CloseOwnDialogThreadWindows(uint threadId)
+    {
+        try
+        {
+            EnumThreadWindows(threadId, static (hwnd, _) =>
+            {
+                PostMessageW(hwnd, WM_CLOSE, nint.Zero, nint.Zero);
+                return true;
+            }, nint.Zero);
+        }
+        catch { }
     }
 }
 
-/// <summary>
-/// Controlled non-elevated test confirmation provider used ONLY in --controlled-test-pipe mode.
-/// Enforces request expiry and deterministic approve/deny/cancel outcomes without spawning UI dialogs.
-/// </summary>
 public sealed class ControlledNonElevatedTestConfirmationProvider : IElevatedConfirmationProvider
 {
     private readonly string _decision;
+    private readonly int _delayMs;
 
-    public ControlledNonElevatedTestConfirmationProvider(string decision)
+    public ControlledNonElevatedTestConfirmationProvider(string decision, int delayMs = 0)
     {
         _decision = (decision ?? "deny").Trim().ToLowerInvariant();
+        _delayMs = Math.Clamp(delayMs, 0, 15000);
     }
 
-    public Task<ElevatedConfirmationDecision> ConfirmAsync(
+    public async Task<ElevatedConfirmationDecision> ConfirmAsync(
         BrokerRequest request,
         Win32ElevationAndServiceInterop.RawExtendedServiceRecord liveService,
         IReadOnlyList<string> consequences,
         CancellationToken ct)
     {
         if (ct.IsCancellationRequested)
-            return Task.FromResult(new ElevatedConfirmationDecision(false, "ELEVATED_CONFIRMATION_CANCELLED", "Controlled confirmation cancelled."));
+            return new ElevatedConfirmationDecision(false, "ELEVATED_CONFIRMATION_CANCELLED", "Controlled confirmation cancelled.");
+        if (DateTimeOffset.UtcNow >= request.ExpiresAtUtc)
+            return new ElevatedConfirmationDecision(false, "REQUEST_EXPIRED", "Broker request expired before confirmation.");
 
-        if (DateTimeOffset.UtcNow > request.ExpiresAtUtc)
-            return Task.FromResult(new ElevatedConfirmationDecision(false, "REQUEST_EXPIRED", "Broker request expired before confirmation."));
-
-        // Always construct authoritative prompt to verify prompt builder execution on real live metadata.
         _ = AuthoritativeConfirmationPromptBuilder.Build(request, liveService, consequences);
+
+        if (_delayMs > 0)
+        {
+            try { await Task.Delay(_delayMs, ct).ConfigureAwait(false); }
+            catch (OperationCanceledException)
+            {
+                return new ElevatedConfirmationDecision(false, "ELEVATED_CONFIRMATION_CANCELLED", "Controlled confirmation cancelled during wait.");
+            }
+        }
+
+        if (ct.IsCancellationRequested)
+            return new ElevatedConfirmationDecision(false, "ELEVATED_CONFIRMATION_CANCELLED", "Controlled confirmation cancelled.");
+        if (DateTimeOffset.UtcNow >= request.ExpiresAtUtc)
+            return new ElevatedConfirmationDecision(false, "REQUEST_EXPIRED", "Broker request expired during controlled confirmation.");
 
         return _decision switch
         {
-            "approve" => Task.FromResult(new ElevatedConfirmationDecision(true, "CONTROLLED_CONFIRMATION_APPROVED", "Controlled non-elevated test confirmation approved.")),
-            "cancel" => Task.FromResult(new ElevatedConfirmationDecision(false, "ELEVATED_CONFIRMATION_CANCELLED", "Controlled non-elevated test confirmation cancelled.")),
-            _ => Task.FromResult(new ElevatedConfirmationDecision(false, "ELEVATED_CONFIRMATION_DENIED", "Controlled non-elevated test confirmation denied."))
+            "approve" => new ElevatedConfirmationDecision(true, "CONTROLLED_CONFIRMATION_APPROVED", "Controlled non-elevated test confirmation approved."),
+            "cancel" => new ElevatedConfirmationDecision(false, "ELEVATED_CONFIRMATION_CANCELLED", "Controlled non-elevated test confirmation cancelled."),
+            _ => new ElevatedConfirmationDecision(false, "ELEVATED_CONFIRMATION_DENIED", "Controlled non-elevated test confirmation denied.")
         };
     }
 }

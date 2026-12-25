@@ -353,7 +353,8 @@ public static class BrokerDeploymentTrustHardening
         bool operatorQualificationComplete = false,
         IReadOnlyDictionary<string, string?>? environmentOverride = null,
         string? workingDirectoryOverride = null,
-        IBrokerDeploymentProbe? probe = null)
+        IBrokerDeploymentProbe? probe = null,
+        bool restrictedQualificationRequested = false)
     {
         BrokerTrustAssessment baseAssessment = probe is not null
             ? probe.AssessBase(candidatePath)
@@ -392,7 +393,12 @@ public static class BrokerDeploymentTrustHardening
                 StatusCode = ServiceMutationOutcomeStatus.BrokerRealElevationBlocked,
                 TrustTier = BrokerTrustState.RealExecutionBlocked,
                 EnvironmentAndCwdSafe = envSafe,
-                Prerequisites = prereqs
+                Prerequisites = prereqs,
+                ProtectedDeploymentMetadataVerified = false,
+                RestrictedQualificationEligible = false,
+                RestrictedQualificationAuthorized = false,
+                LiveQualificationCompleted = false,
+                GeneralProductionExecutionAuthorized = false
             };
         }
 
@@ -493,6 +499,11 @@ public static class BrokerDeploymentTrustHardening
             statusCode = BrokerTrustState.ProtectedDeploymentVerified;
         }
 
+        bool restrictedEligible = metadataVerified;
+        bool restrictedAuthorized = metadataVerified && restrictedQualificationRequested;
+        bool liveQualCompleted = metadataVerified && operatorQualificationComplete;
+        bool generalProdAuthorized = metadataVerified && operatorQualificationComplete;
+
         return baseAssessment with
         {
             IsTrustedForRealElevation = trustedForRealElevation,
@@ -504,7 +515,12 @@ public static class BrokerDeploymentTrustHardening
             EnvironmentAndCwdSafe = envSafe,
             TrustTier = tier,
             CanonicalExecutableSha256 = canonicalSha,
-            Prerequisites = prereqs.Distinct(StringComparer.Ordinal).ToList()
+            Prerequisites = prereqs.Distinct(StringComparer.Ordinal).ToList(),
+            ProtectedDeploymentMetadataVerified = metadataVerified,
+            RestrictedQualificationEligible = restrictedEligible,
+            RestrictedQualificationAuthorized = restrictedAuthorized,
+            LiveQualificationCompleted = liveQualCompleted,
+            GeneralProductionExecutionAuthorized = generalProdAuthorized
         };
     }
 
@@ -527,6 +543,7 @@ public static class BrokerDeploymentTrustHardening
     }
 
     public static bool HasReparsePointInPathChainPublic(string path) => HasReparsePointInPathChain(path);
+    public static bool AreAncestorDirectoriesProtectedPublic(string directoryPath) => OperatingSystem.IsWindows() && AreAncestorDirectoriesProtected(directoryPath);
 
     public static bool IsTrustedAdminOwnerPublic(string path) =>
         OperatingSystem.IsWindows() && IsTrustedAdminOwner(path);

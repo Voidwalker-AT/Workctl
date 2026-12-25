@@ -103,7 +103,8 @@ public sealed class CapabilityDispatcher
         FileSystemService? fileSystem = null,
         GitProvider? gitProvider = null,
         WindowsTelemetryProvider? telemetryProvider = null,
-        SystemMutationService? systemMutation = null)
+        SystemMutationService? systemMutation = null,
+        NativeServiceControlService? serviceControl = null)
     {
         Config = config ?? throw new ArgumentNullException(nameof(config));
         Runner = runner ?? throw new ArgumentNullException(nameof(runner));
@@ -113,7 +114,7 @@ public sealed class CapabilityDispatcher
         Telemetry = telemetryProvider ?? new WindowsTelemetryProvider(Config, runner);
         ProcessTermination = new ProcessTerminationService(Telemetry);
         SystemMutation = systemMutation ?? new SystemMutationService();
-        ServiceControl = new NativeServiceControlService();
+        ServiceControl = serviceControl ?? new NativeServiceControlService();
         Wsctl = new WsctlProvider(runner, config);
         Ulvo = new UlvoProvider(runner, config);
         Utavo = new UtavoProvider(runner);
@@ -770,8 +771,8 @@ public sealed class CapabilityDispatcher
                 RiskClassification.Modifying,
                 ["name"],
                 formats,
-                "svc start <name> [--dry-run] [--execute] [--json]",
-                (req, ct) => Task.FromResult<object?>(ServiceControl.EvaluateServiceMutation("svc.start", req.Query ?? req.TargetPath, req.DryRun, req.Confirmed)),
+                "svc start <name> [--dry-run] [--execute] [--qualify-disposable-service] [--json]",
+                (req, ct) => ExecuteServiceControlCapabilityAsync("svc.start", req, ct),
                 CanonicalCommand: "workctl svc start <name> [--dry-run] [--execute] [--json]"));
 
             reg.Register(new RegisteredCapability(
@@ -782,8 +783,8 @@ public sealed class CapabilityDispatcher
                 RiskClassification.Destructive,
                 ["name"],
                 formats,
-                "svc stop <name> [--dry-run] [--execute] [--json]",
-                (req, ct) => Task.FromResult<object?>(ServiceControl.EvaluateServiceMutation("svc.stop", req.Query ?? req.TargetPath, req.DryRun, req.Confirmed)),
+                "svc stop <name> [--dry-run] [--execute] [--qualify-disposable-service] [--json]",
+                (req, ct) => ExecuteServiceControlCapabilityAsync("svc.stop", req, ct),
                 CanonicalCommand: "workctl svc stop <name> [--dry-run] [--execute] [--json]"));
 
             reg.Register(new RegisteredCapability(
@@ -794,8 +795,8 @@ public sealed class CapabilityDispatcher
                 RiskClassification.Destructive,
                 ["name"],
                 formats,
-                "svc restart <name> [--dry-run] [--execute] [--json]",
-                (req, ct) => Task.FromResult<object?>(ServiceControl.EvaluateServiceMutation("svc.restart", req.Query ?? req.TargetPath, req.DryRun, req.Confirmed)),
+                "svc restart <name> [--dry-run] [--execute] [--qualify-disposable-service] [--json]",
+                (req, ct) => ExecuteServiceControlCapabilityAsync("svc.restart", req, ct),
                 CanonicalCommand: "workctl svc restart <name> [--dry-run] [--execute] [--json]"));
         }
 
@@ -880,6 +881,30 @@ public sealed class CapabilityDispatcher
 
         if (!Registry.TryGet(request.CapabilityId, out RegisteredCapability? cap) || cap is null)
         {
+            if (request.QualifyDisposableService &&
+                request.CapabilityId is "svc.start" or "svc.stop" or "svc.restart")
+            {
+                try
+                {
+                    object? qData = await ExecuteServiceControlCapabilityAsync(request.CapabilityId, request, cancellationToken).ConfigureAwait(false);
+                    return new DispatchOutcome(0, new CapabilityEnvelope<object?>(1, true, request.CapabilityId, now, "live", sw.ElapsedMilliseconds, qData));
+                }
+                catch (DispatchFailureException ex)
+                {
+                    return MakeError(ex.ExitCode, request.CapabilityId, now, sw.ElapsedMilliseconds, ex.Detail, ex.DataPayload);
+                }
+                catch (OperationCanceledException)
+                {
+                    return MakeError(1, request.CapabilityId, now, sw.ElapsedMilliseconds,
+                        new ErrorDetail("CANCELLED", "Disposable service qualification was cancelled.", "windows"));
+                }
+                catch (Exception ex)
+                {
+                    return MakeError(1, request.CapabilityId, now, sw.ElapsedMilliseconds,
+                        new ErrorDetail("QUALIFICATION_EXECUTION_ERROR", ex.Message, "windows"));
+                }
+            }
+
             if (KnownMutatingCapabilities.Contains(request.CapabilityId))
             {
                 return MakeError(2, request.CapabilityId, now, sw.ElapsedMilliseconds,
@@ -1899,6 +1924,34 @@ public sealed class CapabilityDispatcher
 
     private static DispatchOutcome MakeError(int exitCode, string capId, DateTimeOffset now, long durationMs, ErrorDetail err, object? data = null)
         => new(exitCode, new CapabilityEnvelope<object?>(1, false, capId, now, "live", durationMs, data, err));
+
+    private async Task<object?> ExecuteServiceControlCapabilityAsync(string capabilityId, CapabilityInvocationRequest req, CancellationToken ct)
+    {
+        if (req.QualifyDisposableService)
+        {
+            if (req.DryRun || !req.Confirmed)
+            {
+                throw new DispatchFailureException(
+                    2,
+                    new ErrorDetail("INVALID_QUALIFICATION_INVOCATION",
+                        "'--qualify-disposable-service' requires explicit '--execute' and cannot be combined with '--dry-run'.",
+                        "windows"));
+            }
+
+            ServiceQualificationExecutionResult qualRes = await ServiceControl.ExecuteQualificationViaBrokerAsync(
+                capabilityId, req.Query ?? req.TargetPath, ct).ConfigureAwait(false);
+            if (!qualRes.Succeeded)
+            {
+                throw new DispatchFailureException(
+                    qualRes.ExitCode == 0 ? 1 : qualRes.ExitCode,
+                    new ErrorDetail(qualRes.ErrorCode ?? qualRes.Status, qualRes.Message, "windows"),
+                    qualRes);
+            }
+            return qualRes;
+        }
+
+        return ServiceControl.EvaluateServiceMutation(capabilityId, req.Query ?? req.TargetPath, req.DryRun, req.Confirmed);
+    }
 
     private static int MapProviderExitCode(ProviderStatus status, ErrorDetail? err)
         => status switch

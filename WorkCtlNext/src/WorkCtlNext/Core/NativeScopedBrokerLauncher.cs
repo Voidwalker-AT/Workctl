@@ -3,6 +3,7 @@ using System.Diagnostics;
 using System.IO.Pipes;
 using System.Runtime.InteropServices;
 using System.Text.Json;
+using WorkCtlNext.Ipc;
 using WorkCtlNext.Providers;
 
 namespace WorkCtlNext.Core;
@@ -67,6 +68,42 @@ public interface IScopedBrokerLauncher
 /// Native Win32 ShellExecuteExW(runas) spawner for RestrictedQualification mode,
 /// and non-elevated Process.Start spawner for ControlledNonElevatedTest mode.
 /// </summary>
+
+public interface IBrokerPipePeerVerifier
+{
+    bool VerifyConnectedServer(
+        NamedPipeClientStream pipe,
+        int expectedBrokerPid,
+        long expectedBrokerCreationTicks,
+        string expectedBrokerExecutablePath,
+        string pipeName,
+        out BrokerServerIdentity? serverIdentity,
+        out string? failureReason);
+}
+
+public sealed class NativeWin32BrokerPipePeerVerifier : IBrokerPipePeerVerifier
+{
+    public bool VerifyConnectedServer(
+        NamedPipeClientStream pipe,
+        int expectedBrokerPid,
+        long expectedBrokerCreationTicks,
+        string expectedBrokerExecutablePath,
+        string pipeName,
+        out BrokerServerIdentity? serverIdentity,
+        out string? failureReason)
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            serverIdentity = null;
+            failureReason = "Broker server IPC peer verification requires Windows.";
+            return false;
+        }
+        return IpcSecurity.TryVerifyConnectedBrokerServer(
+            pipe, expectedBrokerPid, expectedBrokerCreationTicks, expectedBrokerExecutablePath, pipeName,
+            out serverIdentity, out failureReason);
+    }
+}
+
 public sealed class NativeWin32BrokerProcessSpawner : IBrokerProcessSpawner
 {
     private const uint SEE_MASK_NOCLOSEPROCESS = 0x00000040;
@@ -149,9 +186,13 @@ public sealed class NativeWin32BrokerProcessSpawner : IBrokerProcessSpawner
 
         nint hProc = sei.hProcess;
         int pid = unchecked((int)GetProcessId(hProc));
-        long creationTicks = GetProcessTimes(hProc, out long ftCreate, out _, out _, out _)
-            ? DateTime.FromFileTimeUtc(ftCreate).Ticks
-            : DateTime.UtcNow.Ticks;
+        if (pid <= 0 || !GetProcessTimes(hProc, out long ftCreate, out _, out _, out _))
+        {
+            CloseHandle(hProc);
+            return new BrokerSpawnResult(false, null, ServiceMutationOutcomeStatus.VerificationUnavailable,
+                "Failed to query authoritative native process identity (PID/creation time) for spawned broker; refusing to fabricate creation timestamp.");
+        }
+        long creationTicks = DateTime.FromFileTimeUtc(ftCreate).Ticks;
 
         int disposed = 0;
         var spawned = new BrokerSpawnedProcess(
@@ -218,7 +259,12 @@ public sealed class NativeWin32BrokerProcessSpawner : IBrokerProcessSpawner
             int pid = proc.Id;
             long creationTicks;
             try { creationTicks = proc.StartTime.ToUniversalTime().Ticks; }
-            catch { creationTicks = DateTime.UtcNow.Ticks; }
+            catch (Exception ex)
+            {
+                try { proc.Dispose(); } catch { }
+                return new BrokerSpawnResult(false, null, ServiceMutationOutcomeStatus.VerificationUnavailable,
+                    $"Failed to query authoritative process creation time for spawned broker PID {pid}: {ex.Message}");
+            }
 
             var spawned = new BrokerSpawnedProcess(
                 ProcessId: pid,
@@ -274,19 +320,34 @@ public sealed class NativeScopedBrokerLauncher : IScopedBrokerLauncher
     private readonly Func<string, string>? _controlledTestArgsFactory;
     private readonly int _connectTimeoutMs;
     private readonly int _exitWaitTimeoutMs;
+    private readonly int _responseTimeoutMs;
+    private readonly BrokerDeploymentTrustHardening.IBrokerDeploymentProbe? _deploymentProbe;
+    private readonly IBrokerPipePeerVerifier _peerVerifier;
+    private readonly IReadOnlyDictionary<string, string?>? _environmentOverride;
+    private readonly string? _workingDirectoryOverride;
 
     public NativeScopedBrokerLauncher(
         BrokerExecutionMode mode = BrokerExecutionMode.ProductionBlocked,
         IBrokerProcessSpawner? spawner = null,
         Func<string, string>? controlledTestArgsFactory = null,
         int connectTimeoutMs = 5000,
-        int exitWaitTimeoutMs = 4000)
+        int exitWaitTimeoutMs = 4000,
+        int responseTimeoutMs = 15000,
+        BrokerDeploymentTrustHardening.IBrokerDeploymentProbe? deploymentProbe = null,
+        IBrokerPipePeerVerifier? peerVerifier = null,
+        IReadOnlyDictionary<string, string?>? environmentOverride = null,
+        string? workingDirectoryOverride = null)
     {
         _mode = mode;
         _spawner = spawner ?? new NativeWin32BrokerProcessSpawner();
         _controlledTestArgsFactory = controlledTestArgsFactory;
         _connectTimeoutMs = Math.Clamp(connectTimeoutMs, 250, 20000);
         _exitWaitTimeoutMs = Math.Clamp(exitWaitTimeoutMs, 250, 20000);
+        _responseTimeoutMs = Math.Clamp(responseTimeoutMs, 250, 60000);
+        _deploymentProbe = deploymentProbe;
+        _peerVerifier = peerVerifier ?? new NativeWin32BrokerPipePeerVerifier();
+        _environmentOverride = environmentOverride;
+        _workingDirectoryOverride = workingDirectoryOverride;
     }
 
     public BrokerExecutionMode Mode => _mode;
@@ -333,13 +394,22 @@ public sealed class NativeScopedBrokerLauncher : IScopedBrokerLauncher
                     Response: null);
             }
 
-            BrokerTrustAssessment trust = BrokerDeploymentTrustHardening.AssessBrokerDeploymentStrict(brokerExecutablePath);
-            if (!trust.IsTrustedForRealElevation)
+            // OG-01: RestrictedQualification requires verified protected deployment metadata without marking live qualification complete.
+            BrokerTrustAssessment trust = BrokerDeploymentTrustHardening.AssessBrokerDeploymentStrict(
+                brokerExecutablePath,
+                operatorQualificationComplete: false,
+                environmentOverride: _environmentOverride,
+                workingDirectoryOverride: _workingDirectoryOverride,
+                probe: _deploymentProbe,
+                restrictedQualificationRequested: true);
+            if (!trust.ProtectedDeploymentMetadataVerified ||
+                !trust.RestrictedQualificationEligible ||
+                !trust.RestrictedQualificationAuthorized)
             {
                 return new BrokerLaunchOutcome(
                     Launched: false,
                     StatusCode: ServiceMutationOutcomeStatus.BrokerRealElevationBlocked,
-                    Message: trust.UntrustedLocationReason ?? "Broker executable failed strict protected deployment verification.",
+                    Message: trust.UntrustedLocationReason ?? "Broker executable failed strict protected deployment metadata verification.",
                     BrokerPid: null,
                     BrokerCreationTicks: null,
                     Response: null);
@@ -378,77 +448,117 @@ public sealed class NativeScopedBrokerLauncher : IScopedBrokerLauncher
         }
 
         BrokerSpawnedProcess child = spawn.Process;
-        // GATE-07: Immediately register broker PID and creation ticks upon spawn BEFORE any IPC wait.
-        lifecycle?.RegisterBrokerLaunch(runId, request.RequestId, child.ProcessId, child.CreationTimeUtcTicks, brokerExecutablePath);
+        // OG-06: Immediately register broker PID and creation ticks upon spawn; fail closed if ledger registration fails.
+        bool ledgerRegistered = true;
+        string? ledgerError = null;
+        if (lifecycle is not null)
+        {
+            try
+            {
+                lifecycle.RegisterBrokerLaunch(runId, request.RequestId, child.ProcessId, child.CreationTimeUtcTicks, brokerExecutablePath);
+            }
+            catch (Exception ex)
+            {
+                ledgerRegistered = false;
+                ledgerError = $"Broker lifecycle ledger registration failed: {ex.Message}";
+            }
+        }
 
         BrokerResponse? parsedResponse = null;
         string finalStatus = ServiceMutationOutcomeStatus.VerificationUnavailable;
-        string finalMessage = "Broker IPC did not return a response.";
+        string finalMessage = ledgerError ?? "Broker IPC did not return a response.";
 
-        try
+        if (ledgerRegistered)
         {
-            using var pipeClient = new NamedPipeClientStream(
-                serverName: ".",
-                pipeName: pipeName,
-                direction: PipeDirection.InOut,
-                options: PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
-
-            bool connected = await ConnectWithChildLivenessCheckAsync(pipeClient, child, _connectTimeoutMs, ct).ConfigureAwait(false);
-            if (!connected)
+            try
             {
-                finalStatus = ServiceMutationOutcomeStatus.VerificationUnavailable;
-                finalMessage = child.CheckHasExited()
-                    ? "Broker process exited before accepting the named pipe connection."
-                    : "Timed out waiting to connect to the scoped broker named pipe.";
-            }
-            else
-            {
-                byte[] reqBytes = JsonSerializer.SerializeToUtf8Bytes(request);
-                await BrokerIpcFraming.WriteFramedMessageAsync(pipeClient, reqBytes, ct).ConfigureAwait(false);
-                await pipeClient.FlushAsync(ct).ConfigureAwait(false);
+                using var pipeClient = new NamedPipeClientStream(
+                    serverName: ".",
+                    pipeName: pipeName,
+                    direction: PipeDirection.InOut,
+                    options: PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
 
-                var (respBytes, readErr, readMsg) = await BrokerIpcFraming.ReadFramedMessageAsync(pipeClient, ct).ConfigureAwait(false);
-                if (respBytes is null || readErr is not null)
+                bool connected = await ConnectWithChildLivenessCheckAsync(pipeClient, child, _connectTimeoutMs, ct).ConfigureAwait(false);
+                if (!connected)
                 {
-                    finalStatus = ServiceMutationOutcomeStatus.VerificationUnavailable;
-                    finalMessage = $"Broker IPC response read failed ({readErr}): {readMsg}";
+                    finalStatus = child.CheckHasExited()
+                        ? ServiceMutationOutcomeStatus.VerificationUnavailable
+                        : ServiceMutationOutcomeStatus.Timeout;
+                    finalMessage = child.CheckHasExited()
+                        ? "Broker process exited before accepting the named pipe connection."
+                        : "BROKER_IPC_CONNECT_TIMEOUT: Timed out waiting to connect to the scoped broker named pipe.";
+                }
+                else if (!_peerVerifier.VerifyConnectedServer(
+                    pipeClient, child.ProcessId, child.CreationTimeUtcTicks, brokerExecutablePath, pipeName,
+                    out _, out string? peerErr))
+                {
+                    // OG-05: Refuse to transmit ANY request bytes if connected pipe server identity does not match spawned broker.
+                    finalStatus = ServiceMutationOutcomeStatus.Blocked;
+                    finalMessage = $"IPC_SERVER_IDENTITY_MISMATCH: {peerErr ?? "Connected named pipe server identity verification failed."}";
+                    try { pipeClient.Dispose(); } catch { }
                 }
                 else
                 {
-                    BrokerResponse? resp = JsonSerializer.Deserialize<BrokerResponse>(respBytes, BrokerIpcFraming.StrictJsonOptions);
-                    if (resp is null)
+                    using var respCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                    respCts.CancelAfter(_responseTimeoutMs);
+
+                    byte[] reqBytes = JsonSerializer.SerializeToUtf8Bytes(request);
+                    await BrokerIpcFraming.WriteFramedMessageAsync(pipeClient, reqBytes, respCts.Token).ConfigureAwait(false);
+                    await pipeClient.FlushAsync(respCts.Token).ConfigureAwait(false);
+
+                    var (respBytes, readErr, readMsg) = await BrokerIpcFraming.ReadFramedMessageAsync(pipeClient, respCts.Token).ConfigureAwait(false);
+                    if (respBytes is null || readErr is not null)
                     {
                         finalStatus = ServiceMutationOutcomeStatus.VerificationUnavailable;
-                        finalMessage = "Broker returned a null response payload.";
-                    }
-                    else if (!string.Equals(resp.RequestId, request.RequestId, StringComparison.Ordinal))
-                    {
-                        finalStatus = ServiceMutationOutcomeStatus.Blocked;
-                        finalMessage = $"Broker response RequestId mismatch (expected '{request.RequestId}', got '{resp.RequestId}').";
-                    }
-                    else if (resp.ProtocolVersion != BrokerProtocolConstants.ProtocolVersion)
-                    {
-                        finalStatus = ServiceMutationOutcomeStatus.Blocked;
-                        finalMessage = $"Broker response protocol version mismatch ({resp.ProtocolVersion}).";
+                        finalMessage = $"Broker IPC response read failed ({readErr}): {readMsg}";
                     }
                     else
                     {
-                        parsedResponse = resp;
-                        finalStatus = resp.Status;
-                        finalMessage = resp.Message;
+                        BrokerResponse? resp = JsonSerializer.Deserialize<BrokerResponse>(respBytes, BrokerIpcFraming.StrictJsonOptions);
+                        if (resp is null)
+                        {
+                            finalStatus = ServiceMutationOutcomeStatus.VerificationUnavailable;
+                            finalMessage = "Broker returned a null response payload.";
+                        }
+                        else if (!string.Equals(resp.RequestId, request.RequestId, StringComparison.Ordinal))
+                        {
+                            finalStatus = ServiceMutationOutcomeStatus.Blocked;
+                            finalMessage = $"Broker response RequestId mismatch (expected '{request.RequestId}', got '{resp.RequestId}').";
+                        }
+                        else if (resp.ProtocolVersion != BrokerProtocolConstants.ProtocolVersion)
+                        {
+                            finalStatus = ServiceMutationOutcomeStatus.Blocked;
+                            finalMessage = $"Broker response protocol version mismatch ({resp.ProtocolVersion}).";
+                        }
+                        else if (!string.Equals(resp.CanonicalServiceName, request.CanonicalServiceName, StringComparison.OrdinalIgnoreCase))
+                        {
+                            finalStatus = ServiceMutationOutcomeStatus.Blocked;
+                            finalMessage = $"Broker response service mismatch (expected '{request.CanonicalServiceName}', got '{resp.CanonicalServiceName}').";
+                        }
+                        else
+                        {
+                            parsedResponse = resp;
+                            finalStatus = resp.Status;
+                            finalMessage = resp.Message;
+                        }
                     }
                 }
             }
-        }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested)
-        {
-            finalStatus = ServiceMutationOutcomeStatus.CancelledBeforeAuthorization;
-            finalMessage = "Broker IPC operation was cancelled by caller.";
-        }
-        catch (Exception ex)
-        {
-            finalStatus = ServiceMutationOutcomeStatus.VerificationUnavailable;
-            finalMessage = $"Broker IPC transport error: {ex.Message}";
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                finalStatus = ServiceMutationOutcomeStatus.CancelledBeforeAuthorization;
+                finalMessage = "Broker IPC operation was cancelled by caller.";
+            }
+            catch (OperationCanceledException)
+            {
+                finalStatus = ServiceMutationOutcomeStatus.Timeout;
+                finalMessage = $"BROKER_IPC_RESPONSE_TIMEOUT: Timed out after {_responseTimeoutMs}ms waiting for broker IPC response.";
+            }
+            catch (Exception ex)
+            {
+                finalStatus = ServiceMutationOutcomeStatus.VerificationUnavailable;
+                finalMessage = $"Broker IPC transport error: {ex.Message}";
+            }
         }
 
         // GATE-07: Verify actual broker child exit before recording ExitConfirmed in lifecycle ledger.

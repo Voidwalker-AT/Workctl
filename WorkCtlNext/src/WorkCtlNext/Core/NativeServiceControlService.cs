@@ -20,6 +20,7 @@ public sealed class NativeServiceControlService
     private readonly IReadOnlySet<string>? _operatorProtectedServices;
     private readonly IReadOnlySet<string>? _explicitlyRegisteredDisposableServices;
     private readonly IScopedBrokerLauncher _brokerLauncher;
+    private readonly IScopedBrokerLauncher _qualificationBrokerLauncher;
     private readonly BrokerProcessLifecycleCoordinator? _brokerLifecycle;
 
     public NativeServiceControlService(
@@ -28,14 +29,19 @@ public sealed class NativeServiceControlService
         IReadOnlySet<string>? operatorProtectedServices = null,
         IScopedBrokerLauncher? brokerLauncher = null,
         BrokerProcessLifecycleCoordinator? brokerLifecycle = null,
-        IReadOnlySet<string>? explicitlyRegisteredDisposableServices = null)
+        IReadOnlySet<string>? explicitlyRegisteredDisposableServices = null,
+        IScopedBrokerLauncher? qualificationBrokerLauncher = null)
     {
         _backend = backend ?? new Win32NativeServiceControlBackend();
         _explicitBrokerPath = explicitBrokerPath;
         _operatorProtectedServices = operatorProtectedServices;
         _brokerLauncher = brokerLauncher ?? new OperatorGatedScopedBrokerLauncher(allowRealUacLaunch: false);
-        _brokerLifecycle = brokerLifecycle;
-        _explicitlyRegisteredDisposableServices = explicitlyRegisteredDisposableServices;
+        _qualificationBrokerLauncher = qualificationBrokerLauncher
+            ?? brokerLauncher
+            ?? new NativeScopedBrokerLauncher(mode: BrokerExecutionMode.RestrictedQualification);
+        _brokerLifecycle = brokerLifecycle ?? new BrokerProcessLifecycleCoordinator(new ManagedProcessLifecycle.ProcessOwnershipLedger(Path.Combine(Path.GetTempPath(), "workctl_sc4_broker_lifecycle_ledger.json")));
+        _explicitlyRegisteredDisposableServices = explicitlyRegisteredDisposableServices
+            ?? new HashSet<string>(StringComparer.OrdinalIgnoreCase) { BrokerProtocolConstants.QualificationServiceName };
     }
 
     public ElevationStatusReport GetElevationStatus()
@@ -306,8 +312,152 @@ public sealed class NativeServiceControlService
             QualificationMode: qualificationMode);
 
         string brokerPath = _explicitBrokerPath ?? BrokerDeploymentTrustHardening.AssessBrokerDeploymentStrict(null).BrokerExecutablePath ?? string.Empty;
-        BrokerLaunchOutcome outcome = await _brokerLauncher.LaunchAndExecuteAsync(brokerPath, req, ct, lifecycle: _brokerLifecycle, runId: qualificationMode ? "sc4-qual" : "sc4-exec").ConfigureAwait(false);
+        IScopedBrokerLauncher launcher = qualificationMode ? _qualificationBrokerLauncher : _brokerLauncher;
+        BrokerLaunchOutcome outcome = await launcher.LaunchAndExecuteAsync(brokerPath, req, ct, lifecycle: _brokerLifecycle, runId: qualificationMode ? "sc4-qual" : "sc4-exec").ConfigureAwait(false);
         return (preview, outcome);
+    }
+
+    /// <summary>
+    /// Actual production CLI qualification entry point (OG-02).
+    /// Strictly binds the verified disposable service (QualDisposableTestSvc), constructs the typed request
+    /// with verified executable SHA-256 content identity, registers broker ownership, executes authenticated
+    /// dual-peer IPC through the restricted qualification launcher, and reports actual exit status.
+    /// </summary>
+    public async Task<ServiceQualificationExecutionResult> ExecuteQualificationViaBrokerAsync(
+        string capabilityId,
+        string? requestedName,
+        CancellationToken ct = default,
+        string? expectedExecutableSha256Override = null)
+    {
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+        string op = capabilityId.ToLowerInvariant() switch
+        {
+            "svc.start" => "start",
+            "svc.stop" => "stop",
+            "svc.restart" => "restart",
+            _ => "unknown"
+        };
+
+        string reqName = (requestedName ?? string.Empty).Trim();
+        if (op == "unknown")
+        {
+            return new ServiceQualificationExecutionResult(SchemaVersion, capabilityId, reqName, null, op, true,
+                ServiceMutationOutcomeStatus.Blocked, false, 2, "CAPABILITY_NOT_ALLOWLISTED",
+                $"Capability '{capabilityId}' is not allowed for disposable service qualification.", null, null, now);
+        }
+
+        if (!string.Equals(reqName, BrokerProtocolConstants.QualificationServiceName, StringComparison.OrdinalIgnoreCase))
+        {
+            return new ServiceQualificationExecutionResult(SchemaVersion, capabilityId, reqName, null, op, true,
+                ServiceMutationOutcomeStatus.BrokerRealElevationBlocked, false, 2, "QUALIFICATION_SCOPE_VIOLATION",
+                $"Restricted qualification exclusively permits '{BrokerProtocolConstants.QualificationServiceName}'; rejected '{reqName}'.",
+                null, null, now);
+        }
+
+        ServiceMutationPreviewResult preview = EvaluateServiceMutation(capabilityId, reqName, dryRun: true, executeRequested: false);
+        if (preview.Status == ServiceMutationOutcomeStatus.Blocked)
+        {
+            return new ServiceQualificationExecutionResult(SchemaVersion, capabilityId, reqName, preview.CanonicalServiceName, op, true,
+                preview.Status, false, 1, preview.ErrorCode ?? "QUALIFICATION_PRECONDITION_BLOCKED",
+                preview.Message, preview, null, now);
+        }
+
+        string targetName = preview.CanonicalServiceName ?? BrokerProtocolConstants.QualificationServiceName;
+        var liveSnap = _backend.InspectService(targetName).Service;
+        if (liveSnap is null)
+        {
+            return new ServiceQualificationExecutionResult(SchemaVersion, capabilityId, reqName, targetName, op, true,
+                ServiceMutationOutcomeStatus.Blocked, false, 1, "SERVICE_INSPECTION_FAILED",
+                $"Failed to inspect live metadata for '{targetName}'.", preview, null, now);
+        }
+
+        string? exeSha = expectedExecutableSha256Override;
+        if (string.IsNullOrWhiteSpace(exeSha) &&
+            DefaultQualificationExecutableVerifier.TryExtractExactExecutablePath(liveSnap.BinaryPath, out string? canonExe, out _) &&
+            canonExe is not null && File.Exists(canonExe))
+        {
+            try
+            {
+                using var fs = File.OpenRead(canonExe);
+                exeSha = Convert.ToHexString(SHA256.HashData(fs)).ToLowerInvariant();
+            }
+            catch { }
+        }
+
+        var tok = Win32ElevationAndServiceInterop.InspectCurrentTokenReadOnly();
+        using Process cur = Process.GetCurrentProcess();
+        long creationTicks;
+        try { creationTicks = cur.StartTime.ToUniversalTime().Ticks; }
+        catch (Exception ex)
+        {
+            return new ServiceQualificationExecutionResult(SchemaVersion, capabilityId, reqName, targetName, op, true,
+                ServiceMutationOutcomeStatus.VerificationUnavailable, false, 1, "CALLER_IDENTITY_UNAVAILABLE",
+                $"Failed to query caller process creation timestamp: {ex.Message}", preview, null, now);
+        }
+
+        string nonce = Convert.ToHexString(RandomNumberGenerator.GetBytes(16));
+        string reqId = $"req-{Guid.NewGuid():N}";
+        var req = new BrokerRequest(
+            ProtocolVersion: BrokerProtocolConstants.ProtocolVersion,
+            RequestId: reqId,
+            Nonce: nonce,
+            CapabilityId: capabilityId,
+            Operation: op,
+            CanonicalServiceName: targetName,
+            ExpectedCurrentState: liveSnap.CurrentState,
+            ExpectedStartupType: liveSnap.StartupType,
+            ExpectedServiceType: liveSnap.ServiceType,
+            CallerUserSid: tok.UserSid ?? string.Empty,
+            CallerSessionId: tok.SessionId,
+            CallerPid: cur.Id,
+            CreatedAtUtc: now,
+            ExpiresAtUtc: now.AddSeconds(BrokerProtocolConstants.MaxRequestLifetimeSeconds),
+            ExpectedConsequences: preview.ExpectedConsequences,
+            CallerCreationTicks: creationTicks,
+            ExpectedBinaryPath: liveSnap.BinaryPath,
+            ExpectedServiceAccount: liveSnap.ServiceAccount,
+            ExpectedLaunchProtectionStatus: liveSnap.LaunchProtectionStatus,
+            ExpectedConfigFingerprint: liveSnap.ConfigFingerprint,
+            QualificationMode: true,
+            ExpectedExecutableSha256: exeSha);
+
+        string brokerPath = _explicitBrokerPath
+            ?? BrokerDeploymentTrustHardening.AssessBrokerDeploymentStrict(null).BrokerExecutablePath
+            ?? string.Empty;
+
+        BrokerLaunchOutcome outcome = await _qualificationBrokerLauncher.LaunchAndExecuteAsync(
+            brokerPath, req, ct, lifecycle: _brokerLifecycle, runId: "sc4-qual").ConfigureAwait(false);
+
+        string effectiveStatus = outcome.Response?.Status ?? outcome.StatusCode;
+        string? effectiveErr = outcome.Response?.ErrorCode ?? (outcome.StatusCode == ServiceMutationOutcomeStatus.VerifiedDesiredState ? null : outcome.StatusCode);
+        bool opSucceeded = outcome.Launched &&
+            outcome.ExitVerified &&
+            (string.Equals(effectiveStatus, ServiceMutationOutcomeStatus.VerifiedDesiredState, StringComparison.Ordinal) ||
+             string.Equals(effectiveStatus, ServiceMutationOutcomeStatus.AlreadyInDesiredState, StringComparison.Ordinal));
+        if (outcome.Launched && !outcome.ExitVerified &&
+            (string.Equals(effectiveStatus, ServiceMutationOutcomeStatus.VerifiedDesiredState, StringComparison.Ordinal) ||
+             string.Equals(effectiveStatus, ServiceMutationOutcomeStatus.AlreadyInDesiredState, StringComparison.Ordinal)))
+        {
+            effectiveStatus = ServiceMutationOutcomeStatus.VerificationUnavailable;
+            effectiveErr = "BROKER_EXIT_UNVERIFIED";
+        }
+
+        int exitCode = opSucceeded ? 0 : 1;
+        return new ServiceQualificationExecutionResult(
+            SchemaVersion: SchemaVersion,
+            CapabilityId: capabilityId,
+            RequestedName: reqName,
+            CanonicalServiceName: targetName,
+            Operation: op,
+            QualificationMode: true,
+            Status: effectiveStatus,
+            Succeeded: opSucceeded,
+            ExitCode: exitCode,
+            ErrorCode: opSucceeded ? null : effectiveErr,
+            Message: outcome.Response?.Message ?? outcome.Message,
+            Preview: preview,
+            BrokerOutcome: outcome,
+            CapturedAtUtc: DateTimeOffset.UtcNow);
     }
     private static bool ContainsWildcardOrBulkSyntax(string s)
         => s.Contains('*') || s.Contains('?') || s.Contains(',') || s.Contains(';') || s.Contains('|') || s.Contains('&') || s.Contains(' ');

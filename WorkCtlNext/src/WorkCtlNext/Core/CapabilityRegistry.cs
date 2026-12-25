@@ -43,7 +43,8 @@ public sealed record CapabilityInvocationRequest(
     string? LocalAddress = null,
     string? ApprovalId = null,
     string? ApprovalToken = null,
-    string? ExpectedCurrentPriority = null);
+    string? ExpectedCurrentPriority = null,
+    bool QualifyDisposableService = false);
 
 public sealed record RegisteredCapability(
     string Id,

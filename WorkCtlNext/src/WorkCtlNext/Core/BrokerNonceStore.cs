@@ -23,6 +23,12 @@ public sealed record NonceConsumptionResult(
     string Detail,
     NonceStoreHealthState StoreHealth);
 
+public sealed record NonceStoreInitResult(
+    bool Succeeded,
+    string ReasonCode,
+    string Detail,
+    NonceStoreHealthState StoreHealth);
+
 public sealed record NonceStoreEntry(
     string NonceHashHex,
     string RequestId,
@@ -82,7 +88,66 @@ public sealed class BrokerNonceStore
 
     public string StorePath => _storePath;
     public bool RequiresProtectedStorage => _requireProtectedStorage;
+    public bool RequiresEstablishedStore => _requireEstablishedStore;
     public string MutexName => _mutexName;
+
+    /// <summary>
+    /// Explicit first-authorized initialization contract for protected nonce storage (OG-07).
+    /// Creates an empty valid JSON ledger ONLY when protected storage checks pass and no store exists yet.
+    /// Never overwrites an established store or clears an interrupted persistence artifact.
+    /// </summary>
+    public NonceStoreInitResult InitializeProtectedStore()
+    {
+        if (_requireProtectedStorage)
+        {
+            var check = _protectedStorageVerifier is not null
+                ? _protectedStorageVerifier(_storePath)
+                : VerifyProtectedStoragePath(_storePath);
+            if (!check.Protected)
+                return new NonceStoreInitResult(false, "NONCE_STORE_UNPROTECTED_STORAGE", check.Reason ?? "Nonce store is not in administrator-protected storage.", NonceStoreHealthState.UnprotectedStorage);
+        }
+
+        using var mutex = new Mutex(false, _mutexName);
+        bool acquired = false;
+        try
+        {
+            try { acquired = mutex.WaitOne(DefaultLockWaitTimeout); }
+            catch (AbandonedMutexException) { acquired = true; }
+
+            if (!acquired)
+                return new NonceStoreInitResult(false, "NONCE_STORE_LOCK_TIMEOUT", "Timed out acquiring cross-process nonce ledger lock.", NonceStoreHealthState.UnavailableStorage);
+
+            string tmpPath = _storePath + ".tmp";
+            if (File.Exists(tmpPath))
+                return new NonceStoreInitResult(false, "NONCE_STORE_INTERRUPTED_PERSISTENCE", "Interrupted temp file detected; refuse to overwrite.", NonceStoreHealthState.InterruptedPersistence);
+
+            if (File.Exists(_storePath))
+                return new NonceStoreInitResult(false, "NONCE_STORE_ALREADY_ESTABLISHED", "Established nonce store already exists; refusing to reinitialize.", InspectHealth());
+
+            string? dir = Path.GetDirectoryName(_storePath);
+            if (!string.IsNullOrWhiteSpace(dir)) Directory.CreateDirectory(dir);
+
+            byte[] emptyPayload = Encoding.UTF8.GetBytes("[]\n");
+            File.WriteAllBytes(tmpPath, emptyPayload);
+            File.Move(tmpPath, _storePath, overwrite: false);
+            return new NonceStoreInitResult(true, "NONCE_STORE_INITIALIZED", "Protected nonce store initialized atomically.", NonceStoreHealthState.ValidEmptyStore);
+        }
+        catch (UnauthorizedAccessException ex)
+        {
+            return new NonceStoreInitResult(false, "NONCE_STORE_ACCESS_DENIED", ApprovalTokenRedactor.RedactText(ex.Message), NonceStoreHealthState.AccessDenied);
+        }
+        catch (Exception ex)
+        {
+            return new NonceStoreInitResult(false, "NONCE_STORE_IO_ERROR", ApprovalTokenRedactor.RedactText(ex.Message), NonceStoreHealthState.UnavailableStorage);
+        }
+        finally
+        {
+            if (acquired)
+            {
+                try { mutex.ReleaseMutex(); } catch { /* ignore */ }
+            }
+        }
+    }
 
     public static string HashNonce(string nonce) =>
         Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(nonce))).ToLowerInvariant();
@@ -105,6 +170,8 @@ public sealed class BrokerNonceStore
 
             if (OperatingSystem.IsWindows())
             {
+                if (!BrokerDeploymentTrustHardening.AreAncestorDirectoriesProtectedPublic(dir))
+                    return (false, "One or more ancestor directories of the nonce store allow write/modify access to non-administrative identities.");
                 if (!BrokerDeploymentTrustHardening.IsTrustedAdminOwnerPublic(dir))
                     return (false, "Nonce store directory is not owned by Administrators, SYSTEM, or TrustedInstaller.");
                 if (BrokerDeploymentTrustHardening.IsPathWritableByNonAdminsPublic(dir))

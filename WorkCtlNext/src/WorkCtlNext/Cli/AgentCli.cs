@@ -186,7 +186,8 @@ public sealed class AgentCli
             LocalAddress: flags.LocalAddress,
             ApprovalId: flags.ApprovalId,
             ApprovalToken: flags.ApprovalToken,
-            ExpectedCurrentPriority: flags.ExpectedCurrentPriority);
+            ExpectedCurrentPriority: flags.ExpectedCurrentPriority,
+            QualifyDisposableService: flags.QualifyDisposableService);
 
         DispatchOutcome outcome = await _dispatcher.DispatchAsync(req, cancellationToken).ConfigureAwait(false);
         if (flags.ExplicitJson || flags.Pretty)
@@ -261,6 +262,7 @@ public sealed class AgentCli
         string? approvalId = null;
         string? approvalToken = null;
         string? expectedCurrentPriority = null;
+        bool qualifyDisposableService = false;
 
         for (int i = 0; i < rest.Length; i++)
         {
@@ -276,6 +278,9 @@ public sealed class AgentCli
                     break;
                 case "--dry-run":
                     dryRun = true;
+                    break;
+                case "--qualify-disposable-service":
+                    qualifyDisposableService = true;
                     break;
                 case "--force":
                     force = true;
@@ -471,7 +476,13 @@ public sealed class AgentCli
             return false;
         }
 
-        parsed = new ParsedFlags(projectId, category, tag, query, targetPath, workingDir, detailed, compact, pretty, verbose, includeEnvStatus, includeProjects, limit, pid, cursorPosition, shellName, port, protocol, stateFilter, intervalMs, explicitJson, confirmed, dryRun, force, expectedCreationTicks, priorityLevel, addressFamily, localAddress, approvalId, approvalToken, expectedCurrentPriority);
+        if (qualifyDisposableService && (!confirmed || dryRun))
+        {
+            error = "'--qualify-disposable-service' requires explicit '--execute' and cannot be combined with '--dry-run'.";
+            return false;
+        }
+
+        parsed = new ParsedFlags(projectId, category, tag, query, targetPath, workingDir, detailed, compact, pretty, verbose, includeEnvStatus, includeProjects, limit, pid, cursorPosition, shellName, port, protocol, stateFilter, intervalMs, explicitJson, confirmed, dryRun, force, expectedCreationTicks, priorityLevel, addressFamily, localAddress, approvalId, approvalToken, expectedCurrentPriority, qualifyDisposableService);
         return true;
     }
 
@@ -505,7 +516,7 @@ public sealed class AgentCli
             "svc.inspect" or "svc.dependencies"
                 => new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "--json", "--pretty", "--compact", "--verbose", "--query" },
             "svc.start" or "svc.stop" or "svc.restart"
-                => new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "--json", "--pretty", "--compact", "--verbose", "--query", "--dry-run", "--execute", "--confirm" },
+                => new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "--json", "--pretty", "--compact", "--verbose", "--query", "--dry-run", "--execute", "--confirm", "--qualify-disposable-service" },
             "elevate.status" or "elevate.doctor"
                 => new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "--json", "--pretty", "--compact", "--verbose" },
             "net.connections"
@@ -662,7 +673,8 @@ public sealed class AgentCli
         string? LocalAddress,
         string? ApprovalId,
         string? ApprovalToken,
-        string? ExpectedCurrentPriority);
+        string? ExpectedCurrentPriority,
+        bool QualifyDisposableService = false);
 
     private static string FormatHumanReadable(DispatchOutcome outcome)
     {

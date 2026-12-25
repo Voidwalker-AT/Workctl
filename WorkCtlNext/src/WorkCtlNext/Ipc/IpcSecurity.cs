@@ -420,4 +420,105 @@ public static class IpcSecurity
         }
     }
 
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool GetNamedPipeServerProcessId(nint Pipe, out uint ServerProcessId);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern bool QueryFullProcessImageNameW(nint hProcess, uint dwFlags, char[] lpExeName, ref uint lpdwSize);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool GetProcessTimes(nint hProcess, out long creation, out long exit, out long kernel, out long user);
+
+    /// <summary>
+    /// Verifies the connected broker NamedPipeServerStream peer on the client side BEFORE transmitting
+    /// any request bytes (OG-05): binds connected server PID, process creation time identity,
+    /// canonical executable path, and local connection.
+    /// </summary>
+    public static bool TryVerifyConnectedBrokerServer(
+        NamedPipeClientStream pipe,
+        int expectedBrokerPid,
+        long expectedBrokerCreationTicks,
+        string expectedBrokerExecutablePath,
+        string pipeName,
+        out WorkCtlNext.Core.BrokerServerIdentity? serverIdentity,
+        out string? failureReason)
+    {
+        serverIdentity = null;
+        failureReason = null;
+
+        if (!OperatingSystem.IsWindows())
+        {
+            failureReason = "Broker server IPC peer verification requires Windows.";
+            return false;
+        }
+        if (expectedBrokerPid <= 0 || expectedBrokerCreationTicks <= 0 || string.IsNullOrWhiteSpace(expectedBrokerExecutablePath))
+        {
+            failureReason = "Missing expected broker PID, creation timestamp, or executable path.";
+            return false;
+        }
+
+        nint pipeHandle = pipe.SafePipeHandle.DangerousGetHandle();
+        if (!GetNamedPipeServerProcessId(pipeHandle, out uint serverPidUint) || serverPidUint == 0)
+        {
+            failureReason = $"GetNamedPipeServerProcessId failed (Win32={Marshal.GetLastWin32Error()}).";
+            return false;
+        }
+
+        int actualPid = unchecked((int)serverPidUint);
+        if (actualPid != expectedBrokerPid)
+        {
+            failureReason = $"Connected pipe server PID mismatch (expected={expectedBrokerPid}, actual={actualPid}); refusing to transmit request.";
+            return false;
+        }
+
+        nint hProc = OpenProcess(0x1000u, false, serverPidUint);
+        if (hProc == nint.Zero)
+        {
+            failureReason = $"Failed to open connected broker process PID {actualPid} for identity verification (Win32={Marshal.GetLastWin32Error()}).";
+            return false;
+        }
+
+        try
+        {
+            if (!GetProcessTimes(hProc, out long ftCreate, out _, out _, out _))
+            {
+                failureReason = $"Failed to query connected broker process creation time (Win32={Marshal.GetLastWin32Error()}).";
+                return false;
+            }
+            long actualTicks = DateTime.FromFileTimeUtc(ftCreate).Ticks;
+            if (actualTicks != expectedBrokerCreationTicks)
+            {
+                failureReason = $"Connected broker process creation time mismatch (expected={expectedBrokerCreationTicks}, actual={actualTicks}; possible PID reuse).";
+                return false;
+            }
+
+            char[] buf = new char[1024];
+            uint len = (uint)buf.Length;
+            if (!QueryFullProcessImageNameW(hProc, 0, buf, ref len) || len == 0)
+            {
+                failureReason = $"Failed to query connected broker executable path (Win32={Marshal.GetLastWin32Error()}).";
+                return false;
+            }
+            string actualExe = Path.GetFullPath(new string(buf, 0, (int)len));
+            string expectedExe = Path.GetFullPath(expectedBrokerExecutablePath);
+            if (!string.Equals(actualExe, expectedExe, StringComparison.OrdinalIgnoreCase))
+            {
+                failureReason = $"Connected broker executable mismatch (expected='{expectedExe}', actual='{actualExe}').";
+                return false;
+            }
+
+            serverIdentity = new WorkCtlNext.Core.BrokerServerIdentity(
+                Pid: actualPid,
+                CreationTicks: actualTicks,
+                ExecutablePath: actualExe,
+                PipeName: pipeName,
+                LocalConnection: true);
+            return true;
+        }
+        finally
+        {
+            CloseHandle(hProc);
+        }
+    }
 }

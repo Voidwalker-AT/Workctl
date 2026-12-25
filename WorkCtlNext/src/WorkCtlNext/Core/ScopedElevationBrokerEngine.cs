@@ -12,6 +12,113 @@ namespace WorkCtlNext.Core;
 /// broker-authoritative confirmation prompts, shared start-stage preconditions on restart,
 /// fail-closed load-order group handling, and post-confirmation final TOCTOU revalidation.
 /// </summary>
+public sealed record QualificationExecutableVerificationResult(
+    bool Verified,
+    string ReasonCode,
+    string Detail,
+    string? CanonicalPath,
+    string? ObservedSha256);
+
+public interface IQualificationExecutableVerifier
+{
+    QualificationExecutableVerificationResult Verify(
+        string? rawServiceBinaryPath,
+        string approvedExecutablePath,
+        string? expectedSha256,
+        bool requireProtectedStorage);
+}
+
+public sealed class DefaultQualificationExecutableVerifier : IQualificationExecutableVerifier
+{
+    public static bool TryExtractExactExecutablePath(string? rawBinaryPath, out string? canonicalPath, out string? error)
+    {
+        canonicalPath = null;
+        error = null;
+        if (string.IsNullOrWhiteSpace(rawBinaryPath))
+        {
+            error = "Service binary path is empty.";
+            return false;
+        }
+        string trimmed = rawBinaryPath.Trim();
+        string extracted;
+        if (trimmed.StartsWith('"'))
+        {
+            int endQuote = trimmed.IndexOf('"', 1);
+            if (endQuote <= 1) { error = "Service binary path has unterminated quote."; return false; }
+            if (!string.IsNullOrEmpty(trimmed[(endQuote + 1)..].Trim()))
+            {
+                error = "Qualification service binary path must not include command-line arguments.";
+                return false;
+            }
+            extracted = trimmed[1..endQuote];
+        }
+        else
+        {
+            extracted = trimmed;
+        }
+        if (!Path.IsPathRooted(extracted)) { error = "Service binary path must be an absolute path."; return false; }
+        try { canonicalPath = Path.GetFullPath(extracted); return true; }
+        catch (Exception ex) { error = $"Invalid executable path syntax: {ex.Message}"; return false; }
+    }
+
+    public QualificationExecutableVerificationResult Verify(
+        string? rawServiceBinaryPath,
+        string approvedExecutablePath,
+        string? expectedSha256,
+        bool requireProtectedStorage)
+    {
+        if (!TryExtractExactExecutablePath(rawServiceBinaryPath, out string? canonical, out string? parseErr) || canonical is null)
+            return new(false, "QUALIFICATION_EXECUTABLE_PATH_INVALID", parseErr ?? "Invalid binary path.", null, null);
+
+        string approvedFull = Path.GetFullPath(approvedExecutablePath);
+        if (!string.Equals(canonical, approvedFull, StringComparison.OrdinalIgnoreCase))
+            return new(false, "QUALIFICATION_EXECUTABLE_LOCATION_MISMATCH",
+                $"Service executable '{canonical}' does not match exact approved qualification path '{approvedFull}'.", canonical, null);
+
+        if (!File.Exists(canonical))
+            return new(false, "QUALIFICATION_EXECUTABLE_MISSING",
+                $"Approved qualification executable '{canonical}' does not exist on disk.", canonical, null);
+
+        if (BrokerDeploymentTrustHardening.HasReparsePointInPathChainPublic(canonical))
+            return new(false, "QUALIFICATION_EXECUTABLE_REPARSE_DETECTED",
+                "Reparse point / symlink / junction detected in qualification executable path chain.", canonical, null);
+
+        if (requireProtectedStorage && OperatingSystem.IsWindows())
+        {
+            string? dir = Path.GetDirectoryName(canonical);
+            if (string.IsNullOrWhiteSpace(dir) ||
+                !BrokerDeploymentTrustHardening.AreAncestorDirectoriesProtectedPublic(dir) ||
+                !BrokerDeploymentTrustHardening.IsTrustedAdminOwnerPublic(canonical) ||
+                BrokerDeploymentTrustHardening.IsPathWritableByNonAdminsPublic(canonical) ||
+                !BrokerDeploymentTrustHardening.IsTrustedAdminOwnerPublic(dir) ||
+                BrokerDeploymentTrustHardening.IsPathWritableByNonAdminsPublic(dir))
+            {
+                return new(false, "QUALIFICATION_EXECUTABLE_UNPROTECTED",
+                    $"Qualification executable '{canonical}' is not in administrator-protected, non-admin-read-only storage.", canonical, null);
+            }
+        }
+
+        string observedSha;
+        try
+        {
+            using var fs = File.OpenRead(canonical);
+            observedSha = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(fs)).ToLowerInvariant();
+        }
+        catch (Exception ex)
+        {
+            return new(false, "QUALIFICATION_EXECUTABLE_HASH_UNAVAILABLE", $"Failed to compute SHA-256: {ex.Message}", canonical, null);
+        }
+
+        if (string.IsNullOrWhiteSpace(expectedSha256) || expectedSha256.Trim().Length != 64)
+            return new(false, "QUALIFICATION_EXECUTABLE_HASH_MISSING", "Expected 64-character hex SHA-256 content identity is required.", canonical, observedSha);
+
+        if (!string.Equals(observedSha, expectedSha256.Trim(), StringComparison.OrdinalIgnoreCase))
+            return new(false, "QUALIFICATION_EXECUTABLE_HASH_MISMATCH", $"Qualification executable SHA-256 mismatch (expected '{expectedSha256}', observed '{observedSha}').", canonical, observedSha);
+
+        return new(true, "QUALIFICATION_EXECUTABLE_VERIFIED", "Exact qualification executable path, protection, and SHA-256 content identity verified.", canonical, observedSha);
+    }
+}
+
 public sealed class ScopedElevationBrokerEngine
 {
     private static readonly Regex ValidServiceNameRegex = new(@"^[A-Za-z0-9_.\-$]{1,128}$", RegexOptions.Compiled);
@@ -26,6 +133,11 @@ public sealed class ScopedElevationBrokerEngine
     private readonly IReadOnlySet<string>? _explicitlyRegisteredDisposableServices;
     private readonly BrokerNonceStore? _persistentNonceStore;
     private readonly Func<int, long, (bool Alive, string? Error)>? _liveCallerVerifier;
+    private readonly bool _enforceExclusiveQualificationScope;
+    private readonly IQualificationExecutableVerifier _qualificationExecutableVerifier;
+    private readonly string _approvedQualificationExePath;
+    private readonly string? _pinnedQualificationExeSha256;
+    private readonly bool _requireProtectedQualificationExecutable;
     private readonly ConcurrentDictionary<string, DateTimeOffset> _usedNonces = new(StringComparer.Ordinal);
     private readonly List<ServiceAuditReceipt> _auditReceipts = [];
     private int _operationExecutedFlag;
@@ -40,7 +152,12 @@ public sealed class ScopedElevationBrokerEngine
         IReadOnlySet<string>? operatorProtectedServices = null,
         BrokerNonceStore? persistentNonceStore = null,
         Func<int, long, (bool Alive, string? Error)>? liveCallerVerifier = null,
-        IReadOnlySet<string>? explicitlyRegisteredDisposableServices = null)
+        IReadOnlySet<string>? explicitlyRegisteredDisposableServices = null,
+        bool enforceExclusiveQualificationScope = false,
+        IQualificationExecutableVerifier? qualificationExecutableVerifier = null,
+        string? approvedQualificationExePath = null,
+        string? pinnedQualificationExeSha256 = null,
+        bool requireProtectedQualificationExecutable = true)
     {
         _backend = backend;
         _confirmation = confirmation;
@@ -52,6 +169,13 @@ public sealed class ScopedElevationBrokerEngine
         _persistentNonceStore = persistentNonceStore;
         _liveCallerVerifier = liveCallerVerifier;
         _explicitlyRegisteredDisposableServices = explicitlyRegisteredDisposableServices;
+        _enforceExclusiveQualificationScope = enforceExclusiveQualificationScope;
+        _qualificationExecutableVerifier = qualificationExecutableVerifier ?? new DefaultQualificationExecutableVerifier();
+        _approvedQualificationExePath = string.IsNullOrWhiteSpace(approvedQualificationExePath)
+            ? BrokerProtocolConstants.ApprovedQualificationServiceExePath
+            : approvedQualificationExePath;
+        _pinnedQualificationExeSha256 = pinnedQualificationExeSha256;
+        _requireProtectedQualificationExecutable = requireProtectedQualificationExecutable;
     }
 
     public IReadOnlyList<ServiceAuditReceipt> AuditReceipts => _auditReceipts;
@@ -98,6 +222,17 @@ public sealed class ScopedElevationBrokerEngine
 
         if (string.IsNullOrWhiteSpace(request.CanonicalServiceName) || !ValidServiceNameRegex.IsMatch(request.CanonicalServiceName))
             return Reject(request, "INVALID_SERVICE_NAME", "Service name failed strict canonical syntax validation.", sw, now);
+
+        if (_enforceExclusiveQualificationScope)
+        {
+            if (!request.QualificationMode ||
+                !string.Equals(request.CanonicalServiceName, BrokerProtocolConstants.QualificationServiceName, StringComparison.OrdinalIgnoreCase))
+            {
+                return Reject(request, "QUALIFICATION_SCOPE_VIOLATION",
+                    $"Exclusive broker qualification scope permits only '{BrokerProtocolConstants.QualificationServiceName}' with QualificationMode=true; rejected '{request.CanonicalServiceName}' (QualificationMode={request.QualificationMode}).",
+                    sw, now);
+            }
+        }
 
         if (request.ExpiresAtUtc <= now)
             return Reject(request, "REQUEST_EXPIRED", $"Request expired at {request.ExpiresAtUtc:O}.", sw, now);
@@ -305,18 +440,11 @@ public sealed class ScopedElevationBrokerEngine
             !string.Equals(live.ConfigFingerprint, request.ExpectedConfigFingerprint, StringComparison.OrdinalIgnoreCase))
             return Reject(request, "SERVICE_CONFIG_FINGERPRINT_CHANGED", "Service configuration fingerprint drifted from authorized snapshot.", sw, now, preState: live.CurrentState);
 
-        // GATE-03 / Sec 4 & 7: Exclusive verified disposable-service enforcement in QualificationMode
-        if (request.QualificationMode)
+        // OG-03 / OG-04: Exact verified disposable-service identity enforcement (zero substring matching).
+        if (_enforceExclusiveQualificationScope || request.QualificationMode)
         {
-            bool nameOk = string.Equals(live.CanonicalServiceName, BrokerProtocolConstants.QualificationServiceName, StringComparison.OrdinalIgnoreCase);
-            bool ownProcOk = string.Equals(live.ServiceType, "OWN_PROCESS", StringComparison.OrdinalIgnoreCase) || string.Equals(live.ServiceType, "WIN32_OWN_PROCESS", StringComparison.OrdinalIgnoreCase) || string.Equals(live.ServiceType, "Win32OwnProcess", StringComparison.OrdinalIgnoreCase);
-            bool exeOk = !string.IsNullOrWhiteSpace(live.BinaryPath) &&
-                         live.BinaryPath.Contains(BrokerProtocolConstants.QualificationServiceExeName, StringComparison.OrdinalIgnoreCase) &&
-                         !live.BinaryPath.Contains("svchost.exe", StringComparison.OrdinalIgnoreCase);
-            if (!nameOk || !ownProcOk || !exeOk)
-                return Reject(request, "QUALIFICATION_SCOPE_VIOLATION",
-                    $"Restricted qualification mode permits only verified standalone '{BrokerProtocolConstants.QualificationServiceName}' ({BrokerProtocolConstants.QualificationServiceExeName}); rejected '{live.CanonicalServiceName}' (type={live.ServiceType}, bin={live.BinaryPath ?? "UNKNOWN"}).",
-                    sw, now, preState: live.CurrentState);
+            BrokerResponse? qualErr = ValidateVerifiedDisposableServiceIdentity(request, live, sw, now);
+            if (qualErr is not null) return qualErr;
         }
 
         // GATE-03: Authoritative launch-protection status & conservative shared-host rejection wired in production
@@ -366,6 +494,79 @@ public sealed class ScopedElevationBrokerEngine
         return null;
     }
 
+    private BrokerResponse? ValidateVerifiedDisposableServiceIdentity(
+        BrokerRequest request,
+        Win32ElevationAndServiceInterop.RawExtendedServiceRecord live,
+        Stopwatch sw,
+        DateTimeOffset now)
+    {
+        if (!string.Equals(live.CanonicalServiceName, BrokerProtocolConstants.QualificationServiceName, StringComparison.OrdinalIgnoreCase))
+            return Reject(request, "QUALIFICATION_SCOPE_VIOLATION",
+                $"Restricted qualification permits only canonical service '{BrokerProtocolConstants.QualificationServiceName}'; observed '{live.CanonicalServiceName}'.",
+                sw, now, preState: live.CurrentState);
+
+        if (string.IsNullOrWhiteSpace(live.BinaryPath) ||
+            string.IsNullOrWhiteSpace(live.ServiceAccount) ||
+            string.IsNullOrWhiteSpace(live.StartupType) ||
+            string.IsNullOrWhiteSpace(live.ServiceType) ||
+            string.IsNullOrWhiteSpace(live.LaunchProtectionStatus) ||
+            string.IsNullOrWhiteSpace(live.ConfigFingerprint))
+        {
+            return Reject(request, "MISSING_REQUIRED_SERVICE_METADATA",
+                "Required live service metadata (BinaryPath, ServiceAccount, StartupType, ServiceType, LaunchProtectionStatus, ConfigFingerprint) is incomplete; failing closed.",
+                sw, now, preState: live.CurrentState);
+        }
+
+        bool ownProcOk = string.Equals(live.ServiceType, "OWN_PROCESS", StringComparison.OrdinalIgnoreCase) ||
+                         string.Equals(live.ServiceType, "WIN32_OWN_PROCESS", StringComparison.OrdinalIgnoreCase) ||
+                         string.Equals(live.ServiceType, "Win32OwnProcess", StringComparison.OrdinalIgnoreCase);
+        if (!ownProcOk)
+            return Reject(request, "QUALIFICATION_SERVICE_TYPE_INVALID",
+                $"Qualification service must be standalone WIN32_OWN_PROCESS; observed '{live.ServiceType}'.",
+                sw, now, preState: live.CurrentState);
+
+        if (!string.Equals(live.ServiceAccount, BrokerProtocolConstants.ApprovedQualificationServiceAccount, StringComparison.OrdinalIgnoreCase))
+            return Reject(request, "QUALIFICATION_SERVICE_ACCOUNT_INVALID",
+                $"Qualification service must run under least-privileged account '{BrokerProtocolConstants.ApprovedQualificationServiceAccount}'; observed '{live.ServiceAccount}'.",
+                sw, now, preState: live.CurrentState);
+
+        if (!string.Equals(live.StartupType, BrokerProtocolConstants.ApprovedQualificationStartupType, StringComparison.OrdinalIgnoreCase))
+            return Reject(request, "QUALIFICATION_SERVICE_STARTUP_INVALID",
+                $"Qualification service must have '{BrokerProtocolConstants.ApprovedQualificationStartupType}' startup configuration; observed '{live.StartupType}'.",
+                sw, now, preState: live.CurrentState);
+
+        if (!string.Equals(live.LaunchProtectionStatus, BrokerProtocolConstants.ApprovedQualificationLaunchProtection, StringComparison.OrdinalIgnoreCase))
+            return Reject(request, "QUALIFICATION_LAUNCH_PROTECTION_INVALID",
+                $"Qualification service must have LaunchProtectionStatus='{BrokerProtocolConstants.ApprovedQualificationLaunchProtection}'; observed '{live.LaunchProtectionStatus}'.",
+                sw, now, preState: live.CurrentState);
+
+        if (live.Dependencies.Count > 0)
+            return Reject(request, "QUALIFICATION_DEPENDENCIES_NOT_EMPTY",
+                $"Qualification service must declare zero dependencies; observed {live.Dependencies.Count}.",
+                sw, now, preState: live.CurrentState);
+
+        string? expectedSha = _pinnedQualificationExeSha256 ?? request.ExpectedExecutableSha256;
+        QualificationExecutableVerificationResult exeCheck = _qualificationExecutableVerifier.Verify(
+            live.BinaryPath, _approvedQualificationExePath, expectedSha, _requireProtectedQualificationExecutable);
+        if (!exeCheck.Verified)
+            return Reject(request, exeCheck.ReasonCode, exeCheck.Detail, sw, now, preState: live.CurrentState);
+
+        if (!string.IsNullOrWhiteSpace(request.ExpectedExecutableSha256) &&
+            !string.Equals(exeCheck.ObservedSha256, request.ExpectedExecutableSha256.Trim(), StringComparison.OrdinalIgnoreCase))
+            return Reject(request, "QUALIFICATION_EXECUTABLE_HASH_MISMATCH",
+                "Observed qualification executable SHA-256 does not match request expected executable SHA-256.",
+                sw, now, preState: live.CurrentState);
+
+        string recomputedFp = Win32ElevationAndServiceInterop.ComputeServiceConfigFingerprint(
+            live.CanonicalServiceName, live.BinaryPath, live.ServiceAccount, live.StartupType, live.ServiceType, live.LaunchProtectionStatus, live.Dependencies);
+        if (!string.Equals(recomputedFp, live.ConfigFingerprint, StringComparison.OrdinalIgnoreCase))
+            return Reject(request, "SERVICE_CONFIG_FINGERPRINT_MISMATCH",
+                "Authoritative recomputed service configuration fingerprint does not match live snapshot.",
+                sw, now, preState: live.CurrentState);
+
+        return null;
+    }
+
     private string? ValidatePostStopBeforeRestartStart(BrokerRequest request, string serviceName, DateTimeOffset now)
     {
         if (request.ExpiresAtUtc <= now)
@@ -386,6 +587,13 @@ public sealed class ScopedElevationBrokerEngine
             !string.IsNullOrWhiteSpace(s.ConfigFingerprint) &&
             !string.Equals(s.ConfigFingerprint, request.ExpectedConfigFingerprint, StringComparison.OrdinalIgnoreCase))
             return "Service configuration fingerprint changed after stop before restart start.";
+        if (_enforceExclusiveQualificationScope || request.QualificationMode)
+        {
+            var dummySw = Stopwatch.StartNew();
+            BrokerResponse? qualReval = ValidateVerifiedDisposableServiceIdentity(request, s, dummySw, now);
+            if (qualReval is not null)
+                return $"Post-stop disposable service identity revalidation failed ({qualReval.ErrorCode}): {qualReval.Message}";
+        }
         ServiceProtectionDecision pol = ServiceProtectionPolicy.Evaluate(
             s, _operatorProtectedServices, launchProtectionStatus: s.LaunchProtectionStatus, rejectSharedHostProcess: true, explicitlyRegisteredDisposableServices: _explicitlyRegisteredDisposableServices);
         if (!pol.Allowed)

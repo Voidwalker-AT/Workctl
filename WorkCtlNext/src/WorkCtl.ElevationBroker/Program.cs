@@ -6,28 +6,25 @@ using WorkCtlNext.Providers;
 
 namespace WorkCtl.ElevationBroker;
 
-/// <summary>
-/// Minimal, single-operation SC.4 / SC.4.1 / Operator-Gate scoped elevation broker.
-/// - Executes at most one explicitly authorized typed service operation per launch, then exits.
-/// - Enforces strict protected deployment trust, protected ProgramData nonce storage,
-///   verified client identity binding, and trusted Win32 elevated confirmation (fail-closed by default).
-/// - Also supports a strictly non-elevated --controlled-test-pipe mode (refuses to run if elevated)
-///   against an isolated in-memory mock service backend for real process-boundary IPC qualification.
-/// </summary>
 public static class Program
 {
     public static async Task<int> Main(string[] args)
     {
         if (args.Contains("--version", StringComparer.OrdinalIgnoreCase))
         {
-            Console.WriteLine("WorkCtl.ElevationBroker 1.0.0-sc4-opgate (single-operation scoped broker)");
+            Console.WriteLine("WorkCtl.ElevationBroker 1.0.0-sc4-oppath (single-operation scoped broker)");
             return 0;
         }
 
         if (args.Contains("--self-check", StringComparer.OrdinalIgnoreCase))
         {
             var tok = Win32ElevationAndServiceInterop.InspectCurrentTokenReadOnly();
-            var trust = BrokerDeploymentTrustHardening.AssessBrokerDeploymentStrict(Environment.ProcessPath);
+            var trust = BrokerDeploymentTrustHardening.AssessBrokerDeploymentStrict(
+                Environment.ProcessPath,
+                operatorQualificationComplete: false,
+                restrictedQualificationRequested: true);
+            string protectedNoncePath = BrokerNonceStore.GetProtectedProductionStorePath();
+            var nonceHealth = new BrokerNonceStore(protectedNoncePath, requireProtectedStorage: true, requireEstablishedStore: true).InspectHealth();
             Console.WriteLine(JsonSerializer.Serialize(new
             {
                 broker = "WorkCtl.ElevationBroker",
@@ -39,13 +36,44 @@ public static class Program
                 trustState = trust.TrustTier,
                 trustStatus = trust.StatusCode,
                 canonicalSha256 = trust.CanonicalExecutableSha256,
+                protectedDeploymentMetadataVerified = trust.ProtectedDeploymentMetadataVerified,
+                restrictedQualificationEligible = trust.RestrictedQualificationEligible,
+                restrictedQualificationAuthorized = trust.RestrictedQualificationAuthorized,
+                liveQualificationCompleted = trust.LiveQualificationCompleted,
+                generalProductionExecutionAuthorized = trust.GeneralProductionExecutionAuthorized,
                 realElevationAllowed = trust.IsTrustedForRealElevation,
-                protectedNonceStorePath = BrokerNonceStore.GetProtectedProductionStorePath(),
+                protectedNonceStorePath = protectedNoncePath,
+                protectedNonceStoreHealth = nonceHealth.ToString(),
                 qualificationServiceName = BrokerProtocolConstants.QualificationServiceName,
-                qualificationServiceExe = BrokerProtocolConstants.QualificationServiceExeName,
+                approvedQualificationServiceExePath = BrokerProtocolConstants.ApprovedQualificationServiceExePath,
+                approvedQualificationServiceAccount = BrokerProtocolConstants.ApprovedQualificationServiceAccount,
                 allowedCapabilities = BrokerProtocolConstants.AllowedCapabilities
             }));
             return 0;
+        }
+
+        if (args.Contains("--init-nonce-store", StringComparer.OrdinalIgnoreCase))
+        {
+            var tok = Win32ElevationAndServiceInterop.InspectCurrentTokenReadOnly();
+            if (!tok.IsElevated || tok.VerifiedIsElevated != true)
+            {
+                Console.Error.WriteLine("NONCE_STORE_INIT_REQUIRES_ELEVATION: --init-nonce-store must be executed by an administrator.");
+                return 3;
+            }
+            BrokerTrustAssessment deployment = BrokerDeploymentTrustHardening.AssessBrokerDeploymentStrict(
+                Environment.ProcessPath,
+                operatorQualificationComplete: false,
+                restrictedQualificationRequested: true);
+            if (!deployment.ProtectedDeploymentMetadataVerified || !deployment.RestrictedQualificationEligible)
+            {
+                Console.Error.WriteLine($"{ServiceMutationOutcomeStatus.BrokerRealElevationBlocked}: {deployment.UntrustedLocationReason ?? "Protected broker deployment required before initializing nonce store."}");
+                return 3;
+            }
+            string protectedNoncePath = BrokerNonceStore.GetProtectedProductionStorePath();
+            var store = new BrokerNonceStore(protectedNoncePath, requireProtectedStorage: true, requireEstablishedStore: false);
+            NonceStoreInitResult initRes = store.InitializeProtectedStore();
+            Console.WriteLine(JsonSerializer.Serialize(initRes));
+            return initRes.Succeeded ? 0 : 8;
         }
 
         string? controlledPipe = GetArgValue(args, "--controlled-test-pipe");
@@ -53,20 +81,27 @@ public static class Program
             return await RunControlledNonElevatedTestSliceAsync(args, controlledPipe).ConfigureAwait(false);
 
         string? pipeName = GetArgValue(args, "--pipe");
-        if (string.IsNullOrWhiteSpace(pipeName) || !pipeName.StartsWith("workctl_sc4_broker_", StringComparison.Ordinal))
-        {
-            Console.Error.WriteLine("BROKER_INVALID_INVOCATION: Expected '--pipe workctl_sc4_broker_<id>' or '--self-check'.");
-            return 2;
-        }
-
         bool qualificationMode = args.Contains("--qualification-mode", StringComparer.OrdinalIgnoreCase);
         bool interactiveConfirm = args.Contains("--interactive-confirm", StringComparer.OrdinalIgnoreCase);
 
-        // SC41-01 / GATE-06: Strict protected deployment assessment before opening any elevated IPC channel.
-        BrokerTrustAssessment deployment = BrokerDeploymentTrustHardening.AssessBrokerDeploymentStrict(Environment.ProcessPath);
-        if (!deployment.IsTrustedForRealElevation)
+        if (string.IsNullOrWhiteSpace(pipeName) ||
+            !pipeName.StartsWith("workctl_sc4_broker_", StringComparison.Ordinal) ||
+            !qualificationMode ||
+            !interactiveConfirm)
         {
-            Console.Error.WriteLine($"{ServiceMutationOutcomeStatus.BrokerRealElevationBlocked}: {deployment.UntrustedLocationReason ?? "Protected deployment required."}");
+            Console.Error.WriteLine("BROKER_INVALID_INVOCATION: Production broker requires '--pipe workctl_sc4_broker_<id> --qualification-mode --interactive-confirm'.");
+            return 2;
+        }
+
+        BrokerTrustAssessment prodDeployment = BrokerDeploymentTrustHardening.AssessBrokerDeploymentStrict(
+            Environment.ProcessPath,
+            operatorQualificationComplete: false,
+            restrictedQualificationRequested: true);
+        if (!prodDeployment.ProtectedDeploymentMetadataVerified ||
+            !prodDeployment.RestrictedQualificationEligible ||
+            !prodDeployment.RestrictedQualificationAuthorized)
+        {
+            Console.Error.WriteLine($"{ServiceMutationOutcomeStatus.BrokerRealElevationBlocked}: {prodDeployment.UntrustedLocationReason ?? "Protected broker deployment metadata verification required."}");
             return 3;
         }
 
@@ -75,7 +110,6 @@ public static class Program
         using NamedPipeServerStream pipe = BrokerIpcFraming.CreateSingleUseBrokerPipe(pipeName);
         await pipe.WaitForConnectionAsync(cts.Token).ConfigureAwait(false);
 
-        // SC41-02: Verify connected client PID, creation ticks, SID, session, and integrity level.
         string? failReason = null;
         if (!OperatingSystem.IsWindows() || !IpcSecurity.TryVerifyBrokerClient(pipe, out BrokerClientIdentity? clientId, out failReason) || clientId is null)
         {
@@ -97,44 +131,9 @@ public static class Program
             return 6;
         }
 
-        if (qualificationMode &&
-            (!req.QualificationMode || !string.Equals(req.CanonicalServiceName, BrokerProtocolConstants.QualificationServiceName, StringComparison.OrdinalIgnoreCase)))
-        {
-            var denied = new BrokerResponse(
-                ProtocolVersion: BrokerProtocolConstants.ProtocolVersion,
-                RequestId: req.RequestId,
-                Status: ServiceMutationOutcomeStatus.BrokerRealElevationBlocked,
-                Authorized: false,
-                ElevatedSideConfirmed: false,
-                CapabilityId: req.CapabilityId,
-                CanonicalServiceName: req.CanonicalServiceName,
-                PreActionState: null,
-                NativeResult: "QUALIFICATION_SCOPE_VIOLATION",
-                PostActionState: null,
-                VerificationStatus: "NOT_EXECUTED",
-                CancellationStatus: "NONE",
-                PartialRestartFailed: false,
-                StopStep: null,
-                StartStep: null,
-                DurationMs: 0,
-                Win32Error: 0,
-                ServiceSpecificError: 0,
-                ErrorCode: "QUALIFICATION_SCOPE_VIOLATION",
-                Message: $"Qualification mode strictly permits '{BrokerProtocolConstants.QualificationServiceName}' only.",
-                CompletedAtUtc: DateTimeOffset.UtcNow);
-            await BrokerIpcFraming.WriteFramedMessageAsync(pipe, JsonSerializer.SerializeToUtf8Bytes(denied), cts.Token).ConfigureAwait(false);
-            return 7;
-        }
-
-        // GATE-05: Protected ProgramData nonce store with strict owner/ACL/reparse enforcement.
-        string protectedNoncePath = BrokerNonceStore.GetProtectedProductionStorePath();
-        var nonceStore = new BrokerNonceStore(protectedNoncePath, requireProtectedStorage: true);
-
-        // GATE-02: Fail-closed by default; interactive Win32 elevated confirmation only when explicitly requested.
-        IElevatedConfirmationProvider confirmProvider = interactiveConfirm
-            ? new Win32TrustedElevatedConfirmationProvider()
-            : new FailClosedDenyingConfirmationProvider();
-
+        string prodNoncePath = BrokerNonceStore.GetProtectedProductionStorePath();
+        var nonceStore = new BrokerNonceStore(prodNoncePath, requireProtectedStorage: true, requireEstablishedStore: true);
+        IElevatedConfirmationProvider confirmProvider = new Win32TrustedElevatedConfirmationProvider();
         var engine = new ScopedElevationBrokerEngine(
             new Win32NativeServiceControlBackend(),
             confirmProvider,
@@ -146,7 +145,10 @@ public static class Program
             {
                 bool ok = IpcSecurity.TryVerifyLiveProcessIdentity(pid, ticks, out string? err);
                 return (ok, err);
-            });
+            },
+            enforceExclusiveQualificationScope: true,
+            approvedQualificationExePath: BrokerProtocolConstants.ApprovedQualificationServiceExePath,
+            requireProtectedQualificationExecutable: true);
 
         BrokerResponse resp = await engine.ExecuteSingleOperationAsync(req, cts.Token, verifiedClient: clientId).ConfigureAwait(false);
         byte[] respBytes = JsonSerializer.SerializeToUtf8Bytes(resp);
@@ -156,7 +158,6 @@ public static class Program
 
     private static async Task<int> RunControlledNonElevatedTestSliceAsync(string[] args, string pipeName)
     {
-        // HARD SAFETY GUARD: Controlled non-elevated test mode MUST NEVER execute in an elevated token.
         var tok = Win32ElevationAndServiceInterop.InspectCurrentTokenReadOnly();
         if (tok.IsElevated || tok.VerifiedIsElevated == true)
         {
@@ -174,15 +175,21 @@ public static class Program
             return 42;
 
         string confirmMode = GetArgValue(args, "--controlled-confirm") ?? "deny";
+        int confirmDelayMs = int.TryParse(GetArgValue(args, "--controlled-confirm-delay-ms"), out int cdm) ? Math.Clamp(cdm, 0, 15000) : 0;
         string nonceStorePath = GetArgValue(args, "--controlled-nonce-store")
             ?? Path.Combine(Path.GetTempPath(), $"workctl_ctrl_nonce_{Guid.NewGuid():N}.json");
+        bool requireEstablishedNonce = args.Contains("--controlled-require-established-nonce-store", StringComparer.OrdinalIgnoreCase);
         string mockServiceName = GetArgValue(args, "--controlled-mock-service") ?? BrokerProtocolConstants.QualificationServiceName;
         string mockInitialState = GetArgValue(args, "--controlled-mock-state") ?? "Running";
         string mockBinary = GetArgValue(args, "--controlled-mock-binary")
-            ?? $@"C:\Program Files\WorkCtl\Qualification\{BrokerProtocolConstants.QualificationServiceExeName}";
-        string mockAccount = GetArgValue(args, "--controlled-mock-account") ?? "NT AUTHORITY\\LocalService";
-        string mockLaunchProtection = GetArgValue(args, "--controlled-mock-protected") ?? "NONE";
+            ?? BrokerProtocolConstants.ApprovedQualificationServiceExePath;
+        string approvedExePath = GetArgValue(args, "--controlled-approved-exe-path") ?? mockBinary;
+        string? pinnedExeSha = GetArgValue(args, "--controlled-expected-exe-sha256");
+        string mockAccount = GetArgValue(args, "--controlled-mock-account") ?? BrokerProtocolConstants.ApprovedQualificationServiceAccount;
+        string mockStartup = GetArgValue(args, "--controlled-mock-startup") ?? BrokerProtocolConstants.ApprovedQualificationStartupType;
+        string mockLaunchProtection = GetArgValue(args, "--controlled-mock-protected") ?? BrokerProtocolConstants.ApprovedQualificationLaunchProtection;
         bool mockSharedHost = args.Contains("--controlled-mock-shared-host", StringComparer.OrdinalIgnoreCase);
+        bool mockMissingMeta = args.Contains("--controlled-mock-missing-meta", StringComparer.OrdinalIgnoreCase);
         int hangAfterResponseMs = int.TryParse(GetArgValue(args, "--controlled-hang-ms"), out int hm) ? Math.Clamp(hm, 0, 15000) : 0;
 
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(20));
@@ -211,9 +218,9 @@ public static class Program
         }
 
         var mockBackend = new ControlledInMemoryServiceBackend(
-            mockServiceName, mockInitialState, mockBinary, mockAccount, mockLaunchProtection, mockSharedHost);
-        var nonceStore = new BrokerNonceStore(nonceStorePath, requireProtectedStorage: false);
-        var confirmProvider = new ControlledNonElevatedTestConfirmationProvider(confirmMode);
+            mockServiceName, mockInitialState, mockBinary, mockAccount, mockStartup, mockLaunchProtection, mockSharedHost, mockMissingMeta);
+        var nonceStore = new BrokerNonceStore(nonceStorePath, requireProtectedStorage: false, requireEstablishedStore: requireEstablishedNonce);
+        var confirmProvider = new ControlledNonElevatedTestConfirmationProvider(confirmMode, confirmDelayMs);
 
         var engine = new ScopedElevationBrokerEngine(
             mockBackend,
@@ -226,7 +233,11 @@ public static class Program
             {
                 bool ok = IpcSecurity.TryVerifyLiveProcessIdentity(pid, ticks, out string? err);
                 return (ok, err);
-            });
+            },
+            enforceExclusiveQualificationScope: true,
+            approvedQualificationExePath: approvedExePath,
+            pinnedQualificationExeSha256: pinnedExeSha,
+            requireProtectedQualificationExecutable: false);
 
         BrokerResponse resp = await engine.ExecuteSingleOperationAsync(req, cts.Token, verifiedClient: clientId).ConfigureAwait(false);
         await BrokerIpcFraming.WriteFramedMessageAsync(pipe, JsonSerializer.SerializeToUtf8Bytes(resp), cts.Token).ConfigureAwait(false);
@@ -254,23 +265,23 @@ public static class Program
         private string _state;
         private readonly string _binaryPath;
         private readonly string _account;
+        private readonly string _startup;
         private readonly string _launchProtection;
         private readonly bool _sharedHost;
+        private readonly bool _missingMeta;
 
         public ControlledInMemoryServiceBackend(
-            string serviceName,
-            string initialState,
-            string binaryPath,
-            string account,
-            string launchProtection,
-            bool sharedHost)
+            string serviceName, string initialState, string binaryPath, string account,
+            string startup, string launchProtection, bool sharedHost, bool missingMeta)
         {
             _serviceName = serviceName;
             _state = initialState;
             _binaryPath = binaryPath;
             _account = account;
+            _startup = startup;
             _launchProtection = launchProtection;
             _sharedHost = sharedHost;
+            _missingMeta = missingMeta;
         }
 
         public ServiceQueryResult InspectService(string canonicalServiceName)
@@ -281,14 +292,17 @@ public static class Program
             string svcType = _sharedHost ? "WIN32_SHARE_PROCESS" : "WIN32_OWN_PROCESS";
             uint rawSvcType = _sharedHost ? 0x20u : 0x10u;
             uint rawState = string.Equals(_state, "Running", StringComparison.OrdinalIgnoreCase) ? 4u : 1u;
-            string fp = Win32ElevationAndServiceInterop.ComputeServiceConfigFingerprint(
-                _serviceName, _binaryPath, _account, "Manual", svcType, _launchProtection, Array.Empty<string>());
+            string? account = _missingMeta ? null : _account;
+            string fp = _missingMeta
+                ? string.Empty
+                : Win32ElevationAndServiceInterop.ComputeServiceConfigFingerprint(
+                    _serviceName, _binaryPath, _account, _startup, svcType, _launchProtection, Array.Empty<string>());
             var rec = new Win32ElevationAndServiceInterop.RawExtendedServiceRecord(
                 CanonicalServiceName: _serviceName,
                 DisplayName: "Disposable Qualification Test Service (Mock)",
                 CurrentState: _state,
                 RawCurrentState: rawState,
-                StartupType: "Manual",
+                StartupType: _startup,
                 ServiceType: svcType,
                 RawServiceType: rawSvcType,
                 ProcessId: rawState == 4u ? 4242 : null,
@@ -304,7 +318,7 @@ public static class Program
                 ServiceFlags: 0,
                 RunsInSystemProcess: false,
                 BinaryPath: _binaryPath,
-                ServiceAccount: _account,
+                ServiceAccount: account,
                 LaunchProtectionStatus: _launchProtection,
                 ConfigFingerprint: fp);
             return new ServiceQueryResult(rec, false, false, null);

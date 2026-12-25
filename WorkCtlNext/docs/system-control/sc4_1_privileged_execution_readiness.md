@@ -41,3 +41,16 @@
 - **Closed Gaps (GATE-01..GATE-08):** Real NativeScopedBrokerLauncher (ShellExecuteExW(runas) + authenticated NamedPipeClientStream + BrokerIpcFraming), native Win32 Win32TrustedElevatedConfirmationProvider, live launch-protection & shared-host enforcement, standalone QualDisposableTestSvc (WIN32_OWN_PROCESS), protected %ProgramData%\WorkCtl\ElevationBroker\broker_nonces.json + strict JSON 
 ull/corruption rejection, atomic ACL rights + trusted admin SID allowlist + recursive dependency checks, immediate ownership registration + verified child exit, and complete service identity/config fingerprint drift checks.
 - **Boundary:** Ordinary privileged execution remains fail-closed (ProductionBlocked); live UAC, protected Program Files deployment, and protected ProgramData storage remain pending explicit operator-supervised qualification.
+
+---
+
+## Operator-Path Correction Addendum (`OG-01`?`OG-08`)
+
+- **`OG-01` (Orthogonal Trust States):** Separated `ProtectedDeploymentMetadataVerified`, `RestrictedQualificationEligible`, `RestrictedQualificationAuthorized`, `LiveQualificationCompleted`, and `GeneralProductionExecutionAuthorized`. Restricted qualification is reachable on verified protected deployments while general production execution remains strictly blocked (`IsTrustedForRealElevation = false`).
+- **`OG-02` (Production CLI Entry Point):** Added explicit `workctl-next svc start|stop|restart QualDisposableTestSvc --execute --qualify-disposable-service --json` routing through `AgentCli` -> `CapabilityDispatcher` -> `NativeServiceControlService` -> `NativeScopedBrokerLauncher` with strict exit-code propagation (`0` only on verified desired/already state AND `ExitVerified`).
+- **`OG-03` (Verified Disposable Executable Identity):** Replaced substring path checks with `DefaultQualificationExecutableVerifier` enforcing exact canonical path, zero arguments, zero reparse points, protected storage, SHA-256 content identity, `NT AUTHORITY\LocalService`, `Manual`, `WIN32_OWN_PROCESS`, `NONE` launch protection, `0` dependencies, and post-confirmation / post-stop drift revalidation.
+- **`OG-04` (Exclusive Broker Scope):** Enforced `enforceExclusiveQualificationScope: true` unconditionally in `WorkCtl.ElevationBroker`, requiring both `--qualification-mode` and `--interactive-confirm` on production `--pipe`.
+- **`OG-05` (Dual-Peer IPC Verification):** Added `IpcSecurity.TryVerifyConnectedBrokerServer` (`GetNamedPipeServerProcessId` + `GetProcessTimes` + `QueryFullProcessImageNameW`) before transmitting any request bytes, plus bounded connect/response deadlines and response field verification.
+- **`OG-06` (Bounded Confirmation & Process Lifecycle):** Replaced unbounded confirmation wait with thread-scoped `WM_CLOSE` watchdog (`min(ExpiresAtUtc - now, 45s)` + `CancellationToken`) and removed fabricated `DateTime.UtcNow.Ticks` fallback in native process spawning.
+- **`OG-07` (Established Nonce-Store Production Wiring):** Added `--init-nonce-store` / `BrokerNonceStore.InitializeProtectedStore()`, ancestor directory protection checks, and `requireEstablishedStore: true` in production `--pipe`.
+- **`OG-08` (Executable Runbook):** Updated `sc4_operator_elevation_qualification_plan.md` to match the exact production CLI, `--init-nonce-store`, service setup, negative controls, and teardown contract.

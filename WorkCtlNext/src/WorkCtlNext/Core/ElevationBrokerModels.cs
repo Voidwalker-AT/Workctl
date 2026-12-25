@@ -14,6 +14,10 @@ public static class BrokerProtocolConstants
     public static readonly string[] AllowedCapabilities = ["svc.start", "svc.stop", "svc.restart"];
     public const string QualificationServiceName = "QualDisposableTestSvc";
     public const string QualificationServiceExeName = "QualDisposableTestSvc.exe";
+    public const string ApprovedQualificationServiceExePath = @"C:\Program Files\WorkCtl\Qualification\QualDisposableTestSvc.exe";
+    public const string ApprovedQualificationServiceAccount = @"NT AUTHORITY\LocalService";
+    public const string ApprovedQualificationStartupType = "Manual";
+    public const string ApprovedQualificationLaunchProtection = "NONE";
 }
 
 public static class ServiceMutationOutcomeStatus
@@ -62,7 +66,8 @@ public sealed record BrokerRequest(
     string? ExpectedServiceAccount = null,
     string? ExpectedLaunchProtectionStatus = null,
     string? ExpectedConfigFingerprint = null,
-    bool QualificationMode = false);
+    bool QualificationMode = false,
+    string? ExpectedExecutableSha256 = null);
 
 public sealed record ServiceStepOutcome(
     string StepName,
@@ -114,7 +119,12 @@ public sealed record BrokerTrustAssessment(
     bool ReparsePointsAbsent = false,
     bool EnvironmentAndCwdSafe = false,
     string TrustTier = "REAL_EXECUTION_BLOCKED",
-    string? CanonicalExecutableSha256 = null);
+    string? CanonicalExecutableSha256 = null,
+    bool ProtectedDeploymentMetadataVerified = false,
+    bool RestrictedQualificationEligible = false,
+    bool RestrictedQualificationAuthorized = false,
+    bool LiveQualificationCompleted = false,
+    bool GeneralProductionExecutionAuthorized = false);
 
 public sealed record ElevationStatusReport(
     string SchemaVersion,
@@ -252,3 +262,26 @@ public sealed record AuthoritativeConfirmationPrompt(
     IReadOnlyList<string> IrreversibleEffects,
     string RequiredPrivilege,
     DateTimeOffset ExpiresAtUtc);
+
+public sealed record BrokerServerIdentity(
+    int Pid,
+    long CreationTicks,
+    string ExecutablePath,
+    string PipeName,
+    bool LocalConnection);
+
+public sealed record ServiceQualificationExecutionResult(
+    string SchemaVersion,
+    string CapabilityId,
+    string RequestedName,
+    string? CanonicalServiceName,
+    string Operation,
+    bool QualificationMode,
+    string Status,
+    bool Succeeded,
+    int ExitCode,
+    string? ErrorCode,
+    string Message,
+    ServiceMutationPreviewResult? Preview,
+    BrokerLaunchOutcome? BrokerOutcome,
+    DateTimeOffset CapturedAtUtc);
