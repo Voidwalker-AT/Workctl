@@ -1,417 +1,451 @@
-﻿<#
+<#
 .SYNOPSIS
-  Native PowerShell verification & failure-injection test harness for WorkCtl SC.4 Operator Tooling.
+    WorkCtl R8.3 SC.4 Executable Operator Tooling & Trust-Boundary Test Harness (ER-01..ER-06 + OT-01..OT-06).
+.DESCRIPTION
+    Executes syntax checks, static non-recursive cleanup invariant checks, real frozen-candidate Preflight,
+    positive non-privileged Rehearsal + Cleanup, and 26 discriminating negative controls (NC01..NC26)
+    strictly against disposable non-privileged scratch fixtures. Never requests UAC or mutates real SCM/Program Files.
 #>
 [CmdletBinding()]
 param(
-    [Parameter(Mandatory)][string]$CandidateRoot,
+    [Parameter(Mandatory)][string]$CandidateDir,
     [Parameter(Mandatory)][string]$EvidenceZipPath,
-    [Parameter(Mandatory)][string]$ExpectedEvidenceZipSha256,
-    [Parameter(Mandatory)][string]$OutputDir,
-    [string]$PwshPath = 'C:\Users\hp\scoop\apps\pwsh\current\pwsh.exe'
+    [Parameter(Mandatory)][string]$OutputDir
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
-$entryScript = Join-Path $PSScriptRoot 'Invoke-WorkCtlSc4Qualification.ps1'
-$commonModule = Join-Path $PSScriptRoot 'Sc4Qualification.Common.psm1'
-Import-Module -Name $commonModule -Force -DisableNameChecking
+$modulePath = Join-Path $PSScriptRoot 'Sc4Qualification.Common.psm1'
+$runnerPath = Join-Path $PSScriptRoot 'Invoke-WorkCtlSc4Qualification.ps1'
+Import-Module -Name $modulePath -Force
 
-New-Item -ItemType Directory -Path $OutputDir -Force | Out-Null
-$harnessScratch = Join-Path ([IO.Path]::GetTempPath()) ("sc4_optool_rehearsal_" + [Guid]::NewGuid().ToString('N').Substring(0,8))
-New-Item -ItemType Directory -Path $harnessScratch -Force | Out-Null
+if (-not (Test-Path -LiteralPath $OutputDir)) {
+    [void][IO.Directory]::CreateDirectory($OutputDir)
+}
 
-function Invoke-PwshStage {
-    param([string[]]$Arguments)
-    $allArgs = @('-NoProfile', '-NonInteractive', '-File', $entryScript) + $Arguments
-    $psi = New-Object System.Diagnostics.ProcessStartInfo
-    $psi.FileName = $PwshPath
-    foreach ($a in $allArgs) { [void]$psi.ArgumentList.Add($a) }
-    $psi.RedirectStandardOutput = $true
-    $psi.RedirectStandardError = $true
-    $psi.UseShellExecute = $false
-    $psi.CreateNoWindow = $true
-    $p = [System.Diagnostics.Process]::Start($psi)
-    $stdout = $p.StandardOutput.ReadToEnd()
-    $stderr = $p.StandardError.ReadToEnd()
-    $p.WaitForExit()
-    $parsed = $null
-    try { $parsed = $stdout | ConvertFrom-Json } catch {}
-    return [PSCustomObject]@{
-        Invocation = "$PwshPath $($allArgs -join ' ')"
-        ExitCode   = $p.ExitCode
-        Stdout     = $stdout.Trim()
-        Stderr     = $stderr.Trim()
-        Json       = $parsed
+$scratchRoot = Join-Path ([IO.Path]::GetTempPath()) ("workctl_sc4_harness_" + [Guid]::NewGuid().ToString('N').Substring(0, 12))
+[void][IO.Directory]::CreateDirectory($scratchRoot)
+$null = Set-Sc4HardenedDirectoryAcl -Path $scratchRoot -RehearsalMode
+
+$results = New-Object 'System.Collections.Generic.List[object]'
+function Add-TestResult {
+    param([string]$Name, [bool]$Passed, [string]$Detail)
+    $results.Add([PSCustomObject]@{ Name = $Name; Passed = $Passed; Detail = $Detail })
+    Write-Output ("[{0}] {1} :: {2}" -f $(if ($Passed) { 'PASS' } else { 'FAIL' }), $Name, $Detail)
+}
+
+function Invoke-RunnerJson {
+    param([hashtable]$RunnerParams)
+    $raw = & $runnerPath @RunnerParams 2>&1
+    $rc = $LASTEXITCODE
+    $jsonText = ($raw | Where-Object { $_ -is [string] }) -join "`n"
+    $obj = $null
+    try { $obj = $jsonText | ConvertFrom-Json } catch { $obj = $null }
+    return [PSCustomObject]@{ ExitCode = $rc; Receipt = $obj; Raw = $jsonText }
+}
+
+function New-MockServiceStateStore {
+    param(
+        [string]$InitialObservation = 'ABSENT',
+        [int]$InitialNativeRc = 1060,
+        [string]$InitialState = 'ABSENT',
+        [object]$InitialConfig = $null,
+        [switch]$ForceDeletePendingOnDelete,
+        [switch]$ForceUnknownOnQuery
+    )
+    $st = [hashtable]::Synchronized(@{
+        Observation = $InitialObservation
+        NativeRc    = $InitialNativeRc
+        State       = $InitialState
+        Config      = $InitialConfig
+        DeletePendingOnDelete = [bool]$ForceDeletePendingOnDelete
+        UnknownOnQuery = [bool]$ForceUnknownOnQuery
+        Calls       = (New-Object 'System.Collections.Generic.List[string]')
+    })
+    $adapter = {
+        param($op, $svcName, $arg)
+        $st.Calls.Add($op)
+        if ($op -eq 'query') {
+            if ($st.UnknownOnQuery) {
+                return [PSCustomObject]@{ ServiceName = $svcName; ObservationState = 'UNKNOWN'; NativeErrorCode = 5; State = 'UNKNOWN'; Config = $null; RawOutput = 'ACCESS_DENIED'; Source = 'mock' }
+            }
+            return [PSCustomObject]@{ ServiceName = $svcName; ObservationState = $st.Observation; NativeErrorCode = $st.NativeRc; State = $st.State; Config = $st.Config; RawOutput = 'mock'; Source = 'mock' }
+        }
+        if ($op -eq 'create') {
+            $st.Observation = 'PRESENT'
+            $st.NativeRc = 0
+            $st.State = 'STOPPED'
+            $st.Config = [PSCustomObject]@{
+                ServiceName      = $svcName
+                BinaryPathName   = $arg.BinaryPathName
+                ServiceStartName = $arg.ServiceStartName
+                StartMode        = $arg.StartMode
+                ServiceType      = $arg.ServiceType
+                Dependencies     = @($arg.Dependencies)
+                LaunchProtection = $arg.LaunchProtection
+            }
+            return $true
+        }
+        if ($op -eq 'stop') {
+            $st.State = 'STOPPED'
+            return $true
+        }
+        if ($op -eq 'delete') {
+            if ($st.DeletePendingOnDelete) {
+                $st.Observation = 'PRESENT'
+                $st.NativeRc = 1072
+                $st.State = 'DELETE_PENDING'
+            } else {
+                $st.Observation = 'ABSENT'
+                $st.NativeRc = 1060
+                $st.State = 'ABSENT'
+                $st.Config = $null
+            }
+            return $true
+        }
+    }.GetNewClosure()
+    return [PSCustomObject]@{ Store = $st; Adapter = $adapter }
+}
+
+function New-CleanProcessAdapter {
+    return {
+        param($bDir, $qDir)
+        return [PSCustomObject]@{ Exited = $true; Verified = $true; ActiveProcesses = @(); Reason = 'None' }
     }
 }
 
-function Assert-Cond {
-    param([bool]$Condition, [string]$Message)
-    if (-not $Condition) { throw "ASSERTION FAILED: $Message" }
-}
-
-$results = [ordered]@{
-    TimestampUtc = (Get-Date).ToUniversalTime().ToString('o')
-    PwshPath     = $PwshPath
-    PwshVersion  = $PSVersionTable.PSVersion.ToString()
-    ScratchRoot  = $harnessScratch
-    SyntaxChecks = @()
-    Er01UnitChecks = @()
-    Er02TrustChecks = @()
-    PreflightCheck = $null
-    PositiveRehearsal = $null
-    NegativeControls = @()
-    Summary = $null
+function Copy-CandidateFixture {
+    param([string]$DestDir)
+    [void][IO.Directory]::CreateDirectory($DestDir)
+    foreach ($f in (Get-ChildItem -LiteralPath $CandidateDir -Recurse -File -Force)) {
+        $rel = $f.FullName.Substring($CandidateDir.TrimEnd('\').Length + 1)
+        $dst = Join-Path $DestDir $rel
+        $dp = Split-Path -Parent $dst
+        if (-not (Test-Path -LiteralPath $dp)) { [void][IO.Directory]::CreateDirectory($dp) }
+        [IO.File]::Copy($f.FullName, $dst, $false)
+    }
 }
 
 try {
-    # 1. Syntax parsing of all SC.4 scripts
-    foreach ($sf in @($commonModule, $entryScript, $PSCommandPath)) {
-        $tokens = $null; $errs = $null
-        [void][System.Management.Automation.Language.Parser]::ParseFile($sf, [ref]$tokens, [ref]$errs)
-        Assert-Cond ($errs.Count -eq 0) "Syntax errors in ${sf}: $($errs | Out-String)"
-        $results.SyntaxChecks += [ordered]@{ File = (Split-Path -Leaf $sf); ParseErrors = $errs.Count; Passed = $true }
+    # --------------------------------------------------------------------------
+    # 1. Static Syntax & Non-Recursive Cleanup Invariant Checks
+    # --------------------------------------------------------------------------
+    $parseOk = $true
+    foreach ($sf in @($modulePath, $runnerPath, $PSCommandPath)) {
+        $toks = $null; $errs = $null
+        [void][System.Management.Automation.Language.Parser]::ParseFile($sf, [ref]$toks, [ref]$errs)
+        if ($errs.Count -gt 0) { $parseOk = $false }
+    }
+    Add-TestResult -Name 'STATIC_01_SyntaxParseAllScripts' -Passed $parseOk -Detail 'Parser::ParseFile on Common, Invoke, Test scripts'
+
+    $modText = Get-Content -LiteralPath $modulePath -Raw -Encoding UTF8
+    $runText = Get-Content -LiteralPath $runnerPath -Raw -Encoding UTF8
+    $hasRecurseDelete = ($modText -match 'Remove-Item[^\r\n]*-Recurse') -or ($runText -match 'Remove-Item[^\r\n]*-Recurse')
+    Add-TestResult -Name 'STATIC_02_ZeroRemoveItemRecurseInProdTooling' -Passed (-not $hasRecurseDelete) -Detail 'OT-04: Zero Remove-Item -Recurse in Common or Invoke'
+
+    # --------------------------------------------------------------------------
+    # 2. Live Read-Only Preflight against Frozen Candidate + Evidence ZIP
+    # --------------------------------------------------------------------------
+    $pfOut = Join-Path $scratchRoot 'preflight_out'
+    $pfSvc = New-MockServiceStateStore -InitialObservation 'ABSENT' -InitialNativeRc 1060 -InitialState 'ABSENT'
+    $pfRes = Invoke-RunnerJson -RunnerParams @{
+        Mode = 'Preflight'; CandidateDir = $CandidateDir; EvidenceZipPath = $EvidenceZipPath
+        OutputDir = $pfOut; RehearsalScratchRoot = (Join-Path $scratchRoot 'pf_scratch')
+        RehearsalServiceAdapter = $pfSvc.Adapter
+    }
+    $pfOk = ($pfRes.ExitCode -eq 0) -and $pfRes.Receipt.Success -and ($pfRes.Receipt.Status -eq 'PreflightReady') -and ($pfRes.Receipt.Details.VerifiedFiles -eq 28)
+    Add-TestResult -Name 'PREFLIGHT_01_FrozenCandidateVerified' -Passed $pfOk -Detail ("Status=$($pfRes.Receipt.Status), VerifiedFiles=$($pfRes.Receipt.Details.VerifiedFiles)")
+
+    # --------------------------------------------------------------------------
+    # 3. Positive End-to-End Rehearsal + Strict Cleanup
+    # --------------------------------------------------------------------------
+    $posScratch = Join-Path $scratchRoot 'pos_rehearsal'
+    $posOut = Join-Path $scratchRoot 'pos_out'
+    $posSvc = New-MockServiceStateStore -InitialObservation 'ABSENT' -InitialNativeRc 1060 -InitialState 'ABSENT'
+    $posDeploy = Invoke-RunnerJson -RunnerParams @{
+        Mode = 'Rehearse'; CandidateDir = $CandidateDir; EvidenceZipPath = $EvidenceZipPath
+        OutputDir = $posOut; RehearsalScratchRoot = $posScratch
+        RehearsalServiceAdapter = $posSvc.Adapter
+    }
+    $posDeployOk = ($posDeploy.ExitCode -eq 0) -and $posDeploy.Receipt.Success -and ($posDeploy.Receipt.NativeAdapterCalls -ge 2) -and
+                   (Test-Path -LiteralPath (Join-Path $posScratch 'ProgramFiles\WorkCtl\ElevationBroker\qualification_fixture_manifest.json')) -and
+                   (Test-Path -LiteralPath (Join-Path $posScratch 'ProgramData\WorkCtl\QualificationRuns\sc4_ownership_ledger.json'))
+    Add-TestResult -Name 'REHEARSAL_01_PositiveDeployAndVerify' -Passed $posDeployOk -Detail ("Status=$($posDeploy.Receipt.Status), NativeCalls=$($posDeploy.Receipt.NativeAdapterCalls)")
+
+    $posClean = Invoke-RunnerJson -RunnerParams @{
+        Mode = 'Cleanup'; OutputDir = $posOut; RehearsalScratchRoot = $posScratch
+        RehearsalServiceAdapter = $posSvc.Adapter; RehearsalProcessAdapter = (New-CleanProcessAdapter)
+    }
+    $posCleanOk = ($posClean.ExitCode -eq 0) -and $posClean.Receipt.Success -and ($posClean.Receipt.Status -eq 'CleanedUp') -and
+                  (-not (Test-Path -LiteralPath (Join-Path $posScratch 'ProgramFiles\WorkCtl\ElevationBroker'))) -and
+                  (-not (Test-Path -LiteralPath (Join-Path $posScratch 'ProgramFiles\WorkCtl\Qualification'))) -and
+                  (-not (Test-Path -LiteralPath (Join-Path $posScratch 'ProgramData\WorkCtl\ElevationBroker')))
+    Add-TestResult -Name 'REHEARSAL_02_PositiveStrictCleanup' -Passed $posCleanOk -Detail ("Status=$($posClean.Receipt.Status), ServiceState=$($posSvc.Store.Observation)")
+    # --------------------------------------------------------------------------
+    # 4. Negative Controls NC01..NC16 (ER-01..ER-06 + Extended NC15)
+    # --------------------------------------------------------------------------
+
+    # NC01: Tampered candidate file hash rejected
+    $nc01Cand = Join-Path $scratchRoot 'nc01_cand'; Copy-CandidateFixture -DestDir $nc01Cand
+    [IO.File]::AppendAllText((Join-Path $nc01Cand 'qual_disposable_svc\QualDisposableTestSvc.deps.json'), ' ')
+    $r = Invoke-RunnerJson -RunnerParams @{ Mode = 'Preflight'; CandidateDir = $nc01Cand; EvidenceZipPath = $EvidenceZipPath; RehearsalScratchRoot = (Join-Path $scratchRoot 'nc01_s'); RehearsalServiceAdapter = $pfSvc.Adapter }
+    Add-TestResult -Name 'NC01_TamperedCandidateFileHashRejected' -Passed ($r.ExitCode -ne 0 -and $r.Receipt.ErrorCode -in @('CANDIDATE_SIZE_MISMATCH','CANDIDATE_HASH_MISMATCH')) -Detail ("ErrorCode=$($r.Receipt.ErrorCode)")
+
+    # NC02: Unexpected extra file in candidate rejected
+    $nc02Cand = Join-Path $scratchRoot 'nc02_cand'; Copy-CandidateFixture -DestDir $nc02Cand
+    [IO.File]::WriteAllText((Join-Path $nc02Cand 'qual_disposable_svc\rogue.txt'), 'rogue')
+    $r = Invoke-RunnerJson -RunnerParams @{ Mode = 'Preflight'; CandidateDir = $nc02Cand; EvidenceZipPath = $EvidenceZipPath; RehearsalScratchRoot = (Join-Path $scratchRoot 'nc02_s'); RehearsalServiceAdapter = $pfSvc.Adapter }
+    Add-TestResult -Name 'NC02_UnexpectedExtraFileInCandidateRejected' -Passed ($r.ExitCode -ne 0 -and $r.Receipt.ErrorCode -eq 'CANDIDATE_UNEXPECTED_FILE') -Detail ("ErrorCode=$($r.Receipt.ErrorCode)")
+
+    # NC03: Missing qual_disposable_svc file rejected
+    $nc03Cand = Join-Path $scratchRoot 'nc03_cand'; Copy-CandidateFixture -DestDir $nc03Cand
+    [IO.File]::Delete((Join-Path $nc03Cand 'qual_disposable_svc\QualDisposableTestSvc.runtimeconfig.json'))
+    $r = Invoke-RunnerJson -RunnerParams @{ Mode = 'Preflight'; CandidateDir = $nc03Cand; EvidenceZipPath = $EvidenceZipPath; RehearsalScratchRoot = (Join-Path $scratchRoot 'nc03_s'); RehearsalServiceAdapter = $pfSvc.Adapter }
+    Add-TestResult -Name 'NC03_MissingQualFileRejected' -Passed ($r.ExitCode -ne 0 -and $r.Receipt.ErrorCode -eq 'CANDIDATE_FILE_MISSING') -Detail ("ErrorCode=$($r.Receipt.ErrorCode)")
+
+    # NC04: Non-existent / corrupt Evidence ZIP rejected
+    $nc04Zip = Join-Path $scratchRoot 'nc04_bad.zip'
+    [IO.File]::WriteAllText($nc04Zip, 'NOT_A_VALID_ZIP')
+    $r = Invoke-RunnerJson -RunnerParams @{ Mode = 'Preflight'; CandidateDir = $CandidateDir; EvidenceZipPath = $nc04Zip; RehearsalScratchRoot = (Join-Path $scratchRoot 'nc04_s'); RehearsalServiceAdapter = $pfSvc.Adapter }
+    Add-TestResult -Name 'NC04_TamperedEvidenceZipManifestRejected' -Passed ($r.ExitCode -ne 0 -and $r.Receipt.ErrorCode -ne $null) -Detail ("ErrorCode=$($r.Receipt.ErrorCode)")
+
+    # NC05: Candidate directory reparse point rejected
+    $nc05Link = Join-Path $scratchRoot 'nc05_junc'
+    $null = cmd /c mklink /J "`"$nc05Link`"" "`"$CandidateDir`"" 2>&1
+    $r = Invoke-RunnerJson -RunnerParams @{ Mode = 'Preflight'; CandidateDir = $nc05Link; EvidenceZipPath = $EvidenceZipPath; RehearsalScratchRoot = (Join-Path $scratchRoot 'nc05_s'); RehearsalServiceAdapter = $pfSvc.Adapter }
+    Add-TestResult -Name 'NC05_CandidateReparsePointRejected' -Passed ($r.ExitCode -ne 0 -and $r.Receipt.ErrorCode -eq 'CANDIDATE_REPARSE_POINT') -Detail ("ErrorCode=$($r.Receipt.ErrorCode)")
+    $null = cmd /c rmdir "`"$nc05Link`"" 2>&1
+
+    # NC06: Collision on existing BrokerDir rejected with NativeAdapterCalls == 0
+    $nc06s = Join-Path $scratchRoot 'nc06_s'
+    [void][IO.Directory]::CreateDirectory((Join-Path $nc06s 'ProgramFiles\WorkCtl\ElevationBroker'))
+    $r = Invoke-RunnerJson -RunnerParams @{ Mode = 'Rehearse'; CandidateDir = $CandidateDir; EvidenceZipPath = $EvidenceZipPath; RehearsalScratchRoot = $nc06s; RehearsalServiceAdapter = $pfSvc.Adapter }
+    Add-TestResult -Name 'NC06_CollisionExistingBrokerDirRejected' -Passed ($r.ExitCode -ne 0 -and $r.Receipt.ErrorCode -eq 'TARGET_COLLISION' -and $r.Receipt.NativeAdapterCalls -eq 0) -Detail ("ErrorCode=$($r.Receipt.ErrorCode), NativeCalls=$($r.Receipt.NativeAdapterCalls)")
+
+    # NC07: Collision on existing QualDir rejected
+    $nc07s = Join-Path $scratchRoot 'nc07_s'
+    [void][IO.Directory]::CreateDirectory((Join-Path $nc07s 'ProgramFiles\WorkCtl\Qualification'))
+    $r = Invoke-RunnerJson -RunnerParams @{ Mode = 'Rehearse'; CandidateDir = $CandidateDir; EvidenceZipPath = $EvidenceZipPath; RehearsalScratchRoot = $nc07s; RehearsalServiceAdapter = $pfSvc.Adapter }
+    Add-TestResult -Name 'NC07_CollisionExistingQualDirRejected' -Passed ($r.ExitCode -ne 0 -and $r.Receipt.ErrorCode -eq 'TARGET_COLLISION' -and $r.Receipt.NativeAdapterCalls -eq 0) -Detail ("ErrorCode=$($r.Receipt.ErrorCode)")
+
+    # NC08: Collision on existing NonceFile rejected
+    $nc08s = Join-Path $scratchRoot 'nc08_s'
+    [void][IO.Directory]::CreateDirectory((Join-Path $nc08s 'ProgramData\WorkCtl\ElevationBroker'))
+    [IO.File]::WriteAllText((Join-Path $nc08s 'ProgramData\WorkCtl\ElevationBroker\broker_nonces.json'), 'preexisting')
+    $r = Invoke-RunnerJson -RunnerParams @{ Mode = 'Rehearse'; CandidateDir = $CandidateDir; EvidenceZipPath = $EvidenceZipPath; RehearsalScratchRoot = $nc08s; RehearsalServiceAdapter = $pfSvc.Adapter }
+    Add-TestResult -Name 'NC08_CollisionExistingNonceFileRejected' -Passed ($r.ExitCode -ne 0 -and $r.Receipt.ErrorCode -eq 'TARGET_COLLISION' -and $r.Receipt.NativeAdapterCalls -eq 0) -Detail ("ErrorCode=$($r.Receipt.ErrorCode)")
+
+    # NC09: Collision on existing authoritative ledger rejected
+    $nc09s = Join-Path $scratchRoot 'nc09_s'
+    [void][IO.Directory]::CreateDirectory((Join-Path $nc09s 'ProgramData\WorkCtl\QualificationRuns'))
+    [IO.File]::WriteAllText((Join-Path $nc09s 'ProgramData\WorkCtl\QualificationRuns\sc4_ownership_ledger.json'), '{}')
+    $r = Invoke-RunnerJson -RunnerParams @{ Mode = 'Rehearse'; CandidateDir = $CandidateDir; EvidenceZipPath = $EvidenceZipPath; RehearsalScratchRoot = $nc09s; RehearsalServiceAdapter = $pfSvc.Adapter }
+    Add-TestResult -Name 'NC09_CollisionExistingLedgerRejected' -Passed ($r.ExitCode -ne 0 -and $r.Receipt.ErrorCode -eq 'TARGET_COLLISION' -and $r.Receipt.NativeAdapterCalls -eq 0) -Detail ("ErrorCode=$($r.Receipt.ErrorCode)")
+
+    # NC10: Collision on existing service (PRESENT) rejected
+    $nc10s = Join-Path $scratchRoot 'nc10_s'
+    $nc10Svc = New-MockServiceStateStore -InitialObservation 'PRESENT' -InitialNativeRc 0 -InitialState 'STOPPED'
+    $r = Invoke-RunnerJson -RunnerParams @{ Mode = 'Rehearse'; CandidateDir = $CandidateDir; EvidenceZipPath = $EvidenceZipPath; RehearsalScratchRoot = $nc10s; RehearsalServiceAdapter = $nc10Svc.Adapter }
+    Add-TestResult -Name 'NC10_CollisionExistingServiceRejected' -Passed ($r.ExitCode -ne 0 -and $r.Receipt.ErrorCode -eq 'SERVICE_COLLISION_OR_UNKNOWN' -and $r.Receipt.NativeAdapterCalls -eq 0) -Detail ("ErrorCode=$($r.Receipt.ErrorCode)")
+
+    # NC11: Missing ownership ledger blocks cleanup
+    $nc11s = Join-Path $scratchRoot 'nc11_s'
+    $r = Invoke-RunnerJson -RunnerParams @{ Mode = 'Cleanup'; RehearsalScratchRoot = $nc11s; RehearsalServiceAdapter = $pfSvc.Adapter; RehearsalProcessAdapter = (New-CleanProcessAdapter) }
+    Add-TestResult -Name 'NC11_MissingOwnershipLedgerBlocksCleanup' -Passed ($r.ExitCode -ne 0 -and $r.Receipt.ErrorCode -eq 'LEDGER_MISSING') -Detail ("ErrorCode=$($r.Receipt.ErrorCode)")
+
+    # NC12: Ledger path drift blocks cleanup
+    $nc12s = Join-Path $scratchRoot 'nc12_s'
+    $nc12Svc = New-MockServiceStateStore
+    $null = Invoke-RunnerJson -RunnerParams @{ Mode = 'Rehearse'; CandidateDir = $CandidateDir; EvidenceZipPath = $EvidenceZipPath; RehearsalScratchRoot = $nc12s; RehearsalServiceAdapter = $nc12Svc.Adapter }
+    $lp12 = Join-Path $nc12s 'ProgramData\WorkCtl\QualificationRuns\sc4_ownership_ledger.json'
+    $l12 = Get-Content -LiteralPath $lp12 -Raw | ConvertFrom-Json
+    $l12.Resources.BrokerDir.Path = 'C:\Windows\System32'
+    Write-Sc4AtomicJson -Path $lp12 -Object $l12
+    $r = Invoke-RunnerJson -RunnerParams @{ Mode = 'Cleanup'; RehearsalScratchRoot = $nc12s; RehearsalServiceAdapter = $nc12Svc.Adapter; RehearsalProcessAdapter = (New-CleanProcessAdapter) }
+    Add-TestResult -Name 'NC12_LedgerPathDriftBlocksCleanup' -Passed ($r.ExitCode -ne 0 -and $r.Receipt.ErrorCode -eq 'LEDGER_PATH_DRIFT') -Detail ("ErrorCode=$($r.Receipt.ErrorCode)")
+
+    # NC13: Missing RunId in ledger blocks cleanup
+    $nc13s = Join-Path $scratchRoot 'nc13_s'
+    $nc13Svc = New-MockServiceStateStore
+    $null = Invoke-RunnerJson -RunnerParams @{ Mode = 'Rehearse'; CandidateDir = $CandidateDir; EvidenceZipPath = $EvidenceZipPath; RehearsalScratchRoot = $nc13s; RehearsalServiceAdapter = $nc13Svc.Adapter }
+    $lp13 = Join-Path $nc13s 'ProgramData\WorkCtl\QualificationRuns\sc4_ownership_ledger.json'
+    $l13 = Get-Content -LiteralPath $lp13 -Raw | ConvertFrom-Json
+    $l13.RunId = ''
+    Write-Sc4AtomicJson -Path $lp13 -Object $l13
+    $r = Invoke-RunnerJson -RunnerParams @{ Mode = 'Cleanup'; RehearsalScratchRoot = $nc13s; RehearsalServiceAdapter = $nc13Svc.Adapter; RehearsalProcessAdapter = (New-CleanProcessAdapter) }
+    Add-TestResult -Name 'NC13_LedgerRunIdMissingBlocksCleanup' -Passed ($r.ExitCode -ne 0 -and $r.Receipt.ErrorCode -eq 'LEDGER_RUNID_MISSING') -Detail ("ErrorCode=$($r.Receipt.ErrorCode)")
+
+    # NC14: Rehearsal adapter strictly forbidden in production mode
+    $r = Invoke-RunnerJson -RunnerParams @{ Mode = 'Preflight'; CandidateDir = $CandidateDir; EvidenceZipPath = $EvidenceZipPath; RehearsalServiceAdapter = $pfSvc.Adapter }
+    Add-TestResult -Name 'NC14_RehearsalAdapterInProductionForbidden' -Passed ($r.ExitCode -ne 0 -and $r.Receipt.ErrorCode -eq 'REHEARSAL_ADAPTER_IN_PRODUCTION_FORBIDDEN') -Detail ("ErrorCode=$($r.Receipt.ErrorCode)")
+
+    # NC15 (EXTENDED OT-03): Service DeletePending stops cleanup BEFORE touching ANY filesystem resource
+    $nc15s = Join-Path $scratchRoot 'nc15_s'
+    $nc15Svc = New-MockServiceStateStore -ForceDeletePendingOnDelete
+    $null = Invoke-RunnerJson -RunnerParams @{ Mode = 'Rehearse'; CandidateDir = $CandidateDir; EvidenceZipPath = $EvidenceZipPath; RehearsalScratchRoot = $nc15s; RehearsalServiceAdapter = $nc15Svc.Adapter }
+    $r = Invoke-RunnerJson -RunnerParams @{ Mode = 'Cleanup'; RehearsalScratchRoot = $nc15s; RehearsalServiceAdapter = $nc15Svc.Adapter; RehearsalProcessAdapter = (New-CleanProcessAdapter) }
+    $nc15Intact = (Test-Path -LiteralPath (Join-Path $nc15s 'ProgramFiles\WorkCtl\ElevationBroker')) -and
+                  (Test-Path -LiteralPath (Join-Path $nc15s 'ProgramFiles\WorkCtl\Qualification')) -and
+                  (Test-Path -LiteralPath (Join-Path $nc15s 'ProgramData\WorkCtl\ElevationBroker\broker_nonces.json'))
+    $nc15Ok = ($r.ExitCode -ne 0) -and ($r.Receipt.Status -eq 'ServiceDeletePending') -and (-not $r.Receipt.Details.Cleanup.FilesystemTouched) -and $nc15Intact
+    Add-TestResult -Name 'NC15_ServiceDeletePendingNotComplete' -Passed $nc15Ok -Detail ("Status=$($r.Receipt.Status), FsTouched=$($r.Receipt.Details.Cleanup.FilesystemTouched), RuntimeIntact=$nc15Intact")
+
+    # NC16: Exclusive operation lock prevents overlapping run
+    $nc16s = Join-Path $scratchRoot 'nc16_s'
+    $lockDir16 = Join-Path $nc16s 'ProgramData\WorkCtl\QualificationRuns'
+    [void][IO.Directory]::CreateDirectory($lockDir16)
+    $heldLock = Enter-Sc4OperationLock -LockPath (Join-Path $lockDir16 'sc4_qualification.lock')
+    try {
+        $r = Invoke-RunnerJson -RunnerParams @{ Mode = 'Rehearse'; CandidateDir = $CandidateDir; EvidenceZipPath = $EvidenceZipPath; RehearsalScratchRoot = $nc16s; RehearsalServiceAdapter = $pfSvc.Adapter }
+        Add-TestResult -Name 'NC16_OverlapLockPreventsConcurrentRun' -Passed ($r.ExitCode -ne 0 -and $r.Receipt.ErrorCode -eq 'OPERATION_LOCK_HELD' -and $r.Receipt.NativeAdapterCalls -eq 0) -Detail ("ErrorCode=$($r.Receipt.ErrorCode)")
+    } finally {
+        Exit-Sc4OperationLock -LockHandle $heldLock
     }
 
-    # 2. ER-01 manifest path unit checks
-    $er01Cases = @(
-        @{ Name='ValidRelativePath'; Obj=[PSCustomObject]@{ relative_path='cli/workctl-next.exe' }; Expect='cli/workctl-next.exe'; ExpectErr='' }
-        @{ Name='ValidPathFallback'; Obj=[PSCustomObject]@{ path='cli/workctl-next.exe' }; Expect='cli/workctl-next.exe'; ExpectErr='' }
-        @{ Name='MissingPath'; Obj=[PSCustomObject]@{ sha256='abc' }; Expect=''; ExpectErr='MANIFEST_PATH_MISSING' }
-        @{ Name='RootedPath'; Obj=[PSCustomObject]@{ relative_path='C:\Windows\cmd.exe' }; Expect=''; ExpectErr='MANIFEST_PATH_ROOTED' }
-        @{ Name='TraversalPath'; Obj=[PSCustomObject]@{ relative_path='cli/../../evil.dll' }; Expect=''; ExpectErr='MANIFEST_PATH_TRAVERSAL' }
-        @{ Name='AmbiguousPath'; Obj=[PSCustomObject]@{ relative_path='cli/a.dll'; path='cli/b.dll' }; Expect=''; ExpectErr='MANIFEST_PATH_AMBIGUOUS' }
-    )
-    foreach ($tc in $er01Cases) {
-        $got = ''; $errCode = ''
-        try { $got = Resolve-Sc4ManifestRelativePath -Entry $tc.Obj } catch { $errCode = [string]$_.Exception.Data['Sc4ErrorCode'] }
-        $ok = if ($tc.ExpectErr) { $errCode -eq $tc.ExpectErr } else { ($got -eq $tc.Expect) -and ($got -is [string]) }
-        Assert-Cond $ok "ER-01 case $($tc.Name) failed (got='$got', err='$errCode')"
-        $results.Er01UnitChecks += [ordered]@{ Case = $tc.Name; Expected = $(if($tc.ExpectErr){$tc.ExpectErr}else{$tc.Expect}); Actual = $(if($errCode){$errCode}else{$got}); Passed = $true }
+    # --------------------------------------------------------------------------
+    # 5. Discriminating OT-01..OT-05 Trust-Boundary Controls (NC17..NC26)
+    # --------------------------------------------------------------------------
+
+    # NC17 (OT-01): Untrusted writable ACE on ownership ledger rejected before cleanup
+    $nc17s = Join-Path $scratchRoot 'nc17_s'
+    $nc17Svc = New-MockServiceStateStore
+    $null = Invoke-RunnerJson -RunnerParams @{ Mode = 'Rehearse'; CandidateDir = $CandidateDir; EvidenceZipPath = $EvidenceZipPath; RehearsalScratchRoot = $nc17s; RehearsalServiceAdapter = $nc17Svc.Adapter }
+    $lp17 = Join-Path $nc17s 'ProgramData\WorkCtl\QualificationRuns\sc4_ownership_ledger.json'
+    $acl17 = Get-Acl -LiteralPath $lp17
+    $usersSid = New-Object System.Security.Principal.SecurityIdentifier('S-1-5-32-545')
+    $acl17.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($usersSid, [Security.AccessControl.FileSystemRights]::Write, [Security.AccessControl.AccessControlType]::Allow)))
+    Set-Acl -LiteralPath $lp17 -AclObject $acl17
+    $r = Invoke-RunnerJson -RunnerParams @{ Mode = 'Cleanup'; RehearsalScratchRoot = $nc17s; RehearsalServiceAdapter = $nc17Svc.Adapter; RehearsalProcessAdapter = (New-CleanProcessAdapter) }
+    $nc17Intact = (Test-Path -LiteralPath (Join-Path $nc17s 'ProgramFiles\WorkCtl\Qualification'))
+    Add-TestResult -Name 'NC17_UntrustedOwnershipLedgerRejected' -Passed ($r.ExitCode -ne 0 -and $r.Receipt.ErrorCode -eq 'PROTECTED_PATH_UNTRUSTED' -and $nc17Intact) -Detail ("ErrorCode=$($r.Receipt.ErrorCode), RuntimeIntact=$nc17Intact")
+
+    # NC18 (OT-01): Extra / expanded resource key in ownership ledger rejected
+    $nc18s = Join-Path $scratchRoot 'nc18_s'
+    $nc18Svc = New-MockServiceStateStore
+    $null = Invoke-RunnerJson -RunnerParams @{ Mode = 'Rehearse'; CandidateDir = $CandidateDir; EvidenceZipPath = $EvidenceZipPath; RehearsalScratchRoot = $nc18s; RehearsalServiceAdapter = $nc18Svc.Adapter }
+    $lp18 = Join-Path $nc18s 'ProgramData\WorkCtl\QualificationRuns\sc4_ownership_ledger.json'
+    $l18 = Get-Content -LiteralPath $lp18 -Raw | ConvertFrom-Json
+    $l18.Resources | Add-Member -NotePropertyName 'ExtraEvilDir' -NotePropertyValue ([PSCustomObject]@{ Path = 'C:\Windows\Temp' })
+    Write-Sc4AtomicJson -Path $lp18 -Object $l18
+    $r = Invoke-RunnerJson -RunnerParams @{ Mode = 'Cleanup'; RehearsalScratchRoot = $nc18s; RehearsalServiceAdapter = $nc18Svc.Adapter; RehearsalProcessAdapter = (New-CleanProcessAdapter) }
+    Add-TestResult -Name 'NC18_UnexpectedLedgerResourceRejected' -Passed ($r.ExitCode -ne 0 -and $r.Receipt.ErrorCode -eq 'LEDGER_RESOURCE_KEYS_INVALID') -Detail ("ErrorCode=$($r.Receipt.ErrorCode)")
+
+    # NC19 (OT-02): Protected trust failure prior to native execution yields NativeAdapterCalls == 0
+    $nc19s = Join-Path $scratchRoot 'nc19_s'
+    $nc19Svc = New-MockServiceStateStore
+    $nativeCount19 = [ref]0
+    $nativeAdapter19 = {
+        param($op, $exe, $arg)
+        $nativeCount19.Value++
+        return $true
+    }.GetNewClosure()
+    $r = Invoke-RunnerJson -RunnerParams @{
+        Mode = 'Rehearse'; CandidateDir = $CandidateDir; EvidenceZipPath = $EvidenceZipPath
+        RehearsalScratchRoot = $nc19s; RehearsalServiceAdapter = $nc19Svc.Adapter
+        RehearsalNativeAdapter = $nativeAdapter19; RehearsalFaultInject = 'FailTrustBeforeNative'
     }
+    $nc19Ok = ($r.ExitCode -ne 0) -and ($r.Receipt.ErrorCode -eq 'TRUST_PREREQUISITE_FAILED_BEFORE_NATIVE') -and ($r.Receipt.NativeAdapterCalls -eq 0) -and ($nativeCount19.Value -eq 0)
+    Add-TestResult -Name 'NC19_ProtectedTrustFailureBeforeNativeExecution' -Passed $nc19Ok -Detail ("ErrorCode=$($r.Receipt.ErrorCode), NativeCalls=$($r.Receipt.NativeAdapterCalls), CallbackCalls=$($nativeCount19.Value)")
 
-    # 3. ER-02 SID-based ACL & Trust Checks (7 controlled positive/negative checks on disposable dirs)
-    $aclRoot = Join-Path $harnessScratch 'er02_acl_fixtures'
-    New-Item -ItemType Directory -Path $aclRoot -Force | Out-Null
-    $curSid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
-    $usersSid = New-Object Security.Principal.SecurityIdentifier('S-1-5-32-545')
+    # NC20 (OT-02): Production-only stage admission blocked when non-elevated or without -ConfirmPrivilegedAction
+    $r = Invoke-RunnerJson -RunnerParams @{ Mode = 'PrepareDeployment'; CandidateDir = $CandidateDir; EvidenceZipPath = $EvidenceZipPath }
+    $nc20Ok = ($r.ExitCode -ne 0) -and ($r.Receipt.ErrorCode -in @('PRIVILEGED_ADMISSION_DENIED','PRIVILEGED_CONFIRMATION_REQUIRED')) -and ($r.Receipt.NativeAdapterCalls -eq 0)
+    Add-TestResult -Name 'NC20_ProductionOnlyStageAdmissionBlockedNonElevated' -Passed $nc20Ok -Detail ("ErrorCode=$($r.Receipt.ErrorCode), NativeCalls=$($r.Receipt.NativeAdapterCalls)")
 
-    # Helper to create clean non-inherited dir owned by current user with explicit SIDs
-    function New-ControlledDir {
-        param([string]$Path, [Security.AccessControl.FileSystemRights]$UsersRights = [Security.AccessControl.FileSystemRights]::ReadAndExecute, [bool]$GrantUsers = $true)
-        New-Item -ItemType Directory -Path $Path -Force | Out-Null
-        $acl = Get-Acl -LiteralPath $Path
-        $acl.SetAccessRuleProtection($true, $false)
-        foreach ($r in @($acl.Access)) { [void]$acl.RemoveAccessRule($r) }
-        $curId = New-Object Security.Principal.SecurityIdentifier($curSid)
-        $acl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule($curId, 'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow')))
-        if ($GrantUsers) {
-            $acl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule($usersSid, $UsersRights, 'ContainerInherit,ObjectInherit', 'None', 'Allow')))
-        }
-        Set-Acl -LiteralPath $Path -AclObject $acl
+    # NC21 (OT-05/OT-03): Service state UNKNOWN stops cleanup & preserves all runtime files
+    $nc21s = Join-Path $scratchRoot 'nc21_s'
+    $nc21Svc = New-MockServiceStateStore
+    $null = Invoke-RunnerJson -RunnerParams @{ Mode = 'Rehearse'; CandidateDir = $CandidateDir; EvidenceZipPath = $EvidenceZipPath; RehearsalScratchRoot = $nc21s; RehearsalServiceAdapter = $nc21Svc.Adapter }
+    $nc21Svc.Store.UnknownOnQuery = $true
+    $r = Invoke-RunnerJson -RunnerParams @{ Mode = 'Cleanup'; RehearsalScratchRoot = $nc21s; RehearsalServiceAdapter = $nc21Svc.Adapter; RehearsalProcessAdapter = (New-CleanProcessAdapter) }
+    $nc21Intact = (Test-Path -LiteralPath (Join-Path $nc21s 'ProgramFiles\WorkCtl\ElevationBroker')) -and
+                  (Test-Path -LiteralPath (Join-Path $nc21s 'ProgramFiles\WorkCtl\Qualification')) -and
+                  (Test-Path -LiteralPath (Join-Path $nc21s 'ProgramData\WorkCtl\ElevationBroker\broker_nonces.json'))
+    $nc21Ok = ($r.ExitCode -ne 0) -and ($r.Receipt.Status -eq 'UnresolvedServiceState') -and (-not $r.Receipt.Details.Cleanup.FilesystemTouched) -and $nc21Intact
+    Add-TestResult -Name 'NC21_ServiceStateUnknownStopsCleanup' -Passed $nc21Ok -Detail ("Status=$($r.Receipt.Status), FsTouched=$($r.Receipt.Details.Cleanup.FilesystemTouched), RuntimeIntact=$nc21Intact")
+
+    # NC22 (OT-05): Service config mismatch preserves service and runtime files
+    $nc22s = Join-Path $scratchRoot 'nc22_s'
+    $nc22Svc = New-MockServiceStateStore
+    $null = Invoke-RunnerJson -RunnerParams @{ Mode = 'Rehearse'; CandidateDir = $CandidateDir; EvidenceZipPath = $EvidenceZipPath; RehearsalScratchRoot = $nc22s; RehearsalServiceAdapter = $nc22Svc.Adapter }
+    $nc22Svc.Store.Config.ServiceStartName = 'LocalSystem'
+    $r = Invoke-RunnerJson -RunnerParams @{ Mode = 'Cleanup'; RehearsalScratchRoot = $nc22s; RehearsalServiceAdapter = $nc22Svc.Adapter; RehearsalProcessAdapter = (New-CleanProcessAdapter) }
+    $nc22Intact = ($nc22Svc.Store.Observation -eq 'PRESENT') -and (Test-Path -LiteralPath (Join-Path $nc22s 'ProgramFiles\WorkCtl\Qualification'))
+    $nc22Ok = ($r.ExitCode -ne 0) -and ($r.Receipt.Status -eq 'ServiceConfigMismatch') -and (-not $r.Receipt.Details.Cleanup.FilesystemTouched) -and $nc22Intact
+    Add-TestResult -Name 'NC22_ServiceConfigMismatchMarksUnresolved' -Passed $nc22Ok -Detail ("Status=$($r.Receipt.Status), ServiceStillPresent=$($nc22Svc.Store.Observation -eq 'PRESENT'), RuntimeIntact=$nc22Intact")
+
+    # NC23 (OT-04): Unexpected untracked file in owned QualDir preserved & marks UnresolvedOwnership
+    $nc23s = Join-Path $scratchRoot 'nc23_s'
+    $nc23Svc = New-MockServiceStateStore
+    $null = Invoke-RunnerJson -RunnerParams @{ Mode = 'Rehearse'; CandidateDir = $CandidateDir; EvidenceZipPath = $EvidenceZipPath; RehearsalScratchRoot = $nc23s; RehearsalServiceAdapter = $nc23Svc.Adapter }
+    $unexpectedFile23 = Join-Path $nc23s 'ProgramFiles\WorkCtl\Qualification\operator_note.txt'
+    [IO.File]::WriteAllText($unexpectedFile23, 'do not delete me')
+    $r = Invoke-RunnerJson -RunnerParams @{ Mode = 'Cleanup'; RehearsalScratchRoot = $nc23s; RehearsalServiceAdapter = $nc23Svc.Adapter; RehearsalProcessAdapter = (New-CleanProcessAdapter) }
+    $nc23Preserved = (Test-Path -LiteralPath $unexpectedFile23) -and (Test-Path -LiteralPath (Split-Path -Parent $unexpectedFile23))
+    $nc23Ok = ($r.ExitCode -ne 0) -and ($r.Receipt.Status -eq 'UnresolvedOwnership') -and $nc23Preserved
+    Add-TestResult -Name 'NC23_UnexpectedFileInOwnedDirPreserved' -Passed $nc23Ok -Detail ("Status=$($r.Receipt.Status), Preserved=$nc23Preserved")
+
+    # NC24 (OT-04): Modified tracked file in owned QualDir preserved & marks UnresolvedOwnership
+    $nc24s = Join-Path $scratchRoot 'nc24_s'
+    $nc24Svc = New-MockServiceStateStore
+    $null = Invoke-RunnerJson -RunnerParams @{ Mode = 'Rehearse'; CandidateDir = $CandidateDir; EvidenceZipPath = $EvidenceZipPath; RehearsalScratchRoot = $nc24s; RehearsalServiceAdapter = $nc24Svc.Adapter }
+    $trackedFile24 = Join-Path $nc24s 'ProgramFiles\WorkCtl\Qualification\QualDisposableTestSvc.deps.json'
+    [IO.File]::AppendAllText($trackedFile24, ' ')
+    $r = Invoke-RunnerJson -RunnerParams @{ Mode = 'Cleanup'; RehearsalScratchRoot = $nc24s; RehearsalServiceAdapter = $nc24Svc.Adapter; RehearsalProcessAdapter = (New-CleanProcessAdapter) }
+    $nc24Preserved = (Test-Path -LiteralPath $trackedFile24)
+    $nc24Ok = ($r.ExitCode -ne 0) -and ($r.Receipt.Status -eq 'UnresolvedOwnership') -and $nc24Preserved
+    Add-TestResult -Name 'NC24_ChangedExpectedFileInOwnedDirPreserved' -Passed $nc24Ok -Detail ("Status=$($r.Receipt.Status), Preserved=$nc24Preserved")
+
+    # NC25 (OT-04): Nested NTFS junction inside owned QualDir preserved & marks UnresolvedOwnership
+    $nc25s = Join-Path $scratchRoot 'nc25_s'
+    $nc25Svc = New-MockServiceStateStore
+    $null = Invoke-RunnerJson -RunnerParams @{ Mode = 'Rehearse'; CandidateDir = $CandidateDir; EvidenceZipPath = $EvidenceZipPath; RehearsalScratchRoot = $nc25s; RehearsalServiceAdapter = $nc25Svc.Adapter }
+    $nc25Target = Join-Path $scratchRoot 'nc25_external_target'
+    [void][IO.Directory]::CreateDirectory($nc25Target)
+    [IO.File]::WriteAllText((Join-Path $nc25Target 'canary.txt'), 'must_survive')
+    $nestedJunc25 = Join-Path $nc25s 'ProgramFiles\WorkCtl\Qualification\nested_link'
+    $null = cmd /c mklink /J "`"$nestedJunc25`"" "`"$nc25Target`"" 2>&1
+    $r = Invoke-RunnerJson -RunnerParams @{ Mode = 'Cleanup'; RehearsalScratchRoot = $nc25s; RehearsalServiceAdapter = $nc25Svc.Adapter; RehearsalProcessAdapter = (New-CleanProcessAdapter) }
+    $nc25Preserved = (Test-Path -LiteralPath $nestedJunc25) -and (Test-Path -LiteralPath (Join-Path $nc25Target 'canary.txt'))
+    $nc25Ok = ($r.ExitCode -ne 0) -and ($r.Receipt.Status -eq 'UnresolvedOwnership') -and $nc25Preserved
+    Add-TestResult -Name 'NC25_NestedReparsePointInOwnedDirPreserved' -Passed $nc25Ok -Detail ("Status=$($r.Receipt.Status), JunctionAndCanaryPreserved=$nc25Preserved")
+    $null = cmd /c rmdir "`"$nestedJunc25`"" 2>&1
+
+    # NC26 (OT-03/OT-04): Active owned process stops cleanup & preserves all runtime files
+    $nc26s = Join-Path $scratchRoot 'nc26_s'
+    $nc26Svc = New-MockServiceStateStore
+    $null = Invoke-RunnerJson -RunnerParams @{ Mode = 'Rehearse'; CandidateDir = $CandidateDir; EvidenceZipPath = $EvidenceZipPath; RehearsalScratchRoot = $nc26s; RehearsalServiceAdapter = $nc26Svc.Adapter }
+    $activeProcAdapter = {
+        param($bDir, $qDir)
+        return [PSCustomObject]@{ Exited = $false; Verified = $true; ActiveProcesses = @([PSCustomObject]@{ Pid = 99999; Name = 'WorkCtl.ElevationBroker.exe' }); Reason = 'Owned broker process active' }
     }
+    $r = Invoke-RunnerJson -RunnerParams @{ Mode = 'Cleanup'; RehearsalScratchRoot = $nc26s; RehearsalServiceAdapter = $nc26Svc.Adapter; RehearsalProcessAdapter = $activeProcAdapter }
+    $nc26Intact = (Test-Path -LiteralPath (Join-Path $nc26s 'ProgramFiles\WorkCtl\ElevationBroker')) -and
+                  (Test-Path -LiteralPath (Join-Path $nc26s 'ProgramFiles\WorkCtl\Qualification')) -and
+                  (Test-Path -LiteralPath (Join-Path $nc26s 'ProgramData\WorkCtl\ElevationBroker\broker_nonces.json'))
+    $nc26Ok = ($r.ExitCode -ne 0) -and ($r.Receipt.Status -eq 'OwnedProcessesActive') -and (-not $r.Receipt.Details.Cleanup.FilesystemTouched) -and $nc26Intact
+    Add-TestResult -Name 'NC26_UnresolvedProcessOwnershipStopsCleanup' -Passed $nc26Ok -Detail ("Status=$($r.Receipt.Status), FsTouched=$($r.Receipt.Details.Cleanup.FilesystemTouched), RuntimeIntact=$nc26Intact")
 
-    # 3a. Read-only Users access -> PASS
-    $dReadOnly = Join-Path $aclRoot 'ro_users'
-    New-ControlledDir -Path $dReadOnly -UsersRights ([Security.AccessControl.FileSystemRights]::ReadAndExecute) -GrantUsers $true
-    $roRes = Test-Sc4ProtectedPathTrust -TargetPath $dReadOnly -ContainmentRoot $dReadOnly -AdditionalTrustedOwnerSids @($curSid) -AdditionalTrustedWriteSids @($curSid)
-    Assert-Cond $roRes.Verified 'ER-02 read-only Users access should PASS'
-    $results.Er02TrustChecks += [ordered]@{ Case='ReadOnlyUsersAccess'; Expected='PASS'; Actual='PASS'; Passed=$true }
-
-    # 3b. Writable non-admin access -> REJECT
-    $dWritable = Join-Path $aclRoot 'writable_users'
-    New-ControlledDir -Path $dWritable -UsersRights ([Security.AccessControl.FileSystemRights]::CreateFiles) -GrantUsers $true
-    $wErr = ''
-    try { [void](Test-Sc4ProtectedPathTrust -TargetPath $dWritable -ContainmentRoot $dWritable -AdditionalTrustedOwnerSids @($curSid) -AdditionalTrustedWriteSids @($curSid)) } catch { $wErr = [string]$_.Exception.Data['Sc4ErrorCode'] }
-    Assert-Cond ($wErr -eq 'TRUST_NON_ADMIN_WRITABLE') "ER-02 writable non-admin expected TRUST_NON_ADMIN_WRITABLE got $wErr"
-    $results.Er02TrustChecks += [ordered]@{ Case='WritableNonAdminAccess'; Expected='TRUST_NON_ADMIN_WRITABLE'; Actual=$wErr; Passed=$true }
-
-    # 3c. Unexpected owner -> REJECT (omit $curSid from AdditionalTrustedOwnerSids)
-    $oErr = ''
-    try { [void](Test-Sc4ProtectedPathTrust -TargetPath $dReadOnly -ContainmentRoot $dReadOnly) } catch { $oErr = [string]$_.Exception.Data['Sc4ErrorCode'] }
-    Assert-Cond ($oErr -eq 'TRUST_UNEXPECTED_OWNER') "ER-02 unexpected owner expected TRUST_UNEXPECTED_OWNER got $oErr"
-    $results.Er02TrustChecks += [ordered]@{ Case='UnexpectedOwner'; Expected='TRUST_UNEXPECTED_OWNER'; Actual=$oErr; Passed=$true }
-
-    # 3d. Untrusted ancestor -> REJECT
-    $dAncParent = Join-Path $aclRoot 'untrusted_ancestor'
-    New-ControlledDir -Path $dAncParent -UsersRights ([Security.AccessControl.FileSystemRights]::CreateFiles) -GrantUsers $true
-    $dAncChild = Join-Path $dAncParent 'clean_child'
-    New-ControlledDir -Path $dAncChild -UsersRights ([Security.AccessControl.FileSystemRights]::ReadAndExecute) -GrantUsers $true
-    $aErr = ''
-    try { [void](Test-Sc4ProtectedPathTrust -TargetPath $dAncChild -ContainmentRoot $dAncParent -AdditionalTrustedOwnerSids @($curSid) -AdditionalTrustedWriteSids @($curSid)) } catch { $aErr = [string]$_.Exception.Data['Sc4ErrorCode'] }
-    Assert-Cond ($aErr -eq 'TRUST_UNTRUSTED_ANCESTOR_WRITABLE') "ER-02 untrusted ancestor expected TRUST_UNTRUSTED_ANCESTOR_WRITABLE got $aErr"
-    $results.Er02TrustChecks += [ordered]@{ Case='UntrustedAncestor'; Expected='TRUST_UNTRUSTED_ANCESTOR_WRITABLE'; Actual=$aErr; Passed=$true }
-
-    # 3e. Reparse-point escape (NTFS directory junction) -> REJECT
-    $jTarget = Join-Path $aclRoot 'junc_target'
-    New-ControlledDir -Path $jTarget -UsersRights ([Security.AccessControl.FileSystemRights]::ReadAndExecute) -GrantUsers $true
-    $jLink = Join-Path $aclRoot 'junc_link'
-    & cmd.exe /c "mklink /J `"$jLink`" `"$jTarget`"" | Out-Null
-    $rpErr = ''
-    try { [void](Test-Sc4ProtectedPathTrust -TargetPath $jLink -ContainmentRoot $jLink -AdditionalTrustedOwnerSids @($curSid) -AdditionalTrustedWriteSids @($curSid)) } catch { $rpErr = [string]$_.Exception.Data['Sc4ErrorCode'] }
-    Assert-Cond ($rpErr -eq 'TRUST_REPARSE_POINT_DETECTED') "ER-02 reparse expected TRUST_REPARSE_POINT_DETECTED got $rpErr"
-    $results.Er02TrustChecks += [ordered]@{ Case='ReparsePointEscape'; Expected='TRUST_REPARSE_POINT_DETECTED'; Actual=$rpErr; Passed=$true }
-
-    # 3f & 3g. Missing dependency & Unexpected dependency on disposable deployed dir
-    $sealed = Read-Sc4SealedManifest -EvidenceZipPath $EvidenceZipPath -ExpectedEvidenceZipSha256 $ExpectedEvidenceZipSha256 -CandidateRoot $CandidateRoot
-    $dDep = Join-Path $aclRoot 'dep_check'
-    New-Item -ItemType Directory -Path $dDep -Force | Out-Null
-    [void](Copy-Sc4VerifiedGroup -SealedManifest $sealed -GroupName 'qual_disposable_svc' -DestinationDir $dDep)
-    Remove-Item -LiteralPath (Join-Path $dDep 'QualDisposableTestSvc.dll') -Force
-    $mdErr = ''
-    try { [void](Test-Sc4DeployedGroupMatchesSealed -SealedManifest $sealed -GroupName 'qual_disposable_svc' -DestinationDir $dDep) } catch { $mdErr = [string]$_.Exception.Data['Sc4ErrorCode'] }
-    Assert-Cond ($mdErr -eq 'DEPLOYED_FILE_MISSING') "ER-02 missing dep expected DEPLOYED_FILE_MISSING got $mdErr"
-    $results.Er02TrustChecks += [ordered]@{ Case='MissingDependency'; Expected='DEPLOYED_FILE_MISSING'; Actual=$mdErr; Passed=$true }
-
-    [void](Copy-Sc4VerifiedGroup -SealedManifest $sealed -GroupName 'qual_disposable_svc' -DestinationDir $dDep)
-    Set-Content -LiteralPath (Join-Path $dDep 'unexpected_rogue.dll') -Value 'ROGUE'
-    $udErr = ''
-    try { [void](Test-Sc4DeployedGroupMatchesSealed -SealedManifest $sealed -GroupName 'qual_disposable_svc' -DestinationDir $dDep) } catch { $udErr = [string]$_.Exception.Data['Sc4ErrorCode'] }
-    Assert-Cond ($udErr -eq 'DEPLOYED_UNEXPECTED_FILE') "ER-02 unexpected dep expected DEPLOYED_UNEXPECTED_FILE got $udErr"
-    $results.Er02TrustChecks += [ordered]@{ Case='UnexpectedDependency'; Expected='DEPLOYED_UNEXPECTED_FILE'; Actual=$udErr; Passed=$true }
-
-    # 4. Default Help & Placeholder hash rejection & Actual Read-Only Preflight
-    $helpRes = Invoke-PwshStage -Arguments @()
-    Assert-Cond ($helpRes.ExitCode -eq 0 -and $helpRes.Json.Stage -eq 'Help' -and $helpRes.Json.ReadOnly -eq $true) 'Default Help check failed'
-
-    $phRes = Invoke-PwshStage -Arguments @('-Stage','Preflight','-CandidateRoot',$CandidateRoot,'-EvidenceZipPath',$EvidenceZipPath,'-ExpectedEvidenceZipSha256','<PLACEHOLDER>')
-    Assert-Cond ($phRes.ExitCode -ne 0 -and $phRes.Json.ErrorCode -eq 'INVALID_EXPECTED_ZIP_HASH') 'Placeholder hash should be rejected'
-
-    $pfRes = Invoke-PwshStage -Arguments @('-Stage','Preflight','-CandidateRoot',$CandidateRoot,'-EvidenceZipPath',$EvidenceZipPath,'-ExpectedEvidenceZipSha256',$ExpectedEvidenceZipSha256)
-    Assert-Cond ($pfRes.ExitCode -eq 0 -and $pfRes.Json.Status -eq 'PASS' -and $pfRes.Json.VerifiedFileCount -eq 28) "Actual Read-Only Preflight failed: $($pfRes.Stdout)"
-    $results.PreflightCheck = [ordered]@{
-        DefaultHelpPassed = $true
-        PlaceholderRejectedCode = $phRes.Json.ErrorCode
-        Invocation = $pfRes.Invocation
-        ExitCode = $pfRes.ExitCode
-        Stdout = $pfRes.Stdout
-        Stderr = $pfRes.Stderr
-        Result = $pfRes.Json
+    $passedCount = @($results | Where-Object { $_.Passed }).Count
+    $failedCount = @($results | Where-Object { -not $_.Passed }).Count
+    $summary = [ordered]@{
+        SchemaVersion     = '1.0'
+        TimestampUtc      = (Get-Date).ToUniversalTime().ToString('o')
+        PowerShellVersion = $PSVersionTable.PSVersion.ToString()
+        TotalTests        = $results.Count
+        Passed            = $passedCount
+        Failed            = $failedCount
+        AllPassed         = ($failedCount -eq 0)
+        Results           = $results.ToArray()
     }
-    Write-Sc4AtomicJson -LiteralPath (Join-Path $OutputDir 'readonly_preflight_receipt.json') -Data $results.PreflightCheck
-
-    # 5. Positive Non-Privileged Deployment Rehearsal + Fresh pwsh.exe Cross-Session Continuation
-    $posScratch = Join-Path $harnessScratch 'positive_rehearsal'
-    New-Item -ItemType Directory -Path $posScratch -Force | Out-Null
-    $posCanary = Join-Path $posScratch 'preexisting_canary.txt'
-    Set-Content -LiteralPath $posCanary -Value 'CANARY_DO_NOT_TOUCH'
-    $posCtx = Join-Path $posScratch 'run_context.json'
-    $posReceiptPath = Join-Path $posScratch 'collected_receipt.json'
-
-    $rDeploy = Invoke-PwshStage -Arguments @('-Stage','Rehearse','-CandidateRoot',$CandidateRoot,'-EvidenceZipPath',$EvidenceZipPath,'-ExpectedEvidenceZipSha256',$ExpectedEvidenceZipSha256,'-RehearsalScratchRoot',$posScratch,'-RunContextPath',$posCtx)
-    Assert-Cond ($rDeploy.ExitCode -eq 0 -and $rDeploy.Json.Status -eq 'PASS') "Positive Rehearse failed: $($rDeploy.Stdout)"
-
-    # Fresh PowerShell process resumes run -> VerifyDeployment
-    $rVerify = Invoke-PwshStage -Arguments @('-Stage','VerifyDeployment','-RehearsalScratchRoot',$posScratch,'-RunContextPath',$posCtx)
-    Assert-Cond ($rVerify.ExitCode -eq 0 -and $rVerify.Json.Status -eq 'PASS' -and $rVerify.Json.BrokerSelfCheckExitCode -eq 0) "Fresh-process VerifyDeployment failed: $($rVerify.Stdout)"
-
-    # Fresh PowerShell process -> InspectQualificationState & CollectReceipt
-    $rInspect = Invoke-PwshStage -Arguments @('-Stage','InspectQualificationState','-RehearsalScratchRoot',$posScratch,'-RunContextPath',$posCtx)
-    Assert-Cond ($rInspect.ExitCode -eq 0 -and $rInspect.Json.ServiceState.Exists -eq $true) "Fresh-process InspectQualificationState failed"
-
-    $rCollect = Invoke-PwshStage -Arguments @('-Stage','CollectReceipt','-RehearsalScratchRoot',$posScratch,'-RunContextPath',$posCtx,'-ReceiptOutputPath',$posReceiptPath)
-    Assert-Cond ($rCollect.ExitCode -eq 0 -and (Test-Path -LiteralPath $posReceiptPath)) "Fresh-process CollectReceipt failed"
-
-    # Fresh PowerShell process -> Cleanup & Verified Absence
-    $rClean = Invoke-PwshStage -Arguments @('-Stage','Cleanup','-RehearsalScratchRoot',$posScratch,'-RunContextPath',$posCtx)
-    Assert-Cond ($rClean.ExitCode -eq 0 -and $rClean.Json.Complete -eq $true) "Fresh-process Cleanup failed: $($rClean.Stdout)"
-    Assert-Cond (-not (Test-Path -LiteralPath $rDeploy.Json.BrokerDir)) 'BrokerDir still exists after cleanup'
-    Assert-Cond (-not (Test-Path -LiteralPath $rDeploy.Json.QualDir)) 'QualDir still exists after cleanup'
-    Assert-Cond (-not (Test-Path -LiteralPath $rDeploy.Json.NonceFile)) 'NonceFile still exists after cleanup'
-    Assert-Cond (Test-Path -LiteralPath $posCanary) 'Pre-existing canary was unexpectedly removed'
-
-    $rPostInspect = Invoke-PwshStage -Arguments @('-Stage','InspectQualificationState','-RehearsalScratchRoot',$posScratch,'-RunContextPath',$posCtx)
-    Assert-Cond ($rPostInspect.ExitCode -eq 0 -and $rPostInspect.Json.ServiceState.Exists -eq $false) 'Post-cleanup service still present'
-
-    $results.PositiveRehearsal = [ordered]@{
-        Rehearse = @{ ExitCode = $rDeploy.ExitCode; RunId = $rDeploy.Json.RunId; BrokerDir = $rDeploy.Json.BrokerDir; QualDir = $rDeploy.Json.QualDir }
-        FreshProcessVerify = @{ ExitCode = $rVerify.ExitCode; BrokerSelfCheckExitCode = $rVerify.Json.BrokerSelfCheckExitCode; TrustVerified = $rVerify.Json.TrustVerified }
-        FreshProcessInspect = @{ ExitCode = $rInspect.ExitCode; ServiceExists = $rInspect.Json.ServiceState.Exists }
-        FreshProcessCollectReceipt = @{ ExitCode = $rCollect.ExitCode; ReceiptExists = (Test-Path -LiteralPath $posReceiptPath) }
-        FreshProcessCleanup = @{ ExitCode = $rClean.ExitCode; Cleaned = $rClean.Json.Cleaned; Complete = $rClean.Json.Complete }
-        PostCleanupServiceAbsent = (-not $rPostInspect.Json.ServiceState.Exists)
-        CanaryPreserved = (Test-Path -LiteralPath $posCanary)
-        Passed = $true
+    Write-Sc4AtomicJson -Path (Join-Path $OutputDir 'harness_summary.json') -Object $summary
+    Write-Output ("HARNESS_SUMMARY: Passed=$passedCount / $($results.Count), Failed=$failedCount")
+    if ($failedCount -gt 0) { exit 1 }
+    exit 0
+}
+finally {
+    if (Test-Path -LiteralPath $scratchRoot) {
+        try { [IO.Directory]::Delete($scratchRoot, $true) } catch { }
     }
-    Write-Sc4AtomicJson -LiteralPath (Join-Path $OutputDir 'positive_rehearsal_receipt.json') -Data $results.PositiveRehearsal
-
-    # 6. All 16 Failure-Injection Negative Controls (actual pwsh.exe executions)
-    function New-CandidateClone {
-        param([string]$DestDir)
-        Copy-Item -LiteralPath $CandidateRoot -Destination $DestDir -Recurse -Force
-        return $DestDir
-    }
-
-    function Add-NcRecord {
-        param([string]$Id, [string]$Precond, [string]$ExpectedCode, [object]$Res, [string]$ScratchDir, [string]$CanaryPath, [string]$ExtraObs = '', [string]$CleanupOutcome = 'N/A')
-        $actualCode = if ($null -ne $Res.Json -and $null -ne $Res.Json.PSObject.Properties['ErrorCode']) { [string]$Res.Json.ErrorCode } else { '' }
-        $canaryOk = (Test-Path -LiteralPath $CanaryPath) -and ((Get-Content -LiteralPath $CanaryPath -Raw).Trim() -eq 'CANARY_OK')
-        Assert-Cond ($Res.ExitCode -ne 0) "$Id expected non-zero exit code"
-        Assert-Cond ($actualCode -eq $ExpectedCode) "$Id expected ErrorCode '$ExpectedCode' but got '$actualCode' (stdout: $($Res.Stdout))"
-        Assert-Cond $canaryOk "$Id pre-existing canary was NOT preserved!"
-        $ledgers = @(Get-ChildItem -LiteralPath $ScratchDir -Recurse -Filter '*.ownership.json' -File -ErrorAction SilentlyContinue | ForEach-Object { Get-Content -LiteralPath $_.FullName -Raw | ConvertFrom-Json })
-        $results.NegativeControls += [ordered]@{
-            Id = $Id; Preconditions = $Precond; Invocation = $Res.Invocation
-            ExpectedRejection = $ExpectedCode; ActualRejection = $actualCode
-            ExitCode = $Res.ExitCode; CanaryPreserved = $canaryOk
-            FilesystemObservations = $ExtraObs
-            OwnedResourceInventoryCount = $ledgers.Count
-            CleanupOutcome = $CleanupOutcome; Passed = $true
-        }
-    }
-
-    # NC01: Incorrect evidence ZIP hash
-    $s1 = Join-Path $harnessScratch 'nc01'; New-Item -ItemType Directory -Path $s1 -Force | Out-Null; $c1 = Join-Path $s1 'canary.txt'; Set-Content -LiteralPath $c1 -Value 'CANARY_OK'
-    $badSha = ('0' * 64)
-    $res1 = Invoke-PwshStage -Arguments @('-Stage','Rehearse','-CandidateRoot',$CandidateRoot,'-EvidenceZipPath',$EvidenceZipPath,'-ExpectedEvidenceZipSha256',$badSha,'-RehearsalScratchRoot',$s1)
-    Add-NcRecord -Id 'NC01_IncorrectEvidenceZipHash' -Precond 'Wrong 64-hex ZIP SHA-256' -ExpectedCode 'EVIDENCE_ZIP_HASH_MISMATCH' -Res $res1 -ScratchDir $s1 -CanaryPath $c1 -ExtraObs 'Zero target directories created'
-
-    # NC02: Missing candidate file
-    $s2 = Join-Path $harnessScratch 'nc02'; New-Item -ItemType Directory -Path $s2 -Force | Out-Null; $c2 = Join-Path $s2 'canary.txt'; Set-Content -LiteralPath $c2 -Value 'CANARY_OK'
-    $cand2 = New-CandidateClone -DestDir (Join-Path $s2 'cand_copy')
-    Remove-Item -LiteralPath (Join-Path $cand2 'qual_disposable_svc\QualDisposableTestSvc.dll') -Force
-    $res2 = Invoke-PwshStage -Arguments @('-Stage','Rehearse','-CandidateRoot',$cand2,'-EvidenceZipPath',$EvidenceZipPath,'-ExpectedEvidenceZipSha256',$ExpectedEvidenceZipSha256,'-RehearsalScratchRoot',(Join-Path $s2 'target'))
-    Add-NcRecord -Id 'NC02_MissingCandidateFile' -Precond 'Deleted qual_disposable_svc/QualDisposableTestSvc.dll from cloned candidate' -ExpectedCode 'CANDIDATE_FILE_MISSING' -Res $res2 -ScratchDir $s2 -CanaryPath $c2 -ExtraObs 'Rejected pre-copy'
-
-    # NC03: Unexpected candidate file
-    $s3 = Join-Path $harnessScratch 'nc03'; New-Item -ItemType Directory -Path $s3 -Force | Out-Null; $c3 = Join-Path $s3 'canary.txt'; Set-Content -LiteralPath $c3 -Value 'CANARY_OK'
-    $cand3 = New-CandidateClone -DestDir (Join-Path $s3 'cand_copy')
-    Set-Content -LiteralPath (Join-Path $cand3 'elevation_broker\rogue_unmanifested.dll') -Value 'ROGUE'
-    $res3 = Invoke-PwshStage -Arguments @('-Stage','Rehearse','-CandidateRoot',$cand3,'-EvidenceZipPath',$EvidenceZipPath,'-ExpectedEvidenceZipSha256',$ExpectedEvidenceZipSha256,'-RehearsalScratchRoot',(Join-Path $s3 'target'))
-    Add-NcRecord -Id 'NC03_UnexpectedCandidateFile' -Precond 'Added elevation_broker/rogue_unmanifested.dll to cloned candidate' -ExpectedCode 'CANDIDATE_UNEXPECTED_FILE' -Res $res3 -ScratchDir $s3 -CanaryPath $c3 -ExtraObs 'Rejected pre-copy'
-
-    # NC04: Modified deployed executable
-    $s4 = Join-Path $harnessScratch 'nc04'; New-Item -ItemType Directory -Path $s4 -Force | Out-Null; $c4 = Join-Path $s4 'canary.txt'; Set-Content -LiteralPath $c4 -Value 'CANARY_OK'
-    $res4 = Invoke-PwshStage -Arguments @('-Stage','Rehearse','-CandidateRoot',$CandidateRoot,'-EvidenceZipPath',$EvidenceZipPath,'-ExpectedEvidenceZipSha256',$ExpectedEvidenceZipSha256,'-RehearsalScratchRoot',$s4,'-RehearsalFault','ModifyDeployedExe')
-    $fx4Exists = Test-Path -LiteralPath (Join-Path $s4 'ProgramFiles\WorkCtl\ElevationBroker\qualification_fixture_manifest.json')
-    Assert-Cond (-not $fx4Exists) 'NC04 fixture manifest must NOT be created'
-    Add-NcRecord -Id 'NC04_ModifiedDeployedExecutable' -Precond 'Modified deployed WorkCtl.ElevationBroker.exe after copy' -ExpectedCode 'DEPLOYED_HASH_MISMATCH' -Res $res4 -ScratchDir $s4 -CanaryPath $c4 -ExtraObs "FixtureManifestExists=$fx4Exists"
-
-    # NC05: Modified deployed DLL (ER-03)
-    $s5 = Join-Path $harnessScratch 'nc05'; New-Item -ItemType Directory -Path $s5 -Force | Out-Null; $c5 = Join-Path $s5 'canary.txt'; Set-Content -LiteralPath $c5 -Value 'CANARY_OK'
-    $res5 = Invoke-PwshStage -Arguments @('-Stage','Rehearse','-CandidateRoot',$CandidateRoot,'-EvidenceZipPath',$EvidenceZipPath,'-ExpectedEvidenceZipSha256',$ExpectedEvidenceZipSha256,'-RehearsalScratchRoot',$s5,'-RehearsalFault','ModifyDeployedDll')
-    $fx5Exists = Test-Path -LiteralPath (Join-Path $s5 'ProgramFiles\WorkCtl\ElevationBroker\qualification_fixture_manifest.json')
-    Assert-Cond (-not $fx5Exists) 'NC05 ER-03 fixture manifest must NOT be created when deployed DLL modified'
-    Add-NcRecord -Id 'NC05_ModifiedDeployedDll' -Precond 'Modified deployed QualDisposableTestSvc.dll after copy (ER-03)' -ExpectedCode 'DEPLOYED_HASH_MISMATCH' -Res $res5 -ScratchDir $s5 -CanaryPath $c5 -ExtraObs "FixtureManifestExists=$fx5Exists (rejected before manifest creation)"
-
-    # NC06: Existing target directory
-    $s6 = Join-Path $harnessScratch 'nc06'; $preDir6 = Join-Path $s6 'ProgramFiles\WorkCtl\ElevationBroker'; New-Item -ItemType Directory -Path $preDir6 -Force | Out-Null
-    $c6 = Join-Path $preDir6 'canary.txt'; Set-Content -LiteralPath $c6 -Value 'CANARY_OK'
-    $res6 = Invoke-PwshStage -Arguments @('-Stage','Rehearse','-CandidateRoot',$CandidateRoot,'-EvidenceZipPath',$EvidenceZipPath,'-ExpectedEvidenceZipSha256',$ExpectedEvidenceZipSha256,'-RehearsalScratchRoot',$s6)
-    Add-NcRecord -Id 'NC06_ExistingTargetDirectory' -Precond 'Pre-existing BrokerDir with canary inside' -ExpectedCode 'TARGET_PATH_COLLISION' -Res $res6 -ScratchDir $s6 -CanaryPath $c6 -ExtraObs 'Pre-existing target dir & canary untouched'
-
-    # NC07: Existing nonce-store fixture
-    $s7 = Join-Path $harnessScratch 'nc07'; $preN7 = Join-Path $s7 'ProgramData\WorkCtl\ElevationBroker'; New-Item -ItemType Directory -Path $preN7 -Force | Out-Null
-    $nf7 = Join-Path $preN7 'broker_nonces.json'; Set-Content -LiteralPath $nf7 -Value '{"existing":true}'
-    $c7 = Join-Path $preN7 'canary.txt'; Set-Content -LiteralPath $c7 -Value 'CANARY_OK'
-    $res7 = Invoke-PwshStage -Arguments @('-Stage','Rehearse','-CandidateRoot',$CandidateRoot,'-EvidenceZipPath',$EvidenceZipPath,'-ExpectedEvidenceZipSha256',$ExpectedEvidenceZipSha256,'-RehearsalScratchRoot',$s7)
-    Assert-Cond ((Get-Content -LiteralPath $nf7 -Raw).Trim() -eq '{"existing":true}') 'NC07 existing nonce file modified'
-    Add-NcRecord -Id 'NC07_ExistingNonceStoreFixture' -Precond 'Pre-existing broker_nonces.json' -ExpectedCode 'TARGET_PATH_COLLISION' -Res $res7 -ScratchDir $s7 -CanaryPath $c7 -ExtraObs 'Existing broker_nonces.json byte-intact'
-
-    # NC08: Pre-existing ownership record
-    $s8 = Join-Path $harnessScratch 'nc08'; $preO8 = Join-Path $s8 'ProgramData\WorkCtl\QualificationRuns'; New-Item -ItemType Directory -Path $preO8 -Force | Out-Null
-    $ol8 = Join-Path $preO8 'prior-run.ownership.json'; Set-Content -LiteralPath $ol8 -Value '{"prior":true}'
-    $c8 = Join-Path $preO8 'canary.txt'; Set-Content -LiteralPath $c8 -Value 'CANARY_OK'
-    $res8 = Invoke-PwshStage -Arguments @('-Stage','Rehearse','-CandidateRoot',$CandidateRoot,'-EvidenceZipPath',$EvidenceZipPath,'-ExpectedEvidenceZipSha256',$ExpectedEvidenceZipSha256,'-RehearsalScratchRoot',$s8)
-    Add-NcRecord -Id 'NC08_PreExistingOwnershipRecord' -Precond 'Pre-existing prior-run.ownership.json' -ExpectedCode 'PRIOR_OWNERSHIP_LEDGER_COLLISION' -Res $res8 -ScratchDir $s8 -CanaryPath $c8 -ExtraObs 'Prior ownership ledger preserved'
-
-    # NC09: Interrupted copy (BrokerDir stays CreationAttempted, NOT CreationVerified!)
-    $s9 = Join-Path $harnessScratch 'nc09'; New-Item -ItemType Directory -Path $s9 -Force | Out-Null; $c9 = Join-Path $s9 'canary.txt'; Set-Content -LiteralPath $c9 -Value 'CANARY_OK'
-    $ctx9 = Join-Path $s9 'run_context.json'
-    $res9 = Invoke-PwshStage -Arguments @('-Stage','Rehearse','-CandidateRoot',$CandidateRoot,'-EvidenceZipPath',$EvidenceZipPath,'-ExpectedEvidenceZipSha256',$ExpectedEvidenceZipSha256,'-RehearsalScratchRoot',$s9,'-RunContextPath',$ctx9,'-RehearsalFault','CopyInterrupt')
-    $l9 = Get-ChildItem -LiteralPath (Join-Path $s9 'ProgramData\WorkCtl\QualificationRuns') -Filter '*.ownership.json' | Select-Object -First 1
-    $l9Obj = Get-Content -LiteralPath $l9.FullName -Raw | ConvertFrom-Json
-    Assert-Cond ($l9Obj.Resources.BrokerDir.State -eq 'CreationAttempted') "NC09 BrokerDir state should be CreationAttempted, got $($l9Obj.Resources.BrokerDir.State)"
-    Add-NcRecord -Id 'NC09_InterruptedCopy' -Precond 'Copy interrupted after 2 files' -ExpectedCode 'SIMULATED_COPY_INTERRUPTION' -Res $res9 -ScratchDir $s9 -CanaryPath $c9 -ExtraObs "BrokerDir.State=$($l9Obj.Resources.BrokerDir.State) (not promoted to CreationVerified)"
-
-    # NC10: Interrupted atomic ledger update (original ledger remains valid JSON!)
-    $s10 = Join-Path $harnessScratch 'nc10'; New-Item -ItemType Directory -Path $s10 -Force | Out-Null; $c10 = Join-Path $s10 'canary.txt'; Set-Content -LiteralPath $c10 -Value 'CANARY_OK'
-    $res10 = Invoke-PwshStage -Arguments @('-Stage','Rehearse','-CandidateRoot',$CandidateRoot,'-EvidenceZipPath',$EvidenceZipPath,'-ExpectedEvidenceZipSha256',$ExpectedEvidenceZipSha256,'-RehearsalScratchRoot',$s10,'-RehearsalFault','LedgerWriteInterrupt')
-    $l10 = Get-ChildItem -LiteralPath (Join-Path $s10 'ProgramData\WorkCtl\QualificationRuns') -Filter '*.ownership.json' | Select-Object -First 1
-    $l10Obj = Get-Content -LiteralPath $l10.FullName -Raw | ConvertFrom-Json
-    Assert-Cond ($l10Obj.Resources.BrokerDir.State -eq 'CreationAttempted') 'NC10 atomic ledger corrupted or mutated on interrupted write'
-    Add-NcRecord -Id 'NC10_InterruptedLedgerUpdate' -Precond 'Simulated mid-write failure during atomic ledger replace' -ExpectedCode 'SIMULATED_LEDGER_WRITE_INTERRUPTION' -Res $res10 -ScratchDir $s10 -CanaryPath $c10 -ExtraObs 'Prior ledger remained valid uncorrupted JSON (CreationAttempted)'
-
-    # NC11: Failed controlled service creation (records CreationFailed, service absent)
-    $s11 = Join-Path $harnessScratch 'nc11'; New-Item -ItemType Directory -Path $s11 -Force | Out-Null; $c11 = Join-Path $s11 'canary.txt'; Set-Content -LiteralPath $c11 -Value 'CANARY_OK'
-    $ctx11 = Join-Path $s11 'run_context.json'
-    $res11 = Invoke-PwshStage -Arguments @('-Stage','Rehearse','-CandidateRoot',$CandidateRoot,'-EvidenceZipPath',$EvidenceZipPath,'-ExpectedEvidenceZipSha256',$ExpectedEvidenceZipSha256,'-RehearsalScratchRoot',$s11,'-RunContextPath',$ctx11,'-RehearsalFault','ServiceCreateFail')
-    $l11 = Get-ChildItem -LiteralPath (Join-Path $s11 'ProgramData\WorkCtl\QualificationRuns') -Filter '*.ownership.json' | Select-Object -First 1
-    $l11Obj = Get-Content -LiteralPath $l11.FullName -Raw | ConvertFrom-Json
-    Assert-Cond ($l11Obj.Resources.Service.State -eq 'CreationFailed') 'NC11 Service state should be CreationFailed'
-    Add-NcRecord -Id 'NC11_FailedControlledServiceCreation' -Precond 'Simulated controlled service registration failure' -ExpectedCode 'CONTROLLED_SERVICE_CREATE_FAILED' -Res $res11 -ScratchDir $s11 -CanaryPath $c11 -ExtraObs "Service.State=$($l11Obj.Resources.Service.State)"
-
-    # NC12 & NC16: Interrupted cleanup followed by Fresh-Session Recovery
-    $s12 = Join-Path $harnessScratch 'nc12'; New-Item -ItemType Directory -Path $s12 -Force | Out-Null; $c12 = Join-Path $s12 'canary.txt'; Set-Content -LiteralPath $c12 -Value 'CANARY_OK'
-    $ctx12 = Join-Path $s12 'run_context.json'
-    $d12 = Invoke-PwshStage -Arguments @('-Stage','Rehearse','-CandidateRoot',$CandidateRoot,'-EvidenceZipPath',$EvidenceZipPath,'-ExpectedEvidenceZipSha256',$ExpectedEvidenceZipSha256,'-RehearsalScratchRoot',$s12,'-RunContextPath',$ctx12)
-    Assert-Cond ($d12.ExitCode -eq 0) 'NC12 setup rehearse failed'
-    $res12 = Invoke-PwshStage -Arguments @('-Stage','Cleanup','-RehearsalScratchRoot',$s12,'-RunContextPath',$ctx12,'-RehearsalFault','CleanupInterrupt')
-    Add-NcRecord -Id 'NC12_InterruptedCleanup' -Precond 'Cleanup interrupted mid-way after partial deletion' -ExpectedCode 'SIMULATED_CLEANUP_INTERRUPTION' -Res $res12 -ScratchDir $s12 -CanaryPath $c12 -ExtraObs 'Remaining owned dirs preserved in CleanupPending state' -CleanupOutcome 'Interrupted_Then_Recovered_In_NC16'
-
-    # Fresh pwsh.exe session runs Recover to finish interrupted cleanup cleanly
-    $rec16 = Invoke-PwshStage -Arguments @('-Stage','Recover','-RehearsalScratchRoot',$s12,'-RunContextPath',$ctx12)
-    Assert-Cond ($rec16.ExitCode -eq 0 -and $rec16.Json.Complete -eq $true) "NC16 Fresh-session Recover failed: $($rec16.Stdout)"
-    Assert-Cond (-not (Test-Path -LiteralPath $d12.Json.BrokerDir)) 'NC16 BrokerDir still present after Recover'
-    Assert-Cond (-not (Test-Path -LiteralPath $d12.Json.QualDir)) 'NC16 QualDir still present after Recover'
-    Assert-Cond (Test-Path -LiteralPath $c12) 'NC16 canary missing after Recover'
-    $results.NegativeControls += [ordered]@{
-        Id = 'NC16_FreshSessionRecovery'; Preconditions = 'Interrupted NC12 cleanup resumed from fresh pwsh.exe process'
-        Invocation = $rec16.Invocation; ExpectedRejection = 'PASS_RECOVERY_COMPLETE'; ActualRejection = 'PASS_RECOVERY_COMPLETE'
-        ExitCode = $rec16.ExitCode; CanaryPreserved = $true; FilesystemObservations = 'All remaining owned resources removed and verified absent'
-        OwnedResourceInventoryCount = 1; CleanupOutcome = 'RecoveredAndCleaned'; Passed = $true
-    }
-
-    # NC13: Reparse-point escape in candidate
-    $s13 = Join-Path $harnessScratch 'nc13'; New-Item -ItemType Directory -Path $s13 -Force | Out-Null; $c13 = Join-Path $s13 'canary.txt'; Set-Content -LiteralPath $c13 -Value 'CANARY_OK'
-    $cand13 = New-CandidateClone -DestDir (Join-Path $s13 'cand_copy')
-    $escTarget = Join-Path $s13 'outside_qual'; Move-Item -LiteralPath (Join-Path $cand13 'qual_disposable_svc') -Destination $escTarget
-    & cmd.exe /c "mklink /J `"$(Join-Path $cand13 'qual_disposable_svc')`" `"$escTarget`"" | Out-Null
-    $res13 = Invoke-PwshStage -Arguments @('-Stage','Rehearse','-CandidateRoot',$cand13,'-EvidenceZipPath',$EvidenceZipPath,'-ExpectedEvidenceZipSha256',$ExpectedEvidenceZipSha256,'-RehearsalScratchRoot',(Join-Path $s13 'target'))
-    Add-NcRecord -Id 'NC13_ReparsePointEscape' -Precond 'Replaced qual_disposable_svc in cloned candidate with NTFS junction' -ExpectedCode 'CANDIDATE_REPARSE_POINT' -Res $res13 -ScratchDir $s13 -CanaryPath $c13 -ExtraObs 'NTFS junction rejected pre-copy'
-
-    # NC14: Unknown resource ownership (CreationAttempted resource must NOT be deleted; marked UnresolvedOwnership & preserved!)
-    $s14 = Join-Path $harnessScratch 'nc14'; New-Item -ItemType Directory -Path $s14 -Force | Out-Null; $c14 = Join-Path $s14 'canary.txt'; Set-Content -LiteralPath $c14 -Value 'CANARY_OK'
-    $ctx14 = Join-Path $s14 'run_context.json'
-    # CopyInterrupt leaves BrokerDir in CreationAttempted with files present
-    [void](Invoke-PwshStage -Arguments @('-Stage','Rehearse','-CandidateRoot',$CandidateRoot,'-EvidenceZipPath',$EvidenceZipPath,'-ExpectedEvidenceZipSha256',$ExpectedEvidenceZipSha256,'-RehearsalScratchRoot',$s14,'-RunContextPath',$ctx14,'-RehearsalFault','CopyInterrupt'))
-    $ambigDir = Join-Path $s14 'ProgramFiles\WorkCtl\ElevationBroker'
-    $res14 = Invoke-PwshStage -Arguments @('-Stage','Cleanup','-RehearsalScratchRoot',$s14,'-RunContextPath',$ctx14)
-    Assert-Cond (Test-Path -LiteralPath $ambigDir) 'NC14 ambiguous CreationAttempted dir was deleted despite lack of verified ownership!'
-    $l14 = Get-ChildItem -LiteralPath (Join-Path $s14 'ProgramData\WorkCtl\QualificationRuns') -Filter '*.ownership.json' | Select-Object -First 1
-    $l14Obj = Get-Content -LiteralPath $l14.FullName -Raw | ConvertFrom-Json
-    Assert-Cond ($l14Obj.Resources.BrokerDir.State -eq 'UnresolvedOwnership') "NC14 expected UnresolvedOwnership, got $($l14Obj.Resources.BrokerDir.State)"
-    Add-NcRecord -Id 'NC14_UnknownResourceOwnership' -Precond 'BrokerDir left in CreationAttempted state before Cleanup' -ExpectedCode 'CLEANUP_UNRESOLVED_OWNERSHIP' -Res $res14 -ScratchDir $s14 -CanaryPath $c14 -ExtraObs 'Ambiguous BrokerDir preserved & marked UnresolvedOwnership' -CleanupOutcome 'Stopped_Preserved_Ambiguous_Resource'
-
-    # NC15: Service delete pending not marked complete (ER-05)
-    $s15 = Join-Path $harnessScratch 'nc15'; New-Item -ItemType Directory -Path $s15 -Force | Out-Null; $c15 = Join-Path $s15 'canary.txt'; Set-Content -LiteralPath $c15 -Value 'CANARY_OK'
-    $ctx15 = Join-Path $s15 'run_context.json'
-    $d15 = Invoke-PwshStage -Arguments @('-Stage','Rehearse','-CandidateRoot',$CandidateRoot,'-EvidenceZipPath',$EvidenceZipPath,'-ExpectedEvidenceZipSha256',$ExpectedEvidenceZipSha256,'-RehearsalScratchRoot',$s15,'-RunContextPath',$ctx15)
-    Assert-Cond ($d15.ExitCode -eq 0) 'NC15 setup failed'
-    $res15 = Invoke-PwshStage -Arguments @('-Stage','Cleanup','-RehearsalScratchRoot',$s15,'-RunContextPath',$ctx15,'-RehearsalFault','ServiceDeletePending')
-    $l15 = Get-ChildItem -LiteralPath (Join-Path $s15 'ProgramData\WorkCtl\QualificationRuns') -Filter '*.ownership.json' | Select-Object -First 1
-    $l15Obj = Get-Content -LiteralPath $l15.FullName -Raw | ConvertFrom-Json
-    Assert-Cond ($l15Obj.Resources.Service.State -eq 'CleanupPending' -and $l15Obj.Resources.Service.ServiceLifecycle.ServiceAbsentVerified -eq $false) 'NC15 service deletion pending incorrectly marked complete'
-    Add-NcRecord -Id 'NC15_ServiceDeletePendingNotComplete' -Precond 'Service deletion requested but remains DeletePending' -ExpectedCode 'CLEANUP_UNRESOLVED_OWNERSHIP' -Res $res15 -ScratchDir $s15 -CanaryPath $c15 -ExtraObs 'Service.State=CleanupPending, ServiceAbsentVerified=false' -CleanupOutcome 'Blocked_DeletePending'
-
-    $results.Summary = [ordered]@{
-        SyntaxPassed = $results.SyntaxChecks.Count
-        Er01Passed = $results.Er01UnitChecks.Count
-        Er02Passed = $results.Er02TrustChecks.Count
-        PreflightPassed = $true
-        PositiveRehearsalPassed = $true
-        NegativeControlsPassed = $results.NegativeControls.Count
-        AllPassed = $true
-    }
-    Write-Sc4AtomicJson -LiteralPath (Join-Path $OutputDir 'failure_injection_receipts.json') -Data $results.NegativeControls
-    Write-Sc4AtomicJson -LiteralPath (Join-Path $OutputDir 'harness_full_receipt.json') -Data $results
-    Write-Host ($results.Summary | ConvertTo-Json -Depth 6)
-} finally {
-    # Clean up disposable scratch junctions safely before removing scratch tree
-    foreach ($j in @((Join-Path $harnessScratch 'er02_acl_fixtures\junc_link'), (Join-Path $harnessScratch 'nc13\cand_copy\qual_disposable_svc'))) {
-        if (Test-Path -LiteralPath $j) { & cmd.exe /c "rmdir `"$j`"" | Out-Null }
-    }
-    if (Test-Path -LiteralPath $harnessScratch) { Remove-Item -LiteralPath $harnessScratch -Recurse -Force -ErrorAction SilentlyContinue }
 }

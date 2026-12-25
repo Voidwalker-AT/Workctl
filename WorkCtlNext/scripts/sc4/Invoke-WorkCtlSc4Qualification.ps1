@@ -1,374 +1,400 @@
-﻿<#
+<#
 .SYNOPSIS
-  WorkCtl R8.3 SC.4 Executable Operator Qualification Tooling.
+    WorkCtl R8.3 SC.4 Operator Elevation Qualification Runner (OT-01..OT-06 Trust-Boundary Hardened).
 .DESCRIPTION
-  Single entry point for read-only preflight, non-privileged deployment rehearsal,
-  explicitly human-invoked protected deployment, verification, state inspection,
-  receipt collection, cleanup, and interrupted-run recovery.
-  Default stage is Help (read-only). No unattended execute-everything mode.
-  No automatic UAC elevation or broker confirmation approval.
+    Executes Preflight, Rehearse, PrepareDeployment, Cleanup, or Recover with:
+      - OT-01: Authoritative administrator-protected ownership ledger & exclusive operation lock
+      - OT-02: Strict protected deployment trust ordering before any native execution
+      - OT-03: Strict cleanup dependency ordering (service ABSENT + processes exited before filesystem)
+      - OT-04: Exact non-recursive leaf-file and empty-directory ownership cleanup
+      - OT-05: Authoritative tri-state SCM observation (PRESENT / ABSENT / UNKNOWN) and full config verification
 #>
 [CmdletBinding()]
 param(
-    [ValidateSet('Help','Preflight','Rehearse','PrepareDeployment','VerifyDeployment','InspectQualificationState','CollectReceipt','Cleanup','Recover')]
-    [string]$Stage = 'Help',
+    [Parameter(Mandatory)]
+    [ValidateSet('Preflight', 'Rehearse', 'PrepareDeployment', 'Cleanup', 'Recover')]
+    [string]$Mode,
 
-    [string]$CandidateRoot = '',
-    [string]$EvidenceZipPath = '',
-    [string]$ExpectedEvidenceZipSha256 = '',
-    [string]$RunContextPath = '',
-    [string]$RehearsalScratchRoot = '',
-    [string]$ReceiptOutputPath = '',
+    [string]$CandidateDir,
+    [string]$EvidenceZipPath,
+    [string]$OutputDir,
+    [string]$RehearsalScratchRoot,
     [switch]$ConfirmPrivilegedAction,
 
-    # Rehearsal-only controlled fault-injection hooks (strictly rejected outside RehearsalScratchRoot)
-    [ValidateSet('None','CopyInterrupt','LedgerWriteInterrupt','ModifyDeployedExe','ModifyDeployedDll','ServiceCreateFail','CleanupInterrupt','ServiceDeletePending')]
-    [string]$RehearsalFault = 'None'
+    # Rehearsal-only controlled test adapters (strictly forbidden in production mode)
+    [scriptblock]$RehearsalServiceAdapter = $null,
+    [scriptblock]$RehearsalProcessAdapter = $null,
+    [scriptblock]$RehearsalNativeAdapter  = $null,
+    [ValidateSet('', 'FailTrustBeforeNative')]
+    [string]$RehearsalFaultInject = ''
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
 $modulePath = Join-Path $PSScriptRoot 'Sc4Qualification.Common.psm1'
-Import-Module -Name $modulePath -Force -DisableNameChecking
+Import-Module -Name $modulePath -Force
 
-$auth = Get-Sc4AuthoritativeConstants
-
-function Write-Sc4Result {
-    param([Parameter(Mandatory)][hashtable]$Payload, [int]$ExitCode = 0)
-    $Payload['ExitCode'] = $ExitCode
-    $Payload['TimestampUtc'] = (Get-Date).ToUniversalTime().ToString('o')
-    $Payload | ConvertTo-Json -Depth 12
-    exit $ExitCode
-}
-
-function Resolve-Sc4TargetLayout {
-    param([string]$ScratchRoot, [string]$RunId)
+function Get-Sc4ModePaths {
+    param([string]$ScratchRoot)
+    $c = Get-Sc4ExpectedConstants
     if ([string]::IsNullOrWhiteSpace($ScratchRoot)) {
-        return [ordered]@{
-            Mode                  = 'Production'
-            ContainmentRoot       = ''
-            BrokerDir             = $auth.BrokerDir
-            QualDir               = $auth.QualDir
-            NonceDir              = $auth.NonceDir
-            NonceFile             = $auth.NonceFile
-            OwnershipDir          = $auth.OwnershipDir
-            OwnershipLedgerPath   = Join-Path $auth.OwnershipDir "$RunId.ownership.json"
-            SimulatedScmStatePath = ''
+        return [PSCustomObject]@{
+            IsRehearsal     = $false
+            TrustAnchorRoot = $null
+            BrokerDir       = $c.BrokerDir
+            QualDir         = $c.QualDir
+            NonceDir        = $c.NonceDir
+            NonceFile       = $c.NonceFile
+            LedgerDir       = $c.LedgerDir
+            LedgerPath      = $c.LedgerPath
+            LockPath        = $c.LockPath
+            ServiceName     = $c.ServiceName
         }
     }
-    $root = [IO.Path]::GetFullPath($ScratchRoot)
-    return [ordered]@{
-        Mode                  = 'Rehearsal'
-        ContainmentRoot       = $root
-        BrokerDir             = Join-Path $root 'ProgramFiles\WorkCtl\ElevationBroker'
-        QualDir               = Join-Path $root 'ProgramFiles\WorkCtl\Qualification'
-        NonceDir              = Join-Path $root 'ProgramData\WorkCtl\ElevationBroker'
-        NonceFile             = Join-Path $root 'ProgramData\WorkCtl\ElevationBroker\broker_nonces.json'
-        OwnershipDir          = Join-Path $root 'ProgramData\WorkCtl\QualificationRuns'
-        OwnershipLedgerPath   = Join-Path $root "ProgramData\WorkCtl\QualificationRuns\$RunId.ownership.json"
-        SimulatedScmStatePath = Join-Path $root 'SimulatedScm\QualDisposableTestSvc.scm.json'
+    $rootFull = [IO.Path]::GetFullPath($ScratchRoot)
+    $qualDir  = Join-Path $rootFull 'ProgramFiles\WorkCtl\Qualification'
+    $ledgerDir = Join-Path $rootFull 'ProgramData\WorkCtl\QualificationRuns'
+    $nonceDir  = Join-Path $rootFull 'ProgramData\WorkCtl\ElevationBroker'
+    return [PSCustomObject]@{
+        IsRehearsal     = $true
+        TrustAnchorRoot = $rootFull
+        BrokerDir       = (Join-Path $rootFull 'ProgramFiles\WorkCtl\ElevationBroker')
+        QualDir         = $qualDir
+        NonceDir        = $nonceDir
+        NonceFile       = (Join-Path $nonceDir 'broker_nonces.json')
+        LedgerDir       = $ledgerDir
+        LedgerPath      = (Join-Path $ledgerDir 'sc4_ownership_ledger.json')
+        LockPath        = (Join-Path $ledgerDir 'sc4_qualification.lock')
+        ServiceName     = $c.ServiceName
     }
 }
 
-function Assert-Sc4RehearsalOnlyFault {
-    if ($RehearsalFault -ne 'None' -and [string]::IsNullOrWhiteSpace($RehearsalScratchRoot)) {
-        Stop-Sc4WithError -Code 'FAULT_INJECTION_PRODUCTION_FORBIDDEN' -Message 'RehearsalFault is strictly forbidden outside -RehearsalScratchRoot.'
-    }
+$paths = Get-Sc4ModePaths -ScratchRoot $RehearsalScratchRoot
+$nativeAdapterCalls = 0
+$lockHandle = $null
+
+$receipt = [ordered]@{
+    SchemaVersion      = '1.0'
+    Mode               = $Mode
+    IsRehearsal        = $paths.IsRehearsal
+    TimestampUtc       = (Get-Date).ToUniversalTime().ToString('o')
+    RunId              = $null
+    Success            = $false
+    Status             = 'Failed'
+    NativeAdapterCalls = 0
+    ErrorCode          = $null
+    ErrorMessage       = $null
+    Details            = [ordered]@{}
 }
 
 try {
-    Assert-Sc4RehearsalOnlyFault
-
-    if ($Stage -eq 'Help') {
-        $helpObj = [ordered]@{
-            Stage = 'Help'; Status = 'OK'; ReadOnly = $true
-            SupportedStages = @('Help','Preflight','Rehearse','PrepareDeployment','VerifyDeployment','InspectQualificationState','CollectReceipt','Cleanup','Recover')
-            AuthoritativeTargets = $auth
-            Usage = [ordered]@{
-                Preflight = 'pwsh -NoProfile -File Invoke-WorkCtlSc4Qualification.ps1 -Stage Preflight -CandidateRoot <dir> -EvidenceZipPath <zip> -ExpectedEvidenceZipSha256 <64hex>'
-                Rehearse  = 'pwsh -NoProfile -File Invoke-WorkCtlSc4Qualification.ps1 -Stage Rehearse -CandidateRoot <dir> -EvidenceZipPath <zip> -ExpectedEvidenceZipSha256 <64hex> -RehearsalScratchRoot <scratch>'
-                PrepareDeployment = 'Elevated Admin ONLY: ... -Stage PrepareDeployment -CandidateRoot <dir> -EvidenceZipPath <zip> -ExpectedEvidenceZipSha256 <64hex> -RunContextPath <ctx.json> -ConfirmPrivilegedAction'
-            }
-            SafetyContract = 'Default invocation is read-only Help. No unattended execute-everything mode. No automatic UAC elevation or confirmation approval.'
+    # Guard 1: Rehearsal-only adapters/faults strictly forbidden outside rehearsal mode
+    if (-not $paths.IsRehearsal) {
+        if ($null -ne $RehearsalServiceAdapter -or $null -ne $RehearsalProcessAdapter -or $null -ne $RehearsalNativeAdapter -or -not [string]::IsNullOrWhiteSpace($RehearsalFaultInject)) {
+            Stop-Sc4WithError -Code 'REHEARSAL_ADAPTER_IN_PRODUCTION_FORBIDDEN' -Message 'Rehearsal adapters and fault injection are forbidden when RehearsalScratchRoot is not specified.'
         }
-        Write-Sc4Result -Payload $helpObj -ExitCode 0
     }
 
-    if ($Stage -eq 'Preflight') {
-        $sealed = Read-Sc4SealedManifest -EvidenceZipPath $EvidenceZipPath -ExpectedEvidenceZipSha256 $ExpectedEvidenceZipSha256 -CandidateRoot $CandidateRoot
+    # Guard 2: Production-only privileged stage admission (OT-02)
+    if (-not $paths.IsRehearsal -and $Mode -in @('PrepareDeployment', 'Cleanup', 'Recover')) {
+        if (-not (Test-Sc4IsElevatedAdmin)) {
+            Stop-Sc4WithError -Code 'PRIVILEGED_ADMISSION_DENIED' -Message "Mode '$Mode' in production requires an elevated Administrator PowerShell session."
+        }
+        if (-not $ConfirmPrivilegedAction) {
+            Stop-Sc4WithError -Code 'PRIVILEGED_CONFIRMATION_REQUIRED' -Message "Mode '$Mode' in production requires explicit -ConfirmPrivilegedAction."
+        }
+    }
+
+    if ($Mode -eq 'Rehearse' -and -not $paths.IsRehearsal) {
+        Stop-Sc4WithError -Code 'REHEARSE_SCRATCH_REQUIRED' -Message 'Mode Rehearse requires -RehearsalScratchRoot.'
+    }
+
+    if (-not [string]::IsNullOrWhiteSpace($OutputDir)) {
+        if (-not (Test-Path -LiteralPath $OutputDir)) {
+            [void][IO.Directory]::CreateDirectory($OutputDir)
+        }
+    }
+
+    # ==========================================================================
+    # MODE: PREFLIGHT (Read-Only)
+    # ==========================================================================
+    if ($Mode -eq 'Preflight') {
+        if ([string]::IsNullOrWhiteSpace($CandidateDir) -or [string]::IsNullOrWhiteSpace($EvidenceZipPath)) {
+            Stop-Sc4WithError -Code 'PREFLIGHT_ARGS_MISSING' -Message 'Preflight requires -CandidateDir and -EvidenceZipPath.'
+        }
+        $sealed = Get-Sc4SealedCandidateManifest -CandidateDir $CandidateDir -EvidenceZipPath $EvidenceZipPath
+        $inv = Test-Sc4CandidateInventory -SealedManifest $sealed
+        $svcObs = Get-Sc4ServiceState -ServiceName $paths.ServiceName -ServiceAdapter $RehearsalServiceAdapter
+
+        $collisions = [ordered]@{
+            BrokerDirExists  = (Test-Path -LiteralPath $paths.BrokerDir)
+            QualDirExists    = (Test-Path -LiteralPath $paths.QualDir)
+            NonceFileExists  = (Test-Path -LiteralPath $paths.NonceFile)
+            LedgerExists     = (Test-Path -LiteralPath $paths.LedgerPath)
+            ServiceState     = $svcObs.ObservationState
+            ServiceNativeRc  = $svcObs.NativeErrorCode
+        }
+        $hasCollision = $collisions.BrokerDirExists -or $collisions.QualDirExists -or $collisions.NonceFileExists -or $collisions.LedgerExists -or ($svcObs.ObservationState -ne 'ABSENT')
+
+        $receipt.Success = $true
+        $receipt.Status  = if ($hasCollision) { 'PreflightBlockedCollision' } else { 'PreflightReady' }
+        $receipt.Details = [ordered]@{
+            PowerShellVersion = $PSVersionTable.PSVersion.ToString()
+            IsElevatedAdmin   = (Test-Sc4IsElevatedAdmin)
+            CandidateRoot     = $sealed.CandidateRoot
+            EvidenceZipPath   = $sealed.EvidenceZipPath
+            VerifiedFiles     = $inv.VerifiedFileCount
+            BrokerFiles       = $inv.BrokerFileCount
+            QualFiles         = $inv.QualFileCount
+            TotalBytes        = $inv.TotalBytes
+            Collisions        = $collisions
+            ReadyForDeploy    = (-not $hasCollision)
+        }
+        if (-not [string]::IsNullOrWhiteSpace($OutputDir)) {
+            Write-Sc4AtomicJson -Path (Join-Path $OutputDir 'preflight_receipt.json') -Object $receipt
+        }
+    }
+    # ==========================================================================
+    # MODE: REHEARSE / PREPARE DEPLOYMENT (Strict OT-02 Trust Ordering)
+    # ==========================================================================
+    elseif ($Mode -in @('Rehearse', 'PrepareDeployment')) {
+        if ([string]::IsNullOrWhiteSpace($CandidateDir) -or [string]::IsNullOrWhiteSpace($EvidenceZipPath)) {
+            Stop-Sc4WithError -Code 'DEPLOY_ARGS_MISSING' -Message "$Mode requires -CandidateDir and -EvidenceZipPath."
+        }
+        $runId = [Guid]::NewGuid().ToString('N')
+        $receipt.RunId = $runId
+        $rehearsalFlag = $paths.IsRehearsal
+
+        # Step 1: Verify sealed source manifest & full candidate inventory
+        $sealed = Get-Sc4SealedCandidateManifest -CandidateDir $CandidateDir -EvidenceZipPath $EvidenceZipPath
         $inv = Test-Sc4CandidateInventory -SealedManifest $sealed
 
-        $dotnet10 = @(Get-ChildItem -LiteralPath 'C:\Program Files\dotnet\shared\Microsoft.NETCore.App' -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name -like '10.0.*' })
-        if ($dotnet10.Count -eq 0) {
-            Stop-Sc4WithError -Code 'DOTNET10_RUNTIME_MISSING' -Message 'Machine-wide Microsoft.NETCore.App 10.0.* runtime not found under C:\Program Files\dotnet.'
+        # Step 2: Verify existing ancestor chain trust BEFORE creating any directory or running any native command
+        foreach ($tp in @($paths.BrokerDir, $paths.QualDir, $paths.NonceDir, $paths.LedgerDir)) {
+            $null = Test-Sc4AncestorChainTrust -TargetPath $tp -StopAtRoot $paths.TrustAnchorRoot -AllowCurrentUserOwnerForRehearsal:$rehearsalFlag -CheckAclOnExistingAncestors
         }
 
-        $runId = 'sc4-preflight-' + (Get-Date).ToUniversalTime().ToString('yyyyMMdd-HHmmss') + '-' + ([Guid]::NewGuid().ToString('N').Substring(0,8))
-        $layout = Resolve-Sc4TargetLayout -ScratchRoot $RehearsalScratchRoot -RunId $runId
+        # Step 3: Reject collisions (filesystem & SCM tri-state)
+        if (Test-Path -LiteralPath $paths.BrokerDir)  { Stop-Sc4WithError -Code 'TARGET_COLLISION' -Message "BrokerDir already exists: $($paths.BrokerDir)" }
+        if (Test-Path -LiteralPath $paths.QualDir)    { Stop-Sc4WithError -Code 'TARGET_COLLISION' -Message "QualDir already exists: $($paths.QualDir)" }
+        if (Test-Path -LiteralPath $paths.NonceFile)  { Stop-Sc4WithError -Code 'TARGET_COLLISION' -Message "NonceFile already exists: $($paths.NonceFile)" }
+        if (Test-Path -LiteralPath $paths.LedgerPath) { Stop-Sc4WithError -Code 'TARGET_COLLISION' -Message "Authoritative ledger already exists: $($paths.LedgerPath)" }
 
-        $svcSt = Get-Sc4ServiceState -Mode $layout.Mode -ServiceName $auth.ServiceName -SimulatedScmStatePath $layout.SimulatedScmStatePath
-        if ($svcSt.Exists) {
-            Stop-Sc4WithError -Code 'TARGET_SERVICE_COLLISION' -Message "Qualification service '$($auth.ServiceName)' already exists."
+        $svcPre = Get-Sc4ServiceState -ServiceName $paths.ServiceName -ServiceAdapter $RehearsalServiceAdapter
+        if ($svcPre.ObservationState -ne 'ABSENT') {
+            Stop-Sc4WithError -Code 'SERVICE_COLLISION_OR_UNKNOWN' -Message "Service '$($paths.ServiceName)' must be ABSENT before deploy; observed '$($svcPre.ObservationState)' (rc=$($svcPre.NativeErrorCode))."
         }
-        foreach ($p in @($layout.BrokerDir, $layout.QualDir, $layout.NonceFile, "$($layout.NonceFile).tmp", "$($layout.NonceFile).bak", "$($layout.NonceFile).lock")) {
-            if (Test-Path -LiteralPath $p) {
-                Stop-Sc4WithError -Code 'TARGET_PATH_COLLISION' -Message "Pre-existing target collision detected at '$p'. Refusing to overwrite."
+
+        # Step 4: Ensure LedgerDir with hardened ACL and acquire exclusive operation lock
+        $null = New-Sc4ProtectedDirectoryExclusive -Path $paths.LedgerDir -AllowExistingIfParent -RehearsalMode:$rehearsalFlag
+        $lockHandle = Enter-Sc4OperationLock -LockPath $paths.LockPath
+
+        # Step 5: Create protected deployment directories exclusively + harden ACLs + verify trust
+        $null = New-Sc4ProtectedDirectoryExclusive -Path $paths.BrokerDir -GrantUsersReadExecute -RehearsalMode:$rehearsalFlag
+        $null = New-Sc4ProtectedDirectoryExclusive -Path $paths.QualDir -GrantLocalServiceReadExecute -GrantUsersReadExecute -RehearsalMode:$rehearsalFlag
+        $null = New-Sc4ProtectedDirectoryExclusive -Path $paths.NonceDir -GrantLocalServiceModify -RehearsalMode:$rehearsalFlag
+
+        # Step 6: Initialize authoritative ownership ledger exclusively (CreateNewOnly) & verify trust
+        $expectedQualExe = Join-Path $paths.QualDir 'QualDisposableTestSvc.exe'
+        $ledgerObj = [ordered]@{
+            SchemaVersion   = '1.0'
+            RunId           = $runId
+            Mode            = if ($rehearsalFlag) { 'Rehearsal' } else { 'Production' }
+            CreatedUtc      = (Get-Date).ToUniversalTime().ToString('o')
+            Status          = 'Deploying'
+            CandidateRoot   = $sealed.CandidateRoot
+            EvidenceZipPath = $sealed.EvidenceZipPath
+            Resources       = [ordered]@{
+                BrokerDir = [ordered]@{ Path = $paths.BrokerDir; CreatedFiles = @() }
+                QualDir   = [ordered]@{ Path = $paths.QualDir;   CreatedFiles = @() }
+                NonceDir  = [ordered]@{ Path = $paths.NonceDir }
+                NonceFile = [ordered]@{ Path = $paths.NonceFile; ExpectedSha256 = $null; ExpectedBytes = [int64]0 }
+                Service   = [ordered]@{
+                    Name       = $paths.ServiceName
+                    BinaryPath = ('"{0}"' -f $expectedQualExe)
+                    Account    = (Get-Sc4ExpectedConstants).ServiceAccount
+                    StartMode  = (Get-Sc4ExpectedConstants).ServiceStartMode
+                    Created    = $false
+                }
             }
         }
-        if (Test-Path -LiteralPath $layout.OwnershipDir -PathType Container) {
-            $prior = @(Get-ChildItem -LiteralPath $layout.OwnershipDir -Filter '*.ownership.json' -File -ErrorAction SilentlyContinue)
-            if ($prior.Count -gt 0) {
-                Stop-Sc4WithError -Code 'PRIOR_OWNERSHIP_LEDGER_COLLISION' -Message "Prior qualification ownership ledger(s) found in $($layout.OwnershipDir)."
+        Write-Sc4AtomicJson -Path $paths.LedgerPath -Object $ledgerObj -CreateNewOnly
+        $null = Test-Sc4ProtectedPathTrust -Path $paths.LedgerPath -AllowCurrentUserOwnerForRehearsal:$rehearsalFlag -ContextLabel 'ownership_ledger'
+
+        # Step 7: Copy & verify EVERY deployed file (hash, size, owner, ACL, non-reparse)
+        $brokerFiles = Copy-Sc4AndVerifyGroup -SealedManifest $sealed -Group 'elevation_broker' -DestinationDir $paths.BrokerDir -AllowCurrentUserOwnerForRehearsal:$rehearsalFlag
+        $qualFiles   = Copy-Sc4AndVerifyGroup -SealedManifest $sealed -Group 'qual_disposable_svc' -DestinationDir $paths.QualDir -AllowCurrentUserOwnerForRehearsal:$rehearsalFlag
+
+        # Step 8: Write & verify qualification_fixture_manifest.json in BrokerDir (matching Program.cs ResolveProductionFixtureManifestPath)
+        $fixtureReceipt = Write-Sc4QualificationFixtureManifest -SealedManifest $sealed -BrokerDir $paths.BrokerDir -QualDir $paths.QualDir -AllowCurrentUserOwnerForRehearsal:$rehearsalFlag
+        $allBrokerFiles = @($brokerFiles) + @([PSCustomObject]@{
+            FileName       = $fixtureReceipt.FileName
+            ExpectedSha256 = $fixtureReceipt.ExpectedSha256
+            ExpectedBytes  = $fixtureReceipt.ExpectedBytes
+        })
+
+        $ledgerObj.Resources.BrokerDir.CreatedFiles = @($allBrokerFiles)
+        $ledgerObj.Resources.QualDir.CreatedFiles   = @($qualFiles)
+        Write-Sc4AtomicJson -Path $paths.LedgerPath -Object $ledgerObj
+
+        # Step 9: Re-verify authoritative ledger & protected trust BEFORE permitting ANY native operation
+        $null = Test-Sc4AuthoritativeLedger -LedgerPath $paths.LedgerPath -ExpectedPaths $paths -AllowCurrentUserOwnerForRehearsal:$rehearsalFlag
+
+        # Controlled rehearsal fault injection point: proves NativeAdapterCalls == 0 if trust fails before native execution
+        if ($rehearsalFlag -and $RehearsalFaultInject -eq 'FailTrustBeforeNative') {
+            Stop-Sc4WithError -Code 'TRUST_PREREQUISITE_FAILED_BEFORE_NATIVE' -Message 'Simulated protected trust prerequisite failure prior to native execution.'
+        }
+
+        # Step 10: ONLY AFTER ALL TRUST CHECKS PASS -> permit native operations
+        $brokerExe = Join-Path $paths.BrokerDir 'WorkCtl.ElevationBroker.exe'
+        if ($rehearsalFlag) {
+            if ($null -ne $RehearsalNativeAdapter) {
+                $nativeAdapterCalls++
+                $initRes = & $RehearsalNativeAdapter 'init-nonce-store' $brokerExe $paths.NonceFile
+                $nativeAdapterCalls++
+                $svcCreateRes = & $RehearsalServiceAdapter 'create' $paths.ServiceName ([PSCustomObject]@{
+                    BinaryPathName   = ('"{0}"' -f $expectedQualExe)
+                    ServiceStartName = (Get-Sc4ExpectedConstants).ServiceAccount
+                    StartMode        = 'Manual'
+                    ServiceType      = 'WIN32_OWN_PROCESS'
+                    Dependencies     = @()
+                    LaunchProtection = 'None'
+                })
+                $nativeAdapterCalls++
+                $selfCheckRes = & $RehearsalNativeAdapter 'self-check' $brokerExe $paths.QualDir
+            } else {
+                # Default non-privileged rehearsal adapter: creates local scratch nonce file & validates service adapter
+                $nativeAdapterCalls++
+                [IO.File]::WriteAllText($paths.NonceFile, ("REHEARSAL_NONCE_STORE:" + $runId), (New-Object System.Text.UTF8Encoding($false)))
+                if ($null -ne $RehearsalServiceAdapter) {
+                    $nativeAdapterCalls++
+                    $null = & $RehearsalServiceAdapter 'create' $paths.ServiceName ([PSCustomObject]@{
+                        BinaryPathName   = ('"{0}"' -f $expectedQualExe)
+                        ServiceStartName = (Get-Sc4ExpectedConstants).ServiceAccount
+                        StartMode        = 'Manual'
+                        ServiceType      = 'WIN32_OWN_PROCESS'
+                        Dependencies     = @()
+                        LaunchProtection = 'None'
+                    })
+                }
+                $nativeAdapterCalls++
             }
-        }
-
-        if (-not [string]::IsNullOrWhiteSpace($RunContextPath)) {
-            Write-Sc4RunContext -ContextPath $RunContextPath -ContextData ([ordered]@{
-                RunId = $runId; Mode = $layout.Mode; CurrentStage = 'PreflightPassed'
-                CandidateRoot = $sealed.CandidateRoot; EvidenceZipPath = $sealed.EvidenceZipPath
-                ExpectedEvidenceZipSha256 = $sealed.EvidenceZipSha256; SealedManifestSha256 = $sealed.SealedManifestSha
-                ServiceName = $auth.ServiceName; BrokerDir = $layout.BrokerDir; QualDir = $layout.QualDir
-                NonceDir = $layout.NonceDir; NonceFile = $layout.NonceFile
-                OwnershipLedgerPath = $layout.OwnershipLedgerPath; SimulatedScmStatePath = $layout.SimulatedScmStatePath
-                CreatedUtc = (Get-Date).ToUniversalTime().ToString('o')
-            })
-        }
-
-        Write-Sc4Result -Payload ([ordered]@{
-            Stage = 'Preflight'; Status = 'PASS'; Mode = $layout.Mode; RunId = $runId
-            EvidenceZipSha256 = $sealed.EvidenceZipSha256; SealedManifestSha256 = $sealed.SealedManifestSha
-            VerifiedFileCount = $inv.VerifiedFileCount; BrokerFileCount = $inv.BrokerFileCount
-            QualFileCount = $inv.QualFileCount; TotalBytes = $inv.TotalBytes
-            DotNet10Runtimes = @($dotnet10 | ForEach-Object { $_.Name })
-            ServiceName = $auth.ServiceName; ServiceAbsentVerified = $true
-            NonceFile = $layout.NonceFile; TargetCollisions = 0
-            RunContextPath = $RunContextPath
-        }) -ExitCode 0
-    }
-
-    function Invoke-DeploymentCore {
-        param([string]$ModeName, [string]$ScratchRoot)
-        if ($ModeName -eq 'Production') {
-            if (-not (Test-Sc4IsElevatedAdmin)) {
-                Stop-Sc4WithError -Code 'ELEVATION_REQUIRED' -Message 'PrepareDeployment in Production mode requires an explicitly human-elevated Administrator PowerShell session.'
-            }
-            if (-not $ConfirmPrivilegedAction) {
-                Stop-Sc4WithError -Code 'CONFIRM_PRIVILEGED_ACTION_REQUIRED' -Message 'PrepareDeployment requires explicit -ConfirmPrivilegedAction.'
-            }
-        } elseif ([string]::IsNullOrWhiteSpace($ScratchRoot)) {
-            Stop-Sc4WithError -Code 'REHEARSAL_SCRATCH_ROOT_REQUIRED' -Message 'Rehearse requires an explicit disposable -RehearsalScratchRoot.'
-        }
-
-        # Independently revalidate sealed manifest & candidate files (never trust unverified context!)
-        $sealed = Read-Sc4SealedManifest -EvidenceZipPath $EvidenceZipPath -ExpectedEvidenceZipSha256 $ExpectedEvidenceZipSha256 -CandidateRoot $CandidateRoot
-        $inv = Test-Sc4CandidateInventory -SealedManifest $sealed
-
-        $runId = "sc4-$($ModeName.ToLowerInvariant())-" + (Get-Date).ToUniversalTime().ToString('yyyyMMdd-HHmmss') + '-' + ([Guid]::NewGuid().ToString('N').Substring(0,8))
-        $layout = Resolve-Sc4TargetLayout -ScratchRoot $ScratchRoot -RunId $runId
-        $ctxOutPath = if (-not [string]::IsNullOrWhiteSpace($RunContextPath)) { $RunContextPath } else { Join-Path $layout.OwnershipDir "$runId.run_context.json" }
-
-        # Pre-mutation collision checks (never overwrite existing directories or modify pre-existing ACLs)
-        $svcSt = Get-Sc4ServiceState -Mode $ModeName -ServiceName $auth.ServiceName -SimulatedScmStatePath $layout.SimulatedScmStatePath
-        if ($svcSt.Exists) { Stop-Sc4WithError -Code 'TARGET_SERVICE_COLLISION' -Message "Service '$($auth.ServiceName)' already exists." }
-        foreach ($p in @($layout.BrokerDir, $layout.QualDir, $layout.NonceFile)) {
-            if (Test-Path -LiteralPath $p) { Stop-Sc4WithError -Code 'TARGET_PATH_COLLISION' -Message "Pre-existing target collision at '$p'." }
-        }
-        if (Test-Path -LiteralPath $layout.OwnershipDir -PathType Container) {
-            $prior = @(Get-ChildItem -LiteralPath $layout.OwnershipDir -Filter '*.ownership.json' -File -ErrorAction SilentlyContinue)
-            if ($prior.Count -gt 0) { Stop-Sc4WithError -Code 'PRIOR_OWNERSHIP_LEDGER_COLLISION' -Message "Prior ownership ledger(s) exist in $($layout.OwnershipDir)." }
-        }
-
-        $exeFullPath = [IO.Path]::GetFullPath((Join-Path $layout.QualDir 'QualDisposableTestSvc.exe'))
-        $planned = [ordered]@{
-            BrokerDir = @{ Kind = 'Directory'; PathOrName = $layout.BrokerDir; PositiveIdentity = 'WorkCtl.ElevationBroker.exe' }
-            QualDir   = @{ Kind = 'Directory'; PathOrName = $layout.QualDir;   PositiveIdentity = 'QualDisposableTestSvc.exe' }
-            NonceDir  = @{ Kind = 'Directory'; PathOrName = $layout.NonceDir;  PositiveIdentity = '__EMPTY_AFTER_OWNED_CHILDREN__' }
-            NonceFile = @{ Kind = 'File';      PathOrName = $layout.NonceFile; PositiveIdentity = 'broker_nonces.json' }
-            Service   = @{ Kind = 'Service';   PathOrName = $auth.ServiceName; PositiveIdentity = "`"$exeFullPath`"" }
-        }
-
-        # ER-05: Initialize atomic ownership ledger BEFORE consequential resource creation
-        [void](Initialize-Sc4OwnershipLedger -LedgerPath $layout.OwnershipLedgerPath -RunId $runId -Mode $ModeName -PlannedResources $planned)
-
-        # Persist initial cross-session run context
-        $ctxData = [ordered]@{
-            RunId = $runId; Mode = $ModeName; CurrentStage = 'LedgerInitialized'
-            CandidateRoot = $sealed.CandidateRoot; EvidenceZipPath = $sealed.EvidenceZipPath
-            ExpectedEvidenceZipSha256 = $sealed.EvidenceZipSha256; SealedManifestSha256 = $sealed.SealedManifestSha
-            ServiceName = $auth.ServiceName; BrokerDir = $layout.BrokerDir; QualDir = $layout.QualDir
-            NonceDir = $layout.NonceDir; NonceFile = $layout.NonceFile
-            OwnershipLedgerPath = $layout.OwnershipLedgerPath; SimulatedScmStatePath = $layout.SimulatedScmStatePath
-            CreatedUtc = (Get-Date).ToUniversalTime().ToString('o')
-        }
-        Write-Sc4RunContext -ContextPath $ctxOutPath -ContextData $ctxData
-
-        # 1. BrokerDir creation + copy + destination-vs-sealed verification
-        [void](Update-Sc4OwnershipResource -LedgerPath $layout.OwnershipLedgerPath -ResourceKey 'BrokerDir' -State 'CreationAttempted' -OwnedByRunId $runId -Notes 'Creating broker dir.')
-        New-Item -ItemType Directory -Path $layout.BrokerDir -Force | Out-Null
-        Set-Sc4HardenedDirectoryAcl -LiteralPath $layout.BrokerDir -Mode $ModeName -AllowUsersReadOnly $true
-        [void](Copy-Sc4VerifiedGroup -SealedManifest $sealed -GroupName 'elevation_broker' -DestinationDir $layout.BrokerDir -SimulateInterruptAfterFiles $(if ($RehearsalFault -eq 'CopyInterrupt') { 2 } else { 0 }))
-        if ($RehearsalFault -eq 'ModifyDeployedExe') {
-            $tp = Join-Path $layout.BrokerDir 'WorkCtl.ElevationBroker.exe'; $tb = [IO.File]::ReadAllBytes($tp); $tb[$tb.Length-1] = $tb[$tb.Length-1] -bxor 0xFF; [IO.File]::WriteAllBytes($tp, $tb)
-        }
-        [void](Test-Sc4DeployedGroupMatchesSealed -SealedManifest $sealed -GroupName 'elevation_broker' -DestinationDir $layout.BrokerDir)
-        [void](Update-Sc4OwnershipResource -LedgerPath $layout.OwnershipLedgerPath -ResourceKey 'BrokerDir' -State 'CreationVerified' -OwnedByRunId $runId -Notes 'Broker files copied & verified against sealed manifest.' -SimulateInterruptedWrite:($RehearsalFault -eq 'LedgerWriteInterrupt'))
-
-        # 2. QualDir creation + copy + optional fault + destination-vs-sealed verification BEFORE fixture manifest
-        [void](Update-Sc4OwnershipResource -LedgerPath $layout.OwnershipLedgerPath -ResourceKey 'QualDir' -State 'CreationAttempted' -OwnedByRunId $runId -Notes 'Creating qual dir.')
-        New-Item -ItemType Directory -Path $layout.QualDir -Force | Out-Null
-        Set-Sc4HardenedDirectoryAcl -LiteralPath $layout.QualDir -Mode $ModeName -AllowUsersReadOnly $true
-        [void](Copy-Sc4VerifiedGroup -SealedManifest $sealed -GroupName 'qual_disposable_svc' -DestinationDir $layout.QualDir)
-        if ($RehearsalFault -eq 'ModifyDeployedDll') {
-            $tp = Join-Path $layout.QualDir 'QualDisposableTestSvc.dll'; $tb = [IO.File]::ReadAllBytes($tp); $tb[$tb.Length-1] = $tb[$tb.Length-1] -bxor 0xFF; [IO.File]::WriteAllBytes($tp, $tb)
-        }
-        # ER-03: Write qualification_fixture_manifest.json ONLY after every destination file matches sealed expected hash
-        $fx = Write-Sc4QualificationFixtureManifest -SealedManifest $sealed -QualDir $layout.QualDir -BrokerDir $layout.BrokerDir
-        [void](Update-Sc4OwnershipResource -LedgerPath $layout.OwnershipLedgerPath -ResourceKey 'QualDir' -State 'CreationVerified' -OwnedByRunId $runId -Notes 'Qualification closure copied & verified against sealed manifest.')
-
-        # 3. NonceDir + NonceFile
-        if (-not (Test-Path -LiteralPath $layout.NonceDir -PathType Container)) {
-            [void](Update-Sc4OwnershipResource -LedgerPath $layout.OwnershipLedgerPath -ResourceKey 'NonceDir' -State 'CreationAttempted' -OwnedByRunId $runId -Notes 'Creating nonce dir.')
-            New-Item -ItemType Directory -Path $layout.NonceDir -Force | Out-Null
-            Set-Sc4HardenedDirectoryAcl -LiteralPath $layout.NonceDir -Mode $ModeName -AllowUsersReadOnly $false
-            [void](Update-Sc4OwnershipResource -LedgerPath $layout.OwnershipLedgerPath -ResourceKey 'NonceDir' -State 'CreationVerified' -OwnedByRunId $runId -Notes 'Nonce dir created.')
         } else {
-            [void](Update-Sc4OwnershipResource -LedgerPath $layout.OwnershipLedgerPath -ResourceKey 'NonceDir' -State 'PreExistingUntouched' -Notes 'Nonce dir already existed; ACLs untouched.')
+            # Production privileged native execution (requires admin + -ConfirmPrivilegedAction, already gated above)
+            $nativeAdapterCalls++
+            $initOut = & $brokerExe --init-nonce-store 2>&1
+            if ($LASTEXITCODE -ne 0) {
+                Stop-Sc4WithError -Code 'BROKER_INIT_NONCE_FAILED' -Message ("Broker --init-nonce-store failed (rc=$LASTEXITCODE): " + ($initOut -join ' '))
+            }
+            $nativeAdapterCalls++
+            $scPath = Join-Path ([Environment]::GetFolderPath('System')) 'sc.exe'
+            $binArg = '"{0}"' -f $expectedQualExe
+            $scOut = & $scPath create $paths.ServiceName binPath= $binArg obj= 'NT AUTHORITY\LocalService' start= demand type= own 2>&1
+            if ($LASTEXITCODE -ne 0) {
+                Stop-Sc4WithError -Code 'SC_CREATE_FAILED' -Message ("sc.exe create failed (rc=$LASTEXITCODE): " + ($scOut -join ' '))
+            }
+            $nativeAdapterCalls++
+            $selfOut = & $brokerExe --self-check 2>&1
+            if ($LASTEXITCODE -ne 0) {
+                Stop-Sc4WithError -Code 'BROKER_SELF_CHECK_FAILED' -Message ("Broker --self-check failed (rc=$LASTEXITCODE): " + ($selfOut -join ' '))
+            }
         }
-        [void](Update-Sc4OwnershipResource -LedgerPath $layout.OwnershipLedgerPath -ResourceKey 'NonceFile' -State 'CreationAttempted' -OwnedByRunId $runId -Notes 'Initializing nonce store.')
-        if ($ModeName -eq 'Rehearsal') {
-            Write-Sc4AtomicJson -LiteralPath $layout.NonceFile -Data ([ordered]@{ SchemaVersion = '1.0'; Nonces = @(); RunId = $runId })
-        } else {
-            $brokerExe = Join-Path $layout.BrokerDir 'WorkCtl.ElevationBroker.exe'
-            & $brokerExe --init-nonce-store | Out-Null
-            if ($LASTEXITCODE -ne 0) { Stop-Sc4WithError -Code 'INIT_NONCE_STORE_FAILED' -Message "Broker --init-nonce-store failed (rc=$LASTEXITCODE)." }
+
+        # Record NonceFile hash/size and Service.Created in authoritative ledger
+        if (Test-Path -LiteralPath $paths.NonceFile -PathType Leaf) {
+            $nfi = Get-Item -LiteralPath $paths.NonceFile -Force
+            $ledgerObj.Resources.NonceFile.ExpectedSha256 = (Get-Sc4Sha256Hex -LiteralPath $paths.NonceFile)
+            $ledgerObj.Resources.NonceFile.ExpectedBytes  = [int64]$nfi.Length
         }
-        [void](Update-Sc4OwnershipResource -LedgerPath $layout.OwnershipLedgerPath -ResourceKey 'NonceFile' -State 'CreationVerified' -OwnedByRunId $runId -Notes 'Nonce store initialized.')
+        $ledgerObj.Resources.Service.Created = $true
+        $ledgerObj.Status = 'Deployed'
+        Write-Sc4AtomicJson -Path $paths.LedgerPath -Object $ledgerObj
 
-        # 4. Service Registration
-        [void](Update-Sc4OwnershipResource -LedgerPath $layout.OwnershipLedgerPath -ResourceKey 'Service' -State 'CreationAttempted' -OwnedByRunId $runId -Notes 'Registering disposable service.')
-        try {
-            $svcInfo = Invoke-Sc4ServiceRegister -Mode $ModeName -ServiceName $auth.ServiceName -ExecutablePath $exeFullPath -RunId $runId -SimulatedScmStatePath $layout.SimulatedScmStatePath -SimulateFailure:($RehearsalFault -eq 'ServiceCreateFail')
-        } catch {
-            [void](Update-Sc4OwnershipResource -LedgerPath $layout.OwnershipLedgerPath -ResourceKey 'Service' -State 'CreationFailed' -OwnedByRunId $runId -Notes $_.Exception.Message)
-            throw
+        # Write non-authoritative run_context.json for operator diagnostics only
+        if (-not [string]::IsNullOrWhiteSpace($OutputDir)) {
+            $runCtx = [ordered]@{
+                SchemaVersion   = '1.0'
+                IsAuthoritative = $false
+                Notice          = 'Diagnostic receipt only. Cleanup and recovery strictly require the protected authoritative ownership ledger.'
+                RunId           = $runId
+                Mode            = $Mode
+                LedgerPath      = $paths.LedgerPath
+                VerifiedFiles   = $inv.VerifiedFileCount
+                NativeAdapterCalls = $nativeAdapterCalls
+            }
+            Write-Sc4AtomicJson -Path (Join-Path $OutputDir 'run_context.json') -Object $runCtx
         }
-        [void](Update-Sc4OwnershipResource -LedgerPath $layout.OwnershipLedgerPath -ResourceKey 'Service' -State 'CreationVerified' -OwnedByRunId $runId -Notes 'Disposable service registered & verified.')
 
-        $ctxData['CurrentStage'] = 'DeploymentPrepared'
-        Write-Sc4RunContext -ContextPath $ctxOutPath -ContextData $ctxData
-
-        Write-Sc4Result -Payload ([ordered]@{
-            Stage = $Stage; Status = 'PASS'; Mode = $ModeName; RunId = $runId
-            RunContextPath = $ctxOutPath; OwnershipLedgerPath = $layout.OwnershipLedgerPath
-            BrokerDir = $layout.BrokerDir; QualDir = $layout.QualDir
-            FixtureManifestPath = $fx.ManifestPath; NonceFile = $layout.NonceFile
-            ServiceRegistered = $svcInfo; VerifiedSourceFiles = $inv.VerifiedFileCount
-        }) -ExitCode 0
+        $receipt.Success = $true
+        $receipt.Status  = 'Deployed'
+        $receipt.NativeAdapterCalls = $nativeAdapterCalls
+        $receipt.Details = [ordered]@{
+            LedgerPath      = $paths.LedgerPath
+            BrokerFileCount = $allBrokerFiles.Count
+            QualFileCount   = $qualFiles.Count
+            NonceFileHash   = $ledgerObj.Resources.NonceFile.ExpectedSha256
+        }
     }
 
-    if ($Stage -eq 'Rehearse') { Invoke-DeploymentCore -ModeName 'Rehearsal' -ScratchRoot $RehearsalScratchRoot }
-    if ($Stage -eq 'PrepareDeployment') { Invoke-DeploymentCore -ModeName 'Production' -ScratchRoot '' }
-
-    if ($Stage -eq 'VerifyDeployment') {
-        $modeName = if ([string]::IsNullOrWhiteSpace($RehearsalScratchRoot)) { 'Production' } else { 'Rehearsal' }
-        $ctx = Read-Sc4RunContext -ContextPath $RunContextPath -ExpectedMode $modeName -RehearsalScratchRoot $RehearsalScratchRoot
-        $zipPath = if (-not [string]::IsNullOrWhiteSpace($EvidenceZipPath)) { $EvidenceZipPath } else { $ctx.EvidenceZipPath }
-        $zipSha  = if (-not [string]::IsNullOrWhiteSpace($ExpectedEvidenceZipSha256)) { $ExpectedEvidenceZipSha256 } else { $ctx.ExpectedEvidenceZipSha256 }
-        $candRoot = if (-not [string]::IsNullOrWhiteSpace($CandidateRoot)) { $CandidateRoot } else { $ctx.CandidateRoot }
-
-        $sealed = Read-Sc4SealedManifest -EvidenceZipPath $zipPath -ExpectedEvidenceZipSha256 $zipSha -CandidateRoot $candRoot
-        $bCheck = Test-Sc4DeployedGroupMatchesSealed -SealedManifest $sealed -GroupName 'elevation_broker' -DestinationDir $ctx.BrokerDir -AllowedExtraFileNames @($auth.FixtureManifestName)
-        $qCheck = Test-Sc4DeployedGroupMatchesSealed -SealedManifest $sealed -GroupName 'qual_disposable_svc' -DestinationDir $ctx.QualDir
-
-        # Verify qualification_fixture_manifest.json matches sealed hashes
-        $fxPath = Join-Path $ctx.BrokerDir $auth.FixtureManifestName
-        if (-not (Test-Path -LiteralPath $fxPath -PathType Leaf)) { Stop-Sc4WithError -Code 'FIXTURE_MANIFEST_MISSING' -Message "Missing $fxPath" }
-        $fxObj = Get-Content -LiteralPath $fxPath -Raw | ConvertFrom-Json
-        $sealedExe = ($sealed.Entries | Where-Object { $_.RelativePath -eq 'qual_disposable_svc/QualDisposableTestSvc.exe' } | Select-Object -First 1).Sha256
-        if ($fxObj.ExpectedExecutableSha256 -ne $sealedExe) {
-            Stop-Sc4WithError -Code 'FIXTURE_MANIFEST_HASH_MISMATCH' -Message 'qualification_fixture_manifest.json executable hash does not match sealed manifest.'
+    # ==========================================================================
+    # MODE: CLEANUP / RECOVER (Strict OT-01 / OT-03 / OT-04 / OT-05)
+    # ==========================================================================
+    elseif ($Mode -in @('Cleanup', 'Recover')) {
+        $rehearsalFlag = $paths.IsRehearsal
+        # Acquire exclusive lock if LedgerDir exists
+        if (Test-Path -LiteralPath $paths.LedgerDir -PathType Container) {
+            $lockHandle = Enter-Sc4OperationLock -LockPath $paths.LockPath
         }
+        # OT-01: Strictly verify authoritative ownership ledger (never consult run_context.json)
+        $ledger = Test-Sc4AuthoritativeLedger -LedgerPath $paths.LedgerPath -ExpectedPaths $paths -AllowCurrentUserOwnerForRehearsal:$rehearsalFlag
+        $receipt.RunId = $ledger.RunId
 
-        # Reuse authoritative read-only broker self-check contract
-        $brokerExe = Join-Path $ctx.BrokerDir 'WorkCtl.ElevationBroker.exe'
-        $selfCheckOut = (& $brokerExe --self-check 2>&1 | Out-String).Trim()
-        $selfCheckRc = $LASTEXITCODE
-        if ($selfCheckRc -ne 0) { Stop-Sc4WithError -Code 'BROKER_SELF_CHECK_FAILED' -Message "Broker --self-check failed (rc=$selfCheckRc): $selfCheckOut" }
+        # OT-03 / OT-04 / OT-05: Strict dependency-ordered, non-recursive ownership cleanup
+        $cleanup = Invoke-Sc4OwnershipCleanup `
+            -Ledger $ledger `
+            -ExpectedPaths $paths `
+            -AllowCurrentUserOwnerForRehearsal:$rehearsalFlag `
+            -ServiceAdapter $RehearsalServiceAdapter `
+            -ProcessAdapter $RehearsalProcessAdapter
 
-        $svcSt = Get-Sc4ServiceState -Mode $modeName -ServiceName $ctx.ServiceName -SimulatedScmStatePath $ctx.SimulatedScmStatePath
-        if (-not $svcSt.Exists) { Stop-Sc4WithError -Code 'SERVICE_NOT_REGISTERED' -Message "Service '$($ctx.ServiceName)' is not registered." }
-
-        # Trust check (in Production checks full chain; in Rehearsal checks containment within scratch root with current user SID allowed)
-        $trustResults = [ordered]@{}
-        if ($modeName -eq 'Production') {
-            $trustResults['BrokerDir'] = Test-Sc4ProtectedPathTrust -TargetPath $ctx.BrokerDir
-            $trustResults['QualDir']   = Test-Sc4ProtectedPathTrust -TargetPath $ctx.QualDir
-        } else {
-            $curSid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
-            $trustResults['BrokerDir'] = Test-Sc4ProtectedPathTrust -TargetPath $ctx.BrokerDir -ContainmentRoot $ctx.BrokerDir -AdditionalTrustedOwnerSids @($curSid) -AdditionalTrustedWriteSids @($curSid)
-            $trustResults['QualDir']   = Test-Sc4ProtectedPathTrust -TargetPath $ctx.QualDir -ContainmentRoot $ctx.QualDir -AdditionalTrustedOwnerSids @($curSid) -AdditionalTrustedWriteSids @($curSid)
+        # Reconcile authoritative ledger
+        $ledger.Status = $cleanup.Status
+        if ($cleanup.Completed) {
+            $ledger | Add-Member -NotePropertyName 'CleanupCompletedUtc' -NotePropertyValue ((Get-Date).ToUniversalTime().ToString('o')) -Force
         }
+        Write-Sc4AtomicJson -Path $paths.LedgerPath -Object $ledger
 
-        Write-Sc4Result -Payload ([ordered]@{
-            Stage = 'VerifyDeployment'; Status = 'PASS'; Mode = $modeName; RunId = $ctx.RunId
-            BrokerVerifiedFiles = $bCheck.VerifiedFiles; QualVerifiedFiles = $qCheck.VerifiedFiles
-            BrokerSelfCheckExitCode = $selfCheckRc; ServiceState = $svcSt; TrustVerified = $true
-        }) -ExitCode 0
+        $receipt.Success = $cleanup.Completed
+        $receipt.Status  = $cleanup.Status
+        $receipt.ErrorCode = if ($cleanup.Completed) { $null } else { $cleanup.Status }
+        $receipt.ErrorMessage = $cleanup.StopReason
+        $receipt.Details = [ordered]@{
+            Cleanup = $cleanup
+        }
+        if (-not [string]::IsNullOrWhiteSpace($OutputDir)) {
+            Write-Sc4AtomicJson -Path (Join-Path $OutputDir 'cleanup_receipt.json') -Object $receipt
+        }
     }
-
-    if ($Stage -eq 'InspectQualificationState') {
-        $modeName = if ([string]::IsNullOrWhiteSpace($RehearsalScratchRoot)) { 'Production' } else { 'Rehearsal' }
-        $ctx = Read-Sc4RunContext -ContextPath $RunContextPath -ExpectedMode $modeName -RehearsalScratchRoot $RehearsalScratchRoot
-        $ledger = if (Test-Path -LiteralPath $ctx.OwnershipLedgerPath -PathType Leaf) { Get-Content -LiteralPath $ctx.OwnershipLedgerPath -Raw | ConvertFrom-Json } else { $null }
-        $svcSt = Get-Sc4ServiceState -Mode $modeName -ServiceName $ctx.ServiceName -SimulatedScmStatePath $ctx.SimulatedScmStatePath
-        Write-Sc4Result -Payload ([ordered]@{
-            Stage = 'InspectQualificationState'; Status = 'PASS'; Mode = $modeName; RunId = $ctx.RunId
-            CurrentStage = $ctx.CurrentStage; ServiceState = $svcSt; Ledger = $ledger
-        }) -ExitCode 0
-    }
-
-    if ($Stage -eq 'CollectReceipt') {
-        $modeName = if ([string]::IsNullOrWhiteSpace($RehearsalScratchRoot)) { 'Production' } else { 'Rehearsal' }
-        $ctx = Read-Sc4RunContext -ContextPath $RunContextPath -ExpectedMode $modeName -RehearsalScratchRoot $RehearsalScratchRoot
-        $ledger = if (Test-Path -LiteralPath $ctx.OwnershipLedgerPath -PathType Leaf) { Get-Content -LiteralPath $ctx.OwnershipLedgerPath -Raw | ConvertFrom-Json } else { $null }
-        $svcSt = Get-Sc4ServiceState -Mode $modeName -ServiceName $ctx.ServiceName -SimulatedScmStatePath $ctx.SimulatedScmStatePath
-        $receipt = [ordered]@{
-            SchemaVersion = '1.0'; CollectedUtc = (Get-Date).ToUniversalTime().ToString('o')
-            Mode = $modeName; RunContext = $ctx; ServiceState = $svcSt; OwnershipLedger = $ledger
-            ActualDialogLifecycleStatus = 'ACTUAL_DIALOG_LIFECYCLE_PENDING_OPERATOR'
-        }
-        if (-not [string]::IsNullOrWhiteSpace($ReceiptOutputPath)) {
-            Write-Sc4AtomicJson -LiteralPath $ReceiptOutputPath -Data $receipt
-        }
-        Write-Sc4Result -Payload ([ordered]@{
-            Stage = 'CollectReceipt'; Status = 'PASS'; Mode = $modeName; RunId = $ctx.RunId
-            ReceiptOutputPath = $ReceiptOutputPath; Receipt = $receipt
-        }) -ExitCode 0
-    }
-
-    if ($Stage -in @('Cleanup','Recover')) {
-        $modeName = if ([string]::IsNullOrWhiteSpace($RehearsalScratchRoot)) { 'Production' } else { 'Rehearsal' }
-        if ($modeName -eq 'Production') {
-            if (-not (Test-Sc4IsElevatedAdmin)) { Stop-Sc4WithError -Code 'ELEVATION_REQUIRED' -Message "$Stage in Production mode requires elevated Administrator PowerShell." }
-            if (-not $ConfirmPrivilegedAction) { Stop-Sc4WithError -Code 'CONFIRM_PRIVILEGED_ACTION_REQUIRED' -Message "$Stage in Production mode requires -ConfirmPrivilegedAction." }
-        }
-        $ctx = Read-Sc4RunContext -ContextPath $RunContextPath -ExpectedMode $modeName -RehearsalScratchRoot $RehearsalScratchRoot
-        $res = Invoke-Sc4OwnershipCleanup -LedgerPath $ctx.OwnershipLedgerPath -RunId $ctx.RunId -Mode $modeName -ContainmentRoot $RehearsalScratchRoot -SimulatedScmStatePath $ctx.SimulatedScmStatePath -SimulateInterruptedCleanup:($RehearsalFault -eq 'CleanupInterrupt') -SimulateServiceDeletePending:($RehearsalFault -eq 'ServiceDeletePending')
-
-        $ctxHt = [ordered]@{}
-        foreach ($p in $ctx.PSObject.Properties) { $ctxHt[$p.Name] = $p.Value }
-        $ctxHt['CurrentStage'] = if ($Stage -eq 'Recover') { 'RecoveredAndCleaned' } else { 'CleanupVerified' }
-        Write-Sc4RunContext -ContextPath $RunContextPath -ContextData $ctxHt
-
-        Write-Sc4Result -Payload ([ordered]@{
-            Stage = $Stage; Status = 'PASS'; Mode = $modeName; RunId = $ctx.RunId
-            Cleaned = $res.Cleaned; Preserved = $res.Preserved; Unresolved = $res.Unresolved; Complete = $res.Complete
-        }) -ExitCode 0
-    }
-} catch {
-    $code = if ($_.Exception.Data.Contains('Sc4ErrorCode')) { [string]$_.Exception.Data['Sc4ErrorCode'] } else { 'UNHANDLED_ERROR' }
-    Write-Sc4Result -Payload ([ordered]@{
-        Stage = $Stage; Status = 'FAIL'; ErrorCode = $code; ErrorMessage = $_.Exception.Message
-    }) -ExitCode 1
 }
+catch {
+    $receipt.Success = $false
+    $receipt.Status = 'Error'
+    $receipt.NativeAdapterCalls = $nativeAdapterCalls
+    if ($_.Exception.Data.Contains('Sc4ErrorCode')) {
+        $receipt.ErrorCode = $_.Exception.Data['Sc4ErrorCode']
+    } else {
+        $receipt.ErrorCode = 'UNHANDLED_EXCEPTION'
+    }
+    $receipt.ErrorMessage = $_.Exception.Message
+}
+finally {
+    Exit-Sc4OperationLock -LockHandle $lockHandle
+}
+
+$receipt.NativeAdapterCalls = $nativeAdapterCalls
+$receipt | ConvertTo-Json -Depth 10
+if (-not $receipt.Success) {
+    exit 1
+}
+exit 0
