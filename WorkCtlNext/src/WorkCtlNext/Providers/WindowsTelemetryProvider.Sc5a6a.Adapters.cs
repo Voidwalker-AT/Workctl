@@ -1,98 +1,165 @@
-using System.Diagnostics;
+﻿using System.Diagnostics;
+using System.Security;
 using System.Text.RegularExpressions;
 using Microsoft.Win32;
+using WorkCtlNext.Core;
 
 namespace WorkCtlNext.Providers;
 
+internal sealed record Sc5a6aBoundedProcessResult(
+    int ExitCode,
+    string Stdout,
+    string Stderr,
+    string? Error,
+    bool TimedOut = false,
+    bool Cancelled = false,
+    bool OutputTruncated = false,
+    int? ProcessId = null,
+    DateTimeOffset? ProcessStartTimeUtc = null,
+    bool TerminationAttempted = false,
+    bool TerminationConfirmed = false);
+
+internal sealed record Sc5a6aRegistryReadResult(
+    int? Value,
+    string Status,
+    string? Error = null);
+
+internal sealed record Sc5a6aServiceQueryResult(
+    bool Exists,
+    string? State,
+    string? StartType,
+    string QueryStatus,
+    string? Error = null);
+
+internal sealed record Sc5a6aFanProbeResult(
+    IReadOnlyList<FanSensorObservation> Sensors,
+    string ProbeStatus,
+    string? ErrorDetail = null);
+
 /// <summary>
-/// Injectable read-only probe adapters for deterministic SC.5A / SC.6A unit and negative-control testing.
-/// Production defaults execute strictly read-only Win32/registry/bounded-CLI queries and NEVER mutate host state.
+/// Injectable read-only probe adapters for deterministic SC.5A / SC.5B / SC.6A / SC.6A.1 testing.
+/// Production defaults reuse WorkCtl ProcessRunner.RunBoundedAsync and strictly read-only Win32/registry queries.
 /// </summary>
 internal sealed record Sc5a6aProbeAdapters
 {
+    private static readonly ProcessRunner SharedBoundedRunner = new();
+
     public Func<int> GetOsBuild { get; init; } = static () => OperatingSystem.IsWindows() ? Environment.OSVersion.Version.Build : 0;
     public Func<Win32ElevationAndServiceInterop.WindowsSudoSnapshot> ReadSudoSnapshot { get; init; } = Win32ElevationAndServiceInterop.InspectWindowsSudoReadOnly;
-    public Func<int?> ReadSudoRegistryValue { get; init; } = ReadSudoRegistryEnabledDefault;
-    public Func<int?> ReadSudoPolicyValue { get; init; } = ReadSudoPolicyEnabledDefault;
-    public Func<string, CancellationToken, Task<(int ExitCode, string Stdout, string Stderr, string? Error)>> RunSudoVersionAsync { get; init; } = RunSudoVersionDefaultAsync;
-    public Func<CancellationToken, Task<(int ExitCode, string Stdout, string Stderr, string? Error)>> RunPowerCfgAvailableSleepStatesAsync { get; init; } = RunPowerCfgAvailableDefaultAsync;
-    public Func<Guid, CancellationToken, Task<(int ExitCode, string Stdout, string Stderr, string? Error)>> RunPowerCfgQuerySchemeAsync { get; init; } = RunPowerCfgQueryDefaultAsync;
+    public Func<Sc5a6aRegistryReadResult> ReadSudoRegistryState { get; init; } = ReadSudoRegistryEnabledDefault;
+    public Func<Sc5a6aRegistryReadResult> ReadSudoPolicyState { get; init; } = ReadSudoPolicyEnableSudoDefault;
+    public Func<string, CancellationToken, Task<Sc5a6aBoundedProcessResult>> RunSudoVersionAsync { get; init; } = RunSudoVersionDefaultAsync;
+    public Func<CancellationToken, Task<Sc5a6aBoundedProcessResult>> RunPowerCfgAvailableSleepStatesAsync { get; init; } = RunPowerCfgAvailableDefaultAsync;
+    public Func<Guid, CancellationToken, Task<Sc5a6aBoundedProcessResult>> RunPowerCfgQuerySchemeAsync { get; init; } = RunPowerCfgQueryDefaultAsync;
     public Func<(IReadOnlyList<Win32HardwareObservabilityInterop.RawPowerPlan> Plans, Guid? ActiveGuid, string? Error)> EnumeratePowerPlans { get; init; } = Win32HardwareObservabilityInterop.EnumeratePowerPlans;
+    public Func<Guid?, Win32HardwareObservabilityInterop.RawPowerModeSnapshot> ReadPowerModes { get; init; } = Win32HardwareObservabilityInterop.ReadWindowsPowerModesReadOnly;
+    public Func<(Win32HardwareObservabilityInterop.RawPowerStatus? Status, string? Error)> ReadSystemPowerStatus { get; init; } = Win32HardwareObservabilityInterop.ReadSystemPowerStatus;
     public Func<string?> FindNvidiaSmiPath { get; init; } = FindNvidiaSmiPathDefault;
+    public Func<string?> FindNvmlInterfacePath { get; init; } = FindNvmlInterfacePathDefault;
     public Func<(string? Manufacturer, string? Model, string? BaseBoard, string? BiosVersion)> ReadSystemIdentity { get; init; } = ReadSystemIdentityDefault;
-    public Func<string, (bool Exists, string? State, string? StartType, string? Error)> InspectServiceState { get; init; } = InspectServiceStateDefault;
+    public Func<string, Sc5a6aServiceQueryResult> InspectServiceState { get; init; } = InspectServiceStateDefault;
     public Func<(bool Exists, string? Path, string? FileVersion)> InspectLocalOmenMonBinaryReadOnly { get; init; } = InspectLocalOmenMonReadOnlyDefault;
-    public Func<bool> DetectHpWmiBiosNamespace { get; init; } = DetectHpWmiBiosDefault;
-    public Func<IReadOnlyList<FanSensorObservation>> ReadFanSensors { get; init; } = ReadFanSensorsDefault;
+    public Func<bool> DetectHpAcpiRegistryHint { get; init; } = DetectHpAcpiRegistryHintDefault;
+    public Func<Sc5a6aFanProbeResult> ProbeFanSensors { get; init; } = ProbeFanSensorsDefault;
     public Func<SystemObservationEnvelope<GpuStatusObservationResult>>? GetGpuStatusOverride { get; init; }
     public Func<SystemObservationEnvelope<ThermalStatusObservationResult>>? GetThermalStatusOverride { get; init; }
     public Func<DateTimeOffset> GetUtcNow { get; init; } = static () => DateTimeOffset.UtcNow;
     public Func<DateTimeOffset?>? GetSnapshotTimestampOverride { get; init; }
     public double StaleThresholdSeconds { get; init; } = 300.0;
+    public string? ExplicitOmenMonPath { get; init; }
 
-    internal static int? ReadSudoRegistryEnabledDefault()
+    internal static Sc5a6aRegistryReadResult ReadSudoRegistryEnabledDefault() =>
+        ReadRegistryDword(@"SOFTWARE\Microsoft\Windows\CurrentVersion\Sudo", "Enabled");
+
+    /// <summary>
+    /// Per Microsoft Sudo Policy CSP (https://learn.microsoft.com/en-us/windows/client-management/mdm/policy-csp-sudo)
+    /// and Sudo.admx, the Group Policy registry value name is 'EnableSudo' (0=Disabled, 1=ForceNewWindow, 2=DisableInput, 3=Inline).
+    /// </summary>
+    internal static Sc5a6aRegistryReadResult ReadSudoPolicyEnableSudoDefault() =>
+        ReadRegistryDword(@"SOFTWARE\Policies\Microsoft\Windows\Sudo", "EnableSudo");
+
+    internal static Sc5a6aRegistryReadResult ReadRegistryDword(string subKeyPath, string valueName)
     {
-        if (!OperatingSystem.IsWindows()) return null;
+        if (!OperatingSystem.IsWindows())
+            return new Sc5a6aRegistryReadResult(null, "ABSENT", "non_windows");
         try
         {
-            using RegistryKey? key = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Microsoft\Windows\CurrentVersion\Sudo", writable: false);
-            return key?.GetValue("Enabled") is int i ? i : null;
+            using RegistryKey? key = Registry.LocalMachine.OpenSubKey(subKeyPath, writable: false);
+            if (key is null)
+                return new Sc5a6aRegistryReadResult(null, "ABSENT");
+
+            object? raw = key.GetValue(valueName);
+            if (raw is null)
+                return new Sc5a6aRegistryReadResult(null, "ABSENT");
+
+            if (raw is int i)
+                return new Sc5a6aRegistryReadResult(i, "PRESENT");
+
+            return new Sc5a6aRegistryReadResult(null, "INVALID_VALUE", $"unexpected_registry_type:{raw.GetType().Name}");
         }
-        catch { return null; }
+        catch (SecurityException ex)
+        {
+            return new Sc5a6aRegistryReadResult(null, "ACCESS_DENIED", ex.Message);
+        }
+        catch (UnauthorizedAccessException ex)
+        {
+            return new Sc5a6aRegistryReadResult(null, "ACCESS_DENIED", ex.Message);
+        }
+        catch (Exception ex)
+        {
+            return new Sc5a6aRegistryReadResult(null, "QUERY_FAILED", $"registry_error:{ex.GetType().Name}");
+        }
     }
 
-    internal static int? ReadSudoPolicyEnabledDefault()
+    internal static Task<Sc5a6aBoundedProcessResult> RunSudoVersionDefaultAsync(string sudoPath, CancellationToken ct) =>
+        RunBoundedReadOnlyProcessAsync(sudoPath, ["--version"], 2000, 65536, ct);
+
+    internal static Task<Sc5a6aBoundedProcessResult> RunPowerCfgAvailableDefaultAsync(CancellationToken ct) =>
+        RunBoundedReadOnlyProcessAsync(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "powercfg.exe"), ["/a"], 2500, 65536, ct);
+
+    internal static Task<Sc5a6aBoundedProcessResult> RunPowerCfgQueryDefaultAsync(Guid schemeGuid, CancellationToken ct) =>
+        RunBoundedReadOnlyProcessAsync(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "powercfg.exe"), ["/query", schemeGuid.ToString("D")], 3000, 262144, ct);
+
+    /// <summary>
+    /// PH-01 closure: delegates directly to WorkCtl's established ProcessRunner.RunBoundedAsync
+    /// (exact executable path, typed ArgumentList, CreateNoWindow, Job Object isolation, bounded stdout/stderr,
+    /// deterministic process-tree termination and verified process exit).
+    /// </summary>
+    internal static async Task<Sc5a6aBoundedProcessResult> RunBoundedReadOnlyProcessAsync(
+        string exePath, IReadOnlyList<string> args, int timeoutMs, int maxOutputBytes, CancellationToken ct, IProcessRunner? runnerOverride = null)
     {
-        if (!OperatingSystem.IsWindows()) return null;
-        try
-        {
-            using RegistryKey? key = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Policies\Microsoft\Windows\Sudo", writable: false);
-            return key?.GetValue("Enabled") is int i ? i : null;
-        }
-        catch { return null; }
-    }
+        if (ct.IsCancellationRequested)
+            return new Sc5a6aBoundedProcessResult(-1, string.Empty, string.Empty, "cancelled", Cancelled: true);
+        if (string.IsNullOrWhiteSpace(exePath) || !File.Exists(exePath))
+            return new Sc5a6aBoundedProcessResult(-1, string.Empty, string.Empty, "executable_not_found");
 
-    internal static Task<(int ExitCode, string Stdout, string Stderr, string? Error)> RunSudoVersionDefaultAsync(string sudoPath, CancellationToken ct) =>
-        RunBoundedReadOnlyProcessAsync(sudoPath, ["--version"], 2000, ct);
+        IProcessRunner runner = runnerOverride ?? SharedBoundedRunner;
+        SubprocessResult res = await runner.RunBoundedAsync(
+            exePath,
+            args,
+            workingDirectory: null,
+            timeout: TimeSpan.FromMilliseconds(Math.Clamp(timeoutMs, 50, 30000)),
+            environmentOverrides: null,
+            maxOutputBytes: Math.Clamp(maxOutputBytes, 1024, 1048576),
+            cancellationToken: ct).ConfigureAwait(false);
 
-    internal static Task<(int ExitCode, string Stdout, string Stderr, string? Error)> RunPowerCfgAvailableDefaultAsync(CancellationToken ct) =>
-        RunBoundedReadOnlyProcessAsync(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "powercfg.exe"), ["/a"], 2500, ct);
+        string? error = res.Cancelled ? "cancelled"
+            : res.TimedOut ? "timeout"
+            : res.StartFailed ? (res.StartError ?? "process_start_failed")
+            : null;
 
-    internal static Task<(int ExitCode, string Stdout, string Stderr, string? Error)> RunPowerCfgQueryDefaultAsync(Guid schemeGuid, CancellationToken ct) =>
-        RunBoundedReadOnlyProcessAsync(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "powercfg.exe"), ["/query", schemeGuid.ToString("D")], 3000, ct);
-
-    internal static async Task<(int ExitCode, string Stdout, string Stderr, string? Error)> RunBoundedReadOnlyProcessAsync(
-        string exePath, IReadOnlyList<string> args, int timeoutMs, CancellationToken ct)
-    {
-        if (ct.IsCancellationRequested) return (-1, string.Empty, string.Empty, "cancelled");
-        if (!File.Exists(exePath)) return (-1, string.Empty, string.Empty, "executable_not_found");
-
-        var psi = new ProcessStartInfo
-        {
-            FileName = exePath,
-            UseShellExecute = false,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-            CreateNoWindow = true
-        };
-        foreach (string a in args) psi.ArgumentList.Add(a);
-
-        try
-        {
-            using var proc = Process.Start(psi);
-            if (proc is null) return (-1, string.Empty, string.Empty, "process_start_failed");
-
-            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            timeoutCts.CancelAfter(timeoutMs);
-
-            Task<string> outTask = proc.StandardOutput.ReadToEndAsync(timeoutCts.Token);
-            Task<string> errTask = proc.StandardError.ReadToEndAsync(timeoutCts.Token);
-            await proc.WaitForExitAsync(timeoutCts.Token).ConfigureAwait(false);
-            return (proc.ExitCode, await outTask.ConfigureAwait(false), await errTask.ConfigureAwait(false), null);
-        }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested) { return (-1, string.Empty, string.Empty, "cancelled"); }
-        catch (OperationCanceledException) { return (-1, string.Empty, string.Empty, "timeout"); }
-        catch (Exception ex) { return (-1, string.Empty, string.Empty, $"process_error:{ex.GetType().Name}"); }
+        return new Sc5a6aBoundedProcessResult(
+            res.ExitCode,
+            res.Stdout,
+            res.Stderr,
+            error,
+            res.TimedOut,
+            res.Cancelled,
+            res.OutputTruncated,
+            res.ProcessId,
+            res.ProcessStartTimeUtc,
+            res.TerminationAttempted,
+            res.TerminationConfirmed);
     }
 
     internal static string? FindNvidiaSmiPathDefault()
@@ -101,6 +168,15 @@ internal sealed record Sc5a6aProbeAdapters
         string sys32 = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "nvidia-smi.exe");
         if (File.Exists(sys32)) return sys32;
         string pf = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "NVIDIA Corporation", "NVSMI", "nvidia-smi.exe");
+        return File.Exists(pf) ? pf : null;
+    }
+
+    internal static string? FindNvmlInterfacePathDefault()
+    {
+        if (!OperatingSystem.IsWindows()) return null;
+        string sys32 = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "nvml.dll");
+        if (File.Exists(sys32)) return sys32;
+        string pf = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "NVIDIA Corporation", "NVSMI", "nvml.dll");
         return File.Exists(pf) ? pf : null;
     }
 
@@ -119,23 +195,49 @@ internal sealed record Sc5a6aProbeAdapters
         catch { return (null, null, null, null); }
     }
 
-    internal static (bool Exists, string? State, string? StartType, string? Error) InspectServiceStateDefault(string serviceName)
+    internal static Sc5a6aServiceQueryResult InspectServiceStateDefault(string serviceName)
     {
         var (svc, notFound, accessDenied, err) = Win32HardwareObservabilityInterop.InspectServiceReadOnly(serviceName);
-        if (notFound) return (false, null, null, null);
-        if (accessDenied) return (true, "ACCESS_DENIED", null, "access_denied");
-        return svc is null ? (false, null, null, err) : (true, Win32HardwareObservabilityInterop.MapServiceState(svc.CurrentState), svc.StartType, err);
+        if (notFound)
+            return new Sc5a6aServiceQueryResult(false, null, null, "NOT_FOUND");
+        if (accessDenied)
+            return new Sc5a6aServiceQueryResult(true, "ACCESS_DENIED", null, "ACCESS_DENIED", "access_denied");
+        if (svc is null)
+            return new Sc5a6aServiceQueryResult(false, null, null, "QUERY_FAILED", err ?? "service_query_failed");
+        return new Sc5a6aServiceQueryResult(true, Win32HardwareObservabilityInterop.MapServiceState(svc.CurrentState), svc.StartType, "OK", err);
     }
 
-    internal static (bool Exists, string? Path, string? FileVersion) InspectLocalOmenMonReadOnlyDefault()
+    /// <summary>
+    /// PH-06 closure: bounded discovery (explicit configured path, standard install dirs, and top-level
+    /// Downloads\OmenMon*\OmenMon.exe depth-1 only). Never recursively scans user profile or executes binaries.
+    /// </summary>
+    internal static (bool Exists, string? Path, string? FileVersion) InspectLocalOmenMonReadOnlyDefault() =>
+        InspectLocalOmenMonReadOnlyBounded(Environment.GetEnvironmentVariable("WORKCTL_OMENMON_PATH"));
+
+    internal static (bool Exists, string? Path, string? FileVersion) InspectLocalOmenMonReadOnlyBounded(string? explicitPath)
     {
         if (!OperatingSystem.IsWindows()) return (false, null, null);
-        string[] candidates =
-        [
-            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "OmenMon", "OmenMon.exe"),
-            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads", "OmenMon-0.61.1-Release", "OmenMon.exe"),
-            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "OmenMon", "OmenMon.exe")
-        ];
+        var candidates = new List<string>();
+        if (!string.IsNullOrWhiteSpace(explicitPath))
+            candidates.Add(explicitPath.Trim());
+
+        candidates.Add(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "OmenMon", "OmenMon.exe"));
+        candidates.Add(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "OmenMon", "OmenMon.exe"));
+
+        // Bounded depth-1 check under Downloads\OmenMon* (never recursive)
+        try
+        {
+            string downloads = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads");
+            if (Directory.Exists(downloads))
+            {
+                foreach (string dir in Directory.EnumerateDirectories(downloads, "OmenMon*", SearchOption.TopDirectoryOnly).Take(8))
+                {
+                    candidates.Add(Path.Combine(dir, "OmenMon.exe"));
+                }
+            }
+        }
+        catch { }
+
         foreach (string c in candidates)
         {
             try
@@ -151,7 +253,11 @@ internal sealed record Sc5a6aProbeAdapters
         return (false, null, null);
     }
 
-    internal static bool DetectHpWmiBiosDefault()
+    /// <summary>
+    /// PH-06 closure: explicitly represents an ACPI registry hint (HPQ* under Enum\ACPI) only,
+    /// NOT proof of a callable root\wmi:hpqBIntM namespace.
+    /// </summary>
+    internal static bool DetectHpAcpiRegistryHintDefault()
     {
         if (!OperatingSystem.IsWindows()) return false;
         try
@@ -165,7 +271,11 @@ internal sealed record Sc5a6aProbeAdapters
         catch { return false; }
     }
 
-    internal static IReadOnlyList<FanSensorObservation> ReadFanSensorsDefault() => [];
+    /// <summary>
+    /// PH-02 closure: honestly reports NOT_IMPLEMENTED instead of fabricating PERMISSION_REQUIRED from an empty stub.
+    /// </summary>
+    internal static Sc5a6aFanProbeResult ProbeFanSensorsDefault() =>
+        new([], HardwareCapabilityStatus.NotImplemented, "no_native_standard_user_fan_tachometer_provider_implemented");
 }
 
 public sealed partial class WindowsTelemetryProvider
@@ -175,12 +285,14 @@ public sealed partial class WindowsTelemetryProvider
     private static readonly Regex AcRx = new(@"Current AC Power Setting Index:\s*(0x[0-9a-fA-F]+)", RegexOptions.Compiled);
     private static readonly Regex DcRx = new(@"Current DC Power Setting Index:\s*(0x[0-9a-fA-F]+)", RegexOptions.Compiled);
     private static readonly Regex UnitsRx = new(@"Possible Settings units:\s*(.+)$", RegexOptions.Compiled);
+    private static readonly Regex AnyGuidRx = new(@"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b", RegexOptions.Compiled);
+    private static readonly Regex AnyHexRx = new(@"\b0x[0-9a-fA-F]{1,8}\b", RegexOptions.Compiled);
 
-    internal static (IReadOnlyList<string> Available, IReadOnlyList<string> Unavailable, string StandbyModel) ParsePowerCfgSleepStates(string output)
+    internal static (IReadOnlyList<string> Available, IReadOnlyList<string> Unavailable, string StandbyModel, string? ParserNote) ParsePowerCfgSleepStates(string output)
     {
         var available = new List<string>();
         var unavailable = new List<string>();
-        if (string.IsNullOrWhiteSpace(output)) return (available, unavailable, "UNKNOWN");
+        if (string.IsNullOrWhiteSpace(output)) return (available, unavailable, "UNKNOWN", "empty_output");
 
         int section = 0;
         foreach (string raw in output.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries))
@@ -193,22 +305,28 @@ public sealed partial class WindowsTelemetryProvider
                 unavailable.Add(line);
         }
 
-        string model = available.Any(s => s.Contains("S0 Low Power Idle", StringComparison.OrdinalIgnoreCase)) ? "MODERN_STANDBY_S0_LOW_POWER_IDLE"
+        string? note = section == 0 ? "localized_or_unrecognized_powercfg_a_output" : null;
+        string model = available.Any(s => s.Contains("S0 Low Power Idle", StringComparison.OrdinalIgnoreCase) || s.Contains("S0", StringComparison.OrdinalIgnoreCase)) ? "MODERN_STANDBY_S0_LOW_POWER_IDLE"
             : available.Any(s => s.Contains("( S3 )", StringComparison.OrdinalIgnoreCase) || s.Contains("(S3)", StringComparison.OrdinalIgnoreCase)) ? "LEGACY_S3"
             : "UNKNOWN";
-        return (available, unavailable, model);
+        return (available, unavailable, model, note);
     }
 
-    internal static IReadOnlyList<PowerSettingObservation> ParsePowerCfgQuerySettings(string output, int maxSettings = 40)
+    internal static (IReadOnlyList<PowerSettingObservation> Settings, int TotalObserved, bool IsTruncated, string? ParserFailureReason) ParsePowerCfgQuerySettings(string output, int maxSettings = 200)
     {
         var results = new List<PowerSettingObservation>();
-        if (string.IsNullOrWhiteSpace(output)) return results;
+        if (string.IsNullOrWhiteSpace(output)) return (results, 0, false, "empty_output");
+        int totalObserved = 0;
         string? curSubGuid = null, curSubName = null, curSetGuid = null, curSetName = null, curAc = null, curDc = null, curUnits = null;
 
         void Flush()
         {
-            if (curSetGuid is not null && results.Count < maxSettings)
-                results.Add(new PowerSettingObservation(curSubGuid ?? "unknown", curSubName ?? "Unknown Subgroup", curSetGuid, curSetName ?? "Unknown Setting", curAc, curDc, curUnits, (curAc is not null || curDc is not null) ? "AVAILABLE" : "PARTIAL"));
+            if (curSetGuid is not null)
+            {
+                totalObserved++;
+                if (results.Count < maxSettings)
+                    results.Add(new PowerSettingObservation(curSubGuid ?? "unknown", curSubName ?? "Unknown Subgroup", curSetGuid, curSetName ?? "Unknown Setting", curAc, curDc, curUnits, (curAc is not null || curDc is not null) ? "AVAILABLE" : "PARTIAL"));
+            }
             curSetGuid = null; curSetName = null; curAc = null; curDc = null; curUnits = null;
         }
 
@@ -227,7 +345,15 @@ public sealed partial class WindowsTelemetryProvider
             if (mDc.Success) { curDc = mDc.Groups[1].Value; continue; }
         }
         Flush();
-        return results;
+
+        if (totalObserved == 0)
+        {
+            bool hasGuidsAndHex = AnyGuidRx.IsMatch(output) && AnyHexRx.IsMatch(output);
+            string reason = hasGuidsAndHex ? "powercfg_query_localized_output_unparsed" : "powercfg_query_malformed_output";
+            return (results, 0, false, reason);
+        }
+
+        return (results, totalObserved, totalObserved > results.Count, null);
     }
 
     private static SystemObservationEnvelope<T> BuildCancelledEnvelope<T>(string capability, DateTimeOffset now, string actualPriv, List<string> degraded, T data) =>

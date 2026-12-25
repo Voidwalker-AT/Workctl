@@ -124,7 +124,12 @@ public sealed class CapabilityDispatcher
         Suggestions = suggestionRanker ?? new DeterministicSuggestionRanker();
         StructuredCompletion = new StructuredCompletionService(
             pidHintsProvider: () => Telemetry.GetCachedPidHints(),
-            portHintsProvider: () => Telemetry.GetCachedPortHints());
+            portHintsProvider: () => Telemetry.GetCachedPortHints(),
+            serviceHintsProvider: () => Telemetry.GetCachedServiceHints(),
+            gpuHintsProvider: () => Telemetry.GetCachedGpuAdapterHints(),
+            netInterfaceHintsProvider: () => Telemetry.GetCachedNetworkInterfaceHints(),
+            powerPlanHintsProvider: () => Telemetry.GetCachedPowerPlanHints(),
+            powerModeHintsProvider: () => Telemetry.GetCachedPowerModeHints());
         ProviderDiscovery = new ProviderKnowledgeDiscoveryService(runner);
         SharedIntelligence = new SharedIntelligenceService(StructuredCompletion);
         Registry = BuildDefaultRegistry();
@@ -622,6 +627,29 @@ public sealed class CapabilityDispatcher
             "Read-only Modern Standby (S0 vs S3), OEM scheme restriction, and power capability matrix discovery.",
             "windows", RiskClassification.ReadOnly, [], formats, "power capabilities --json",
             async (req, ct) => (object?)await Telemetry.GetPowerCapabilitiesAsync(ct).ConfigureAwait(false)));
+
+        // SC.5B — Native Windows Power Mode Observation (read-only)
+        reg.Register(new RegisteredCapability(
+            "power.mode", "Windows Power Mode Status",
+            "Read-only observation of user-configured AC/DC Windows power modes and effective power mode (never mutates power modes).",
+            "windows", RiskClassification.ReadOnly, [], formats, "power mode --json",
+            (_, _) => Task.FromResult<object?>(Telemetry.GetPowerModeStatus())));
+
+        reg.Register(new RegisteredCapability(
+            "power.mode.list", "Windows Power Mode Catalog",
+            "List documented Windows power modes with canonical GUIDs and current AC/DC active status (read-only).",
+            "windows", RiskClassification.ReadOnly, [], formats, "power mode list --json",
+            (_, _) => Task.FromResult<object?>(Telemetry.GetPowerModeList())));
+
+        reg.Register(new RegisteredCapability(
+            "power.mode.inspect", "Windows Power Mode Inspection",
+            "Read-only inspection of a documented Windows power mode by key, display name, or GUID (never mutates power modes).",
+            "windows", RiskClassification.ReadOnly, [], formats, "power mode inspect [mode] --json",
+            (req, _) =>
+            {
+                string? q = req.Query ?? req.TargetPath;
+                return Task.FromResult<object?>(Telemetry.GetPowerModeInspect(q));
+            }));
 
         // SC.6A ? Dynamic Hardware, GPU, Thermal & Fan Capability Discovery
         reg.Register(new RegisteredCapability(

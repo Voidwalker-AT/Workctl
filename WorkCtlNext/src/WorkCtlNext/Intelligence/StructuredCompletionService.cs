@@ -105,6 +105,7 @@ public sealed class StructuredCompletionService
     private readonly Func<IReadOnlyList<(string Value, string Label)>>? _gpuHintsProvider;
     private readonly Func<IReadOnlyList<(string Value, string Label)>>? _netInterfaceHintsProvider;
     private readonly Func<IReadOnlyList<(string Value, string Label)>>? _powerPlanHintsProvider;
+    private readonly Func<IReadOnlyList<(string Value, string Label)>>? _powerModeHintsProvider;
 
     public StructuredCompletionService(
         LocalLearningStore? learningStore = null,
@@ -115,7 +116,8 @@ public sealed class StructuredCompletionService
         Func<IReadOnlyList<(string Value, string Label)>>? serviceHintsProvider = null,
         Func<IReadOnlyList<(string Value, string Label)>>? gpuHintsProvider = null,
         Func<IReadOnlyList<(string Value, string Label)>>? netInterfaceHintsProvider = null,
-        Func<IReadOnlyList<(string Value, string Label)>>? powerPlanHintsProvider = null)
+        Func<IReadOnlyList<(string Value, string Label)>>? powerPlanHintsProvider = null,
+        Func<IReadOnlyList<(string Value, string Label)>>? powerModeHintsProvider = null)
     {
         _learningStore = learningStore;
         _isLearningEnabled = isLearningEnabled;
@@ -126,6 +128,7 @@ public sealed class StructuredCompletionService
         _gpuHintsProvider = gpuHintsProvider;
         _netInterfaceHintsProvider = netInterfaceHintsProvider;
         _powerPlanHintsProvider = powerPlanHintsProvider;
+        _powerModeHintsProvider = powerModeHintsProvider;
     }
 
     public StructuredCompletionResult Complete(StructuredCompletionRequest request, IntelligenceSettings? settings)
@@ -639,6 +642,8 @@ public sealed class StructuredCompletionService
                         CollectNamedHintCandidates(_netInterfaceHintsProvider, "network interface", tool.ToolId, prefix, replaceStart, replaceLen, request, output);
                     else if (string.Equals(argKind, "power_plan", StringComparison.OrdinalIgnoreCase))
                         CollectNamedHintCandidates(_powerPlanHintsProvider, "power plan", tool.ToolId, prefix, replaceStart, replaceLen, request, output);
+                    else if (string.Equals(argKind, "power_mode", StringComparison.OrdinalIgnoreCase))
+                        CollectNamedHintCandidates(_powerModeHintsProvider, "power mode", tool.ToolId, prefix, replaceStart, replaceLen, request, output);
                     else if (argKind is "path" or "directory" or "file")
                         CollectFilesystemCandidates(tool.ToolId, prefix, replaceStart, replaceLen, directoriesOnly: argKind == "directory", request, output);
                 }

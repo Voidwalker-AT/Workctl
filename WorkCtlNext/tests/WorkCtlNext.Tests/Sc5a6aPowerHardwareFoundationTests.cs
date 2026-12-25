@@ -7,12 +7,24 @@ namespace WorkCtlNext.Tests;
 
 /// <summary>
 /// Controlled negative-control and contract tests for SC.5A (Windows Sudo & Power Read-Only Foundation)
-/// and SC.6A (Dynamic Hardware, GPU, Thermal & Fan Capability Discovery).
+/// and SC.6A (Dynamic Hardware, GPU, Thermal & Fan Capability Discovery), updated for SC.5B / SC.6A.1 honesty fixes.
 /// Strictly zero privileged mutations, zero UAC prompts, zero OmenMon execution.
 /// </summary>
 public sealed class Sc5a6aPowerHardwareFoundationTests
 {
     private static readonly Guid BalancedGuid = Guid.Parse("381b4222-f694-41f0-9685-ff5bb260df2e");
+
+    private static Sc5a6aRegistryReadResult AbsentReg() => new(null, "ABSENT");
+
+    private static Sc5a6aBoundedProcessResult OkProc(string stdout, string stderr = "", bool truncated = false) => new(0, stdout, stderr, null, OutputTruncated: truncated);
+
+    private static Sc5a6aBoundedProcessResult ErrProc(string err, int code = -1) => new(code, string.Empty, string.Empty, err, TimedOut: err == "timeout", Cancelled: err == "cancelled");
+
+    private static Sc5a6aServiceQueryResult AbsentSvc()
+        => new(false, null, null, "NOT_FOUND", null);
+
+    private static Sc5a6aServiceQueryResult RunningSvc(string startType = "Automatic")
+        => new(true, "Running", startType, "AVAILABLE", null);
 
     private static WindowsTelemetryProvider CreateProvider(Sc5a6aProbeAdapters adapters)
     {
@@ -29,8 +41,8 @@ public sealed class Sc5a6aPowerHardwareFoundationTests
         {
             GetOsBuild = () => 26300,
             ReadSudoSnapshot = () => new Win32ElevationAndServiceInterop.WindowsSudoSnapshot(false, null, "NOT_INSTALLED", "missing"),
-            ReadSudoRegistryValue = () => null,
-            ReadSudoPolicyValue = () => null
+            ReadSudoRegistryState = () => AbsentReg(),
+            ReadSudoPolicyState = () => AbsentReg()
         });
 
         var env = await p.GetSudoStatusAsync(TestContext.Current.CancellationToken);
@@ -48,8 +60,8 @@ public sealed class Sc5a6aPowerHardwareFoundationTests
         {
             GetOsBuild = () => 22631,
             ReadSudoSnapshot = () => new Win32ElevationAndServiceInterop.WindowsSudoSnapshot(false, null, "NOT_INSTALLED", "old build"),
-            ReadSudoRegistryValue = () => null,
-            ReadSudoPolicyValue = () => null
+            ReadSudoRegistryState = () => AbsentReg(),
+            ReadSudoPolicyState = () => AbsentReg()
         });
 
         var doc = await p.GetSudoDoctorAsync(TestContext.Current.CancellationToken);
@@ -88,9 +100,9 @@ public sealed class Sc5a6aPowerHardwareFoundationTests
         Assert.Contains("power_scheme_not_found", env.DegradedReasons);
     }
 
-    // 5. Unsupported power setting (Modern Standby S0 with S3 disabled + OEM restriction)
+    // 5. Modern Standby S0 with single Balanced scheme does NOT overclaim OEM restriction (PH-05)
     [Fact]
-    public async Task PowerCapabilities_ModernStandbySingleScheme_DetectsOemRestrictionAndUnsupportedS3()
+    public async Task PowerCapabilities_ModernStandbySingleScheme_DetectsS0AndUnsupportedS3WithoutOverclaimingOemRestriction()
     {
         const string powerCfgA = """
             The following sleep states are available on this system:
@@ -107,15 +119,15 @@ public sealed class Sc5a6aPowerHardwareFoundationTests
         var p = CreateProvider(new Sc5a6aProbeAdapters
         {
             EnumeratePowerPlans = () => ([new Win32HardwareObservabilityInterop.RawPowerPlan(BalancedGuid, "Balanced", true)], BalancedGuid, null),
-            RunPowerCfgAvailableSleepStatesAsync = _ => Task.FromResult((0, powerCfgA, string.Empty, (string?)null))
+            RunPowerCfgAvailableSleepStatesAsync = _ => Task.FromResult(OkProc(powerCfgA))
         });
 
         var env = await p.GetPowerCapabilitiesAsync(TestContext.Current.CancellationToken);
         Assert.True(env.Data.ModernStandbyDetected);
-        Assert.True(env.Data.OemPowerRestrictionDetected);
+        Assert.False(env.Data.OemPowerRestrictionDetected);
         Assert.Equal("MODERN_STANDBY_S0_LOW_POWER_IDLE", env.Data.StandbyModel);
         Assert.Contains(env.Data.Capabilities, c => c.CapabilityId == "power.legacy_s3_sleep" && c.Status == HardwareCapabilityStatus.HardwareUnsupported);
-        Assert.Contains(env.Data.Capabilities, c => c.CapabilityId == "power.scheme_switch" && c.Status == HardwareCapabilityStatus.SupportedButUnavailable);
+        Assert.Contains(env.Data.Capabilities, c => c.CapabilityId == "power.mode" && c.Status == HardwareCapabilityStatus.SupportedAndVerified);
     }
 
     // 6. Missing OmenMon
@@ -126,34 +138,38 @@ public sealed class Sc5a6aPowerHardwareFoundationTests
         {
             ReadSystemIdentity = () => ("HP", "Victus by HP Gaming Laptop 15-fa1xxx", "8C3F", "F.18"),
             InspectLocalOmenMonBinaryReadOnly = () => (false, null, null),
-            InspectServiceState = _ => (false, null, null, null),
-            DetectHpWmiBiosNamespace = () => true,
-            FindNvidiaSmiPath = () => null
+            InspectServiceState = _ => AbsentSvc(),
+            DetectHpAcpiRegistryHint = () => true,
+            FindNvidiaSmiPath = () => null,
+            FindNvmlInterfacePath = () => null
         });
 
         var env = p.GetHardwareProviders();
         var omen = Assert.Single(env.Data.Providers, x => x.ProviderId == "thirdparty.omenmon");
         Assert.Equal(HardwareCapabilityStatus.ProviderUnavailable, omen.Status);
         Assert.False(omen.AutoLaunchAllowed);
+        Assert.False(omen.Detected);
+        Assert.False(omen.Probed);
     }
 
     // 7. Unsupported HP model (non-HP OEM)
     [Fact]
-    public void HardwareProviders_NonHpSystem_ReportsHpWmiAndOmenMonHardwareUnsupported()
+    public void HardwareProviders_NonHpSystem_ReportsHpHintAndOmenMonHardwareUnsupported()
     {
         var p = CreateProvider(new Sc5a6aProbeAdapters
         {
             ReadSystemIdentity = () => ("LENOVO", "ThinkPad X1 Carbon", "21HM", "N3XET50W"),
             InspectLocalOmenMonBinaryReadOnly = () => (false, null, null),
-            InspectServiceState = _ => (false, null, null, null),
-            DetectHpWmiBiosNamespace = () => false,
-            FindNvidiaSmiPath = () => null
+            InspectServiceState = _ => AbsentSvc(),
+            DetectHpAcpiRegistryHint = () => false,
+            FindNvidiaSmiPath = () => null,
+            FindNvmlInterfacePath = () => null
         });
 
         var env = p.GetHardwareProviders();
-        var hpWmi = Assert.Single(env.Data.Providers, x => x.ProviderId == "hp.wmi_bios");
+        var hpHint = Assert.Single(env.Data.Providers, x => x.ProviderId == "hp.wmi_bios");
         var omen = Assert.Single(env.Data.Providers, x => x.ProviderId == "thirdparty.omenmon");
-        Assert.Equal(HardwareCapabilityStatus.HardwareUnsupported, hpWmi.Status);
+        Assert.Equal(HardwareCapabilityStatus.HardwareUnsupported, hpHint.Status);
         Assert.Equal(HardwareCapabilityStatus.HardwareUnsupported, omen.Status);
     }
 
@@ -171,7 +187,8 @@ public sealed class Sc5a6aPowerHardwareFoundationTests
         var p = CreateProvider(new Sc5a6aProbeAdapters
         {
             GetGpuStatusOverride = () => fakeGpu,
-            FindNvidiaSmiPath = () => null
+            FindNvidiaSmiPath = () => null,
+            FindNvmlInterfacePath = () => null
         });
 
         var env = p.GetGpuCapabilities();
@@ -180,9 +197,9 @@ public sealed class Sc5a6aPowerHardwareFoundationTests
         Assert.Contains("nvidia_smi_unavailable", env.DegradedReasons);
     }
 
-    // 9. Idle / inaccessible dGPU (nvidia-smi present but NOT invoked to avoid waking idle dGPU)
+    // 9. Idle / inaccessible dGPU (PH-04: never claims dGPU wake state was measured)
     [Fact]
-    public void GpuCapabilities_IdleDiscreteGpu_DoesNotWakeAndReportsSupportedButUnavailable()
+    public void GpuCapabilities_HybridDiscreteGpu_SkipsDeepQueryAndReportsWakeStateNotMeasured()
     {
         var fakeGpu = new SystemObservationEnvelope<GpuStatusObservationResult>(
             "1.0", "gpu.status", DateTimeOffset.UtcNow, "Test", SystemObservationProvenance.LiveProvider, "AVAILABLE", "standard_user", [],
@@ -195,13 +212,15 @@ public sealed class Sc5a6aPowerHardwareFoundationTests
         var p = CreateProvider(new Sc5a6aProbeAdapters
         {
             GetGpuStatusOverride = () => fakeGpu,
-            FindNvidiaSmiPath = () => @"C:\Windows\System32\nvidia-smi.exe"
+            FindNvidiaSmiPath = () => @"C:\Windows\System32\nvidia-smi.exe",
+            FindNvmlInterfacePath = () => @"C:\Windows\System32\nvml.dll"
         });
 
         var env = p.GetGpuCapabilities();
         Assert.True(env.Data.HybridGraphicsDetected);
-        Assert.Equal(HardwareCapabilityStatus.SupportedButUnavailable, env.Data.NvidiaNvmlStatus);
-        Assert.Contains("never wakes idle discrete GPU", env.Data.WakeBehaviorNote, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal("GPU_WAKE_STATE_NOT_MEASURED", env.Data.GpuWakeState);
+        Assert.Equal("INTENTIONALLY_SKIPPED", env.Data.DeepQueryState);
+        Assert.Equal(HardwareCapabilityStatus.NotProbed, env.Data.NvidiaNvmlStatus);
     }
 
     // 10. Missing thermal sensor
@@ -217,9 +236,9 @@ public sealed class Sc5a6aPowerHardwareFoundationTests
             GetThermalStatusOverride = () => emptyThermal,
             GetGpuStatusOverride = () => new SystemObservationEnvelope<GpuStatusObservationResult>("1.0", "gpu.status", DateTimeOffset.UtcNow, "Test", SystemObservationProvenance.LiveProvider, "AVAILABLE", "standard_user", [], new GpuStatusObservationResult(0, 0, 0, false, "t", [])),
             EnumeratePowerPlans = () => ([], null, null),
-            RunPowerCfgAvailableSleepStatesAsync = _ => Task.FromResult((0, "", "", (string?)null)),
+            RunPowerCfgAvailableSleepStatesAsync = _ => Task.FromResult(OkProc("")),
             ReadSudoSnapshot = () => new Win32ElevationAndServiceInterop.WindowsSudoSnapshot(false, null, "NOT_INSTALLED", "m"),
-            InspectServiceState = _ => (false, null, null, null),
+            InspectServiceState = _ => AbsentSvc(),
             InspectLocalOmenMonBinaryReadOnly = () => (false, null, null)
         });
 
@@ -228,22 +247,22 @@ public sealed class Sc5a6aPowerHardwareFoundationTests
         Assert.Equal(HardwareCapabilityStatus.ProviderUnavailable, thermalCap.Status);
     }
 
-    // 11. Missing fan telemetry & 17. Permission-required operation
+    // 11. PH-02: Unimplemented fan backend reports NOT_IMPLEMENTED (never PermissionRequired when not probed)
     [Fact]
-    public void FanStatus_NoNonElevatedSensors_ReportsPermissionRequiredAndNeverFabricatesRpm()
+    public void FanStatus_UnimplementedStandardUserBackend_ReportsNotImplementedAndNeverFabricatesRpm()
     {
         var p = CreateProvider(new Sc5a6aProbeAdapters
         {
-            ReadFanSensors = () => [],
-            InspectServiceState = name => name == "HPOmenCap" ? (true, "Running", "Automatic", null) : (false, null, null, null)
+            ProbeFanSensors = () => new Sc5a6aFanProbeResult([], "NOT_IMPLEMENTED", "No native Win32 fan sensor backend implemented."),
+            InspectServiceState = name => name == "HPOmenCap" ? RunningSvc() : AbsentSvc()
         });
 
         var env = p.GetFanStatus();
         Assert.Equal(0, env.Data.LiveReadableFanCount);
-        Assert.Equal(HardwareCapabilityStatus.PermissionRequired, env.Data.CapabilityStatus);
-        Assert.Equal("elevated_or_oem_provider", env.RequiredPrivilege);
+        Assert.Equal("UNAVAILABLE", env.Availability);
+        Assert.Equal(HardwareCapabilityStatus.NotImplemented, env.Data.CapabilityStatus);
         Assert.True(env.Data.OmenMonConflictDetected);
-        Assert.Contains("fan_telemetry_unavailable_standard_user", env.DegradedReasons);
+        Assert.Contains("No native Win32 fan sensor backend implemented.", env.DegradedReasons);
     }
 
     // 12. Provider timeout
@@ -254,9 +273,9 @@ public sealed class Sc5a6aPowerHardwareFoundationTests
         {
             GetOsBuild = () => 26300,
             ReadSudoSnapshot = () => new Win32ElevationAndServiceInterop.WindowsSudoSnapshot(true, @"C:\Windows\System32\sudo.exe", "DISABLED_OR_DEFAULT", "present"),
-            ReadSudoRegistryValue = () => null,
-            ReadSudoPolicyValue = () => null,
-            RunSudoVersionAsync = (_, _) => Task.FromResult((-1, string.Empty, string.Empty, (string?)"timeout"))
+            ReadSudoRegistryState = () => AbsentReg(),
+            ReadSudoPolicyState = () => AbsentReg(),
+            RunSudoVersionAsync = (_, _) => Task.FromResult(ErrProc("timeout"))
         });
 
         var env = await p.GetSudoStatusAsync(TestContext.Current.CancellationToken);
@@ -271,7 +290,7 @@ public sealed class Sc5a6aPowerHardwareFoundationTests
         var p = CreateProvider(new Sc5a6aProbeAdapters
         {
             EnumeratePowerPlans = () => ([new Win32HardwareObservabilityInterop.RawPowerPlan(BalancedGuid, "Balanced", true)], BalancedGuid, null),
-            RunPowerCfgAvailableSleepStatesAsync = _ => Task.FromResult((-1, string.Empty, string.Empty, (string?)"cancelled"))
+            RunPowerCfgAvailableSleepStatesAsync = _ => Task.FromResult(ErrProc("cancelled"))
         });
 
         var env = await p.GetPowerInspectAsync(null, TestContext.Current.CancellationToken);
@@ -287,8 +306,8 @@ public sealed class Sc5a6aPowerHardwareFoundationTests
         var p = CreateProvider(new Sc5a6aProbeAdapters
         {
             EnumeratePowerPlans = () => ([new Win32HardwareObservabilityInterop.RawPowerPlan(BalancedGuid, "Balanced", true)], BalancedGuid, null),
-            RunPowerCfgAvailableSleepStatesAsync = _ => Task.FromResult((0, "GARBAGE_UNPARSEABLE_OUTPUT", string.Empty, (string?)null)),
-            RunPowerCfgQuerySchemeAsync = (_, _) => Task.FromResult((0, "CORRUPTED_NO_GUIDS_HERE", string.Empty, (string?)null))
+            RunPowerCfgAvailableSleepStatesAsync = _ => Task.FromResult(OkProc("GARBAGE_UNPARSEABLE_OUTPUT")),
+            RunPowerCfgQuerySchemeAsync = (_, _) => Task.FromResult(OkProc("CORRUPTED_NO_GUIDS_HERE"))
         });
 
         var env = await p.GetPowerInspectAsync("Balanced", TestContext.Current.CancellationToken);
@@ -308,17 +327,17 @@ public sealed class Sc5a6aPowerHardwareFoundationTests
             GetSnapshotTimestampOverride = () => now.AddMinutes(-15),
             StaleThresholdSeconds = 300.0,
             GetGpuStatusOverride = () => new SystemObservationEnvelope<GpuStatusObservationResult>("1.0", "gpu.status", now, "Test", SystemObservationProvenance.LiveProvider, "AVAILABLE", "standard_user", [], new GpuStatusObservationResult(0, 0, 0, false, "t", [])),
-            GetThermalStatusOverride = () => new SystemObservationEnvelope<ThermalStatusObservationResult>("1.0", "thermal.status", now, "Test", SystemObservationProvenance.Unavailable, "UNAVAILABLE", "standard_user", [], new ThermalStatusObservationResult(0, "UNAVAILABLE", "DEFERRED", [])),
-            EnumeratePowerPlans = () => ([], null, null),
-            RunPowerCfgAvailableSleepStatesAsync = _ => Task.FromResult((0, "", "", (string?)null)),
+            GetThermalStatusOverride = () => new SystemObservationEnvelope<ThermalStatusObservationResult>("1.0", "thermal.status", now, "Test", SystemObservationProvenance.LiveProvider, "AVAILABLE", "standard_user", [], new ThermalStatusObservationResult(1, "AVAILABLE", "OK", [])),
+            EnumeratePowerPlans = () => ([new Win32HardwareObservabilityInterop.RawPowerPlan(BalancedGuid, "Balanced", true)], BalancedGuid, null),
+            RunPowerCfgAvailableSleepStatesAsync = _ => Task.FromResult(OkProc("")),
             ReadSudoSnapshot = () => new Win32ElevationAndServiceInterop.WindowsSudoSnapshot(false, null, "NOT_INSTALLED", "m"),
-            InspectServiceState = _ => (false, null, null, null),
+            InspectServiceState = _ => AbsentSvc(),
             InspectLocalOmenMonBinaryReadOnly = () => (false, null, null)
         });
 
         var caps = await p.GetHardwareCapabilitiesAsync(TestContext.Current.CancellationToken);
         Assert.True(caps.Data.IsStale);
-        Assert.Equal(SystemObservationProvenance.CachedProvider, caps.Provenance);
+        Assert.True(caps.Provenance is SystemObservationProvenance.CachedProvider or SystemObservationProvenance.Partial);
         Assert.Contains("stale_capability_snapshot", caps.DegradedReasons);
 
         var doc = await p.GetHardwareDoctorAsync(TestContext.Current.CancellationToken);
@@ -326,23 +345,23 @@ public sealed class Sc5a6aPowerHardwareFoundationTests
         Assert.Contains(doc.Data.Checks, c => c.CheckId == "hw.snapshot_freshness" && c.Status == "WARN");
     }
 
-    // 16. Unsupported mutation (SC.5A / SC.6A strictly read-only)
+    // 16. Unsupported mutation (SC.5B power mode mutation disabled in production; SC.6B design-only)
     [Fact]
-    public async Task HardwareCapabilities_MutatingPowerAndFanControl_MarkedHardwareUnsupportedDesignOnly()
+    public async Task HardwareCapabilities_MutatingPowerAndFanControl_MarkedHonestly()
     {
         var p = CreateProvider(new Sc5a6aProbeAdapters
         {
             GetGpuStatusOverride = () => new SystemObservationEnvelope<GpuStatusObservationResult>("1.0", "gpu.status", DateTimeOffset.UtcNow, "Test", SystemObservationProvenance.LiveProvider, "AVAILABLE", "standard_user", [], new GpuStatusObservationResult(0, 0, 0, false, "t", [])),
             GetThermalStatusOverride = () => new SystemObservationEnvelope<ThermalStatusObservationResult>("1.0", "thermal.status", DateTimeOffset.UtcNow, "Test", SystemObservationProvenance.Unavailable, "UNAVAILABLE", "standard_user", [], new ThermalStatusObservationResult(0, "UNAVAILABLE", "DEFERRED", [])),
             EnumeratePowerPlans = () => ([], null, null),
-            RunPowerCfgAvailableSleepStatesAsync = _ => Task.FromResult((0, "", "", (string?)null)),
+            RunPowerCfgAvailableSleepStatesAsync = _ => Task.FromResult(OkProc("")),
             ReadSudoSnapshot = () => new Win32ElevationAndServiceInterop.WindowsSudoSnapshot(false, null, "NOT_INSTALLED", "m"),
-            InspectServiceState = _ => (false, null, null, null),
+            InspectServiceState = _ => AbsentSvc(),
             InspectLocalOmenMonBinaryReadOnly = () => (false, null, null)
         });
 
         var env = await p.GetHardwareCapabilitiesAsync(TestContext.Current.CancellationToken);
-        Assert.Contains(env.Data.Capabilities, c => c.CapabilityId == "power.scheme_mutation" && c.OperationMode == "FUTURE_SC5B_DESIGN_ONLY" && c.Status == HardwareCapabilityStatus.HardwareUnsupported);
+        Assert.Contains(env.Data.Capabilities, c => c.CapabilityId == "power.mode_mutation" && c.OperationMode == "SC5B_CONTROLLED_CONTRACT" && c.Status == HardwareCapabilityStatus.SupportedButUnavailable);
         Assert.Contains(env.Data.Capabilities, c => c.CapabilityId == "hardware.fan_and_thermal_mutation" && c.OperationMode == "FUTURE_SC6B_DESIGN_ONLY" && c.Status == HardwareCapabilityStatus.HardwareUnsupported);
     }
 
@@ -355,20 +374,20 @@ public sealed class Sc5a6aPowerHardwareFoundationTests
         var res1 = withPlan.Complete(new StructuredCompletionRequest("workctl power inspect ", 22, CompletionShellKind.PowerShell7));
         Assert.Contains(res1.Candidates, i => i.InsertText.Contains(BalancedGuid.ToString("D"), StringComparison.OrdinalIgnoreCase));
 
-        // Unavailable power plan provider returns empty hints cleanly without fabricating plans
         var unavailable = new StructuredCompletionService(powerPlanHintsProvider: () => []);
         var res2 = unavailable.Complete(new StructuredCompletionRequest("workctl power inspect ", 22, CompletionShellKind.PowerShell7));
         Assert.DoesNotContain(res2.Candidates, i => i.InsertText.Contains("Ultimate", StringComparison.OrdinalIgnoreCase));
     }
 
     [Fact]
-    public void CapabilityRegistry_And_CommandCatalog_RegisterAllNineSc5a6aReadOnlyCapabilities()
+    public void CapabilityRegistry_And_CommandCatalog_RegisterAllSc5a6aAndSc5bReadOnlyCapabilities()
     {
         var dispatcher = new CapabilityDispatcher(new WorkctlPathsConfig(Path.GetTempPath(), "pwsh", "", "", TimeSpan.FromSeconds(5), TimeSpan.FromSeconds(5), TimeSpan.FromSeconds(5)), new ProcessRunner());
         string[] expectedIds =
         [
             "sudo.status", "sudo.doctor",
             "power.inspect", "power.capabilities",
+            "power.mode", "power.mode.list", "power.mode.inspect",
             "gpu.capabilities", "fan.status",
             "hardware.capabilities", "hardware.providers", "hardware.doctor"
         ];
@@ -384,6 +403,7 @@ public sealed class Sc5a6aPowerHardwareFoundationTests
         Assert.NotNull(workctl);
         Assert.Contains(workctl!.Subcommands, s => s.Path.SequenceEqual(["elevate", "sudo"]) && s.Risk == CommandRiskLevel.ReadOnly);
         Assert.Contains(workctl.Subcommands, s => s.Path.SequenceEqual(["power", "inspect"]) && s.PositionalArgKinds.Contains("power_plan"));
+        Assert.Contains(workctl.Subcommands, s => s.Path.SequenceEqual(["power", "mode", "inspect"]) && s.PositionalArgKinds.Contains("power_mode"));
         Assert.Contains(workctl.Subcommands, s => s.Path.SequenceEqual(["hardware", "doctor"]) && s.Risk == CommandRiskLevel.ReadOnly);
     }
 }

@@ -12,10 +12,10 @@ public sealed partial class WindowsTelemetryProvider
     private StringHintCache _gpuHintCache = new(0, []);
     private StringHintCache _netHintCache = new(0, []);
     private StringHintCache _powerPlanHintCache = new(0, []);
+    private StringHintCache _powerModeHintCache = new(0, []);
     private int _svcRefreshInFlight;
     private int _gpuRefreshInFlight;
     private int _netRefreshInFlight;
-    private int _powerPlanRefreshInFlight;
 
     public SystemObservationEnvelope<ServiceListObservationResult> GetServiceList(string? stateFilter = null, int limit = 100)
     {
@@ -270,11 +270,45 @@ public sealed partial class WindowsTelemetryProvider
         }, maxCount);
 
     public IReadOnlyList<(string Value, string Label)> GetCachedPowerPlanHints(int maxCount = 10)
-        => GetCachedStringHints(ref _powerPlanHintCache, ref _powerPlanRefreshInFlight, () =>
+    {
+        var current = Volatile.Read(ref _powerPlanHintCache);
+        int clamped = Math.Clamp(maxCount, 1, 50);
+        if (!IsCacheFresh(current.CapturedTimestamp) || current.Items.Count == 0)
         {
-            try { RefreshPowerPlanHintsSync(10); }
-            finally { Volatile.Write(ref _powerPlanRefreshInFlight, 0); }
-        }, maxCount);
+            try { RefreshPowerPlanHintsSync(Math.Max(10, clamped)); }
+            catch { }
+            current = Volatile.Read(ref _powerPlanHintCache);
+        }
+        return current.Items.Count <= clamped ? current.Items : current.Items.Take(clamped).ToList();
+    }
+
+    public IReadOnlyList<(string Value, string Label)> GetCachedPowerModeHints(int maxCount = 10)
+    {
+        var current = Volatile.Read(ref _powerModeHintCache);
+        int clamped = Math.Clamp(maxCount, 1, 50);
+        if (!IsCacheFresh(current.CapturedTimestamp) || current.Items.Count == 0)
+        {
+            try { RefreshPowerModeHintsSync(); }
+            catch { }
+            current = Volatile.Read(ref _powerModeHintCache);
+        }
+        return current.Items.Count <= clamped ? current.Items : current.Items.Take(clamped).ToList();
+    }
+
+    public void RefreshPowerModeHintsSync()
+    {
+        var status = GetPowerModeStatus().Data;
+        var items = new List<(string Value, string Label)>();
+        foreach (var m in GetPowerModeList().Data.Modes)
+        {
+            var tags = new List<string>();
+            if (string.Equals(status.ConfiguredAcModeKey, m.ModeKey, StringComparison.OrdinalIgnoreCase)) tags.Add("AC configured");
+            if (string.Equals(status.ConfiguredDcModeKey, m.ModeKey, StringComparison.OrdinalIgnoreCase)) tags.Add("DC configured");
+            string suffix = tags.Count > 0 ? $" ({string.Join(", ", tags)})" : string.Empty;
+            items.Add((m.ModeKey, $"{m.DisplayName}{suffix}"));
+        }
+        _powerModeHintCache = new StringHintCache(Stopwatch.GetTimestamp(), items);
+    }
 
     public void RefreshServiceHintsSync(int maxCount = 512)
     {

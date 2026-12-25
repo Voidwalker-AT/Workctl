@@ -71,6 +71,13 @@ public sealed class AgentCli
         {
             lowerCmd = $"{lowerCmd} {flagArgs[0].ToLowerInvariant()}";
             flagArgs = flagArgs[1..];
+            if (lowerCmd == "power mode" && flagArgs.Length > 0 &&
+                (string.Equals(flagArgs[0], "list", StringComparison.OrdinalIgnoreCase) ||
+                 string.Equals(flagArgs[0], "inspect", StringComparison.OrdinalIgnoreCase)))
+            {
+                lowerCmd = $"power mode {flagArgs[0].ToLowerInvariant()}";
+                flagArgs = flagArgs[1..];
+            }
         }
 
         string capabilityId = lowerCmd switch
@@ -133,6 +140,9 @@ public sealed class AgentCli
             "elevate sudo-doctor" => "sudo.doctor",
             "power inspect" => "power.inspect",
             "power capabilities" => "power.capabilities",
+            "power mode" => "power.mode",
+            "power mode list" => "power.mode.list",
+            "power mode inspect" => "power.mode.inspect",
             "gpu capabilities" => "gpu.capabilities",
             "hardware fan" => "fan.status",
             "hardware capabilities" => "hardware.capabilities",
@@ -469,7 +479,7 @@ public sealed class AgentCli
                         targetPath = arg;
                         break;
                     }
-                    if (!arg.StartsWith('-') && capabilityId is "workctl.guide" or "packages.list" or "workctl.knowledge" or "workctl.complete" or "svc.inspect" or "svc.dependencies" or "svc.start" or "svc.stop" or "svc.restart" or "power.inspect" && query is null)
+                    if (!arg.StartsWith('-') && capabilityId is "workctl.guide" or "packages.list" or "workctl.knowledge" or "workctl.complete" or "svc.inspect" or "svc.dependencies" or "svc.start" or "svc.stop" or "svc.restart" or "power.inspect" or "power.mode.inspect" && query is null)
                     {
                         query = arg;
                         break;
@@ -526,9 +536,9 @@ public sealed class AgentCli
                 => new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "--json", "--pretty", "--compact", "--verbose", "--query" },
             "svc.start" or "svc.stop" or "svc.restart"
                 => new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "--json", "--pretty", "--compact", "--verbose", "--query", "--dry-run", "--execute", "--confirm", "--qualify-disposable-service" },
-            "elevate.status" or "elevate.doctor" or "sudo.status" or "sudo.doctor" or "power.capabilities" or "gpu.capabilities" or "fan.status" or "hardware.capabilities" or "hardware.providers" or "hardware.doctor"
+            "elevate.status" or "elevate.doctor" or "sudo.status" or "sudo.doctor" or "power.capabilities" or "power.mode" or "power.mode.list" or "gpu.capabilities" or "fan.status" or "hardware.capabilities" or "hardware.providers" or "hardware.doctor"
                 => new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "--json", "--pretty", "--compact", "--verbose" },
-            "power.inspect"
+            "power.inspect" or "power.mode.inspect"
                 => new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "--json", "--pretty", "--compact", "--verbose", "--query" },
             "net.connections"
                 => new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "--json", "--pretty", "--compact", "--verbose", "--protocol", "--state", "--limit" },
