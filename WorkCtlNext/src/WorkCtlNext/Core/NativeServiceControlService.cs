@@ -22,6 +22,8 @@ public sealed class NativeServiceControlService
     private readonly IScopedBrokerLauncher _brokerLauncher;
     private readonly IScopedBrokerLauncher _qualificationBrokerLauncher;
     private readonly BrokerProcessLifecycleCoordinator? _brokerLifecycle;
+    private readonly BrokerDeploymentTrustHardening.IBrokerDeploymentProbe? _deploymentProbe;
+    private readonly Func<string, bool>? _defaultBrokerFileExistsProbe;
 
     public NativeServiceControlService(
         INativeServiceControlBackend? backend = null,
@@ -30,18 +32,33 @@ public sealed class NativeServiceControlService
         IScopedBrokerLauncher? brokerLauncher = null,
         BrokerProcessLifecycleCoordinator? brokerLifecycle = null,
         IReadOnlySet<string>? explicitlyRegisteredDisposableServices = null,
-        IScopedBrokerLauncher? qualificationBrokerLauncher = null)
+        IScopedBrokerLauncher? qualificationBrokerLauncher = null,
+        BrokerDeploymentTrustHardening.IBrokerDeploymentProbe? deploymentProbe = null,
+        Func<string, bool>? defaultBrokerFileExistsProbe = null)
     {
         _backend = backend ?? new Win32NativeServiceControlBackend();
         _explicitBrokerPath = explicitBrokerPath;
         _operatorProtectedServices = operatorProtectedServices;
+        _deploymentProbe = deploymentProbe;
+        _defaultBrokerFileExistsProbe = defaultBrokerFileExistsProbe;
         _brokerLauncher = brokerLauncher ?? new OperatorGatedScopedBrokerLauncher(allowRealUacLaunch: false);
         _qualificationBrokerLauncher = qualificationBrokerLauncher
             ?? brokerLauncher
-            ?? new NativeScopedBrokerLauncher(mode: BrokerExecutionMode.RestrictedQualification);
+            ?? new NativeScopedBrokerLauncher(
+                mode: BrokerExecutionMode.RestrictedQualification,
+                deploymentProbe: deploymentProbe);
         _brokerLifecycle = brokerLifecycle ?? new BrokerProcessLifecycleCoordinator(new ManagedProcessLifecycle.ProcessOwnershipLedger(Path.Combine(Path.GetTempPath(), "workctl_sc4_broker_lifecycle_ledger.json")));
         _explicitlyRegisteredDisposableServices = explicitlyRegisteredDisposableServices
             ?? new HashSet<string>(StringComparer.OrdinalIgnoreCase) { BrokerProtocolConstants.QualificationServiceName };
+    }
+
+    public string ResolveBrokerExecutablePath()
+    {
+        if (!string.IsNullOrWhiteSpace(_explicitBrokerPath))
+            return _explicitBrokerPath;
+        string defaultCandidate = BrokerTrustValidator.ResolveDefaultBrokerExecutablePath(_defaultBrokerFileExistsProbe);
+        return BrokerDeploymentTrustHardening.AssessBrokerDeploymentStrict(defaultCandidate, probe: _deploymentProbe).BrokerExecutablePath
+            ?? defaultCandidate;
     }
 
     public ElevationStatusReport GetElevationStatus()
@@ -311,7 +328,7 @@ public sealed class NativeServiceControlService
             ExpectedConfigFingerprint: liveSnap?.ConfigFingerprint,
             QualificationMode: qualificationMode);
 
-        string brokerPath = _explicitBrokerPath ?? BrokerDeploymentTrustHardening.AssessBrokerDeploymentStrict(null).BrokerExecutablePath ?? string.Empty;
+        string brokerPath = ResolveBrokerExecutablePath();
         IScopedBrokerLauncher launcher = qualificationMode ? _qualificationBrokerLauncher : _brokerLauncher;
         BrokerLaunchOutcome outcome = await launcher.LaunchAndExecuteAsync(brokerPath, req, ct, lifecycle: _brokerLifecycle, runId: qualificationMode ? "sc4-qual" : "sc4-exec").ConfigureAwait(false);
         return (preview, outcome);
@@ -421,9 +438,7 @@ public sealed class NativeServiceControlService
             QualificationMode: true,
             ExpectedExecutableSha256: exeSha);
 
-        string brokerPath = _explicitBrokerPath
-            ?? BrokerDeploymentTrustHardening.AssessBrokerDeploymentStrict(null).BrokerExecutablePath
-            ?? string.Empty;
+        string brokerPath = ResolveBrokerExecutablePath();
 
         BrokerLaunchOutcome outcome = await _qualificationBrokerLauncher.LaunchAndExecuteAsync(
             brokerPath, req, ct, lifecycle: _brokerLifecycle, runId: "sc4-qual").ConfigureAwait(false);

@@ -3,7 +3,16 @@ using System.Text;
 using WorkCtlNext.Core;
 using WorkCtlNext.Providers;
 
-namespace WorkCtl.ElevationBroker;
+namespace WorkCtlNext.Core;
+
+public sealed record ConfirmationWindowLifecycleState(
+    bool ConfirmationDecisionCompleted,
+    bool ConfirmationWindowClosed,
+    bool ConfirmationThreadTerminated,
+    bool CloseRequested,
+    bool CancelledBeforeWindowCreation,
+    bool LocalDeadlineEnforced,
+    string LifecycleNote);
 
 public static class AuthoritativeConfirmationPromptBuilder
 {
@@ -43,9 +52,11 @@ public static class AuthoritativeConfirmationPromptBuilder
 }
 
 /// <summary>
-/// Bounded, broker-owned Win32 elevated confirmation provider (OG-06).
-/// Actively closes ONLY the broker's own confirmation dialog thread window upon expiry or cancellation
-/// (never interacting with UAC or Windows security dialogs), defaults to NO, and fails closed.
+/// Bounded, broker-owned Win32 elevated confirmation provider (OG-06 / OP-03).
+/// Enforces cancellation before window creation, enforces local confirmation deadline even when
+/// request.ExpiresAtUtc is later, posts WM_CLOSE ONLY to broker-owned dialog thread windows,
+/// performs a bounded dialog-thread join, and distinguishes decision completion, window closure,
+/// and dialog-thread termination (separate from broker process exit).
 /// </summary>
 public sealed class Win32TrustedElevatedConfirmationProvider : IElevatedConfirmationProvider
 {
@@ -58,7 +69,8 @@ public sealed class Win32TrustedElevatedConfirmationProvider : IElevatedConfirma
     private const int IDYES = 6;
     private const int IDNO = 7;
 
-    public static readonly TimeSpan DefaultMaxConfirmationLifetime = TimeSpan.FromSeconds(45);
+    public static readonly TimeSpan DefaultMaxConfirmationLifetime = TimeSpan.FromMilliseconds(BrokerProtocolConstants.DefaultConfirmationTimeoutMs);
+    public const int DefaultCloseJoinTimeoutMs = 1500;
 
     private delegate bool EnumThreadWndProc(nint hwnd, nint lParam);
 
@@ -77,16 +89,24 @@ public sealed class Win32TrustedElevatedConfirmationProvider : IElevatedConfirma
     private readonly Func<string, string, int>? _dialogInvoker;
     private readonly Func<DateTimeOffset> _clock;
     private readonly TimeSpan _maxConfirmationLifetime;
+    private readonly int _closeJoinTimeoutMs;
+    private readonly Action<uint>? _onCloseRequested;
 
     public Win32TrustedElevatedConfirmationProvider(
         Func<string, string, int>? dialogInvoker = null,
         Func<DateTimeOffset>? clock = null,
-        TimeSpan? maxConfirmationLifetime = null)
+        TimeSpan? maxConfirmationLifetime = null,
+        int closeJoinTimeoutMs = DefaultCloseJoinTimeoutMs,
+        Action<uint>? onCloseRequested = null)
     {
         _dialogInvoker = dialogInvoker;
         _clock = clock ?? (() => DateTimeOffset.UtcNow);
         _maxConfirmationLifetime = maxConfirmationLifetime ?? DefaultMaxConfirmationLifetime;
+        _closeJoinTimeoutMs = Math.Clamp(closeJoinTimeoutMs, 50, 5000);
+        _onCloseRequested = onCloseRequested;
     }
+
+    public ConfirmationWindowLifecycleState? LastLifecycleState { get; private set; }
 
     public async Task<ElevatedConfirmationDecision> ConfirmAsync(
         BrokerRequest request,
@@ -95,28 +115,76 @@ public sealed class Win32TrustedElevatedConfirmationProvider : IElevatedConfirma
         CancellationToken ct)
     {
         if (ct.IsCancellationRequested)
+        {
+            LastLifecycleState = new ConfirmationWindowLifecycleState(
+                ConfirmationDecisionCompleted: true,
+                ConfirmationWindowClosed: true,
+                ConfirmationThreadTerminated: true,
+                CloseRequested: false,
+                CancelledBeforeWindowCreation: true,
+                LocalDeadlineEnforced: false,
+                LifecycleNote: "Cancelled before dialog thread or window creation.");
             return new ElevatedConfirmationDecision(false, "ELEVATED_CONFIRMATION_CANCELLED", "Confirmation cancelled before display.");
+        }
 
         DateTimeOffset now = _clock();
         if (now >= request.ExpiresAtUtc)
+        {
+            LastLifecycleState = new ConfirmationWindowLifecycleState(
+                ConfirmationDecisionCompleted: true,
+                ConfirmationWindowClosed: true,
+                ConfirmationThreadTerminated: true,
+                CloseRequested: false,
+                CancelledBeforeWindowCreation: true,
+                LocalDeadlineEnforced: false,
+                LifecycleNote: "Request already expired before dialog window creation.");
             return new ElevatedConfirmationDecision(false, "REQUEST_EXPIRED", "Broker request expired before elevated confirmation.");
+        }
 
         if (!OperatingSystem.IsWindows() && _dialogInvoker is null)
+        {
+            LastLifecycleState = new ConfirmationWindowLifecycleState(
+                ConfirmationDecisionCompleted: true,
+                ConfirmationWindowClosed: true,
+                ConfirmationThreadTerminated: true,
+                CloseRequested: false,
+                CancelledBeforeWindowCreation: true,
+                LocalDeadlineEnforced: false,
+                LifecycleNote: "Native Win32 confirmation unavailable on non-Windows platform.");
             return new ElevatedConfirmationDecision(false, "ELEVATED_CONFIRMATION_UNAVAILABLE", "Native Win32 confirmation requires Windows.");
+        }
 
         TimeSpan remaining = request.ExpiresAtUtc - now;
-        TimeSpan effectiveTimeout = remaining < _maxConfirmationLifetime ? remaining : _maxConfirmationLifetime;
+        bool localDeadlineShorter = _maxConfirmationLifetime < remaining;
+        TimeSpan effectiveTimeout = localDeadlineShorter ? _maxConfirmationLifetime : remaining;
         if (effectiveTimeout <= TimeSpan.Zero)
+        {
+            LastLifecycleState = new ConfirmationWindowLifecycleState(
+                ConfirmationDecisionCompleted: true,
+                ConfirmationWindowClosed: true,
+                ConfirmationThreadTerminated: true,
+                CloseRequested: false,
+                CancelledBeforeWindowCreation: true,
+                LocalDeadlineEnforced: localDeadlineShorter,
+                LifecycleNote: "Effective confirmation timeout non-positive before window creation.");
             return new ElevatedConfirmationDecision(false, "REQUEST_EXPIRED", "Broker request expired before elevated confirmation.");
+        }
 
         var (caption, body) = AuthoritativeConfirmationPromptBuilder.Build(request, liveService, consequences);
 
         uint dialogThreadId = 0;
+        int windowCreationAttempted = 0;
         var dialogTcs = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
 
         var thread = new Thread(() =>
         {
             Volatile.Write(ref dialogThreadId, OperatingSystem.IsWindows() ? GetCurrentThreadId() : 0u);
+            if (ct.IsCancellationRequested)
+            {
+                dialogTcs.TrySetResult(0);
+                return;
+            }
+            Interlocked.Exchange(ref windowCreationAttempted, 1);
             try
             {
                 int r = _dialogInvoker is not null
@@ -144,29 +212,53 @@ public sealed class Win32TrustedElevatedConfirmationProvider : IElevatedConfirma
             var delayTask = Task.Delay(Timeout.InfiniteTimeSpan, timeoutCts.Token);
             Task completed = await Task.WhenAny(dialogTcs.Task, delayTask).ConfigureAwait(false);
             if (completed != dialogTcs.Task)
-            {
                 timedOutOrCancelled = true;
-                uint tid = Volatile.Read(ref dialogThreadId);
-                if (OperatingSystem.IsWindows() && tid != 0)
-                    CloseOwnDialogThreadWindows(tid);
-            }
         }
         catch (OperationCanceledException)
         {
             timedOutOrCancelled = true;
-            uint tid = Volatile.Read(ref dialogThreadId);
-            if (OperatingSystem.IsWindows() && tid != 0)
-                CloseOwnDialogThreadWindows(tid);
         }
 
         if (timedOutOrCancelled)
         {
+            uint tid = Volatile.Read(ref dialogThreadId);
+            if (OperatingSystem.IsWindows() && tid != 0 && _dialogInvoker is null)
+                CloseOwnDialogThreadWindows(tid);
+            _onCloseRequested?.Invoke(tid);
+
+            bool threadExited = thread.Join(_closeJoinTimeoutMs);
+            bool preWindow = Volatile.Read(ref windowCreationAttempted) == 0;
+            LastLifecycleState = new ConfirmationWindowLifecycleState(
+                ConfirmationDecisionCompleted: true,
+                ConfirmationWindowClosed: preWindow || threadExited,
+                ConfirmationThreadTerminated: threadExited,
+                CloseRequested: !preWindow,
+                CancelledBeforeWindowCreation: preWindow,
+                LocalDeadlineEnforced: !ct.IsCancellationRequested && localDeadlineShorter,
+                LifecycleNote: threadExited
+                    ? "Confirmation closed and dialog thread terminated within bounded join."
+                    : "WM_CLOSE requested; dialog thread did not terminate within bounded join (will terminate upon broker process exit).");
+
             if (ct.IsCancellationRequested)
                 return new ElevatedConfirmationDecision(false, "ELEVATED_CONFIRMATION_CANCELLED", "Broker-owned confirmation was cancelled before approval.");
+            if (localDeadlineShorter && _clock() < request.ExpiresAtUtc)
+                return new ElevatedConfirmationDecision(false, "ELEVATED_CONFIRMATION_TIMEOUT", "Broker-owned local confirmation deadline elapsed before approval.");
             return new ElevatedConfirmationDecision(false, "REQUEST_EXPIRED", "Broker-owned confirmation timed out or request expired before approval.");
         }
 
         int result = await dialogTcs.Task.ConfigureAwait(false);
+        bool normalThreadExited = thread.Join(500);
+        LastLifecycleState = new ConfirmationWindowLifecycleState(
+            ConfirmationDecisionCompleted: true,
+            ConfirmationWindowClosed: true,
+            ConfirmationThreadTerminated: normalThreadExited,
+            CloseRequested: false,
+            CancelledBeforeWindowCreation: false,
+            LocalDeadlineEnforced: false,
+            LifecycleNote: normalThreadExited
+                ? "Operator completed confirmation dialog and dialog thread terminated."
+                : "Operator completed confirmation dialog; dialog thread exit pending.");
+
         if (ct.IsCancellationRequested)
             return new ElevatedConfirmationDecision(false, "ELEVATED_CONFIRMATION_CANCELLED", "Confirmation cancelled during operator prompt.");
         if (_clock() >= request.ExpiresAtUtc)
@@ -196,11 +288,13 @@ public sealed class ControlledNonElevatedTestConfirmationProvider : IElevatedCon
 {
     private readonly string _decision;
     private readonly int _delayMs;
+    private readonly bool _bypassProviderExpiryCheck;
 
-    public ControlledNonElevatedTestConfirmationProvider(string decision, int delayMs = 0)
+    public ControlledNonElevatedTestConfirmationProvider(string decision, int delayMs = 0, bool bypassProviderExpiryCheck = false)
     {
         _decision = (decision ?? "deny").Trim().ToLowerInvariant();
         _delayMs = Math.Clamp(delayMs, 0, 15000);
+        _bypassProviderExpiryCheck = bypassProviderExpiryCheck;
     }
 
     public async Task<ElevatedConfirmationDecision> ConfirmAsync(
@@ -211,7 +305,7 @@ public sealed class ControlledNonElevatedTestConfirmationProvider : IElevatedCon
     {
         if (ct.IsCancellationRequested)
             return new ElevatedConfirmationDecision(false, "ELEVATED_CONFIRMATION_CANCELLED", "Controlled confirmation cancelled.");
-        if (DateTimeOffset.UtcNow >= request.ExpiresAtUtc)
+        if (!_bypassProviderExpiryCheck && DateTimeOffset.UtcNow >= request.ExpiresAtUtc)
             return new ElevatedConfirmationDecision(false, "REQUEST_EXPIRED", "Broker request expired before confirmation.");
 
         _ = AuthoritativeConfirmationPromptBuilder.Build(request, liveService, consequences);
@@ -227,7 +321,7 @@ public sealed class ControlledNonElevatedTestConfirmationProvider : IElevatedCon
 
         if (ct.IsCancellationRequested)
             return new ElevatedConfirmationDecision(false, "ELEVATED_CONFIRMATION_CANCELLED", "Controlled confirmation cancelled.");
-        if (DateTimeOffset.UtcNow >= request.ExpiresAtUtc)
+        if (!_bypassProviderExpiryCheck && DateTimeOffset.UtcNow >= request.ExpiresAtUtc)
             return new ElevatedConfirmationDecision(false, "REQUEST_EXPIRED", "Broker request expired during controlled confirmation.");
 
         return _decision switch

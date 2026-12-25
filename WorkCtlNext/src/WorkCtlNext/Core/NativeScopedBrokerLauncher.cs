@@ -330,9 +330,9 @@ public sealed class NativeScopedBrokerLauncher : IScopedBrokerLauncher
         BrokerExecutionMode mode = BrokerExecutionMode.ProductionBlocked,
         IBrokerProcessSpawner? spawner = null,
         Func<string, string>? controlledTestArgsFactory = null,
-        int connectTimeoutMs = 5000,
-        int exitWaitTimeoutMs = 4000,
-        int responseTimeoutMs = 15000,
+        int connectTimeoutMs = BrokerProtocolConstants.DefaultConnectTimeoutMs,
+        int exitWaitTimeoutMs = BrokerProtocolConstants.DefaultExitWaitTimeoutMs,
+        int responseTimeoutMs = BrokerProtocolConstants.DefaultResponseTimeoutMs,
         BrokerDeploymentTrustHardening.IBrokerDeploymentProbe? deploymentProbe = null,
         IBrokerPipePeerVerifier? peerVerifier = null,
         IReadOnlyDictionary<string, string?>? environmentOverride = null,
@@ -343,7 +343,7 @@ public sealed class NativeScopedBrokerLauncher : IScopedBrokerLauncher
         _controlledTestArgsFactory = controlledTestArgsFactory;
         _connectTimeoutMs = Math.Clamp(connectTimeoutMs, 250, 20000);
         _exitWaitTimeoutMs = Math.Clamp(exitWaitTimeoutMs, 250, 20000);
-        _responseTimeoutMs = Math.Clamp(responseTimeoutMs, 250, 60000);
+        _responseTimeoutMs = Math.Clamp(responseTimeoutMs, 250, BrokerProtocolConstants.MaxResponseTimeoutMs);
         _deploymentProbe = deploymentProbe;
         _peerVerifier = peerVerifier ?? new NativeWin32BrokerPipePeerVerifier();
         _environmentOverride = environmentOverride;
@@ -351,6 +351,9 @@ public sealed class NativeScopedBrokerLauncher : IScopedBrokerLauncher
     }
 
     public BrokerExecutionMode Mode => _mode;
+    public int ConnectTimeoutMs => _connectTimeoutMs;
+    public int ResponseTimeoutMs => _responseTimeoutMs;
+    public int ExitWaitTimeoutMs => _exitWaitTimeoutMs;
 
     public async Task<BrokerLaunchOutcome> LaunchAndExecuteAsync(
         string brokerExecutablePath,
@@ -470,6 +473,7 @@ public sealed class NativeScopedBrokerLauncher : IScopedBrokerLauncher
 
         if (ledgerRegistered)
         {
+            bool requestTransmitted = false;
             try
             {
                 using var pipeClient = new NamedPipeClientStream(
@@ -505,20 +509,22 @@ public sealed class NativeScopedBrokerLauncher : IScopedBrokerLauncher
                     byte[] reqBytes = JsonSerializer.SerializeToUtf8Bytes(request);
                     await BrokerIpcFraming.WriteFramedMessageAsync(pipeClient, reqBytes, respCts.Token).ConfigureAwait(false);
                     await pipeClient.FlushAsync(respCts.Token).ConfigureAwait(false);
+                    requestTransmitted = true;
 
                     var (respBytes, readErr, readMsg) = await BrokerIpcFraming.ReadFramedMessageAsync(pipeClient, respCts.Token).ConfigureAwait(false);
                     if (respBytes is null || readErr is not null)
                     {
-                        finalStatus = ServiceMutationOutcomeStatus.VerificationUnavailable;
-                        finalMessage = $"Broker IPC response read failed ({readErr}): {readMsg}";
+                        // OP-01: Response loss after request transmission can never be assumed unmutated; never silently retry.
+                        finalStatus = ServiceMutationOutcomeStatus.OutcomeUnknown;
+                        finalMessage = $"OUTCOME_UNKNOWN: Broker IPC response lost after request transmission ({readErr}: {readMsg}); inspect live SCM state before any retry.";
                     }
                     else
                     {
                         BrokerResponse? resp = JsonSerializer.Deserialize<BrokerResponse>(respBytes, BrokerIpcFraming.StrictJsonOptions);
                         if (resp is null)
                         {
-                            finalStatus = ServiceMutationOutcomeStatus.VerificationUnavailable;
-                            finalMessage = "Broker returned a null response payload.";
+                            finalStatus = ServiceMutationOutcomeStatus.OutcomeUnknown;
+                            finalMessage = "OUTCOME_UNKNOWN: Broker returned a null response payload after request transmission.";
                         }
                         else if (!string.Equals(resp.RequestId, request.RequestId, StringComparison.Ordinal))
                         {
@@ -546,18 +552,40 @@ public sealed class NativeScopedBrokerLauncher : IScopedBrokerLauncher
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
-                finalStatus = ServiceMutationOutcomeStatus.CancelledBeforeAuthorization;
-                finalMessage = "Broker IPC operation was cancelled by caller.";
+                if (requestTransmitted)
+                {
+                    // OP-01: Pipe is closed by using-block so broker disconnect monitor aborts pre-dispatch confirmation,
+                    // but without a broker response we never claim cancellation proves zero mutation occurred.
+                    finalStatus = ServiceMutationOutcomeStatus.OutcomeUnknown;
+                    finalMessage = "OUTCOME_UNKNOWN: Caller cancelled after broker request transmission; pipe closed to abort pre-dispatch confirmation, inspect live SCM state before retrying.";
+                }
+                else
+                {
+                    finalStatus = ServiceMutationOutcomeStatus.CancelledBeforeDispatch;
+                    finalMessage = "Broker IPC operation was cancelled by caller before request transmission.";
+                }
             }
             catch (OperationCanceledException)
             {
-                finalStatus = ServiceMutationOutcomeStatus.Timeout;
-                finalMessage = $"BROKER_IPC_RESPONSE_TIMEOUT: Timed out after {_responseTimeoutMs}ms waiting for broker IPC response.";
+                if (requestTransmitted)
+                {
+                    finalStatus = ServiceMutationOutcomeStatus.OutcomeUnknown;
+                    finalMessage = $"OUTCOME_UNKNOWN: BROKER_IPC_RESPONSE_TIMEOUT after {_responseTimeoutMs}ms waiting for broker IPC response; pipe closed, inspect live SCM state before retrying.";
+                }
+                else
+                {
+                    finalStatus = ServiceMutationOutcomeStatus.Timeout;
+                    finalMessage = $"BROKER_IPC_RESPONSE_TIMEOUT: Timed out after {_responseTimeoutMs}ms before broker request transmission.";
+                }
             }
             catch (Exception ex)
             {
-                finalStatus = ServiceMutationOutcomeStatus.VerificationUnavailable;
-                finalMessage = $"Broker IPC transport error: {ex.Message}";
+                finalStatus = requestTransmitted
+                    ? ServiceMutationOutcomeStatus.OutcomeUnknown
+                    : ServiceMutationOutcomeStatus.VerificationUnavailable;
+                finalMessage = requestTransmitted
+                    ? $"OUTCOME_UNKNOWN: Broker IPC transport error after request transmission: {ex.Message}"
+                    : $"Broker IPC transport error: {ex.Message}";
             }
         }
 

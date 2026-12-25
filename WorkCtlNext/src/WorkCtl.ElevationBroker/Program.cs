@@ -12,7 +12,7 @@ public static class Program
     {
         if (args.Contains("--version", StringComparer.OrdinalIgnoreCase))
         {
-            Console.WriteLine("WorkCtl.ElevationBroker 1.0.0-sc4-oppath (single-operation scoped broker)");
+            Console.WriteLine("WorkCtl.ElevationBroker 1.0.0-sc4-preflight (single-operation scoped broker)");
             return 0;
         }
 
@@ -25,6 +25,8 @@ public static class Program
                 restrictedQualificationRequested: true);
             string protectedNoncePath = BrokerNonceStore.GetProtectedProductionStorePath();
             var nonceHealth = new BrokerNonceStore(protectedNoncePath, requireProtectedStorage: true, requireEstablishedStore: true).InspectHealth();
+            string manifestPath = ResolveProductionFixtureManifestPath();
+            var manifestCheck = DefaultQualificationExecutableVerifier.LoadAndVerifyManifest(manifestPath, requireProtectedStorage: true);
             Console.WriteLine(JsonSerializer.Serialize(new
             {
                 broker = "WorkCtl.ElevationBroker",
@@ -44,6 +46,9 @@ public static class Program
                 realElevationAllowed = trust.IsTrustedForRealElevation,
                 protectedNonceStorePath = protectedNoncePath,
                 protectedNonceStoreHealth = nonceHealth.ToString(),
+                fixtureManifestPath = manifestPath,
+                fixtureManifestLoaded = manifestCheck.Loaded,
+                fixtureManifestStatus = manifestCheck.ReasonCode,
                 qualificationServiceName = BrokerProtocolConstants.QualificationServiceName,
                 approvedQualificationServiceExePath = BrokerProtocolConstants.ApprovedQualificationServiceExePath,
                 approvedQualificationServiceAccount = BrokerProtocolConstants.ApprovedQualificationServiceAccount,
@@ -105,6 +110,16 @@ public static class Program
             return 3;
         }
 
+        // OP-02: Load administrator-controlled qualification fixture manifest from protected broker deployment storage.
+        string prodManifestPath = ResolveProductionFixtureManifestPath();
+        QualificationManifestLoadResult manifestRes = DefaultQualificationExecutableVerifier.LoadAndVerifyManifest(
+            prodManifestPath, requireProtectedStorage: true);
+        if (!manifestRes.Loaded || manifestRes.Manifest is null)
+        {
+            Console.Error.WriteLine($"{manifestRes.ReasonCode}: {manifestRes.Detail}");
+            return 7;
+        }
+
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(BrokerProtocolConstants.MaxRequestLifetimeSeconds));
         var callerTok = Win32ElevationAndServiceInterop.InspectCurrentTokenReadOnly();
         using NamedPipeServerStream pipe = BrokerIpcFraming.CreateSingleUseBrokerPipe(pipeName);
@@ -148,12 +163,76 @@ public static class Program
             },
             enforceExclusiveQualificationScope: true,
             approvedQualificationExePath: BrokerProtocolConstants.ApprovedQualificationServiceExePath,
-            requireProtectedQualificationExecutable: true);
+            pinnedQualificationExeSha256: manifestRes.Manifest.ExpectedExecutableSha256,
+            requireProtectedQualificationExecutable: true,
+            qualificationFixtureManifest: manifestRes.Manifest,
+            requireIndependentFixtureTrust: true);
 
-        BrokerResponse resp = await engine.ExecuteSingleOperationAsync(req, cts.Token, verifiedClient: clientId).ConfigureAwait(false);
-        byte[] respBytes = JsonSerializer.SerializeToUtf8Bytes(resp);
-        await BrokerIpcFraming.WriteFramedMessageAsync(pipe, respBytes, cts.Token).ConfigureAwait(false);
+        // OP-01: Monitor client pipe disconnect while confirmation/execution is active.
+        using var opCts = CancellationTokenSource.CreateLinkedTokenSource(cts.Token);
+        using var monitorStopCts = new CancellationTokenSource();
+        Task monitorTask = MonitorClientPipeDisconnectAsync(pipe, opCts, monitorStopCts.Token);
+
+        BrokerResponse resp;
+        try
+        {
+            resp = await engine.ExecuteSingleOperationAsync(req, opCts.Token, verifiedClient: clientId).ConfigureAwait(false);
+        }
+        finally
+        {
+            monitorStopCts.Cancel();
+            try { await monitorTask.ConfigureAwait(false); } catch { }
+        }
+
+        if (pipe.IsConnected && !opCts.IsCancellationRequested)
+        {
+            try
+            {
+                byte[] respBytes = JsonSerializer.SerializeToUtf8Bytes(resp);
+                await BrokerIpcFraming.WriteFramedMessageAsync(pipe, respBytes, cts.Token).ConfigureAwait(false);
+                await pipe.FlushAsync(cts.Token).ConfigureAwait(false);
+            }
+            catch { }
+        }
         return resp.Status == ServiceMutationOutcomeStatus.VerifiedDesiredState ? 0 : 1;
+    }
+
+    private static string ResolveProductionFixtureManifestPath()
+    {
+        string brokerDir = Path.GetDirectoryName(Environment.ProcessPath) ?? AppContext.BaseDirectory;
+        return Path.Combine(brokerDir, BrokerProtocolConstants.QualificationFixtureManifestFileName);
+    }
+
+    /// <summary>
+    /// OP-01: Observes client named-pipe disconnect (EOF / IOException) during confirmation
+    /// so the broker cancels confirmation and aborts before native service dispatch.
+    /// </summary>
+    private static async Task MonitorClientPipeDisconnectAsync(
+        NamedPipeServerStream pipe,
+        CancellationTokenSource opCts,
+        CancellationToken monitorStop)
+    {
+        byte[] probe = new byte[1];
+        try
+        {
+            int n = await pipe.ReadAsync(probe.AsMemory(0, 1), monitorStop).ConfigureAwait(false);
+            if (n == 0 && !monitorStop.IsCancellationRequested)
+                opCts.Cancel();
+        }
+        catch (OperationCanceledException)
+        {
+            // Normal shutdown of monitor once operation completes.
+        }
+        catch (IOException)
+        {
+            if (!monitorStop.IsCancellationRequested)
+                opCts.Cancel();
+        }
+        catch (ObjectDisposedException)
+        {
+            if (!monitorStop.IsCancellationRequested)
+                opCts.Cancel();
+        }
     }
 
     private static async Task<int> RunControlledNonElevatedTestSliceAsync(string[] args, string pipeName)
@@ -176,6 +255,12 @@ public static class Program
 
         string confirmMode = GetArgValue(args, "--controlled-confirm") ?? "deny";
         int confirmDelayMs = int.TryParse(GetArgValue(args, "--controlled-confirm-delay-ms"), out int cdm) ? Math.Clamp(cdm, 0, 15000) : 0;
+        bool latePositiveAfterExpiry = args.Contains("--controlled-late-positive-after-expiry", StringComparer.OrdinalIgnoreCase);
+        bool dropResponseAfterDispatch = args.Contains("--controlled-drop-response-after-dispatch", StringComparer.OrdinalIgnoreCase);
+        string? mutationCountFile = GetArgValue(args, "--controlled-mutation-count-file");
+        string? fixtureManifestPath = GetArgValue(args, "--controlled-fixture-manifest");
+        bool requireIndependentManifest = args.Contains("--controlled-require-independent-manifest", StringComparer.OrdinalIgnoreCase);
+
         string nonceStorePath = GetArgValue(args, "--controlled-nonce-store")
             ?? Path.Combine(Path.GetTempPath(), $"workctl_ctrl_nonce_{Guid.NewGuid():N}.json");
         bool requireEstablishedNonce = args.Contains("--controlled-require-established-nonce-store", StringComparer.OrdinalIgnoreCase);
@@ -192,7 +277,15 @@ public static class Program
         bool mockMissingMeta = args.Contains("--controlled-mock-missing-meta", StringComparer.OrdinalIgnoreCase);
         int hangAfterResponseMs = int.TryParse(GetArgValue(args, "--controlled-hang-ms"), out int hm) ? Math.Clamp(hm, 0, 15000) : 0;
 
-        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        QualificationFixtureManifest? loadedManifest = null;
+        if (!string.IsNullOrWhiteSpace(fixtureManifestPath))
+        {
+            var mRes = DefaultQualificationExecutableVerifier.LoadAndVerifyManifest(fixtureManifestPath, requireProtectedStorage: false);
+            if (mRes.Loaded && mRes.Manifest is not null)
+                loadedManifest = mRes.Manifest;
+        }
+
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(25));
         using NamedPipeServerStream pipe = BrokerIpcFraming.CreateSingleUseBrokerPipe(pipeName);
         await pipe.WaitForConnectionAsync(cts.Token).ConfigureAwait(false);
 
@@ -220,7 +313,7 @@ public static class Program
         var mockBackend = new ControlledInMemoryServiceBackend(
             mockServiceName, mockInitialState, mockBinary, mockAccount, mockStartup, mockLaunchProtection, mockSharedHost, mockMissingMeta);
         var nonceStore = new BrokerNonceStore(nonceStorePath, requireProtectedStorage: false, requireEstablishedStore: requireEstablishedNonce);
-        var confirmProvider = new ControlledNonElevatedTestConfirmationProvider(confirmMode, confirmDelayMs);
+        var confirmProvider = new ControlledNonElevatedTestConfirmationProvider(confirmMode, confirmDelayMs, bypassProviderExpiryCheck: latePositiveAfterExpiry);
 
         var engine = new ScopedElevationBrokerEngine(
             mockBackend,
@@ -236,12 +329,50 @@ public static class Program
             },
             enforceExclusiveQualificationScope: true,
             approvedQualificationExePath: approvedExePath,
-            pinnedQualificationExeSha256: pinnedExeSha,
-            requireProtectedQualificationExecutable: false);
+            pinnedQualificationExeSha256: loadedManifest?.ExpectedExecutableSha256 ?? pinnedExeSha,
+            requireProtectedQualificationExecutable: false,
+            qualificationFixtureManifest: loadedManifest,
+            requireIndependentFixtureTrust: requireIndependentManifest);
 
-        BrokerResponse resp = await engine.ExecuteSingleOperationAsync(req, cts.Token, verifiedClient: clientId).ConfigureAwait(false);
-        await BrokerIpcFraming.WriteFramedMessageAsync(pipe, JsonSerializer.SerializeToUtf8Bytes(resp), cts.Token).ConfigureAwait(false);
-        await pipe.FlushAsync(cts.Token).ConfigureAwait(false);
+        using var opCts = CancellationTokenSource.CreateLinkedTokenSource(cts.Token);
+        using var monitorStopCts = new CancellationTokenSource();
+        Task monitorTask = MonitorClientPipeDisconnectAsync(pipe, opCts, monitorStopCts.Token);
+
+        BrokerResponse resp;
+        try
+        {
+            resp = await engine.ExecuteSingleOperationAsync(req, opCts.Token, verifiedClient: clientId).ConfigureAwait(false);
+        }
+        finally
+        {
+            monitorStopCts.Cancel();
+            try { await monitorTask.ConfigureAwait(false); } catch { }
+            if (!string.IsNullOrWhiteSpace(mutationCountFile))
+            {
+                try
+                {
+                    File.WriteAllText(mutationCountFile, JsonSerializer.Serialize(new
+                    {
+                        mutationCalls = mockBackend.MutationCallCount,
+                        startCalls = mockBackend.StartCallCount,
+                        stopCalls = mockBackend.StopCallCount,
+                        finalState = mockBackend.CurrentState,
+                        opCancelled = opCts.IsCancellationRequested
+                    }));
+                }
+                catch { }
+            }
+        }
+
+        if (!dropResponseAfterDispatch && pipe.IsConnected && !opCts.IsCancellationRequested)
+        {
+            try
+            {
+                await BrokerIpcFraming.WriteFramedMessageAsync(pipe, JsonSerializer.SerializeToUtf8Bytes(resp), cts.Token).ConfigureAwait(false);
+                await pipe.FlushAsync(cts.Token).ConfigureAwait(false);
+            }
+            catch { }
+        }
 
         if (hangAfterResponseMs > 0)
             await Task.Delay(hangAfterResponseMs, CancellationToken.None).ConfigureAwait(false);
@@ -269,6 +400,13 @@ public static class Program
         private readonly string _launchProtection;
         private readonly bool _sharedHost;
         private readonly bool _missingMeta;
+        private int _startCalls;
+        private int _stopCalls;
+
+        public int StartCallCount => Volatile.Read(ref _startCalls);
+        public int StopCallCount => Volatile.Read(ref _stopCalls);
+        public int MutationCallCount => StartCallCount + StopCallCount;
+        public string CurrentState => _state;
 
         public ControlledInMemoryServiceBackend(
             string serviceName, string initialState, string binaryPath, string account,
@@ -329,6 +467,7 @@ public static class Program
 
         public ServiceDispatchResult StartService(string canonicalServiceName)
         {
+            Interlocked.Increment(ref _startCalls);
             if (!string.Equals(canonicalServiceName, _serviceName, StringComparison.OrdinalIgnoreCase))
                 return new ServiceDispatchResult(false, 1060, 0, "NOT_FOUND");
             _state = "Running";
@@ -337,6 +476,7 @@ public static class Program
 
         public ServiceDispatchResult StopService(string canonicalServiceName)
         {
+            Interlocked.Increment(ref _stopCalls);
             if (!string.Equals(canonicalServiceName, _serviceName, StringComparison.OrdinalIgnoreCase))
                 return new ServiceDispatchResult(false, 1060, 0, "NOT_FOUND");
             _state = "Stopped";

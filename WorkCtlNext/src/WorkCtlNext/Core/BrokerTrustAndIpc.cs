@@ -27,15 +27,26 @@ public static class BrokerTrustValidator
         "\\workspace\\active\\"
     ];
 
+    /// <summary>
+    /// Authoritative default production broker resolution path (OP-06 / OP-04):
+    /// prefers the canonical protected Program Files installation when present,
+    /// falling back to AppContext.BaseDirectory (which fails closed unless protected).
+    /// </summary>
+    public static string ResolveDefaultBrokerExecutablePath(Func<string, bool>? fileExists = null)
+    {
+        Func<string, bool> exists = fileExists ?? File.Exists;
+        string canonicalProtected = BrokerProtocolConstants.ApprovedProductionBrokerExePath;
+        if (exists(canonicalProtected))
+            return canonicalProtected;
+        return Path.Combine(AppContext.BaseDirectory, "WorkCtl.ElevationBroker.exe");
+    }
+
     public static BrokerTrustAssessment AssessBrokerExecutable(string? explicitBrokerPath = null)
     {
         var prereqs = new List<string>();
         string? candidatePath = explicitBrokerPath;
         if (string.IsNullOrWhiteSpace(candidatePath))
-        {
-            string baseDir = AppContext.BaseDirectory;
-            candidatePath = Path.Combine(baseDir, "WorkCtl.ElevationBroker.exe");
-        }
+            candidatePath = ResolveDefaultBrokerExecutablePath();
 
         string fullPath;
         try { fullPath = Path.GetFullPath(candidatePath); }

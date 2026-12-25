@@ -10,8 +10,16 @@ public static class BrokerProtocolConstants
     public const int MaxRequestLifetimeSeconds = 120;
     public const int MaxConnectTimeoutMs = 5000;
     public const int MaxReadWriteTimeoutMs = 10000;
+    public const int DefaultConnectTimeoutMs = 10000;
+    public const int DefaultConfirmationTimeoutMs = 45000;
+    public const int DefaultOperationExecutionBudgetMs = 20000;
+    public const int DefaultResponseTimeoutMs = 70000;
+    public const int MaxResponseTimeoutMs = 115000;
+    public const int DefaultExitWaitTimeoutMs = 10000;
     public const int DefaultPollBudgetMs = 15000;
     public static readonly string[] AllowedCapabilities = ["svc.start", "svc.stop", "svc.restart"];
+    public const string ApprovedProductionBrokerExePath = @"C:\Program Files\WorkCtl\ElevationBroker\WorkCtl.ElevationBroker.exe";
+    public const string QualificationFixtureManifestFileName = "qualification_fixture_manifest.json";
     public const string QualificationServiceName = "QualDisposableTestSvc";
     public const string QualificationServiceExeName = "QualDisposableTestSvc.exe";
     public const string ApprovedQualificationServiceExePath = @"C:\Program Files\WorkCtl\Qualification\QualDisposableTestSvc.exe";
@@ -35,6 +43,9 @@ public static class ServiceMutationOutcomeStatus
     public const string CancelledBeforeDispatch = "CANCELLED_BEFORE_DISPATCH";
     public const string CancelledAfterDispatchPending = "CANCELLED_AFTER_DISPATCH_PENDING";
     public const string VerificationUnavailable = "VERIFICATION_UNAVAILABLE";
+    public const string DispatchInProgress = "DISPATCH_IN_PROGRESS";
+    public const string OutcomeUnknown = "OUTCOME_UNKNOWN";
+    public const string PartialFailure = "PARTIAL_FAILURE";
     public const string PartialRestartFailed = "PARTIAL_RESTART_FAILED";
     public const string BrokerRealElevationBlocked = "BROKER_REAL_ELEVATION_BLOCKED";
 }

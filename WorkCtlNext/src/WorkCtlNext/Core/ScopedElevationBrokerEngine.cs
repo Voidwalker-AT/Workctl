@@ -1,5 +1,8 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
+using System.Security.Cryptography;
+using System.Text.Json;
+using System.Text.Json.Serialization;
 using System.Text.RegularExpressions;
 using WorkCtlNext.Providers;
 
@@ -12,6 +15,24 @@ namespace WorkCtlNext.Core;
 /// broker-authoritative confirmation prompts, shared start-stage preconditions on restart,
 /// fail-closed load-order group handling, and post-confirmation final TOCTOU revalidation.
 /// </summary>
+[JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
+public sealed record QualificationFixtureManifest(
+    string SchemaVersion,
+    string ServiceName,
+    string CanonicalExecutablePath,
+    string ExpectedExecutableSha256,
+    string RequiredServiceAccount,
+    string RequiredStartupType,
+    string RequiredServiceType,
+    string RequiredLaunchProtection,
+    IReadOnlyDictionary<string, string> RequiredFilesSha256);
+
+public sealed record QualificationManifestLoadResult(
+    bool Loaded,
+    QualificationFixtureManifest? Manifest,
+    string ReasonCode,
+    string Detail);
+
 public sealed record QualificationExecutableVerificationResult(
     bool Verified,
     string ReasonCode,
@@ -54,8 +75,14 @@ public sealed class DefaultQualificationExecutableVerifier : IQualificationExecu
         }
         else
         {
+            if (trimmed.Any(char.IsWhiteSpace))
+            {
+                error = "Qualification service binary path containing whitespace must be unambiguously double-quoted with zero arguments.";
+                return false;
+            }
             extracted = trimmed;
         }
+        if (extracted.Contains('"')) { error = "Service binary path contains unexpected quote characters."; return false; }
         if (!Path.IsPathRooted(extracted)) { error = "Service binary path must be an absolute path."; return false; }
         try { canonicalPath = Path.GetFullPath(extracted); return true; }
         catch (Exception ex) { error = $"Invalid executable path syntax: {ex.Message}"; return false; }
@@ -117,6 +144,154 @@ public sealed class DefaultQualificationExecutableVerifier : IQualificationExecu
 
         return new(true, "QUALIFICATION_EXECUTABLE_VERIFIED", "Exact qualification executable path, protection, and SHA-256 content identity verified.", canonical, observedSha);
     }
+
+    private static readonly string[] CoreRequiredFixtureFiles =
+    [
+        "QualDisposableTestSvc.exe",
+        "QualDisposableTestSvc.dll",
+        "QualDisposableTestSvc.deps.json",
+        "QualDisposableTestSvc.runtimeconfig.json"
+    ];
+
+    public static QualificationManifestLoadResult LoadAndVerifyManifest(string manifestPath, bool requireProtectedStorage)
+    {
+        if (string.IsNullOrWhiteSpace(manifestPath) || !Path.IsPathRooted(manifestPath))
+            return new(false, null, "QUALIFICATION_FIXTURE_MANIFEST_PATH_INVALID", "Qualification fixture manifest path must be absolute.");
+        string fullPath = Path.GetFullPath(manifestPath);
+        if (!File.Exists(fullPath))
+            return new(false, null, "QUALIFICATION_FIXTURE_MANIFEST_MISSING", $"Administrator-controlled qualification fixture manifest not found at '{fullPath}'.");
+        if (BrokerDeploymentTrustHardening.HasReparsePointInPathChainPublic(fullPath))
+            return new(false, null, "QUALIFICATION_FIXTURE_MANIFEST_REPARSE_DETECTED", "Reparse point detected in qualification fixture manifest path chain.");
+
+        if (requireProtectedStorage && OperatingSystem.IsWindows())
+        {
+            string? dir = Path.GetDirectoryName(fullPath);
+            if (string.IsNullOrWhiteSpace(dir) ||
+                !BrokerDeploymentTrustHardening.AreAncestorDirectoriesProtectedPublic(dir) ||
+                !BrokerDeploymentTrustHardening.IsTrustedAdminOwnerPublic(fullPath) ||
+                BrokerDeploymentTrustHardening.IsPathWritableByNonAdminsPublic(fullPath) ||
+                !BrokerDeploymentTrustHardening.IsTrustedAdminOwnerPublic(dir) ||
+                BrokerDeploymentTrustHardening.IsPathWritableByNonAdminsPublic(dir))
+            {
+                return new(false, null, "QUALIFICATION_FIXTURE_MANIFEST_UNPROTECTED",
+                    $"Qualification fixture manifest '{fullPath}' is not in administrator-protected, non-admin-read-only storage.");
+            }
+        }
+
+        try
+        {
+            byte[] raw = File.ReadAllBytes(fullPath);
+            if (raw.Length == 0 || raw.Length > 64 * 1024)
+                return new(false, null, "QUALIFICATION_FIXTURE_MANIFEST_INVALID", "Qualification fixture manifest is empty or exceeds 64 KB bound.");
+            var manifest = JsonSerializer.Deserialize<QualificationFixtureManifest>(raw, BrokerIpcFraming.StrictJsonOptions);
+            if (manifest is null ||
+                string.IsNullOrWhiteSpace(manifest.CanonicalExecutablePath) ||
+                string.IsNullOrWhiteSpace(manifest.ExpectedExecutableSha256) ||
+                manifest.ExpectedExecutableSha256.Trim().Length != 64 ||
+                manifest.RequiredFilesSha256 is null ||
+                manifest.RequiredFilesSha256.Count == 0)
+            {
+                return new(false, null, "QUALIFICATION_FIXTURE_MANIFEST_INVALID", "Qualification fixture manifest is missing required identity or dependency hashes.");
+            }
+
+            foreach (string reqFile in CoreRequiredFixtureFiles)
+            {
+                bool found = manifest.RequiredFilesSha256.Keys.Any(k => string.Equals(k, reqFile, StringComparison.OrdinalIgnoreCase));
+                if (!found)
+                    return new(false, null, "QUALIFICATION_FIXTURE_MANIFEST_INCOMPLETE",
+                        $"Qualification fixture manifest must bind required core file '{reqFile}'.");
+            }
+
+            return new(true, manifest, "QUALIFICATION_FIXTURE_MANIFEST_LOADED", "Administrator-controlled qualification fixture manifest loaded and verified.");
+        }
+        catch (Exception ex)
+        {
+            return new(false, null, "QUALIFICATION_FIXTURE_MANIFEST_INVALID", $"Failed to parse qualification fixture manifest: {ex.Message}");
+        }
+    }
+
+    public QualificationExecutableVerificationResult VerifyWithManifest(
+        string? rawServiceBinaryPath,
+        string approvedExecutablePath,
+        QualificationFixtureManifest manifest,
+        bool requireProtectedStorage)
+    {
+        if (string.IsNullOrWhiteSpace(rawServiceBinaryPath) || !rawServiceBinaryPath.Trim().StartsWith('"'))
+        {
+            // If path has whitespace, TryExtractExactExecutablePath also rejects it; enforce unambiguous quoting whenever spaces exist.
+            if (!string.IsNullOrWhiteSpace(rawServiceBinaryPath) && rawServiceBinaryPath.Trim().Any(char.IsWhiteSpace))
+                return new(false, "QUALIFICATION_EXECUTABLE_PATH_UNQUOTED",
+                    "Qualification service SCM binary path with whitespace must be unambiguously quoted with zero arguments.", null, null);
+        }
+
+        string manifestCanon = Path.GetFullPath(manifest.CanonicalExecutablePath);
+        string approvedCanon = Path.GetFullPath(approvedExecutablePath);
+        if (!string.Equals(manifestCanon, approvedCanon, StringComparison.OrdinalIgnoreCase))
+            return new(false, "QUALIFICATION_MANIFEST_PATH_MISMATCH",
+                $"Manifest executable path '{manifestCanon}' does not match approved qualification path '{approvedCanon}'.", manifestCanon, null);
+
+        QualificationExecutableVerificationResult exeRes = Verify(
+            rawServiceBinaryPath, manifestCanon, manifest.ExpectedExecutableSha256, requireProtectedStorage);
+        if (!exeRes.Verified || exeRes.CanonicalPath is null)
+            return exeRes;
+
+        string? fixtureDir = Path.GetDirectoryName(exeRes.CanonicalPath);
+        if (string.IsNullOrWhiteSpace(fixtureDir) || !Directory.Exists(fixtureDir))
+            return new(false, "QUALIFICATION_FIXTURE_DIR_MISSING", "Qualification fixture directory does not exist.", exeRes.CanonicalPath, exeRes.ObservedSha256);
+
+        string fixtureDirFull = Path.GetFullPath(fixtureDir).TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
+        foreach (var kvp in manifest.RequiredFilesSha256)
+        {
+            string relName = kvp.Key?.Trim() ?? string.Empty;
+            string expectedHash = kvp.Value?.Trim() ?? string.Empty;
+            if (string.IsNullOrWhiteSpace(relName) || Path.IsPathRooted(relName) || relName.Contains("..") || expectedHash.Length != 64)
+                return new(false, "QUALIFICATION_FIXTURE_MANIFEST_INVALID",
+                    $"Invalid dependency entry '{relName}' in qualification fixture manifest.", exeRes.CanonicalPath, exeRes.ObservedSha256);
+
+            string depPath = Path.GetFullPath(Path.Combine(fixtureDir, relName));
+            if (!depPath.StartsWith(fixtureDirFull, StringComparison.OrdinalIgnoreCase))
+                return new(false, "QUALIFICATION_DEPENDENCY_PATH_ESCAPE",
+                    $"Qualification dependency '{relName}' escapes fixture directory.", exeRes.CanonicalPath, exeRes.ObservedSha256);
+
+            if (!File.Exists(depPath))
+                return new(false, "QUALIFICATION_DEPENDENCY_MISSING",
+                    $"Required qualification dependency '{relName}' is missing from '{fixtureDir}'.", exeRes.CanonicalPath, exeRes.ObservedSha256);
+
+            if (BrokerDeploymentTrustHardening.HasReparsePointInPathChainPublic(depPath))
+                return new(false, "QUALIFICATION_DEPENDENCY_REPARSE_DETECTED",
+                    $"Reparse point detected in qualification dependency '{relName}'.", exeRes.CanonicalPath, exeRes.ObservedSha256);
+
+            if (requireProtectedStorage && OperatingSystem.IsWindows())
+            {
+                if (!BrokerDeploymentTrustHardening.IsTrustedAdminOwnerPublic(depPath) ||
+                    BrokerDeploymentTrustHardening.IsPathWritableByNonAdminsPublic(depPath))
+                {
+                    return new(false, "QUALIFICATION_DEPENDENCY_UNPROTECTED",
+                        $"Qualification dependency '{relName}' is not administrator-owned and non-admin read-only.", exeRes.CanonicalPath, exeRes.ObservedSha256);
+                }
+            }
+
+            string depObserved;
+            try
+            {
+                using var fs = File.OpenRead(depPath);
+                depObserved = Convert.ToHexString(SHA256.HashData(fs)).ToLowerInvariant();
+            }
+            catch (Exception ex)
+            {
+                return new(false, "QUALIFICATION_DEPENDENCY_HASH_UNAVAILABLE",
+                    $"Failed to hash qualification dependency '{relName}': {ex.Message}", exeRes.CanonicalPath, exeRes.ObservedSha256);
+            }
+
+            if (!string.Equals(depObserved, expectedHash, StringComparison.OrdinalIgnoreCase))
+                return new(false, "QUALIFICATION_DEPENDENCY_HASH_MISMATCH",
+                    $"Qualification dependency '{relName}' SHA-256 mismatch (expected '{expectedHash}', observed '{depObserved}').", exeRes.CanonicalPath, exeRes.ObservedSha256);
+        }
+
+        return new(true, "QUALIFICATION_FIXTURE_MANIFEST_VERIFIED",
+            $"Qualification executable and all {manifest.RequiredFilesSha256.Count} manifest-bound dependencies verified.",
+            exeRes.CanonicalPath, exeRes.ObservedSha256);
+    }
 }
 
 public sealed class ScopedElevationBrokerEngine
@@ -138,6 +313,8 @@ public sealed class ScopedElevationBrokerEngine
     private readonly string _approvedQualificationExePath;
     private readonly string? _pinnedQualificationExeSha256;
     private readonly bool _requireProtectedQualificationExecutable;
+    private readonly QualificationFixtureManifest? _qualificationFixtureManifest;
+    private readonly bool _requireIndependentFixtureTrust;
     private readonly ConcurrentDictionary<string, DateTimeOffset> _usedNonces = new(StringComparer.Ordinal);
     private readonly List<ServiceAuditReceipt> _auditReceipts = [];
     private int _operationExecutedFlag;
@@ -157,7 +334,9 @@ public sealed class ScopedElevationBrokerEngine
         IQualificationExecutableVerifier? qualificationExecutableVerifier = null,
         string? approvedQualificationExePath = null,
         string? pinnedQualificationExeSha256 = null,
-        bool requireProtectedQualificationExecutable = true)
+        bool requireProtectedQualificationExecutable = true,
+        QualificationFixtureManifest? qualificationFixtureManifest = null,
+        bool requireIndependentFixtureTrust = false)
     {
         _backend = backend;
         _confirmation = confirmation;
@@ -176,6 +355,8 @@ public sealed class ScopedElevationBrokerEngine
             : approvedQualificationExePath;
         _pinnedQualificationExeSha256 = pinnedQualificationExeSha256;
         _requireProtectedQualificationExecutable = requireProtectedQualificationExecutable;
+        _qualificationFixtureManifest = qualificationFixtureManifest;
+        _requireIndependentFixtureTrust = requireIndependentFixtureTrust;
     }
 
     public IReadOnlyList<ServiceAuditReceipt> AuditReceipts => _auditReceipts;
@@ -342,6 +523,13 @@ public sealed class ScopedElevationBrokerEngine
 
         BrokerResponse? postConfErr = ValidateServiceSnapshotAndPreconditions(request, fresh, op, sw, postConfNow);
         if (postConfErr is not null) return postConfErr;
+
+        if (ct.IsCancellationRequested)
+            return Reject(request, "CANCELLED_BEFORE_DISPATCH",
+                "Operation cancelled immediately before native service dispatch; zero native calls issued.",
+                sw, _clock(), preState: fresh.CurrentState,
+                status: ServiceMutationOutcomeStatus.CancelledBeforeDispatch,
+                cancelStatus: ServiceMutationOutcomeStatus.CancelledBeforeDispatch);
 
         if (op == "start") return await ExecuteSingleStepAsync(request, fresh.CurrentState, true, pollBudgetMs, sw, ct).ConfigureAwait(false);
         if (op == "stop") return await ExecuteSingleStepAsync(request, fresh.CurrentState, false, pollBudgetMs, sw, ct).ConfigureAwait(false);
@@ -545,16 +733,32 @@ public sealed class ScopedElevationBrokerEngine
                 $"Qualification service must declare zero dependencies; observed {live.Dependencies.Count}.",
                 sw, now, preState: live.CurrentState);
 
-        string? expectedSha = _pinnedQualificationExeSha256 ?? request.ExpectedExecutableSha256;
-        QualificationExecutableVerificationResult exeCheck = _qualificationExecutableVerifier.Verify(
-            live.BinaryPath, _approvedQualificationExePath, expectedSha, _requireProtectedQualificationExecutable);
+        QualificationExecutableVerificationResult exeCheck;
+        if (_qualificationFixtureManifest is not null && _qualificationExecutableVerifier is DefaultQualificationExecutableVerifier defaultVerif)
+        {
+            exeCheck = defaultVerif.VerifyWithManifest(
+                live.BinaryPath, _approvedQualificationExePath, _qualificationFixtureManifest, _requireProtectedQualificationExecutable);
+        }
+        else if (_requireIndependentFixtureTrust && string.IsNullOrWhiteSpace(_pinnedQualificationExeSha256))
+        {
+            return Reject(request, "QUALIFICATION_FIXTURE_MANIFEST_MISSING",
+                "Independent administrator-controlled qualification fixture manifest is required; client-supplied hashes alone are never trusted as approved provenance.",
+                sw, now, preState: live.CurrentState);
+        }
+        else
+        {
+            string? expectedSha = _pinnedQualificationExeSha256 ?? request.ExpectedExecutableSha256;
+            exeCheck = _qualificationExecutableVerifier.Verify(
+                live.BinaryPath, _approvedQualificationExePath, expectedSha, _requireProtectedQualificationExecutable);
+        }
+
         if (!exeCheck.Verified)
             return Reject(request, exeCheck.ReasonCode, exeCheck.Detail, sw, now, preState: live.CurrentState);
 
         if (!string.IsNullOrWhiteSpace(request.ExpectedExecutableSha256) &&
             !string.Equals(exeCheck.ObservedSha256, request.ExpectedExecutableSha256.Trim(), StringComparison.OrdinalIgnoreCase))
-            return Reject(request, "QUALIFICATION_EXECUTABLE_HASH_MISMATCH",
-                "Observed qualification executable SHA-256 does not match request expected executable SHA-256.",
+            return Reject(request, "QUALIFICATION_CLIENT_HASH_MISMATCH",
+                "Client-supplied expected executable SHA-256 does not match independently verified qualification fixture hash.",
                 sw, now, preState: live.CurrentState);
 
         string recomputedFp = Win32ElevationAndServiceInterop.ComputeServiceConfigFingerprint(
