@@ -191,6 +191,9 @@ public static class CommandKnowledgeCatalog
         BuildIpconfigSpec(),
         BuildNetstatSpec(),
         BuildTasklistSpec(),
+        BuildTaskkillSpec(),
+        BuildScSpec(),
+        BuildPowercfgSpec(),
         BuildRobocopySpec(),
         BuildPingSpec(),
         BuildWhereSpec(),
@@ -1009,6 +1012,77 @@ public static class CommandKnowledgeCatalog
                 new("/v", [], CommandOptionValueKind.Flag, "Display verbose task information."),
                 new("/nh", [], CommandOptionValueKind.Flag, "Suppress column header in output."),
                 new("/?", [], CommandOptionValueKind.Flag, "Display tasklist usage help.")
+            ],
+            Subcommands: []);
+
+    private static CommandToolSpec BuildTaskkillSpec() =>
+        new(
+            ToolId: "taskkill",
+            DisplayName: "Taskkill",
+            Aliases: ["taskkill.exe"],
+            Priority: 3,
+            Summary: "End one or more Windows tasks or processes by process ID (PID) or image name.",
+            VerifiedVersion: null,
+            Availability: CommandAvailabilityState.Unknown,
+            Provenance: CommandKnowledgeProvenance.StaticCatalog,
+            GlobalOptions:
+            [
+                new("/pid", [], CommandOptionValueKind.Number, "Specify the PID of the process to terminate.", Repeatable: true, Risk: CommandRiskLevel.Mutating),
+                new("/im", [], CommandOptionValueKind.String, "Specify the image name of the process to terminate (e.g. notepad.exe).", Repeatable: true, Risk: CommandRiskLevel.Mutating),
+                new("/fi", [], CommandOptionValueKind.String, "Apply a filter to select target processes.", Repeatable: true, Risk: CommandRiskLevel.Mutating),
+                new("/t", [], CommandOptionValueKind.Flag, "Terminate the specified process and any child processes started by it (tree kill).", Risk: CommandRiskLevel.Destructive),
+                new("/f", [], CommandOptionValueKind.Flag, "Forcefully terminate the process(es) without graceful shutdown prompt.", Risk: CommandRiskLevel.Destructive),
+                new("/?", [], CommandOptionValueKind.Flag, "Display taskkill usage help.", Risk: CommandRiskLevel.ReadOnly)
+            ],
+            Subcommands: []);
+
+    private static CommandToolSpec BuildScSpec() =>
+        new(
+            ToolId: "sc",
+            DisplayName: "Service Control (sc.exe)",
+            Aliases: ["sc.exe"],
+            Priority: 3,
+            Summary: "Communicate with the Windows Service Control Manager (SCM) to inspect or manage services.",
+            VerifiedVersion: null,
+            Availability: CommandAvailabilityState.Unknown,
+            Provenance: CommandKnowledgeProvenance.StaticCatalog,
+            GlobalOptions:
+            [
+                new("/?", [], CommandOptionValueKind.Flag, "Display sc.exe usage help.", Risk: CommandRiskLevel.ReadOnly)
+            ],
+            Subcommands:
+            [
+                new(["query"], "Query the current status of a Windows service or enumerate services.", "sc query [serviceName]", [], ["serviceName"], CommandRiskLevel.ReadOnly, CommandKnowledgeProvenance.StaticCatalog),
+                new(["queryex"], "Query extended status (including PID and flags) for a Windows service.", "sc queryex [serviceName]", [], ["serviceName"], CommandRiskLevel.ReadOnly, CommandKnowledgeProvenance.StaticCatalog),
+                new(["qc"], "Query configuration details (binary path, start type, account) for a Windows service.", "sc qc <serviceName>", [], ["serviceName"], CommandRiskLevel.ReadOnly, CommandKnowledgeProvenance.StaticCatalog),
+                new(["qdescription"], "Query the description string of a Windows service.", "sc qdescription <serviceName>", [], ["serviceName"], CommandRiskLevel.ReadOnly, CommandKnowledgeProvenance.StaticCatalog),
+                new(["start"], "Start a stopped Windows service (typically requires elevation).", "sc start <serviceName>", [], ["serviceName"], CommandRiskLevel.Mutating, CommandKnowledgeProvenance.StaticCatalog),
+                new(["stop"], "Send a STOP request to a running Windows service (typically requires elevation).", "sc stop <serviceName>", [], ["serviceName"], CommandRiskLevel.Mutating, CommandKnowledgeProvenance.StaticCatalog),
+                new(["config"], "Modify a Windows service configuration (typically requires elevation).", "sc config <serviceName> [options]", [], ["serviceName"], CommandRiskLevel.Mutating, CommandKnowledgeProvenance.StaticCatalog),
+                new(["delete"], "Delete a Windows service registration from the Service Control Manager.", "sc delete <serviceName>", [], ["serviceName"], CommandRiskLevel.Destructive, CommandKnowledgeProvenance.StaticCatalog)
+            ]);
+
+    private static CommandToolSpec BuildPowercfgSpec() =>
+        new(
+            ToolId: "powercfg",
+            DisplayName: "PowerCfg",
+            Aliases: ["powercfg.exe"],
+            Priority: 3,
+            Summary: "Inspect and manage Windows power schemes, sleep states, and battery diagnostics.",
+            VerifiedVersion: null,
+            Availability: CommandAvailabilityState.Unknown,
+            Provenance: CommandKnowledgeProvenance.StaticCatalog,
+            GlobalOptions:
+            [
+                new("/list", ["/l"], CommandOptionValueKind.Flag, "List all power schemes in the current user environment.", Risk: CommandRiskLevel.ReadOnly),
+                new("/getactivescheme", [], CommandOptionValueKind.Flag, "Retrieve the currently active power scheme GUID and name.", Risk: CommandRiskLevel.ReadOnly),
+                new("/query", ["/q"], CommandOptionValueKind.String, "Display the contents of a specified power scheme.", Risk: CommandRiskLevel.ReadOnly),
+                new("/a", ["/availablesleepstates"], CommandOptionValueKind.Flag, "Report the sleep states available on the system.", Risk: CommandRiskLevel.ReadOnly),
+                new("/batteryreport", [], CommandOptionValueKind.Flag, "Generate a detailed HTML battery usage report.", Risk: CommandRiskLevel.Mutating),
+                new("/energy", [], CommandOptionValueKind.Flag, "Analyze the system for common energy-efficiency and battery life problems (requires elevation).", Risk: CommandRiskLevel.Mutating),
+                new("/requests", [], CommandOptionValueKind.Flag, "Enumerate application and driver power requests preventing sleep (requires elevation).", Risk: CommandRiskLevel.ReadOnly),
+                new("/setactive", ["/s"], CommandOptionValueKind.String, "Make the specified power scheme GUID active on the system.", Risk: CommandRiskLevel.Mutating),
+                new("/?", [], CommandOptionValueKind.Flag, "Display powercfg usage help.", Risk: CommandRiskLevel.ReadOnly)
             ],
             Subcommands: []);
 

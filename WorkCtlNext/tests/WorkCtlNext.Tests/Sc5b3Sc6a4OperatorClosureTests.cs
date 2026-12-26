@@ -1,4 +1,4 @@
-using System.Diagnostics;
+﻿using System.Diagnostics;
 using System.IO.Pipes;
 using System.Security.Cryptography;
 using System.Text;
@@ -473,7 +473,7 @@ public sealed class Sc5b3Sc6a4OperatorClosureTests
         // 3. Native write attempted, verified unchanged -> WRITE_ATTEMPTED_NOT_APPLIED_VERIFIED
         var pNotApplied = new FaultInjectingPowerModeProvider(
             onRead: _ => new(true, BalancedGuid, BestEffGuid, "Balanced"),
-            onWrite: (_, _) => new(false, Error: "win32_error_5", AcResult: new(PowerSupplyScope.Ac, true, false, 5, "access_denied")));
+            onWrite: (_, _) => new(false, Error: "win32_error_5", AcResult: new(PowerSupplyScope.Ac, true, false, 5, Error: "access_denied")));
         var rNotApplied = await PowerModeOperatorWorkflow.RunQualifySessionAsync(
             new PowerModeMutationService(pNotApplied), new ScriptedInteractionHost("APPLY BestPerformance Ac"),
             "best-performance", PowerSupplyScope.Ac, "AC Online", false, false, false, false,
@@ -499,7 +499,7 @@ public sealed class Sc5b3Sc6a4OperatorClosureTests
             onRead: n => n <= 2 ? new(true, BalancedGuid, BestEffGuid, "Balanced") : new(true, BestPerfGuid, BestEffGuid, "BestPerformance"),
             onWrite: (_, _) => new(false, Error: "dc_write_failed",
                 AcResult: new(PowerSupplyScope.Ac, true, true, 0),
-                DcResult: new(PowerSupplyScope.Dc, true, false, 5, "dc_failed")));
+                DcResult: new(PowerSupplyScope.Dc, true, false, 5, Error: "dc_failed")));
         var rPartial = await PowerModeOperatorWorkflow.RunQualifySessionAsync(
             new PowerModeMutationService(pPartial), new ScriptedInteractionHost("APPLY BestPerformance Both"),
             "best-performance", PowerSupplyScope.Both, "AC Online", false, false, false, false,

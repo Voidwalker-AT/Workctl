@@ -377,6 +377,44 @@ public static partial class CommandOutcomeIntelligence
                 SubmissionId: input.SubmissionId);
         }
 
+        // 3b. SC.7C Verified-failure gate: if no failure signal was observed (ObservedSuccess is null, exit code is null/0,
+        // PowerShellSucceeded is not false, and NonTerminatingErrorCount == 0), abstain honestly instead of fabricating a failure.
+        bool hasVerifiedFailureSignal =
+            input.ObservedSuccess == false ||
+            (input.NativeExitCode is not null && input.NativeExitCode != 0) ||
+            input.PowerShellSucceeded == false ||
+            input.NonTerminatingErrorCount > 0;
+        if (!hasVerifiedFailureSignal)
+        {
+            var indeterminateOutcome = new CommandOutcomeRecord(
+                OutcomeId: outcomeId,
+                SessionId: input.SessionId,
+                WorkspaceId: input.WorkspaceId,
+                ProjectId: input.ProjectId,
+                ContextGeneration: input.ContextGeneration,
+                LifecycleState: CommandLifecycleState.OutcomeUnavailable,
+                ObservedCommandCategory: cmdCategory,
+                KnownCatalogCommandId: input.KnownCatalogCommandId,
+                StartedAtUtc: input.StartedAtUtc,
+                CompletedAtUtc: completedAt,
+                ElapsedMs: input.ElapsedMs,
+                ObservedSuccess: null,
+                NativeExitCode: input.NativeExitCode,
+                PowerShellSucceeded: input.PowerShellSucceeded,
+                NonTerminatingErrorCount: 0,
+                WasInterrupted: false,
+                ErrorCategory: CommandErrorCategory.None,
+                Certainty: DiagnosticCertainty.UnknownCause,
+                SymptomSummary: "Command completed without a verified non-zero exit code or failure signal; no failure diagnosed.",
+                Provenance: input.Provenance);
+
+            return new CommandOutcomeAssessment(
+                indeterminateOutcome,
+                "No verified failure signal observed; abstaining from failure diagnosis and corrections.",
+                [],
+                SubmissionId: input.SubmissionId);
+        }
+
         // 4. Deterministic failure classification from structured provider signals and bounded normalized evidence.
         (CommandErrorCategory category, DiagnosticCertainty certainty, string reason, string symptom, string? rawFilePath, int? lineNum, string? missingTarget) =
             ClassifyFailure(input, boundedSnippet);

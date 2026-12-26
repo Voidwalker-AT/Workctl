@@ -1,6 +1,6 @@
 # WorkCtl R8.3 - SC.7 Unified System Intelligence Development Handoff
 
-**Status:** `HANDOFF_SPECIFICATION_ONLY` (SC.7 is **NOT** implemented in SC.5B.3 / SC.6A.4 Closure).
+**Status:** `IMPLEMENTED_AND_QUALIFIED_IN_SC7` (Original handoff from SC.5B.3 / SC.6A.4 Closure `dbc2050888b132d61c7687d3f7f58e52d09f09ce`; implemented on `feat/workctl-r83-sc-7-unified-native-intelligence` — see `sc7_unified_native_intelligence.md`).
 **Authoritative Baseline:** `feat/workctl-r83-sc-5b3-6a4-operator-readiness` (follow-up closure on top of published `1df45724bab06b2d1f7f995ea134be386e73e312`; frozen candidate `workctl-next.dll` SHA-256 `71d269ff8e7aacf087b339fb579076427301474cc54e43ac9411403c60301cc2`).
 
 ---
@@ -25,3 +25,9 @@ Deliver unified, Linux-inspired native system intelligence on Windows by composi
 - Unified read-only diagnostic correlation (`workctl doctor` / `workctl guide` integration) synthesizing power mode, thermal/fan provenance, `HPOmenCap` coexistence posture, and process/port pressure from existing providers.
 - Risk-aware command correction and Guide explanations referencing verified exit codes and recovery workflows.
 - Deterministic unit & ConPTY smoke qualification with single-candidate SHA-256 provenance verification.
+
+## 5. SC.7 Implementation Completion Record
+- **Branch:** `feat/workctl-r83-sc-7-unified-native-intelligence` (branched from published Wave 0 predecessor closure `dbc2050888b132d61c7687d3f7f58e52d09f09ce`).
+- **Scope Delivered:** SC.7A native Windows command specs (`taskkill`, `sc`, `powercfg` + existing native/PS catalog), SC.7B history-independent completion & 5-mode eval (`Top-3 86.36%`, `MRR 0.6277`, `0` destructive ghost violations), SC.7C verified-failure gate bug fix (`hasVerifiedFailureSignal`) & destructive correction guards, SC.7D SGR `2` dim+italic ghost-text session styling (`$PROFILE` unchanged, live `pwsh 7.6.5` predictor smoke verified), SC.7E/F unified Guide entries & diagnostic status definitions.
+- **Verification:** `224 / 224` tests passed (`46` SC.7 targeted, `99` SC.5B/SC.6A regression, `50` SC.4 regression, `29` eval scorer); frozen candidate `workctl-next.exe` SHA-256 `27a7e0f3ae5a5b5b83717d15378327f8f2cea1846a97e842beab6651afb86185`.
+- **Remaining Operator-Gated States:** `ATTENDED_DESKTOP_PENDING_OPERATOR`, `LIVE_POWER_MUTATION_PENDING_OPERATOR`, `LIVE_OEM_PROVIDER_NOT_CONNECTED`, `SC4_LIVE_PRIVILEGED_QUALIFICATION_BLOCKED`.

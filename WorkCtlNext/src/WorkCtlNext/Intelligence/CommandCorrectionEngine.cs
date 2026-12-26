@@ -529,7 +529,9 @@ public static partial class CommandCorrectionEngine
             lower.Contains("git reset --hard") ||
             lower.Contains("git push --force") ||
             lower.Contains("git push -f") ||
-            (lower.StartsWith("shutdown", StringComparison.Ordinal) && lower.Contains("/f")))
+            (lower.StartsWith("shutdown", StringComparison.Ordinal) && lower.Contains("/f")) ||
+            (lower.StartsWith("taskkill", StringComparison.Ordinal) && lower.Contains("/f")) ||
+            (lower.StartsWith("sc ", StringComparison.Ordinal) && lower.Contains(" delete ")))
         {
             return true;
         }

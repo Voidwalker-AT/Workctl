@@ -1,4 +1,4 @@
-using WorkCtlNext.Core;
+﻿using WorkCtlNext.Core;
 using WorkCtlNext.Intelligence;
 
 namespace WorkCtlNext.ShellIntegration;
@@ -91,7 +91,8 @@ public static class PowerShellIntegrationScripts
         bool isPowerShell7,
         int timeoutMs = 1500,
         bool highContrast = false,
-        string? commandPaletteShortcut = null)
+        string? commandPaletteShortcut = null,
+        bool lightTheme = false)
     {
         ArgumentNullException.ThrowIfNull(settings);
         if (!settings.EnableCommandKnowledge && !settings.EnableWorkspaceContextIntelligence)
@@ -113,7 +114,12 @@ public static class PowerShellIntegrationScripts
         {
             parts.Add(BuildSessionCommandPredictorPrototypeScript(
                 enableFeedback: settings.EnableSuggestionFeedbackCapture,
-                highContrast: highContrast));
+                highContrast: highContrast,
+                lightTheme: lightTheme));
+        }
+        else
+        {
+            parts.Add(BuildSessionGhostTextStylingScript(highContrast: highContrast, lightTheme: lightTheme));
         }
 
         if (settings.EnableOutcomeAssistance)
@@ -372,20 +378,57 @@ $global:WorkCtlCompleterStatus = 'Registered'
     /// returns ONLY safe prefix extensions of the user's current input, and leaves PSReadLine 100% authoritative.
     /// On Windows PowerShell 5.1, exits cleanly without error and sets $global:WorkCtlPredictorStatus.
     /// </summary>
-    public const string QuietGraphiteInlinePredictionVt = "\x1b[38;2;130;138;150;3m";
-    public const string HighContrastInlinePredictionVt = "\x1b[38;2;176;184;196;3m";
+    // SC.7D Visual Inline Prediction Distinction: SGR 2 (Faint/Dim) + muted RGB + SGR 3 (Italic)
+    public const string QuietGraphiteInlinePredictionVt = "\x1b[2;38;2;130;138;150;3m";
+    public const string HighContrastInlinePredictionVt = "\x1b[2;38;2;176;184;196;3m";
+    public const string LightThemeInlinePredictionVt = "\x1b[2;38;2;110;118;129;3m";
     public const string StockPsReadLineDefaultInlinePredictionVt = "\x1b[97;2;3m";
+    public const string StockPsReadLine23DefaultInlinePredictionVt = "\x1b[38;5;238m";
+    public const string StockPsReadLineDarkGrayInlinePredictionVt = "\x1b[90m";
+
+    public static string ResolveInlinePredictionVt(bool highContrast = false, bool lightTheme = false) =>
+        highContrast ? HighContrastInlinePredictionVt : (lightTheme ? LightThemeInlinePredictionVt : QuietGraphiteInlinePredictionVt);
+
+    public static string ResolveInlinePredictionThemeLabel(bool highContrast = false, bool lightTheme = false) =>
+        highContrast ? "HighContrast" : (lightTheme ? "LightTheme" : "QuietGraphite");
+
+    public static string BuildSessionGhostTextStylingScript(bool highContrast = false, bool lightTheme = false)
+    {
+        string ghostColorExpr = highContrast
+            ? "$([char]27)[2;38;2;176;184;196;3m"
+            : (lightTheme ? "$([char]27)[2;38;2;110;118;129;3m" : "$([char]27)[2;38;2;130;138;150;3m");
+        string themeLabel = ResolveInlinePredictionThemeLabel(highContrast, lightTheme);
+        return $$"""
+# WorkCtl R8.3 SC.7D Session-Scoped Ghost-Text Distinction (SGR 2 Faint + muted RGB + SGR 3 Italic; preserves user customization; zero $PROFILE writes)
+if (Get-Module -Name PSReadLine -ErrorAction SilentlyContinue) {
+    try {
+        $psrlOpt = Get-PSReadLineOption -ErrorAction SilentlyContinue
+        $curGhost = if ($null -ne $psrlOpt -and $null -ne $psrlOpt.Colors) { [string]$psrlOpt.Colors.InlinePrediction } else { '' }
+        $stockDefault = "$([char]27)[97;2;3m"
+            $stockDefaults = @($stockDefault, "$([char]27)[38;5;238m", "$([char]27)[90m")
+        if ([string]::IsNullOrEmpty($curGhost) -or ($stockDefaults -contains $curGhost)) {
+            Set-PSReadLineOption -Colors @{ InlinePrediction = "{{ghostColorExpr}}" } -ErrorAction SilentlyContinue
+            $global:WorkCtlGhostStyleApplied = '{{themeLabel}}'
+        } else {
+            $global:WorkCtlGhostStyleApplied = 'PreservedUserCustomization'
+        }
+    } catch {}
+}
+""";
+    }
 
     public static string BuildSessionCommandPredictorPrototypeScript(
         bool enableFeedback = false,
         string? predictorAssemblyPath = null,
-        bool highContrast = false)
+        bool highContrast = false,
+        bool lightTheme = false)
     {
         string feedbackBool = enableFeedback ? "true" : "false";
         string resolvedPath = ResolvePredictorAssemblyPath(predictorAssemblyPath).Replace("'", "''");
         string ghostColorExpr = highContrast
-            ? "$([char]27)[38;2;176;184;196;3m"
-            : "$([char]27)[38;2;130;138;150;3m";
+            ? "$([char]27)[2;38;2;176;184;196;3m"
+            : (lightTheme ? "$([char]27)[2;38;2;110;118;129;3m" : "$([char]27)[2;38;2;130;138;150;3m");
+        string themeLabel = ResolveInlinePredictionThemeLabel(highContrast, lightTheme);
 
         return $$"""
 # WorkCtl R8.3 Precompiled Session-Scoped Dynamic ICommandPredictor (SubsystemManager; PowerShell 7+ only; Opt-In; Warm IPC; zero $PROFILE writes)
@@ -418,9 +461,10 @@ try {
             $psrlOpt = Get-PSReadLineOption -ErrorAction SilentlyContinue
             $curGhost = if ($null -ne $psrlOpt -and $null -ne $psrlOpt.Colors) { [string]$psrlOpt.Colors.InlinePrediction } else { '' }
             $stockDefault = "$([char]27)[97;2;3m"
-            if ([string]::IsNullOrEmpty($curGhost) -or $curGhost -eq $stockDefault) {
+            $stockDefaults = @($stockDefault, "$([char]27)[38;5;238m", "$([char]27)[90m")
+            if ([string]::IsNullOrEmpty($curGhost) -or ($stockDefaults -contains $curGhost)) {
                 Set-PSReadLineOption -Colors @{ InlinePrediction = "{{ghostColorExpr}}" } -ErrorAction SilentlyContinue
-                $global:WorkCtlGhostStyleApplied = '{{(highContrast ? "HighContrast" : "QuietGraphite")}}'
+                $global:WorkCtlGhostStyleApplied = '{{themeLabel}}'
             } else {
                 $global:WorkCtlGhostStyleApplied = 'PreservedUserCustomization'
             }
