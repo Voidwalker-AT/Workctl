@@ -28,7 +28,10 @@ public sealed class AgentCli
             return false;
 
         string first = args[0];
-        return !string.Equals(first, "tui", StringComparison.OrdinalIgnoreCase);
+        return !string.Equals(first, "tui", StringComparison.OrdinalIgnoreCase)
+            && !string.Equals(first, "monitor", StringComparison.OrdinalIgnoreCase)
+            && !string.Equals(first, "top", StringComparison.OrdinalIgnoreCase)
+            && !string.Equals(first, "htop", StringComparison.OrdinalIgnoreCase);
     }
 
     public async Task<int> ExecuteAsync(string[] args, CancellationToken cancellationToken)

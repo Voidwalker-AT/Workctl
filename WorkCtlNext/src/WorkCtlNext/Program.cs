@@ -22,10 +22,49 @@ public static class Program
         return true;
     }
 
+    private static bool IsMonitorLaunch(string[] args)
+    {
+        if (args.Length == 0)
+            return false;
+
+        string first = args[0].Trim();
+        return string.Equals(first, "monitor", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(first, "top", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(first, "htop", StringComparison.OrdinalIgnoreCase);
+    }
+
     public static async Task<int> Main(string[] args)
     {
         WorkctlPathsConfig config = WorkctlPathsConfig.FromEnvironment();
         var runner = new ProcessRunner();
+
+        if (IsMonitorLaunch(args))
+        {
+            var monitorDispatcher = new CapabilityDispatcher(config, runner, policyMode: DispatcherPolicyMode.InteractivePhase2);
+            var monitorBackend = new WindowsTerminalBackend();
+            if (!monitorBackend.IsInteractiveTty)
+            {
+                Console.Error.WriteLine("WorkCtl interactive system monitor ('workctl monitor' / 'top' / 'htop') requires an interactive terminal (stdin/stdout cannot be redirected). Use 'workctl proc top --json' or 'workctl proc list --json' for non-interactive output.");
+                return 2;
+            }
+
+            try
+            {
+                bool highContrast = args.Any(a => string.Equals(a, "--high-contrast", StringComparison.OrdinalIgnoreCase));
+                bool asciiOnly = args.Any(a => string.Equals(a, "--ascii", StringComparison.OrdinalIgnoreCase));
+                var monitor = new WorkCtlNext.Terminal.Monitor.SystemMonitorApp(
+                    monitorDispatcher,
+                    monitorBackend,
+                    highContrast: highContrast,
+                    asciiOnly: asciiOnly);
+                return await monitor.RunAsync(CancellationToken.None).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                Console.Error.WriteLine($"Interactive monitor exited unexpectedly after terminal restoration: {ex.Message}");
+                return 1;
+            }
+        }
 
         if (!IsTuiLaunch(args) && AgentCli.IsCliCommand(args))
         {
