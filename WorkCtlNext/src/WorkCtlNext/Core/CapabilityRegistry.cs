@@ -47,7 +47,8 @@ public sealed record CapabilityInvocationRequest(
     bool QualifyDisposableService = false,
     string? PowerScope = null,
     bool Rehearsal = false,
-    bool SilentYesFlag = false);
+    bool SilentYesFlag = false,
+    bool AdmitLiveAcQualification = false);
 
 public sealed record RegisteredCapability(
     string Id,

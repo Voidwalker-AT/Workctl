@@ -1,7 +1,9 @@
-﻿namespace WorkCtlNext.Providers;
+﻿using System.Text;
+
+namespace WorkCtlNext.Providers;
 
 /// <summary>
-/// SC.5B.2 interactive confirmation contract for executable power-mode operator workflows.
+/// SC.5B.2/SC.5B.3 interactive confirmation contract for executable power-mode operator workflows.
 /// Never accepts piped text, environment variables, AI output, or a generic --yes flag for live mutation.
 /// </summary>
 public interface IPowerModeInteractionHost
@@ -14,12 +16,55 @@ public sealed class ConsolePowerModeInteractionHost : IPowerModeInteractionHost
 {
     public bool IsInteractiveSession => !Console.IsInputRedirected && !Console.IsOutputRedirected;
 
-    public Task<string?> PromptLineAsync(string promptMessage, CancellationToken ct = default)
+    /// <summary>
+    /// PW-04: Cancellation-aware interactive console line reader. Polls Console.KeyAvailable with
+    /// cooperative Task.Delay(25, ct) so cancellation terminates promptly without spawning orphan
+    /// blocking Console.ReadLine() threads.
+    /// </summary>
+    public async Task<string?> PromptLineAsync(string promptMessage, CancellationToken ct = default)
     {
-        if (!IsInteractiveSession || ct.IsCancellationRequested)
-            return Task.FromResult<string?>(null);
+        if (!IsInteractiveSession)
+            return null;
+        ct.ThrowIfCancellationRequested();
         Console.Error.Write(promptMessage);
-        return Task.FromResult(Console.ReadLine());
+        Console.Error.Flush();
+
+        var sb = new StringBuilder();
+        while (true)
+        {
+            ct.ThrowIfCancellationRequested();
+            if (!Console.KeyAvailable)
+            {
+                await Task.Delay(25, ct).ConfigureAwait(false);
+                continue;
+            }
+
+            ConsoleKeyInfo key = Console.ReadKey(intercept: true);
+            if (key.Key == ConsoleKey.Enter)
+            {
+                Console.Error.WriteLine();
+                return sb.ToString();
+            }
+            if (key.Key == ConsoleKey.Escape)
+            {
+                Console.Error.WriteLine();
+                return null;
+            }
+            if (key.Key == ConsoleKey.Backspace)
+            {
+                if (sb.Length > 0)
+                {
+                    sb.Length--;
+                    Console.Error.Write("\b \b");
+                }
+                continue;
+            }
+            if (!char.IsControl(key.KeyChar))
+            {
+                sb.Append(key.KeyChar);
+                Console.Error.Write(key.KeyChar);
+            }
+        }
     }
 }
 
@@ -105,17 +150,52 @@ public sealed record PowerModeQualificationSessionResult(
     PowerModeMutationOutcome? ApplyOutcome = null,
     PowerModeRollbackOutcome? RollbackOutcome = null,
     string? RecoveryInstructions = null,
-    string? Error = null);
+    string? Error = null,
+    bool RestorationAttempted = false,
+    bool RestorationVerified = false);
 
 public static class PowerModeOperatorWorkflow
 {
-    public static PowerSupplyScope ParseScope(string? scopeArg) =>
-        (scopeArg ?? "ac").Trim().ToLowerInvariant() switch
+    /// <summary>
+    /// PW-03: Strict scope parser. Null means omitted (defaults to AC). Any explicit non-null string
+    /// must match ac, dc, or both; invalid strings are rejected instead of silently defaulting to AC.
+    /// </summary>
+    public static bool TryParseScope(string? scopeArg, out PowerSupplyScope scope, out string? error)
+    {
+        error = null;
+        if (scopeArg is null)
         {
-            "dc" or "--dc" => PowerSupplyScope.Dc,
-            "both" or "--both" => PowerSupplyScope.Both,
-            _ => PowerSupplyScope.Ac
-        };
+            scope = PowerSupplyScope.Ac;
+            return true;
+        }
+        string normalized = scopeArg.Trim().ToLowerInvariant();
+        switch (normalized)
+        {
+            case "ac":
+            case "--ac":
+                scope = PowerSupplyScope.Ac;
+                return true;
+            case "dc":
+            case "--dc":
+                scope = PowerSupplyScope.Dc;
+                return true;
+            case "both":
+            case "--both":
+                scope = PowerSupplyScope.Both;
+                return true;
+            default:
+                scope = PowerSupplyScope.Ac;
+                error = $"Unsupported power scope '{scopeArg}'. Allowed values: ac, dc, both.";
+                return false;
+        }
+    }
+
+    public static PowerSupplyScope ParseScope(string? scopeArg)
+    {
+        if (!TryParseScope(scopeArg, out PowerSupplyScope scope, out string? error))
+            throw new ArgumentException(error ?? "Invalid power scope.", nameof(scopeArg));
+        return scope;
+    }
 
     public static PowerModeOperatorSummary BuildSummary(
         PowerModeMutationPreview preview,
@@ -127,7 +207,7 @@ public static class PowerModeOperatorWorkflow
         string origDc = Win32HardwareObservabilityInterop.MapPowerModeGuidToKey(preview.ObservedDcModeGuid) ?? "unknown";
         string targetKey = preview.TargetMode?.ToString() ?? "unknown";
         string perm = productionMutationEnabled
-            ? (allowBothScope ? "Production single-scope and Both-scope enabled for this session." : "Production AC-only session gate enabled; Both-scope remains disabled.")
+            ? (allowBothScope ? "Production single-scope and Both-scope enabled for this session." : "Production single-session AC-only live admission active (--admit-live-ac-qualification); Both-scope and DC-scope remain disabled.")
             : "Shipped defaults active (productionMutationEnabled=false, allowBothScopeProductionMutation=false); live native writes blocked.";
         string expectedOp = preview.IsNoOp
             ? $"No-op: current {preview.Scope} mode already matches {targetKey} (0 native writes)."
@@ -137,7 +217,7 @@ public static class PowerModeOperatorWorkflow
             : $"Restore {preview.Scope} configured power mode back to {(preview.Scope == PowerSupplyScope.Dc ? origDc : origAc)} within the same process session after explicit operator confirmation; never overwrite external changes.";
         return new PowerModeOperatorSummary(
             origAc, origDc, targetKey, preview.Scope.ToString(), supplyStateSummary,
-            preview.ProviderIdentity, perm, expectedOp, restorePlan, "OS effective power mode may differ from requested overlay due to battery saver, thermal policy, or OEM overrides.");
+            preview.ProviderIdentity, perm, expectedOp, restorePlan, "OS effective power mode may differ from requested overlay due to battery saver, thermal policy, or OEM overrides; Windows check-to-write races remain possible.");
     }
 
     public static async Task<PowerModePreviewCommandResult> RunPreviewAsync(
@@ -167,9 +247,26 @@ public static class PowerModeOperatorWorkflow
         bool productionMutationEnabled,
         bool allowBothScopeProductionMutation,
         bool silentYesFlagPassed,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        Func<bool>? isAcOnlineCheck = null)
     {
-        PowerModeMutationPreview preview = await service.PreviewAsync(targetMode, scope, ct).ConfigureAwait(false);
+        PowerModeMutationPreview preview;
+        try
+        {
+            preview = await service.PreviewAsync(targetMode, scope, ct).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            var cancelledPreview = new PowerModeMutationPreview(false, "CANCELLED_BEFORE_PREVIEW", targetMode, null, null, scope, null, null, null, false, false, "standard_user", "Cancelled before preview", Error: "cancelled_before_preview", OperationId: string.Empty, ProviderIdentity: isProductionProvider ? "win32.powrprof" : "controlled.rehearsal.power_mode", CreatedAtUtc: DateTimeOffset.UtcNow, ExpiresAtUtc: DateTimeOffset.UtcNow);
+            var cancelledSummary = BuildSummary(cancelledPreview, supplyStateSummary, productionMutationEnabled, allowBothScopeProductionMutation);
+            return new PowerModeQualificationSessionResult(
+                false, "CANCELLED_BEFORE_PREVIEW",
+                isProductionProvider ? "LIVE_POWER_MUTATION_PENDING_OPERATOR" : "CONTROLLED_QUALIFICATION_CANCELLED",
+                isProductionProvider ? (productionMutationEnabled ? "LIVE_OPERATOR_SESSION" : "LIVE_GATED_BLOCKED") : "CONTROLLED_REHEARSAL",
+                productionMutationEnabled, allowBothScopeProductionMutation, cancelledPreview, cancelledSummary,
+                Error: "Qualification cancelled before preview completed; 0 writes dispatched.");
+        }
+
         PowerModeOperatorSummary summary = BuildSummary(preview, supplyStateSummary, productionMutationEnabled, allowBothScopeProductionMutation);
         string sessionMode = isProductionProvider
             ? (productionMutationEnabled ? "LIVE_OPERATOR_SESSION" : "LIVE_GATED_BLOCKED")
@@ -196,7 +293,7 @@ public static class PowerModeOperatorWorkflow
             return new PowerModeQualificationSessionResult(
                 false, "PRODUCTION_MUTATION_DISABLED_BY_DEFAULT", "LIVE_POWER_MUTATION_PENDING_OPERATOR",
                 sessionMode, false, allowBothScopeProductionMutation, preview, summary,
-                Error: "Production power-mode mutation is disabled by default (productionMutationEnabled=false). Use --rehearsal for controlled simulation or activate the explicit operator live gate during a separately approved live session.");
+                Error: "Production power-mode mutation is disabled by default (productionMutationEnabled=false). Use --rehearsal for controlled simulation or pass --admit-live-ac-qualification during a separately approved interactive AC-only live session.");
         }
 
         if (isProductionProvider && scope != PowerSupplyScope.Ac)
@@ -205,6 +302,14 @@ public static class PowerModeOperatorWorkflow
                 false, "LIVE_QUALIFICATION_AC_SCOPE_ONLY", "LIVE_POWER_MUTATION_PENDING_OPERATOR",
                 sessionMode, productionMutationEnabled, allowBothScopeProductionMutation, preview, summary,
                 Error: "First live operator power-mode qualification is restricted to AC scope only.");
+        }
+
+        if (isProductionProvider && productionMutationEnabled && isAcOnlineCheck is not null && !isAcOnlineCheck())
+        {
+            return new PowerModeQualificationSessionResult(
+                false, "AC_SUPPLY_DISCONNECTED", "LIVE_POWER_MUTATION_PENDING_OPERATOR",
+                sessionMode, productionMutationEnabled, allowBothScopeProductionMutation, preview, summary,
+                Error: "AC power supply is not connected; live AC power-mode qualification requires AC online before confirmation and dispatch (0 writes dispatched).");
         }
 
         if (!interactionHost.IsInteractiveSession)
@@ -217,8 +322,29 @@ public static class PowerModeOperatorWorkflow
         }
 
         string expectedApplyToken = $"APPLY {summary.RequestedTarget} {summary.RequestedScope}";
-        string? applyInput = await interactionHost.PromptLineAsync(
-            $"Confirm power mode change ({summary.ExpectedOperation}). Type '{expectedApplyToken}' to proceed: ", ct).ConfigureAwait(false);
+        string? applyInput;
+        try
+        {
+            applyInput = await interactionHost.PromptLineAsync(
+                $"Confirm power mode change ({summary.ExpectedOperation}). Type '{expectedApplyToken}' to proceed: ", ct).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            return new PowerModeQualificationSessionResult(
+                false, "CANCELLED_DURING_APPLY_CONFIRMATION",
+                isProductionProvider ? "LIVE_POWER_MUTATION_PENDING_OPERATOR" : "CONTROLLED_QUALIFICATION_CANCELLED",
+                sessionMode, productionMutationEnabled, allowBothScopeProductionMutation, preview, summary,
+                Error: "Operator session cancelled while awaiting apply confirmation; 0 writes dispatched.");
+        }
+        catch (Exception ex)
+        {
+            return new PowerModeQualificationSessionResult(
+                false, "INTERACTION_ERROR_BEFORE_APPLY",
+                isProductionProvider ? "LIVE_POWER_MUTATION_PENDING_OPERATOR" : "CONTROLLED_QUALIFICATION_FAILED",
+                sessionMode, productionMutationEnabled, allowBothScopeProductionMutation, preview, summary,
+                Error: $"Interactive prompt error before apply ({ex.GetType().Name}); 0 writes dispatched.");
+        }
+
         if (!string.Equals(applyInput?.Trim(), expectedApplyToken, StringComparison.Ordinal))
         {
             return new PowerModeQualificationSessionResult(
@@ -228,17 +354,26 @@ public static class PowerModeOperatorWorkflow
                 Error: "Operator did not confirm exact apply token; 0 writes dispatched.");
         }
 
+        if (isProductionProvider && productionMutationEnabled && isAcOnlineCheck is not null && !isAcOnlineCheck())
+        {
+            return new PowerModeQualificationSessionResult(
+                false, "AC_SUPPLY_DISCONNECTED", "LIVE_POWER_MUTATION_PENDING_OPERATOR",
+                sessionMode, productionMutationEnabled, allowBothScopeProductionMutation, preview, summary,
+                Error: "AC power supply disconnected before native dispatch; stopping without writing (0 writes dispatched).");
+        }
+
         PowerModeAuthorizationTicket ticket = service.AuthorizePreview(preview, $"interactive:{expectedApplyToken}");
         PowerModeMutationOutcome applyOutcome = await service.ExecuteAsync(preview, ticket, ct).ConfigureAwait(false);
 
         if (!applyOutcome.Succeeded)
         {
-            string recovery = $"Apply did not complete cleanly (status={applyOutcome.Status}, outcomeKind={applyOutcome.OutcomeKind}, observedAc={Win32HardwareObservabilityInterop.MapPowerModeGuidToKey(applyOutcome.VerifiedAcModeGuid) ?? "unknown"}, observedDc={Win32HardwareObservabilityInterop.MapPowerModeGuidToKey(applyOutcome.VerifiedDcModeGuid) ?? "unknown"}). Run 'workctl power mode --json' to verify current Windows power mode before taking manual recovery action.";
+            string recovery = $"Apply did not complete cleanly (status={applyOutcome.Status}, outcomeKind={applyOutcome.OutcomeKind}, originalAc={summary.OriginalAcModeKey}, target={summary.RequestedTarget}, observedAc={Win32HardwareObservabilityInterop.MapPowerModeGuidToKey(applyOutcome.VerifiedAcModeGuid) ?? "unknown"}, effective={applyOutcome.VerifiedEffectiveMode ?? "unknown"}). Run 'workctl power mode --json' to verify current Windows power mode before taking manual recovery action.";
             return new PowerModeQualificationSessionResult(
                 false, applyOutcome.Status,
                 isProductionProvider ? "LIVE_MUTATION_UNCERTAIN_OR_FAILED" : "CONTROLLED_QUALIFICATION_FAILED",
                 sessionMode, productionMutationEnabled, allowBothScopeProductionMutation, preview, summary,
-                ApplyOutcome: applyOutcome, RecoveryInstructions: recovery, Error: applyOutcome.Error);
+                ApplyOutcome: applyOutcome, RecoveryInstructions: recovery, Error: applyOutcome.Error,
+                RestorationAttempted: false, RestorationVerified: false);
         }
 
         if (!applyOutcome.RollbackAvailable || !applyOutcome.OwnershipVerified)
@@ -247,13 +382,38 @@ public static class PowerModeOperatorWorkflow
                 true, applyOutcome.Status,
                 isProductionProvider ? "LIVE_MUTATION_VERIFIED_NO_ROLLBACK_NEEDED" : "CONTROLLED_QUALIFICATION_VERIFIED",
                 sessionMode, productionMutationEnabled, allowBothScopeProductionMutation, preview, summary,
-                ApplyOutcome: applyOutcome);
+                ApplyOutcome: applyOutcome, RestorationAttempted: false, RestorationVerified: false);
         }
 
         string origKey = scope == PowerSupplyScope.Dc ? (summary.OriginalDcModeKey ?? "original") : (summary.OriginalAcModeKey ?? "original");
         string expectedRestoreToken = $"RESTORE {origKey}";
-        string? restoreInput = await interactionHost.PromptLineAsync(
-            $"Applied and verified (configuredAc={Win32HardwareObservabilityInterop.MapPowerModeGuidToKey(applyOutcome.VerifiedAcModeGuid) ?? "unknown"}, effective={applyOutcome.VerifiedEffectiveMode ?? "unknown"}). Type '{expectedRestoreToken}' to restore original state: ", ct).ConfigureAwait(false);
+        string? restoreInput;
+        try
+        {
+            restoreInput = await interactionHost.PromptLineAsync(
+                $"Applied and verified (configuredAc={Win32HardwareObservabilityInterop.MapPowerModeGuidToKey(applyOutcome.VerifiedAcModeGuid) ?? "unknown"}, effective={applyOutcome.VerifiedEffectiveMode ?? "unknown"}). Type '{expectedRestoreToken}' to restore original state: ", ct).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            string recovery = $"Session cancelled while awaiting restoration confirmation. Original mode was {origKey}; target was {summary.RequestedTarget}; last verified configured AC mode is {Win32HardwareObservabilityInterop.MapPowerModeGuidToKey(applyOutcome.VerifiedAcModeGuid) ?? "unknown"} (effective={applyOutcome.VerifiedEffectiveMode ?? "unknown"}). Restoration was NOT attempted. Inspect via 'workctl power mode --json' and restore manually if desired.";
+            return new PowerModeQualificationSessionResult(
+                false, "CANCELLED_AWAITING_RESTORE",
+                isProductionProvider ? "LIVE_MUTATION_APPLIED_RESTORE_INTERRUPTED" : "CONTROLLED_QUALIFICATION_RESTORE_INTERRUPTED",
+                sessionMode, productionMutationEnabled, allowBothScopeProductionMutation, preview, summary,
+                ApplyOutcome: applyOutcome, RecoveryInstructions: recovery, Error: "Operator session cancelled while awaiting restoration confirmation.",
+                RestorationAttempted: false, RestorationVerified: false);
+        }
+        catch (Exception ex)
+        {
+            string recovery = $"Interactive error while awaiting restoration confirmation ({ex.GetType().Name}). Original mode was {origKey}; last verified configured AC mode is {Win32HardwareObservabilityInterop.MapPowerModeGuidToKey(applyOutcome.VerifiedAcModeGuid) ?? "unknown"}. Restoration was NOT attempted. Inspect via 'workctl power mode --json'.";
+            return new PowerModeQualificationSessionResult(
+                false, "INTERACTION_ERROR_AWAITING_RESTORE",
+                isProductionProvider ? "LIVE_MUTATION_APPLIED_RESTORE_INTERRUPTED" : "CONTROLLED_QUALIFICATION_RESTORE_INTERRUPTED",
+                sessionMode, productionMutationEnabled, allowBothScopeProductionMutation, preview, summary,
+                ApplyOutcome: applyOutcome, RecoveryInstructions: recovery, Error: $"Interactive error awaiting restoration ({ex.GetType().Name}).",
+                RestorationAttempted: false, RestorationVerified: false);
+        }
+
         if (!string.Equals(restoreInput?.Trim(), expectedRestoreToken, StringComparison.Ordinal))
         {
             string recovery = $"Operator declined automatic restoration. Current observed AC mode is {Win32HardwareObservabilityInterop.MapPowerModeGuidToKey(applyOutcome.VerifiedAcModeGuid) ?? "unknown"}; original was {origKey}. Restore manually via Windows Settings -> System -> Power & battery or a new WorkCtl session.";
@@ -261,14 +421,30 @@ public static class PowerModeOperatorWorkflow
                 false, "OPERATOR_DECLINED_RESTORE",
                 isProductionProvider ? "LIVE_MUTATION_APPLIED_RESTORE_DECLINED" : "CONTROLLED_QUALIFICATION_RESTORE_DECLINED",
                 sessionMode, productionMutationEnabled, allowBothScopeProductionMutation, preview, summary,
-                ApplyOutcome: applyOutcome, RecoveryInstructions: recovery, Error: "Operator declined restoration confirmation.");
+                ApplyOutcome: applyOutcome, RecoveryInstructions: recovery, Error: "Operator declined restoration confirmation.",
+                RestorationAttempted: false, RestorationVerified: false);
         }
 
-        PowerModeRollbackAuthorization rbAuth = service.AuthorizeRollback(applyOutcome, $"interactive:{expectedRestoreToken}");
+        PowerModeRollbackAuthorization rbAuth;
+        try
+        {
+            rbAuth = service.AuthorizeRollback(applyOutcome, $"interactive:{expectedRestoreToken}");
+        }
+        catch (Exception ex)
+        {
+            string recovery = $"Rollback authorization could not be issued ({ex.Message}). Original mode was {origKey}; last verified AC mode is {Win32HardwareObservabilityInterop.MapPowerModeGuidToKey(applyOutcome.VerifiedAcModeGuid) ?? "unknown"}. Inspect via 'workctl power mode --json'.";
+            return new PowerModeQualificationSessionResult(
+                false, "ROLLBACK_AUTHORIZATION_EXPIRED_OR_INVALID",
+                isProductionProvider ? "LIVE_MUTATION_APPLIED_RESTORE_UNAVAILABLE" : "CONTROLLED_QUALIFICATION_RESTORE_FAILED",
+                sessionMode, productionMutationEnabled, allowBothScopeProductionMutation, preview, summary,
+                ApplyOutcome: applyOutcome, RecoveryInstructions: recovery, Error: ex.Message,
+                RestorationAttempted: false, RestorationVerified: false);
+        }
+
         PowerModeRollbackOutcome rbOutcome = await service.RollbackAsync(applyOutcome, rbAuth, ct).ConfigureAwait(false);
         string? rbRecovery = rbOutcome.Succeeded
             ? null
-            : $"Restoration did not verify cleanly (status={rbOutcome.Status}, outcomeKind={rbOutcome.OutcomeKind}, observedAc={Win32HardwareObservabilityInterop.MapPowerModeGuidToKey(rbOutcome.RestoredAcGuid) ?? "unknown"}). Do NOT assume original state was restored; inspect with 'workctl power mode --json'.";
+            : $"Restoration did not verify cleanly (status={rbOutcome.Status}, outcomeKind={rbOutcome.OutcomeKind}, original={origKey}, observedAc={Win32HardwareObservabilityInterop.MapPowerModeGuidToKey(rbOutcome.RestoredAcGuid) ?? "unknown"}). Do NOT assume original state was restored; inspect with 'workctl power mode --json'.";
 
         return new PowerModeQualificationSessionResult(
             rbOutcome.Succeeded,
@@ -276,6 +452,7 @@ public static class PowerModeOperatorWorkflow
             isProductionProvider ? "LIVE_QUALIFICATION_COMPLETED" : "CONTROLLED_QUALIFICATION_VERIFIED",
             sessionMode, productionMutationEnabled, allowBothScopeProductionMutation, preview, summary,
             ApplyOutcome: applyOutcome, RollbackOutcome: rbOutcome,
-            RecoveryInstructions: rbRecovery, Error: rbOutcome.Error);
+            RecoveryInstructions: rbRecovery, Error: rbOutcome.Error,
+            RestorationAttempted: true, RestorationVerified: rbOutcome.Succeeded);
     }
 }

@@ -64,3 +64,10 @@ et_interface), and SC.6A.1 OEM compatibility qualification (PawnIO.sys, HPOmenCa
 - Status: Qualified (Experimental Feature Branch `feat/workctl-r83-sc-5b2-6a3-executable-power-oem-integration`; `LIVE_POWER_MUTATION_PENDING_OPERATOR`, `LIVE_OEM_PROVIDER_NOT_CONNECTED`).
 - Preserved Boundaries: SC.4 (`TC-01`..`TC-06`, `SC4_LIVE_PRIVILEGED_QUALIFICATION_BLOCKED`), SC.6B, SC.7, and R8.2/F2?F12 remain intact and unmodified.
 - Canonical Reference: `sc5b2_6a3_executable_power_oem_integration.md`.
+
+
+## SC.5B.3 & SC.6A.4 — Live Power Operator Readiness & Trusted OEM Telemetry Qualification
+- Status: Qualified (Experimental Feature Branch `feat/workctl-r83-sc-5b3-6a4-operator-readiness`; `LIVE_POWER_MUTATION_PENDING_OPERATOR`, `LIVE_OEM_PROVIDER_NOT_CONNECTED`).
+- Closures: `PW-01`..`PW-05` (restricted `--admit-live-ac-qualification` live AC admission, terminal rollback ownership, strict scope parsing, cancellation-aware interactive console host, non-zero CLI exit-code contract) and `OEM-05`..`OEM-09` (both-path-and-SHA-256 server trust, strict pipe-name validation + `TokenImpersonationLevel.Anonymous`, future-timestamp rejection, end-to-end async cancellation propagation, honest `HPOmenCap` coexistence classification).
+- Preserved Boundaries: SC.4 (`TC-01`..`TC-06`, `SC4_LIVE_PRIVILEGED_QUALIFICATION_BLOCKED`), SC.6B, SC.7, and R8.2/F2-F12 remain intact and unmodified.
+- Canonical Reference: `sc5b3_6a4_operator_readiness.md`.

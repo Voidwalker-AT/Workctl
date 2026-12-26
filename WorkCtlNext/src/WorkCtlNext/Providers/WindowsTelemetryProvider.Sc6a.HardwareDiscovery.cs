@@ -84,6 +84,9 @@ public sealed partial class WindowsTelemetryProvider
     }
 
     public SystemObservationEnvelope<FanStatusObservation> GetFanStatus()
+        => GetFanStatusAsync(CancellationToken.None).GetAwaiter().GetResult();
+
+    public async Task<SystemObservationEnvelope<FanStatusObservation>> GetFanStatusAsync(CancellationToken ct = default)
     {
         var adapters = Sc5a6aAdapters;
         DateTimeOffset now = adapters.GetUtcNow();
@@ -96,22 +99,38 @@ public sealed partial class WindowsTelemetryProvider
             : Sc5a6aProbeAdapters.LoadOmenMonPipeOptionsFromSettings(ReadBoardProductIdSafe());
         if (oemOpts is not null && oemOpts.Enabled)
         {
-            probe = Sc5a6aProbeAdapters.ProbeOmenMonPipeSync(oemOpts);
+            probe = await Sc5a6aProbeAdapters.ProbeOmenMonPipeAsync(oemOpts, ct).ConfigureAwait(false);
         }
         else
         {
+            ct.ThrowIfCancellationRequested();
             probe = adapters.ProbeFanSensors();
         }
         var fans = probe.Sensors;
+
+        // OEM-09: Distinguish HPOmenCap running from confirmed provider conflict.
+        // A running HPOmenCap service alone is a potential coexistence concern, NOT a confirmed conflict.
         var hpOmenCap = adapters.InspectServiceState("HPOmenCap");
-        bool omenConflict = hpOmenCap.Exists && string.Equals(hpOmenCap.State, "Running", StringComparison.OrdinalIgnoreCase);
+        bool hpDetected = hpOmenCap.Exists;
+        bool hpRunning = hpOmenCap.Exists && string.Equals(hpOmenCap.State, "Running", StringComparison.OrdinalIgnoreCase);
+        var localOmenMon = adapters.InspectLocalOmenMonBinaryReadOnly();
+        bool omenMonDetected = localOmenMon.Exists;
+        bool omenMonRunning = false;
+        try { omenMonRunning = System.Diagnostics.Process.GetProcessesByName("OmenMon").Length > 0; } catch { }
+        string coexistenceStatus = (hpRunning && omenMonRunning)
+            ? "POTENTIAL_COEXISTENCE_CONCERN_BOTH_RUNNING"
+            : (hpRunning ? "POTENTIAL_COEXISTENCE_CONCERN" : "NO_CONFLICT_OBSERVED");
+        bool confirmedConflict = false;
 
         int liveCount = fans.Count(f => f.Rpm.HasValue || f.DutyCyclePercent.HasValue);
         string capStatus, summary, reqPriv;
         if (liveCount > 0)
         {
+            bool isControlledFixture = oemOpts?.IsControlledFixture == true;
             capStatus = HardwareCapabilityStatus.SupportedAndVerified;
-            summary = $"Observed {liveCount} live fan sensor(s).";
+            summary = isControlledFixture
+                ? $"Observed {liveCount} controlled fixture fan sensor(s) (NOT live workstation hardware RPM)."
+                : $"Observed {liveCount} live fan sensor(s).";
             reqPriv = "standard_user_or_provider";
         }
         else
@@ -131,9 +150,13 @@ public sealed partial class WindowsTelemetryProvider
                 : "provider_dependent";
             degraded.Add(probe.ErrorDetail ?? $"fan_telemetry_{capStatus.ToLowerInvariant()}");
         }
-        if (omenConflict) degraded.Add("hp_omencap_service_running_conflict");
+        if (hpRunning) degraded.Add("hp_omencap_running_potential_coexistence_concern");
 
-        var data = new FanStatusObservation(fans.Count, liveCount, capStatus, summary, omenConflict, fans, probe.ProbeStatus);
+        var data = new FanStatusObservation(
+            fans.Count, liveCount, capStatus, summary, confirmedConflict, fans, probe.ProbeStatus,
+            HpOmenCapDetected: hpDetected, HpOmenCapRunning: hpRunning,
+            OmenMonDetected: omenMonDetected, OmenMonRunning: omenMonRunning,
+            CoexistenceStatus: coexistenceStatus);
         return new SystemObservationEnvelope<FanStatusObservation>(
             "1.0", "fan.status", now, "WindowsTelemetryProvider",
             liveCount > 0 ? SystemObservationProvenance.LiveProvider : SystemObservationProvenance.Unavailable,

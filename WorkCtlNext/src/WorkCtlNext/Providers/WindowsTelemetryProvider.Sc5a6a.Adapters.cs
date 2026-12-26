@@ -301,8 +301,11 @@ internal sealed record Sc5a6aProbeAdapters
     }
 
     internal static Sc5a6aFanProbeResult ProbeOmenMonPipeSync(OmenMonPipeAdapterOptions opts, CancellationToken ct = default)
+        => ProbeOmenMonPipeAsync(opts, ct).GetAwaiter().GetResult();
+
+    internal static async Task<Sc5a6aFanProbeResult> ProbeOmenMonPipeAsync(OmenMonPipeAdapterOptions opts, CancellationToken ct = default)
     {
-        OmenMonPipeTelemetryResult res = OmenMonFanPipeTelemetryAdapter.ReadSingleSampleAsync(opts, ct: ct).GetAwaiter().GetResult();
+        OmenMonPipeTelemetryResult res = await OmenMonFanPipeTelemetryAdapter.ReadSingleSampleAsync(opts, ct: ct).ConfigureAwait(false);
         if (res.Succeeded && res.TelemetryAvailable && res.FanSensors.Count > 0)
         {
             return new Sc5a6aFanProbeResult(res.FanSensors, HardwareCapabilityStatus.SupportedAndVerified, $"{res.ProvenanceTag}; freshness={res.FreshnessStatus}; compat={res.CompatibilityStage}; server_pid_verified={res.ProviderIdentityVerified}");

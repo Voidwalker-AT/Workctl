@@ -81,8 +81,9 @@ public sealed class CapabilityDispatcher
     public DispatcherPolicyMode PolicyMode { get; }
     public WindowsMachineProvider Machine { get; }
     public WindowsTelemetryProvider Telemetry { get; }
-    internal Func<bool, IPowerModeMutationProvider>? PowerModeProviderFactoryForTests { get; set; }
+    internal Func<bool, bool, IPowerModeMutationProvider>? PowerModeProviderFactoryForTests { get; set; }
     internal IPowerModeInteractionHost? PowerModeInteractionHostForTests { get; set; }
+    internal Func<bool>? PowerAcOnlineCheckForTests { get; set; }
     public ProcessTerminationService ProcessTermination { get; }
     public SystemMutationService SystemMutation { get; }
     public NativeServiceControlService ServiceControl { get; }
@@ -661,9 +662,10 @@ public sealed class CapabilityDispatcher
             async (req, ct) =>
             {
                 string? target = req.Query ?? req.TargetPath;
-                PowerSupplyScope scope = PowerModeOperatorWorkflow.ParseScope(req.PowerScope);
+                if (!PowerModeOperatorWorkflow.TryParseScope(req.PowerScope, out PowerSupplyScope scope, out string? scopeErr))
+                    throw new DispatchFailureException(2, new ErrorDetail("INVALID_POWER_SCOPE", scopeErr ?? "Invalid power scope.", "windows"));
                 IPowerModeMutationProvider provider = PowerModeProviderFactoryForTests is not null
-                    ? PowerModeProviderFactoryForTests(req.Rehearsal)
+                    ? PowerModeProviderFactoryForTests(req.Rehearsal, false)
                     : (req.Rehearsal ? new ControlledRehearsalPowerModeProvider() : new NativeWin32PowerModeMutationProvider(productionMutationEnabled: false, allowBothScopeProductionMutation: false));
                 var svc = new PowerModeMutationService(provider);
                 var pwr = Telemetry.GetPowerStatus().Data;
@@ -675,24 +677,48 @@ public sealed class CapabilityDispatcher
         {
         reg.Register(new RegisteredCapability(
             "power.mode.qualify", "Windows Power Mode Operator Qualification",
-            "Single-session executable power-mode preview, explicit interactive confirmation, verification, and restoration workflow (production writes disabled by default; use --rehearsal for controlled simulation).",
+            "Single-session executable power-mode preview, explicit interactive confirmation, verification, and restoration workflow (production writes disabled by default; --rehearsal simulates safely; --admit-live-ac-qualification admits one interactive AC-only live session).",
             "windows", RiskClassification.Modifying, [], formats, "power mode qualify balanced --ac --rehearsal --json",
             async (req, ct) =>
             {
                 string? target = req.Query ?? req.TargetPath;
-                PowerSupplyScope scope = PowerModeOperatorWorkflow.ParseScope(req.PowerScope);
+                if (!PowerModeOperatorWorkflow.TryParseScope(req.PowerScope, out PowerSupplyScope scope, out string? scopeErr))
+                    throw new DispatchFailureException(2, new ErrorDetail("INVALID_POWER_SCOPE", scopeErr ?? "Invalid power scope.", "windows"));
+                // PW-01: Shipped default keeps productionMutationEnabled=false. Only explicit single-session
+                // --admit-live-ac-qualification with AC scope enables live single-scope AC admission.
+                bool liveAcAdmitted = !req.Rehearsal && req.AdmitLiveAcQualification && scope == PowerSupplyScope.Ac;
                 IPowerModeMutationProvider provider = PowerModeProviderFactoryForTests is not null
-                    ? PowerModeProviderFactoryForTests(req.Rehearsal)
-                    : (req.Rehearsal ? new ControlledRehearsalPowerModeProvider() : new NativeWin32PowerModeMutationProvider(productionMutationEnabled: false, allowBothScopeProductionMutation: false));
+                    ? PowerModeProviderFactoryForTests(req.Rehearsal, liveAcAdmitted)
+                    : (req.Rehearsal
+                        ? new ControlledRehearsalPowerModeProvider()
+                        : new NativeWin32PowerModeMutationProvider(productionMutationEnabled: liveAcAdmitted, allowBothScopeProductionMutation: false));
                 IPowerModeInteractionHost host = PowerModeInteractionHostForTests ?? new ConsolePowerModeInteractionHost();
                 var svc = new PowerModeMutationService(provider);
                 var pwr = Telemetry.GetPowerStatus().Data;
                 string supply = string.Equals(pwr.PowerSource, "AC", StringComparison.OrdinalIgnoreCase) ? "AC Online" : (string.Equals(pwr.PowerSource, "Battery", StringComparison.OrdinalIgnoreCase) || string.Equals(pwr.PowerSource, "DC", StringComparison.OrdinalIgnoreCase) ? "DC Battery" : (pwr.AcConnectionState ?? "Unknown"));
                 bool isProd = provider.IsProductionProvider;
-                bool prodEnabled = provider is NativeWin32PowerModeMutationProvider np && np.ProductionMutationEnabled;
+                bool prodEnabled = provider is NativeWin32PowerModeMutationProvider np ? np.ProductionMutationEnabled : (isProd && liveAcAdmitted);
                 bool allowBoth = provider is NativeWin32PowerModeMutationProvider np2 && np2.AllowBothScopeProductionMutation;
-                return (object?)await PowerModeOperatorWorkflow.RunQualifySessionAsync(
-                    svc, host, target, scope, supply, isProd, prodEnabled, allowBoth, req.SilentYesFlag, ct).ConfigureAwait(false);
+                Func<bool> acOnlineCheck = PowerAcOnlineCheckForTests ?? (() =>
+                    string.Equals(Telemetry.GetPowerStatus().Data.PowerSource, "AC", StringComparison.OrdinalIgnoreCase));
+                PowerModeQualificationSessionResult res = await PowerModeOperatorWorkflow.RunQualifySessionAsync(
+                    svc, host, target, scope, supply, isProd, prodEnabled, allowBoth, req.SilentYesFlag, ct, acOnlineCheck).ConfigureAwait(false);
+                if (!res.Succeeded)
+                {
+                    int exitCode = res.Status is
+                        "PRODUCTION_MUTATION_DISABLED_BY_DEFAULT" or
+                        "SILENT_AUTO_APPROVAL_FORBIDDEN" or
+                        "NON_INTERACTIVE_CONFIRMATION_REJECTED" or
+                        "LIVE_QUALIFICATION_AC_SCOPE_ONLY" or
+                        "OPERATOR_DECLINED_APPLY" or
+                        "OPERATOR_DECLINED_RESTORE" or
+                        "AC_SUPPLY_DISCONNECTED" or
+                        "INVALID_POWER_SCOPE" or
+                        "CONFLICTING_POWER_SCOPES"
+                        ? 2 : 1;
+                    throw new DispatchFailureException(exitCode, new ErrorDetail(res.Status, res.Error ?? res.Status, "windows"), res);
+                }
+                return (object?)res;
             }));
         }
 
@@ -707,7 +733,7 @@ public sealed class CapabilityDispatcher
             "fan.status", "Fan Telemetry Status",
             "Read-only fan sensor observation with honest availability and permission classification (never fabricates RPM).",
             "windows", RiskClassification.ReadOnly, [], formats, "hardware fan --json",
-            (req, ct) => Task.FromResult<object?>(Telemetry.GetFanStatus())));
+            async (req, ct) => (object?)await Telemetry.GetFanStatusAsync(ct).ConfigureAwait(false)));
 
         reg.Register(new RegisteredCapability(
             "hardware.capabilities", "Hardware Capability Matrix",

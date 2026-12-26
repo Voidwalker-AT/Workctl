@@ -213,7 +213,8 @@ public sealed class AgentCli
             QualifyDisposableService: flags.QualifyDisposableService,
             PowerScope: flags.PowerScope,
             Rehearsal: flags.Rehearsal,
-            SilentYesFlag: flags.SilentYesFlag);
+            SilentYesFlag: flags.SilentYesFlag,
+            AdmitLiveAcQualification: flags.AdmitLiveAcQualification);
 
         DispatchOutcome outcome = await _dispatcher.DispatchAsync(req, cancellationToken).ConfigureAwait(false);
         if (flags.ExplicitJson || flags.Pretty)
@@ -290,8 +291,10 @@ public sealed class AgentCli
         string? expectedCurrentPriority = null;
         bool qualifyDisposableService = false;
         string? powerScope = null;
+        var explicitScopes = new List<string>();
         bool rehearsal = false;
         bool silentYesFlag = false;
+        bool admitLiveAcQualification = false;
 
         for (int i = 0; i < rest.Length; i++)
         {
@@ -312,16 +315,28 @@ public sealed class AgentCli
                     qualifyDisposableService = true;
                     break;
                 case "--ac":
+                    explicitScopes.Add("ac");
                     powerScope = "ac";
                     break;
                 case "--dc":
+                    explicitScopes.Add("dc");
                     powerScope = "dc";
                     break;
                 case "--both":
+                    explicitScopes.Add("both");
                     powerScope = "both";
+                    break;
+                case "--scope":
+                    if (i + 1 >= rest.Length || rest[i + 1].StartsWith('-')) { error = "Option '--scope' requires a value (ac, dc, or both)."; return false; }
+                    string scVal = rest[++i].Trim();
+                    explicitScopes.Add(scVal.ToLowerInvariant());
+                    powerScope = scVal;
                     break;
                 case "--rehearsal":
                     rehearsal = true;
+                    break;
+                case "--admit-live-ac-qualification":
+                    admitLiveAcQualification = true;
                     break;
                 case "--yes":
                 case "-y":
@@ -527,7 +542,18 @@ public sealed class AgentCli
             return false;
         }
 
-        parsed = new ParsedFlags(projectId, category, tag, query, targetPath, workingDir, detailed, compact, pretty, verbose, includeEnvStatus, includeProjects, limit, pid, cursorPosition, shellName, port, protocol, stateFilter, intervalMs, explicitJson, confirmed, dryRun, force, expectedCreationTicks, priorityLevel, addressFamily, localAddress, approvalId, approvalToken, expectedCurrentPriority, qualifyDisposableService, powerScope, rehearsal, silentYesFlag);
+        if (explicitScopes.Distinct(StringComparer.OrdinalIgnoreCase).Count() > 1)
+        {
+            error = $"CONFLICTING_POWER_SCOPES: Conflicting power scope flags provided ({string.Join(", ", explicitScopes.Distinct(StringComparer.OrdinalIgnoreCase))}). Specify at most one scope (--ac, --dc, or --both).";
+            return false;
+        }
+        if (powerScope is not null && !WorkCtlNext.Providers.PowerModeOperatorWorkflow.TryParseScope(powerScope, out _, out string? scopeErr))
+        {
+            error = $"INVALID_POWER_SCOPE: {scopeErr}";
+            return false;
+        }
+
+        parsed = new ParsedFlags(projectId, category, tag, query, targetPath, workingDir, detailed, compact, pretty, verbose, includeEnvStatus, includeProjects, limit, pid, cursorPosition, shellName, port, protocol, stateFilter, intervalMs, explicitJson, confirmed, dryRun, force, expectedCreationTicks, priorityLevel, addressFamily, localAddress, approvalId, approvalToken, expectedCurrentPriority, qualifyDisposableService, powerScope, rehearsal, silentYesFlag, admitLiveAcQualification);
         return true;
     }
 
@@ -567,9 +593,9 @@ public sealed class AgentCli
             "power.inspect" or "power.mode.inspect"
                 => new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "--json", "--pretty", "--compact", "--verbose", "--query" },
             "power.mode.preview"
-                => new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "--json", "--pretty", "--compact", "--verbose", "--query", "--ac", "--dc", "--both", "--rehearsal" },
+                => new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "--json", "--pretty", "--compact", "--verbose", "--query", "--ac", "--dc", "--both", "--scope", "--rehearsal" },
             "power.mode.qualify"
-                => new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "--json", "--pretty", "--compact", "--verbose", "--query", "--ac", "--dc", "--both", "--rehearsal", "--yes", "-y" },
+                => new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "--json", "--pretty", "--compact", "--verbose", "--query", "--ac", "--dc", "--both", "--scope", "--rehearsal", "--admit-live-ac-qualification", "--yes", "-y" },
             "net.connections"
                 => new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "--json", "--pretty", "--compact", "--verbose", "--protocol", "--state", "--limit" },
             "proc.stop" or "proc.kill"
@@ -728,7 +754,8 @@ public sealed class AgentCli
         bool QualifyDisposableService = false,
         string? PowerScope = null,
         bool Rehearsal = false,
-        bool SilentYesFlag = false);
+        bool SilentYesFlag = false,
+        bool AdmitLiveAcQualification = false);
 
     private static string FormatHumanReadable(DispatchOutcome outcome)
     {

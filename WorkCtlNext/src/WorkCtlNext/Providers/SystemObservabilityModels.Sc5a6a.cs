@@ -208,7 +208,12 @@ public sealed record FanStatusObservation(
     string SensorDiscoverySummary,
     bool OmenMonConflictDetected,
     IReadOnlyList<FanSensorObservation> Fans,
-    string ProbeStatus = "NOT_IMPLEMENTED");
+    string ProbeStatus = "NOT_IMPLEMENTED",
+    bool HpOmenCapDetected = false,
+    bool HpOmenCapRunning = false,
+    bool OmenMonDetected = false,
+    bool OmenMonRunning = false,
+    string CoexistenceStatus = "NO_CONFLICT_OBSERVED");
 
 public sealed record HardwareProviderDescriptor(
     string ProviderId,

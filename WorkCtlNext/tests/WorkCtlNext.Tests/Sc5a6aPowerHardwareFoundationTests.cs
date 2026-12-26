@@ -261,7 +261,7 @@ public sealed class Sc5a6aPowerHardwareFoundationTests
         Assert.Equal(0, env.Data.LiveReadableFanCount);
         Assert.Equal("UNAVAILABLE", env.Availability);
         Assert.Equal(HardwareCapabilityStatus.NotImplemented, env.Data.CapabilityStatus);
-        Assert.True(env.Data.OmenMonConflictDetected);
+        Assert.True(env.Data.HpOmenCapRunning);
         Assert.Contains("No native Win32 fan sensor backend implemented.", env.DegradedReasons);
     }
 

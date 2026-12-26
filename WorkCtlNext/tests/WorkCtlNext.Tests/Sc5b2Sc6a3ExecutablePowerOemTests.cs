@@ -234,7 +234,7 @@ public sealed class Sc5b2Sc6a3ExecutablePowerOemTests
         var rehearsal = new ControlledRehearsalPowerModeProvider();
         var host = new ScriptedInteractionHost(true, "APPLY BestPerformance Ac", "RESTORE balanced");
         var dispatcher = CreateTestDispatcher();
-        dispatcher.PowerModeProviderFactoryForTests = _ => rehearsal;
+        dispatcher.PowerModeProviderFactoryForTests = (_, _) => rehearsal;
         dispatcher.PowerModeInteractionHostForTests = host;
 
         var prevEnv = await dispatcher.DispatchAsync(new CapabilityInvocationRequest("power.mode.preview", Query: "best-performance", PowerScope: "ac", Rehearsal: true), ct);
@@ -244,7 +244,8 @@ public sealed class Sc5b2Sc6a3ExecutablePowerOemTests
         Assert.Equal(0, rehearsal.WriteCallCount);
 
         var yesEnv = await dispatcher.DispatchAsync(new CapabilityInvocationRequest("power.mode.qualify", Query: "best-performance", PowerScope: "ac", Rehearsal: true, SilentYesFlag: true), ct);
-        Assert.True(yesEnv.Envelope.Ok);
+        Assert.False(yesEnv.Envelope.Ok);
+        Assert.Equal(2, yesEnv.ExitCode);
         var yesRes = Assert.IsType<PowerModeQualificationSessionResult>(yesEnv.Envelope.Data);
         Assert.False(yesRes.Succeeded);
         Assert.Equal("SILENT_AUTO_APPROVAL_FORBIDDEN", yesRes.Status);
@@ -260,7 +261,8 @@ public sealed class Sc5b2Sc6a3ExecutablePowerOemTests
         var prodDispatcher = CreateTestDispatcher();
         prodDispatcher.PowerModeInteractionHostForTests = new ScriptedInteractionHost(true, "APPLY BestPerformance Ac", "RESTORE balanced");
         var prodEnv = await prodDispatcher.DispatchAsync(new CapabilityInvocationRequest("power.mode.qualify", Query: "balanced", PowerScope: "ac", Rehearsal: false), ct);
-        Assert.True(prodEnv.Envelope.Ok);
+        Assert.False(prodEnv.Envelope.Ok);
+        Assert.Equal(2, prodEnv.ExitCode);
         var prodRes = Assert.IsType<PowerModeQualificationSessionResult>(prodEnv.Envelope.Data);
         Assert.False(prodRes.Succeeded);
         Assert.Equal("PRODUCTION_MUTATION_DISABLED_BY_DEFAULT", prodRes.Status);

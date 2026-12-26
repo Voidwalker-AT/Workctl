@@ -265,7 +265,8 @@ public sealed class PowerModeMutationService
     private sealed record AuthoritativeOperationRecord(
         string OperationId, string ProviderIdentity, PowerSupplyScope Scope, Guid TargetModeGuid,
         Guid? OriginalAcModeGuid, Guid? OriginalDcModeGuid, Guid? VerifiedAcModeGuid, Guid? VerifiedDcModeGuid,
-        string OutcomeKind, bool OwnershipVerified, bool RollbackAvailable, DateTimeOffset RestorationWindowExpiresAtUtc);
+        string OutcomeKind, bool OwnershipVerified, bool RollbackAvailable, DateTimeOffset RestorationWindowExpiresAtUtc,
+        bool RollbackDispatched = false);
 
     private readonly ConcurrentDictionary<string, DateTimeOffset> _consumedOperations = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, DateTimeOffset> _consumedRollbacks = new(StringComparer.Ordinal);
@@ -300,6 +301,7 @@ public sealed class PowerModeMutationService
         if (outcome is null || string.IsNullOrWhiteSpace(outcome.OperationId)) { error = "outcome_missing_or_empty_operation_id"; return false; }
         if (!_authoritativeOperations.TryGetValue(outcome.OperationId, out var rec)) { error = "unknown_or_unrecorded_operation_id"; return false; }
         if (_utcNow() > rec.RestorationWindowExpiresAtUtc) { error = "authoritative_restoration_window_expired"; return false; }
+        if (rec.RollbackDispatched || _consumedRollbacks.ContainsKey(rec.OperationId)) { error = "rollback_already_consumed_for_operation"; return false; }
         if (!rec.OwnershipVerified || !rec.RollbackAvailable) { error = "authoritative_record_not_rollback_eligible"; return false; }
         if (!string.Equals(rec.ProviderIdentity, outcome.ProviderIdentity, StringComparison.Ordinal) || !string.Equals(rec.ProviderIdentity, _provider.ProviderIdentity, StringComparison.Ordinal)) { error = "authoritative_provider_mismatch"; return false; }
         if (rec.Scope != outcome.Scope || rec.TargetModeGuid != outcome.TargetModeGuid || rec.OriginalAcModeGuid != outcome.OriginalAcModeGuid || rec.OriginalDcModeGuid != outcome.OriginalDcModeGuid || rec.VerifiedAcModeGuid != outcome.VerifiedAcModeGuid || rec.VerifiedDcModeGuid != outcome.VerifiedDcModeGuid || !string.Equals(rec.OutcomeKind, outcome.OutcomeKind, StringComparison.Ordinal)) { error = "outcome_does_not_match_authoritative_record"; return false; }
@@ -440,6 +442,8 @@ public sealed class PowerModeMutationService
         if (!TryVerifyAuthoritativeOutcome(outcome, out AuthoritativeOperationRecord? rec, out string? err) || rec is null)
             throw new InvalidOperationException($"Cannot authorize rollback without an authoritative service-recorded owned outcome ({err ?? "unverified_outcome"}).");
 
+        if (rec.RollbackDispatched || _consumedRollbacks.ContainsKey(rec.OperationId))
+            throw new InvalidOperationException("Cannot authorize rollback for an operation whose rollback was already dispatched or consumed.");
         DateTimeOffset expiresAt = _utcNow().Add(ttl ?? _previewTtl);
         if (expiresAt > rec.RestorationWindowExpiresAtUtc)
             _authoritativeOperations[rec.OperationId] = rec with { RestorationWindowExpiresAtUtc = expiresAt };
@@ -716,8 +720,14 @@ public sealed class PowerModeMutationService
             return new PowerModeRollbackOutcome(false, "ROLLBACK_AUTHORIZATION_EXPIRED", false, authRec.VerifiedAcModeGuid, authRec.VerifiedDcModeGuid, current.AcModeGuid, current.DcModeGuid, null, null, "rollback_authorization_expired_before_dispatch", authRec.OperationId, PowerModeOutcomeKind.NotDispatched);
         if (ct.IsCancellationRequested)
             return new PowerModeRollbackOutcome(false, "CANCELLED_BEFORE_DISPATCH", false, authRec.VerifiedAcModeGuid, authRec.VerifiedDcModeGuid, current.AcModeGuid, current.DcModeGuid, null, null, "cancelled_before_rollback_dispatch", authRec.OperationId, PowerModeOutcomeKind.NotDispatched);
-        if (!_consumedRollbacks.TryAdd(authRec.OperationId, rollbackAuthorization.ExpiresAtUtc))
+        DateTimeOffset terminalReplayUntil = rollbackAuthorization.ExpiresAtUtc > authRec.RestorationWindowExpiresAtUtc
+            ? rollbackAuthorization.ExpiresAtUtc
+            : authRec.RestorationWindowExpiresAtUtc;
+        if (!_consumedRollbacks.TryAdd(authRec.OperationId, terminalReplayUntil))
             return new PowerModeRollbackOutcome(false, "ROLLBACK_REPLAY_REJECTED", false, authRec.VerifiedAcModeGuid, authRec.VerifiedDcModeGuid, current.AcModeGuid, current.DcModeGuid, null, null, "rollback_already_executed_for_operation", authRec.OperationId, PowerModeOutcomeKind.NotDispatched);
+        // PW-02: Terminal rollback ownership — invalidate authoritative rollback eligibility before dispatch so
+        // expired rollback tickets, failed/uncertain/cancelled rollbacks, or external re-selection cannot replay.
+        _authoritativeOperations[authRec.OperationId] = authRec with { RollbackAvailable = false, RollbackDispatched = true };
 
         PowerModeScopeWriteResult? acRb = null, dcRb = null;
         if (needAc && authRec.OriginalAcModeGuid.HasValue)
