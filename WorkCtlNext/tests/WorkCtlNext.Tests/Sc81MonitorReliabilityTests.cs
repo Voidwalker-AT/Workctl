@@ -302,14 +302,18 @@ public sealed class Sc81MonitorReliabilityTests
         await app.Sampler.ExecuteFastSampleForTestAsync(ct);
         app.State.ApplySnapshot(app.Sampler.Current, 10);
 
+        // Use a real mapped canonical command ('sys health'), NOT an unmapped alias
         var sw = Stopwatch.StartNew();
-        app.StartNativeCommandBackground("health", app.Sampler.Current, ct);
+        app.StartNativeCommandBackground("sys health", app.Sampler.Current, ct);
         sw.Stop();
 
         Assert.True(sw.ElapsedMilliseconds < 200, $"StartNativeCommandBackground blocked for {sw.ElapsedMilliseconds} ms");
+        Assert.True(app.State.IsCommandRunning, "Valid mapped command 'sys health' must enter background execution");
         await app.HandleKeyAsync(new ConsoleKeyInfo('\u0003', ConsoleKey.C, false, false, true), ct);
+        Assert.False(app.State.IsCommandRunning);
+        Assert.Contains("Cancelled", app.State.LastCommandOutputSummary ?? string.Empty, StringComparison.OrdinalIgnoreCase);
         await Task.Delay(120, ct);
-        Assert.True(app.State.LastCommandOutputSummary is not null || !app.State.IsCommandRunning);
+        app.RenderSingleFrame(app.Sampler.Current);
     }
 
     [Fact]
@@ -610,5 +614,477 @@ public sealed class Sc81MonitorReliabilityTests
         var frame2 = SystemMonitorRenderer.BuildFrameWithLayout(snap, ctrl, 120, 28);
         diff.Render(frame2.Lines);
         Assert.Equal(bytesAfterFirst, backend.Output.Length);
+    }
+
+    [Fact]
+    public void Sc81Closure_SharedCommandContract_MatchesAgentCliCanonicalMapping_AndRejectsDivergentAlias()
+    {
+        string[] canonicalMonitorCommands =
+        [
+            "proc inspect", "proc tree", "proc list", "proc top", "proc stop", "proc kill",
+            "port list", "port who", "sys health", "sys summary", "gpu status",
+            "hardware fan", "power mode", "svc list", "disk list"
+        ];
+
+        foreach (string cmd in canonicalMonitorCommands)
+        {
+            string? cliCap = WorkCtlNext.Cli.AgentCli.TryResolveSystemControlCapabilityId(cmd);
+            var parsed = MonitorCommandParser.Parse(cmd);
+            Assert.NotNull(cliCap);
+            Assert.Equal(MonitorCommandParseStatus.Ok, parsed.Status);
+            Assert.Equal(cliCap, parsed.CapabilityId);
+        }
+
+        // Divergent non-CLI alias 'port inspect' must be rejected consistently on both surfaces
+        Assert.Null(WorkCtlNext.Cli.AgentCli.TryResolveSystemControlCapabilityId("port inspect"));
+        var divergent = MonitorCommandParser.Parse("port inspect 443");
+        Assert.Equal(MonitorCommandParseStatus.UnknownCommand, divergent.Status);
+    }
+
+    [Fact]
+    public void Sc81Closure_HiddenByFilter_DoesNotSilentlyJumpSelection_ToAnotherLiveProcess()
+    {
+        var ctrl = new MonitorStateController();
+        var p1 = MakeProc(101, 1, "target_worker", 40.0, 100, 50, 638700000000000101L);
+        var p2 = MakeProc(202, 1, "other_daemon", 10.0, 50, 25, 638700000000000202L);
+        var snap = MonitorSnapshot.Empty with { Generation = 1, Processes = [p1, p2], TotalProcessCount = 2 };
+        ctrl.ApplySnapshot(snap, 10);
+        Assert.Equal(101, ctrl.GetSelectedProcess()?.Pid);
+
+        // Filter hides PID 101 while PID 101 is still alive; selection must invalidate instead of silently jumping to PID 202
+        ctrl.UpdateSearch("other_daemon", snap, 10);
+        Assert.True(ctrl.SelectedIdentityInvalidated);
+        Assert.Null(ctrl.GetSelectedProcess());
+        Assert.False(ctrl.BeginTerminateConfirmation(snap, force: false));
+    }
+
+    [Fact]
+    public async Task Sc81Closure_MouseEvents_IgnoredDuringModalInputModes()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var src = new ControlledMonitorTelemetrySource
+        {
+            Processes = [MakeProc(401, 1, "one", 10.0, 50, 20, 638700000000000401L)]
+        };
+        var backend = new TestTerminalBackend();
+        var app = new SystemMonitorApp(CreateDispatcher(), backend, src, 5000, 5000, 5000);
+        await app.Sampler.ExecuteFastSampleForTestAsync(ct);
+        app.RenderSingleFrame(app.Sampler.Current);
+
+        Assert.True(app.State.BeginTerminateConfirmation(app.Sampler.Current, force: false));
+        Assert.Equal(MonitorInputMode.ConfirmTerminate, app.State.InputMode);
+
+        var portsTab = app.LastRenderedFrame!.HitRegions.First(r => r.Kind == MonitorHitKind.Tab && r.Tab == MonitorViewTab.Ports);
+        string clickSeq = $"\u001b[<0;{portsTab.StartCol1Based};{portsTab.Row1Based}M";
+        foreach (char c in clickSeq)
+        {
+            await app.HandleKeyAsync(new ConsoleKeyInfo(c, c == '\u001b' ? ConsoleKey.Escape : 0, false, false, false), ct);
+        }
+
+        Assert.Equal(MonitorViewTab.Processes, app.State.ActiveTab);
+        Assert.Equal(MonitorInputMode.ConfirmTerminate, app.State.InputMode);
+    }
+
+    [Fact]
+    public async Task Sc81Closure_ExplicitPidPreflight_RejectsStaleFreshnessOver10Seconds()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var p1 = MakeProc(707, 1, "stale_proc", 10.0, 50, 20, 638700000000000707L);
+        var staleFreshness = new Dictionary<string, TelemetryGroupFreshness>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["Processes"] = new("Processes", TelemetryGroupState.Fresh, DateTimeOffset.UtcNow.AddSeconds(-25), DateTimeOffset.UtcNow.AddSeconds(-25), null, "fixture")
+        };
+        var snap = MonitorSnapshot.Empty with { Generation = 1, Processes = [p1], TotalProcessCount = 1, GroupFreshness = staleFreshness };
+        var app = new SystemMonitorApp(CreateDispatcher(), new TestTerminalBackend(), new ControlledMonitorTelemetrySource(), 5000, 5000, 5000);
+        app.State.ApplySnapshot(snap, 10);
+
+        await app.ExecuteNativeCommandAsync("proc stop --pid 707", snap, ct);
+        Assert.Equal(MonitorInputMode.Normal, app.State.InputMode);
+        Assert.Contains("STALE_PROCESS_OBSERVATION", app.State.StatusBanner, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public void Sc81Closure_HardwareItemCount_MatchesRendererCapForManyAdapters()
+    {
+        var adapters = Enumerable.Range(1, 5).Select(i => new GpuAdapterObservation(
+            $"GPU-{i}", 0x10DE, "NVIDIA", (uint)i, "Discrete", $"0:{i}", false,
+            1024L * 1024 * 1024, 0, 0, null, null, null, null, "WDDM", "1.0", "OK")).ToList();
+        var snap = MonitorSnapshot.Empty with
+        {
+            Generation = 1,
+            Gpu = new GpuStatusObservationResult(5, 5, 0, false, "GPU_WAKE_STATE_NOT_MEASURED", adapters)
+        };
+        Assert.Equal(3 + MonitorStateController.MaxDisplayedGpuAdapters, MonitorStateController.GetHardwareItemCount(snap));
+    }
+
+    [Fact]
+    public void Sc81Closure_TruncatedEscapeSequence_FlushesCleanlyWithoutWedging()
+    {
+        var parser = new SgrMouseInputParser();
+        parser.Feed(new ConsoleKeyInfo('\u001b', ConsoleKey.Escape, false, false, false));
+        parser.Feed(new ConsoleKeyInfo('[', 0, false, false, false));
+        Assert.True(parser.IsPending);
+        Assert.False(parser.TryFlushStaleSequence(out _));
+        Assert.True(parser.TryFlushStaleSequence(out var replay));
+        Assert.False(parser.IsPending);
+        Assert.Equal(2, replay.Count);
+    }
+
+    private static CapabilityEnvelope<object?> MakeOkEnvelope(string capability, object? data) =>
+        new(1, true, capability, DateTimeOffset.UtcNow, "fresh", 1, data, null);
+
+    private static SystemObservationEnvelope<SafeProcessInspectResult?> MakeInspectObs(SafeProcessInspectResult detail) =>
+        new("1.0", "proc.inspect", DateTimeOffset.UtcNow, "fixture", "standard", "ok", "fixture", [], detail, null, null);
+
+    private static ProcessMutationResult MakeMutationResult(string action, string status, bool mutated, SafeProcessEntry p, string? approvalId, string? approvalToken) =>
+        new(
+            SchemaVersion: "1.0",
+            Action: action,
+            Mode: mutated ? "confirmed" : "preview",
+            Status: status,
+            Mutated: mutated,
+            DryRun: false,
+            Target: new AuthoritativeProcessIdentity(
+                p.Pid, p.CreationTimeUtcTicks, p.StartTimeUtc, p.Name, p.ExecutableName,
+                1, "S-1-5-21-test", false, false, 0, false, [], "Normal", true, "fixture"),
+            PolicyDecision: new ProtectedProcessDecision(true, "ALLOWED", "ok", "Standard"),
+            Authorization: new MutationAuthorizationRecord(
+                "auth-1", action, mutated ? "confirmed" : "preview", p.Pid, p.CreationTimeUtcTicks,
+                null, null, null, null, null, false, mutated, DateTimeOffset.UtcNow, null,
+                approvalId, DateTimeOffset.UtcNow.AddMinutes(2), approvalToken, "HumanTui"),
+            PreviousPriority: null,
+            NewPriority: null,
+            ReversibleRestoreCommand: null,
+            GracefulWindowCount: null,
+            ExitCode: mutated ? 0 : null,
+            ExitConfirmed: mutated ? true : null,
+            ErrorCode: null,
+            Message: mutated ? "terminated" : "preview ok",
+            ElapsedMs: 1,
+            ObservedAtUtc: DateTimeOffset.UtcNow);
+
+    [Fact]
+    public async Task Qc01_ProcInspect_OmittedPid_AsyncSelectionChange_NeverAttributesPayloadToNewSelection()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var procA = MakeProc(1101, 1, "alpha_proc", 45.0, 120, 60, 638700000000001101L);
+        var procB = MakeProc(2202, 1, "beta_proc", 15.0, 80, 40, 638700000000002202L);
+        var src = new ControlledMonitorTelemetrySource { Processes = [procA, procB] };
+        var backend = new TestTerminalBackend();
+        var app = new SystemMonitorApp(CreateDispatcher(), backend, src, 5000, 5000, 5000);
+        await app.Sampler.ExecuteFastSampleForTestAsync(ct);
+        app.State.ApplySnapshot(app.Sampler.Current, 10);
+        Assert.Equal(1101, app.State.GetSelectedProcess()?.Pid);
+
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        int? dispatchedPid = null;
+
+        app.DispatchOverrideForTest = async (req, token) =>
+        {
+            dispatchedPid = req.Pid;
+            entered.TrySetResult();
+            await release.Task.WaitAsync(token);
+            var detail = new SafeProcessInspectResult(
+                procA.Pid, procA.ParentPid, procA.Name, procA.StartTimeUtc, @"C:\fixture\alpha_proc.exe",
+                120 * 1024 * 1024, 60 * 1024 * 1024, 100.0, 4, false, "init", 0, "OK", "safe");
+            return new DispatchOutcome(0, MakeOkEnvelope("proc.inspect", MakeInspectObs(detail)));
+        };
+
+        // 1. Dispatch ':proc inspect' (omitted PID) while Process A is selected
+        app.StartNativeCommandBackground("proc inspect", app.Sampler.Current, ct);
+        await entered.Task.WaitAsync(TimeSpan.FromSeconds(3), ct);
+        Assert.Equal(1101, dispatchedPid);
+
+        // 2. While in flight, user moves selection to Process B
+        app.State.MoveSelection(1, 10, app.Sampler.Current);
+        Assert.Equal(2202, app.State.GetSelectedProcess()?.Pid);
+
+        // 3. Release Process A's completion and drain on UI loop
+        release.TrySetResult();
+        for (int i = 0; i < 40 && app.State.IsCommandRunning; i++)
+        {
+            await Task.Delay(15, ct);
+            app.DrainBackgroundCompletionsForTest();
+        }
+
+        // Must NEVER attribute Process A's payload to Process B or open details for Process B
+        Assert.False(app.State.IsCommandRunning);
+        Assert.Null(app.State.InspectedProcess);
+        Assert.False(app.State.DetailsOpen);
+        Assert.Equal(2202, app.State.GetSelectedProcess()?.Pid);
+        Assert.Contains("selection changed", app.State.StatusBanner, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public async Task Qc01_ProcInspect_ExplicitPidReuse_CreationTimeMismatch_DiscardsPayload()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        long originalTicks = 638700000000005001L;
+        long reusedTicks = 638700000000099999L;
+        var proc = MakeProc(5001, 1, "worker_orig", 30.0, 90, 45, originalTicks);
+        var src = new ControlledMonitorTelemetrySource { Processes = [proc] };
+        var app = new SystemMonitorApp(CreateDispatcher(), new TestTerminalBackend(), src, 5000, 5000, 5000);
+        await app.Sampler.ExecuteFastSampleForTestAsync(ct);
+        app.State.ApplySnapshot(app.Sampler.Current, 10);
+
+        app.DispatchOverrideForTest = (req, _) =>
+        {
+            var reusedDetail = new SafeProcessInspectResult(
+                5001, 1, "reused_other", new DateTimeOffset(reusedTicks, TimeSpan.Zero), @"C:\fixture\reused.exe",
+                50 * 1024 * 1024, 25 * 1024 * 1024, 10.0, 2, false, "init", 0, "OK", "safe");
+            return Task.FromResult(new DispatchOutcome(0, MakeOkEnvelope("proc.inspect", MakeInspectObs(reusedDetail))));
+        };
+
+        await app.ExecuteNativeCommandAsync("proc inspect --pid 5001", app.Sampler.Current, ct);
+        Assert.Null(app.State.InspectedProcess);
+        Assert.False(app.State.DetailsOpen);
+        Assert.Contains("PID_REUSED", app.State.StatusBanner, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public async Task Qc02_ConfirmedTermination_RunsOffUiLoop_KeepsNavigationResponsive_AndCompletesCleanly()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var p1 = MakeProc(6101, 1, "target_proc", 40.0, 100, 50, 638700000000006101L);
+        var p2 = MakeProc(6202, 1, "second_proc", 10.0, 50, 25, 638700000000006202L);
+        var src = new ControlledMonitorTelemetrySource { Processes = [p1, p2] };
+        var backend = new TestTerminalBackend();
+        var app = new SystemMonitorApp(CreateDispatcher(), backend, src, 5000, 5000, 5000);
+        await app.Sampler.ExecuteFastSampleForTestAsync(ct);
+        app.State.ApplySnapshot(app.Sampler.Current, 10);
+
+        var previewEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releasePreview = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        int confirmedCalls = 0;
+
+        app.DispatchOverrideForTest = async (req, token) =>
+        {
+            if (!req.Confirmed)
+            {
+                previewEntered.TrySetResult();
+                await releasePreview.Task.WaitAsync(token);
+                var previewRes = MakeMutationResult("proc.stop", NativeMutationStatus.PreviewOnly, false, p1, "apr-qc02-1", "tok-qc02-1");
+                return new DispatchOutcome(0, MakeOkEnvelope("proc.stop", previewRes));
+            }
+
+            Interlocked.Increment(ref confirmedCalls);
+            var execRes = MakeMutationResult("proc.stop", NativeMutationStatus.Executed, true, p1, "apr-qc02-1", "tok-qc02-1");
+            return new DispatchOutcome(0, MakeOkEnvelope("proc.stop", execRes));
+        };
+
+        Assert.True(app.State.BeginTerminateConfirmation(app.Sampler.Current, force: false));
+
+        // Confirm with 'y' using runCommandInBackground: true (same path as interactive RunAsync loop)
+        var sw = Stopwatch.StartNew();
+        await app.HandleKeyAsync(new ConsoleKeyInfo('y', ConsoleKey.Y, false, false, false), ct, runCommandInBackground: true);
+        sw.Stop();
+
+        Assert.True(sw.ElapsedMilliseconds < 150, $"Confirmed termination blocked UI loop for {sw.ElapsedMilliseconds} ms");
+        Assert.Equal(MonitorInputMode.Normal, app.State.InputMode);
+        Assert.True(app.State.IsCommandRunning);
+        await previewEntered.Task.WaitAsync(TimeSpan.FromSeconds(3), ct);
+
+        // Navigation and frame rendering MUST remain responsive while termination is in flight
+        await app.HandleKeyAsync(new ConsoleKeyInfo('\0', ConsoleKey.DownArrow, false, false, false), ct, runCommandInBackground: true);
+        Assert.Equal(6202, app.State.GetSelectedProcess()?.Pid);
+        double frameMs = app.RenderSingleFrame(app.Sampler.Current);
+        Assert.True(frameMs >= 0);
+
+        // Release preview -> confirmed dispatch runs and completes cleanly
+        releasePreview.TrySetResult();
+        for (int i = 0; i < 40 && app.State.IsCommandRunning; i++)
+        {
+            await Task.Delay(15, ct);
+            app.DrainBackgroundCompletionsForTest();
+        }
+
+        Assert.False(app.State.IsCommandRunning);
+        Assert.Equal(1, confirmedCalls);
+        Assert.Contains("succeeded", app.State.StatusBanner, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public async Task Qc02_ConfirmedTermination_CancelAfterConfirmedDispatch_ReportsOutcomeUnknown_ZeroRetries()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var p1 = MakeProc(7101, 1, "slow_term", 35.0, 100, 50, 638700000000007101L);
+        var src = new ControlledMonitorTelemetrySource { Processes = [p1] };
+        var app = new SystemMonitorApp(CreateDispatcher(), new TestTerminalBackend(), src, 5000, 5000, 5000);
+        await app.Sampler.ExecuteFastSampleForTestAsync(ct);
+        app.State.ApplySnapshot(app.Sampler.Current, 10);
+
+        var confirmedEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        int confirmedCalls = 0;
+
+        app.DispatchOverrideForTest = async (req, token) =>
+        {
+            if (!req.Confirmed)
+            {
+                var previewRes = MakeMutationResult("proc.stop", NativeMutationStatus.PreviewOnly, false, p1, "apr-qc02-2", "tok-qc02-2");
+                return new DispatchOutcome(0, MakeOkEnvelope("proc.stop", previewRes));
+            }
+
+            Interlocked.Increment(ref confirmedCalls);
+            confirmedEntered.TrySetResult();
+            await Task.Delay(TimeSpan.FromSeconds(10), token);
+            return new DispatchOutcome(0, MakeOkEnvelope("proc.stop", null));
+        };
+
+        Assert.True(app.State.BeginTerminateConfirmation(app.Sampler.Current, force: false));
+        await app.HandleKeyAsync(new ConsoleKeyInfo('y', ConsoleKey.Y, false, false, false), ct, runCommandInBackground: true);
+        await confirmedEntered.Task.WaitAsync(TimeSpan.FromSeconds(3), ct);
+
+        // User cancels via Ctrl+C AFTER confirmed dispatch has started
+        await app.HandleKeyAsync(new ConsoleKeyInfo('\u0003', ConsoleKey.C, false, false, true), ct, runCommandInBackground: true);
+        for (int i = 0; i < 40; i++)
+        {
+            await Task.Delay(15, ct);
+            app.DrainBackgroundCompletionsForTest();
+            if (app.State.StatusBanner.Contains("OUTCOME_UNKNOWN", StringComparison.OrdinalIgnoreCase))
+                break;
+        }
+
+        Assert.Equal(1, confirmedCalls);
+        Assert.Contains("OUTCOME_UNKNOWN", app.State.StatusBanner, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("zero automatic retries", app.State.StatusBanner, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal(BackgroundMutationLifecycleState.OutcomeUnknown, app.MutationLifecycleState);
+        Assert.False(app.IsMutationOperationActive);
+    }
+
+    [Fact]
+    public async Task Qc01_ProcInspect_MissingCreationIdentity_DiscardedWithoutAttribution()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var proc = MakeProc(5099, 1, "unverified_proc", 12.0, 40, 20, 638700000000005099L);
+        var src = new ControlledMonitorTelemetrySource { Processes = [proc] };
+        var app = new SystemMonitorApp(CreateDispatcher(), new TestTerminalBackend(), src, 5000, 5000, 5000);
+        await app.Sampler.ExecuteFastSampleForTestAsync(ct);
+        app.State.ApplySnapshot(app.Sampler.Current, 10);
+
+        app.DispatchOverrideForTest = (req, _) =>
+        {
+            var noStartDetail = new SafeProcessInspectResult(
+                5099, 1, "unverified_proc", null, @"C:\fixture\unverified.exe",
+                40 * 1024 * 1024, 20 * 1024 * 1024, 5.0, 2, false, "init", 0, "ACCESS_DENIED", "safe");
+            return Task.FromResult(new DispatchOutcome(0, MakeOkEnvelope("proc.inspect", MakeInspectObs(noStartDetail))));
+        };
+
+        await app.ExecuteNativeCommandAsync("proc inspect --pid 5099", app.Sampler.Current, ct);
+        Assert.Null(app.State.InspectedProcess);
+        Assert.False(app.State.DetailsOpen);
+        Assert.Contains("UNVERIFIED_CREATION_IDENTITY", app.State.StatusBanner, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public async Task Qc02_BackgroundMutationLifecycle_BlocksConcurrentSecondMutation_UntilWorkerSettles()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var p1 = MakeProc(8101, 1, "first_mut", 30.0, 90, 45, 638700000000008101L);
+        var p2 = MakeProc(8202, 1, "second_mut", 20.0, 60, 30, 638700000000008202L);
+        var src = new ControlledMonitorTelemetrySource { Processes = [p1, p2] };
+        var app = new SystemMonitorApp(CreateDispatcher(), new TestTerminalBackend(), src, 5000, 5000, 5000);
+        await app.Sampler.ExecuteFastSampleForTestAsync(ct);
+        app.State.ApplySnapshot(app.Sampler.Current, 10);
+
+        var confirmedEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseConfirmed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        int confirmedCalls = 0;
+
+        app.DispatchOverrideForTest = async (req, token) =>
+        {
+            if (!req.Confirmed)
+            {
+                var previewRes = MakeMutationResult("proc.stop", NativeMutationStatus.PreviewOnly, false, p1, "apr-slot-1", "tok-slot-1");
+                return new DispatchOutcome(0, MakeOkEnvelope("proc.stop", previewRes));
+            }
+            Interlocked.Increment(ref confirmedCalls);
+            confirmedEntered.TrySetResult();
+            await releaseConfirmed.Task.WaitAsync(CancellationToken.None); // simulate non-cancellable kernel call still active
+            var execRes = MakeMutationResult("proc.stop", NativeMutationStatus.Executed, true, p1, "apr-slot-1", "tok-slot-1");
+            return new DispatchOutcome(0, MakeOkEnvelope("proc.stop", execRes));
+        };
+
+        Assert.True(app.State.BeginTerminateConfirmation(app.Sampler.Current, force: false));
+        await app.HandleKeyAsync(new ConsoleKeyInfo('y', ConsoleKey.Y, false, false, false), ct, runCommandInBackground: true);
+        await confirmedEntered.Task.WaitAsync(TimeSpan.FromSeconds(3), ct);
+        Assert.True(app.IsMutationOperationActive);
+
+        // Request cancellation while worker is still active — slot MUST remain locked until worker exits
+        await app.HandleKeyAsync(new ConsoleKeyInfo('\u0003', ConsoleKey.C, false, false, true), ct, runCommandInBackground: true);
+        Assert.True(app.IsMutationOperationActive);
+        Assert.Equal(BackgroundMutationLifecycleState.CancellationRequested, app.MutationLifecycleState);
+
+        // Attempt a second mutation on p2 while first mutation still owns the slot
+        app.State.MoveSelection(1, 10, app.Sampler.Current);
+        Assert.True(app.State.BeginTerminateConfirmation(app.Sampler.Current, force: false));
+        await app.HandleKeyAsync(new ConsoleKeyInfo('y', ConsoleKey.Y, false, false, false), ct, runCommandInBackground: true);
+        Assert.Contains("Mutation slot busy", app.State.StatusBanner, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal(1, confirmedCalls);
+
+        // Release first worker -> slot releases cleanly and lifecycle reaches ProcessExitVerified
+        releaseConfirmed.TrySetResult();
+        for (int i = 0; i < 40 && app.IsMutationOperationActive; i++)
+        {
+            await Task.Delay(15, ct);
+            app.DrainBackgroundCompletionsForTest();
+        }
+        app.DrainBackgroundCompletionsForTest();
+        Assert.False(app.IsMutationOperationActive);
+        Assert.Equal(BackgroundMutationLifecycleState.ProcessExitVerified, app.MutationLifecycleState);
+        Assert.Equal(1, confirmedCalls);
+    }
+
+    [Fact]
+    public async Task Qc02_BackgroundMutationLifecycle_CancelBeforeDispatch_AndProviderException_ZeroMutations()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var p1 = MakeProc(9101, 1, "cancel_preview", 25.0, 80, 40, 638700000000009101L);
+        var src = new ControlledMonitorTelemetrySource { Processes = [p1] };
+        var app = new SystemMonitorApp(CreateDispatcher(), new TestTerminalBackend(), src, 5000, 5000, 5000);
+        await app.Sampler.ExecuteFastSampleForTestAsync(ct);
+        app.State.ApplySnapshot(app.Sampler.Current, 10);
+
+        var previewEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        int confirmedCalls = 0;
+
+        app.DispatchOverrideForTest = async (req, token) =>
+        {
+            if (!req.Confirmed)
+            {
+                previewEntered.TrySetResult();
+                await Task.Delay(TimeSpan.FromSeconds(10), token);
+            }
+            Interlocked.Increment(ref confirmedCalls);
+            return new DispatchOutcome(0, MakeOkEnvelope("proc.stop", null));
+        };
+
+        Assert.True(app.State.BeginTerminateConfirmation(app.Sampler.Current, force: false));
+        await app.HandleKeyAsync(new ConsoleKeyInfo('y', ConsoleKey.Y, false, false, false), ct, runCommandInBackground: true);
+        await previewEntered.Task.WaitAsync(TimeSpan.FromSeconds(3), ct);
+
+        await app.HandleKeyAsync(new ConsoleKeyInfo('\u0003', ConsoleKey.C, false, false, true), ct, runCommandInBackground: true);
+        for (int i = 0; i < 40 && (app.IsMutationOperationActive || app.State.IsCommandRunning); i++)
+        {
+            await Task.Delay(15, ct);
+            app.DrainBackgroundCompletionsForTest();
+        }
+        Assert.Equal(0, confirmedCalls);
+        Assert.Equal(BackgroundMutationLifecycleState.DispatchNotAttempted, app.MutationLifecycleState);
+        Assert.Contains("zero mutations executed", app.State.StatusBanner, StringComparison.OrdinalIgnoreCase);
+
+        // Now verify provider exception during preview releases slot cleanly
+        app.DispatchOverrideForTest = (_, _) => throw new InvalidOperationException("simulated_provider_fault");
+        Assert.True(app.State.BeginTerminateConfirmation(app.Sampler.Current, force: false));
+        await app.HandleKeyAsync(new ConsoleKeyInfo('y', ConsoleKey.Y, false, false, false), ct, runCommandInBackground: true);
+        for (int i = 0; i < 40 && (app.IsMutationOperationActive || app.State.IsCommandRunning); i++)
+        {
+            await Task.Delay(15, ct);
+            app.DrainBackgroundCompletionsForTest();
+        }
+        Assert.False(app.IsMutationOperationActive);
+        Assert.Equal(0, confirmedCalls);
+        Assert.Equal(BackgroundMutationLifecycleState.OperationTerminated, app.MutationLifecycleState);
+        Assert.Contains("simulated_provider_fault", app.State.StatusBanner, StringComparison.OrdinalIgnoreCase);
     }
 }

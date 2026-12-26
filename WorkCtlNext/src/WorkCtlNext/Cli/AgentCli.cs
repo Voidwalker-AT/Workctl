@@ -85,7 +85,7 @@ public sealed class AgentCli
             }
         }
 
-        string capabilityId = lowerCmd switch
+        string capabilityId = TryResolveSystemControlCapabilityId(lowerCmd) ?? (lowerCmd switch
         {
             "capabilities" => "workctl.capabilities",
             "context" => "workctl.context",
@@ -110,53 +110,6 @@ public sealed class AgentCli
             "workspace-context" or "ws-context" => "workspace.context",
             "complete" => "workctl.complete",
             "knowledge" => "workctl.knowledge",
-            "sys summary" => "sys.summary",
-            "sys health" => "sys.health",
-            "sys hardware" => "sys.hardware",
-            "sys security" => "sys.security",
-            "proc list" => "proc.list",
-            "proc inspect" => "proc.inspect",
-            "proc tree" => "proc.tree",
-            "proc top" => "proc.top",
-            "proc stop" => "proc.stop",
-            "proc kill" => "proc.kill",
-            "proc priority" => "proc.priority",
-            "port list" => "port.list",
-            "port who" => "port.who",
-            "port free" => "port.free",
-            "disk list" => "disk.list",
-            "disk usage" => "disk.usage",
-            "gpu status" => "gpu.status",
-            "gpu procs" => "gpu.procs",
-            "gpu deep" => "gpu.deep",
-            "thermal status" => "thermal.status",
-            "power status" => "power.status",
-            "power plans" => "power.plans",
-            "power battery" => "power.battery",
-            "svc list" => "svc.list",
-            "svc inspect" => "svc.inspect",
-            "svc dependencies" => "svc.dependencies",
-            "svc start" => "svc.start",
-            "svc stop" => "svc.stop",
-            "svc restart" => "svc.restart",
-            "elevate status" => "elevate.status",
-            "elevate doctor" => "elevate.doctor",
-            "elevate sudo" => "sudo.status",
-            "elevate sudo-doctor" => "sudo.doctor",
-            "power inspect" => "power.inspect",
-            "power capabilities" => "power.capabilities",
-            "power mode" => "power.mode",
-            "power mode list" => "power.mode.list",
-            "power mode inspect" => "power.mode.inspect",
-            "power mode preview" => "power.mode.preview",
-            "power mode qualify" => "power.mode.qualify",
-            "gpu capabilities" => "gpu.capabilities",
-            "hardware fan" => "fan.status",
-            "hardware capabilities" => "hardware.capabilities",
-            "hardware providers" => "hardware.providers",
-            "hardware doctor" => "hardware.doctor",
-            "net interfaces" => "net.interfaces",
-            "net connections" => "net.connections",
             "rm" or "delete" or "del" => "fs.delete",
             "mv" or "move" => "fs.move",
             "cp" or "copy" => "fs.copy",
@@ -165,7 +118,7 @@ public sealed class AgentCli
             "kill" or "terminate" or "end-task" => "tasks.terminate",
             "pwsh" or "pwsh.exe" or "ps1" or "psh" or "powershell" or "powershell.exe" or "cmd" or "cmd.exe" or "fg" or "run" => "shell.exec",
             _ => string.Empty
-        };
+        });
 
         if (string.IsNullOrEmpty(capabilityId))
         {
@@ -559,6 +512,62 @@ public sealed class AgentCli
         parsed = new ParsedFlags(projectId, category, tag, query, targetPath, workingDir, detailed, compact, pretty, verbose, includeEnvStatus, includeProjects, limit, pid, cursorPosition, shellName, port, protocol, stateFilter, intervalMs, explicitJson, confirmed, dryRun, force, expectedCreationTicks, priorityLevel, addressFamily, localAddress, approvalId, approvalToken, expectedCurrentPriority, qualifyDisposableService, powerScope, rehearsal, silentYesFlag, admitLiveAcQualification);
         return true;
     }
+
+    /// <summary>
+    /// Canonical single source of truth mapping system-control CLI verbs to capability IDs.
+    /// Shared by AgentCli and MonitorCommandParser to prevent command-grammar divergence.
+    /// </summary>
+    internal static string? TryResolveSystemControlCapabilityId(string lowerCmd) => lowerCmd switch
+    {
+        "sys summary" => "sys.summary",
+        "sys health" => "sys.health",
+        "sys hardware" => "sys.hardware",
+        "sys security" => "sys.security",
+        "proc list" => "proc.list",
+        "proc inspect" => "proc.inspect",
+        "proc tree" => "proc.tree",
+        "proc top" => "proc.top",
+        "proc stop" => "proc.stop",
+        "proc kill" => "proc.kill",
+        "proc priority" => "proc.priority",
+        "port list" => "port.list",
+        "port who" => "port.who",
+        "port free" => "port.free",
+        "disk list" => "disk.list",
+        "disk usage" => "disk.usage",
+        "gpu status" => "gpu.status",
+        "gpu procs" => "gpu.procs",
+        "gpu deep" => "gpu.deep",
+        "thermal status" => "thermal.status",
+        "power status" => "power.status",
+        "power plans" => "power.plans",
+        "power battery" => "power.battery",
+        "svc list" => "svc.list",
+        "svc inspect" => "svc.inspect",
+        "svc dependencies" => "svc.dependencies",
+        "svc start" => "svc.start",
+        "svc stop" => "svc.stop",
+        "svc restart" => "svc.restart",
+        "elevate status" => "elevate.status",
+        "elevate doctor" => "elevate.doctor",
+        "elevate sudo" => "sudo.status",
+        "elevate sudo-doctor" => "sudo.doctor",
+        "power inspect" => "power.inspect",
+        "power capabilities" => "power.capabilities",
+        "power mode" => "power.mode",
+        "power mode list" => "power.mode.list",
+        "power mode inspect" => "power.mode.inspect",
+        "power mode preview" => "power.mode.preview",
+        "power mode qualify" => "power.mode.qualify",
+        "gpu capabilities" => "gpu.capabilities",
+        "hardware fan" => "fan.status",
+        "hardware capabilities" => "hardware.capabilities",
+        "hardware providers" => "hardware.providers",
+        "hardware doctor" => "hardware.doctor",
+        "net interfaces" => "net.interfaces",
+        "net connections" => "net.connections",
+        _ => null
+    };
 
     private static bool ValidateSystemControlFlags(string capabilityId, string[] rest, out string? error)
     {

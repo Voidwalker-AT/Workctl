@@ -39,6 +39,25 @@ public sealed record MonitorParsedCommand(
 /// </summary>
 public static class MonitorCommandParser
 {
+    private static readonly HashSet<string> MonitorSupportedCapabilities = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "proc.inspect",
+        "proc.tree",
+        "proc.list",
+        "proc.top",
+        "proc.stop",
+        "proc.kill",
+        "port.list",
+        "port.who",
+        "sys.health",
+        "sys.summary",
+        "gpu.status",
+        "fan.status",
+        "power.mode",
+        "svc.list",
+        "disk.list"
+    };
+
     public static MonitorParsedCommand Parse(string rawCommand)
     {
         string normalized = (rawCommand ?? string.Empty).Trim();
@@ -66,25 +85,11 @@ public static class MonitorCommandParser
             ? $"{tokens[0].ToLowerInvariant()} {tokens[1].ToLowerInvariant()}"
             : tokens[0].ToLowerInvariant();
 
-        string? capId = twoWord switch
-        {
-            "proc inspect" => "proc.inspect",
-            "proc tree" => "proc.tree",
-            "proc list" => "proc.list",
-            "proc top" => "proc.top",
-            "proc stop" => "proc.stop",
-            "proc kill" => "proc.kill",
-            "port list" => "port.list",
-            "port who" or "port inspect" => "port.who",
-            "sys health" => "sys.health",
-            "sys summary" => "sys.summary",
-            "gpu status" => "gpu.status",
-            "hardware fan" => "fan.status",
-            "power mode" => "power.mode",
-            "svc list" => "svc.list",
-            "disk list" => "disk.list",
-            _ => null
-        };
+        // Shared single source of truth with AgentCli (no divergent monitor-only aliases)
+        string? resolvedCapId = WorkCtlNext.Cli.AgentCli.TryResolveSystemControlCapabilityId(twoWord);
+        string? capId = resolvedCapId is not null && MonitorSupportedCapabilities.Contains(resolvedCapId)
+            ? resolvedCapId
+            : null;
 
         if (capId is null)
             return new(MonitorCommandParseStatus.UnknownCommand, normalized, ErrorMessage: $"Unknown monitor command '{normalized}'.");

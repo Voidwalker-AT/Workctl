@@ -18,6 +18,7 @@ public sealed class SgrMouseInputParser
 {
     private readonly StringBuilder _buf = new(24);
     private bool _active;
+    private int _idleTicks;
 
     public bool IsPending => _active;
 
@@ -29,6 +30,7 @@ public sealed class SgrMouseInputParser
     /// </summary>
     public (bool Consumed, SgrMouseEvent? Event, IReadOnlyList<ConsoleKeyInfo> ReplayKeys) Feed(ConsoleKeyInfo key)
     {
+        _idleTicks = 0;
         if (!_active)
         {
             if (key.Key == ConsoleKey.Escape || key.KeyChar == '\u001b')
@@ -96,11 +98,42 @@ public sealed class SgrMouseInputParser
         if (_active && _buf.Length == 1)
         {
             _active = false;
+            _idleTicks = 0;
             _buf.Clear();
             escapeKey = new ConsoleKeyInfo('\u001b', ConsoleKey.Escape, false, false, false);
             return true;
         }
         escapeKey = default;
+        return false;
+    }
+
+    /// <summary>
+    /// Aborts and replays a truncated multi-byte escape prefix (e.g. partial CSI) after 2 idle ticks
+    /// so the parser never wedges indefinitely awaiting bytes that will never arrive.
+    /// </summary>
+    public bool TryFlushStaleSequence(out IReadOnlyList<ConsoleKeyInfo> replayKeys)
+    {
+        if (_active && _buf.Length >= 2)
+        {
+            _idleTicks++;
+            if (_idleTicks >= 2)
+            {
+                var replay = new List<ConsoleKeyInfo>(_buf.Length);
+                for (int i = 0; i < _buf.Length; i++)
+                {
+                    char c = _buf[i];
+                    replay.Add(c == '\u001b'
+                        ? new ConsoleKeyInfo('\u001b', ConsoleKey.Escape, false, false, false)
+                        : new ConsoleKeyInfo(c, 0, false, false, false));
+                }
+                _active = false;
+                _idleTicks = 0;
+                _buf.Clear();
+                replayKeys = replay;
+                return true;
+            }
+        }
+        replayKeys = [];
         return false;
     }
 
@@ -121,11 +154,23 @@ public sealed class SgrMouseInputParser
     }
 }
 
+public enum BackgroundMutationLifecycleState
+{
+    Idle,
+    OperationStillActive,
+    CancellationRequested,
+    DispatchNotAttempted,
+    DispatchAttempted,
+    OutcomeUnknown,
+    OperationTerminated,
+    ProcessExitVerified
+}
+
 /// <summary>
 /// Integrated interactive system monitor targeting up to 60 FPS (16.67 ms frame budget)
 /// by decoupling line-differential VT rendering (DiffRenderer) and input handling from
 /// bounded background telemetry sampling (MonitorSamplingCoordinator).
-/// Remediates MON-01, MON-02, MON-04, MON-05, MON-06, MON-08, MON-09, MON-10, MON-11, MON-14.
+/// Remediates MON-01, MON-02, MON-04, MON-05, MON-06, MON-08, MON-09, MON-10, MON-11, MON-14, QC-01, QC-02.
 /// </summary>
 public sealed class SystemMonitorApp
 {
@@ -133,7 +178,15 @@ public sealed class SystemMonitorApp
     private const int MaxKeysPerFrameCoalesce = 16;
 
     private sealed record InspectionCompletion(ProcessIdentityKey Identity, long RequestGeneration, SafeProcessInspectResult? Detail);
-    private sealed record CommandCompletion(string RawCommand, MonitorParsedCommand Parsed, DispatchOutcome? Outcome, string? ErrorMessage, bool WasCancelled);
+    private sealed record CommandCompletion(
+        string RawCommand,
+        MonitorParsedCommand Parsed,
+        DispatchOutcome? Outcome,
+        string? ErrorMessage,
+        bool WasCancelled,
+        ProcessIdentityKey? TargetProcessIdentity = null,
+        long InspectRequestGeneration = 0,
+        string? PreformattedStatusMessage = null);
 
     private readonly CapabilityDispatcher _dispatcher;
     private readonly ITerminalBackend _backend;
@@ -165,6 +218,12 @@ public sealed class SystemMonitorApp
     private CancellationTokenSource? _commandCts;
     private Task? _activeCommandTask;
 
+    // Dedicated single-slot background mutation lifecycle ownership (QC-02)
+    private CancellationTokenSource? _mutationCts;
+    private Task? _activeMutationTask;
+    private int _mutationSlotActive;
+    private volatile BackgroundMutationLifecycleState _mutationLifecycleState = BackgroundMutationLifecycleState.Idle;
+
     // Last rendered frame with exact hit-region layout (MON-09)
     private MonitorRenderedFrame? _lastRenderedFrame;
 
@@ -173,6 +232,13 @@ public sealed class SystemMonitorApp
     public MonitorSamplingCoordinator Sampler => _sampler;
     public MonitorShutdownReport? LastShutdownReport => _sampler.LastShutdownReport;
     public MonitorRenderedFrame? LastRenderedFrame => _lastRenderedFrame;
+    public BackgroundMutationLifecycleState MutationLifecycleState => _mutationLifecycleState;
+    public bool IsMutationOperationActive => Volatile.Read(ref _mutationSlotActive) != 0;
+    internal Func<CapabilityInvocationRequest, CancellationToken, Task<DispatchOutcome>>? DispatchOverrideForTest { get; set; }
+    internal void DrainBackgroundCompletionsForTest() => DrainBackgroundCompletions();
+
+    private Task<DispatchOutcome> DispatchCapabilityAsync(CapabilityInvocationRequest request, CancellationToken ct)
+        => DispatchOverrideForTest is not null ? DispatchOverrideForTest(request, ct) : _dispatcher.DispatchAsync(request, ct);
 
     public SystemMonitorApp(
         CapabilityDispatcher dispatcher,
@@ -248,6 +314,14 @@ public sealed class SystemMonitorApp
                     await HandleNormalOrModeKeyAsync(loneEsc, cancellationToken, runCommandInBackground: true).ConfigureAwait(false);
                     keysProcessed++;
                 }
+                else if (!_backend.KeyAvailable && _mouseParser.TryFlushStaleSequence(out var staleKeys))
+                {
+                    foreach (var sk in staleKeys)
+                    {
+                        await HandleNormalOrModeKeyAsync(sk, cancellationToken, runCommandInBackground: true).ConfigureAwait(false);
+                        keysProcessed++;
+                    }
+                }
 
                 if (keysProcessed > 0 && !_exitRequested)
                 {
@@ -295,11 +369,13 @@ public sealed class SystemMonitorApp
         }
         finally
         {
-            // MON-06: Cancel & bound-wait background inspection and command tasks cleanly
+            // MON-06 / QC-02: Cancel & bound-wait background inspection, command, and mutation tasks cleanly
             CancelPendingInspection();
             CancelPendingCommand();
+            CancelPendingMutation();
             await BoundWaitTaskAsync(_activeInspectTask, 500).ConfigureAwait(false);
             await BoundWaitTaskAsync(_activeCommandTask, 500).ConfigureAwait(false);
+            await BoundWaitTaskAsync(_activeMutationTask, 500).ConfigureAwait(false);
 
             // MON-06: Unconditionally disable mouse tracking before TerminalSession restores alt-screen & cursor
             if (mouseEnabled)
@@ -391,7 +467,7 @@ public sealed class SystemMonitorApp
     public Task HandleKeyAsync(ConsoleKeyInfo key, CancellationToken ct) =>
         HandleKeyAsync(key, ct, runCommandInBackground: false);
 
-    private async Task HandleKeyAsync(ConsoleKeyInfo key, CancellationToken ct, bool runCommandInBackground)
+    internal async Task HandleKeyAsync(ConsoleKeyInfo key, CancellationToken ct, bool runCommandInBackground)
     {
         // MON-09: Stateful SGR mouse parser handles fragmented sequences across ticks
         var (consumed, mouseEvent, replayKeys) = _mouseParser.Feed(key);
@@ -419,6 +495,14 @@ public sealed class SystemMonitorApp
 
         if (key.Key == ConsoleKey.C && key.Modifiers.HasFlag(ConsoleModifiers.Control))
         {
+            // QC-02: Request cancellation on active mutation without prematurely releasing its slot or disposing CTS
+            if (Volatile.Read(ref _mutationSlotActive) != 0)
+            {
+                _mutationLifecycleState = BackgroundMutationLifecycleState.CancellationRequested;
+                CancelPendingMutation();
+                _state.SetStatusBanner("Cancellation requested for active termination; waiting for operation to settle (mutation slot remains locked).");
+                return;
+            }
             // MON-05: Cancel running background command first before exiting
             if (_state.IsCommandRunning)
             {
@@ -439,7 +523,7 @@ public sealed class SystemMonitorApp
         switch (_state.InputMode)
         {
             case MonitorInputMode.ConfirmTerminate:
-                await HandleConfirmTerminateKeyAsync(key, snap, ct).ConfigureAwait(false);
+                await HandleConfirmTerminateKeyAsync(key, snap, ct, runCommandInBackground).ConfigureAwait(false);
                 return;
             case MonitorInputMode.Search:
                 HandleSearchKey(key, snap, viewportRows);
@@ -740,7 +824,7 @@ public sealed class SystemMonitorApp
         }
     }
 
-    private async Task HandleConfirmTerminateKeyAsync(ConsoleKeyInfo key, MonitorSnapshot snap, CancellationToken ct)
+    private async Task HandleConfirmTerminateKeyAsync(ConsoleKeyInfo key, MonitorSnapshot snap, CancellationToken ct, bool runCommandInBackground)
     {
         if (key.KeyChar is not ('y' or 'Y'))
         {
@@ -764,55 +848,180 @@ public sealed class SystemMonitorApp
             return;
         }
 
+        if (runCommandInBackground)
+        {
+            StartConfirmedTerminationBackground(binding, force, ct);
+            return;
+        }
+
+        using var cmdCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        cmdCts.CancelAfter(_commandTimeoutMs);
+        string statusMessage = await ExecuteConfirmedTerminationCoreAsync(binding, force, cmdCts.Token).ConfigureAwait(false);
+        _state.SetCommandResult(statusMessage);
+    }
+
+    /// <summary>
+    /// Dispatches SC.3 confirmed termination (preview -> creation-time check -> approval token -> confirmed execution)
+    /// off the UI/render loop with strict single-slot ownership and lifecycle tracking (QC-02).
+    /// Zero automatic retries and zero automatic elevation.
+    /// </summary>
+    private void StartConfirmedTerminationBackground(ProcessActionBinding binding, bool force, CancellationToken ct)
+    {
         string capId = force ? "proc.kill" : "proc.stop";
-        DispatchOutcome previewOutcome = await _dispatcher.DispatchAsync(
-            new CapabilityInvocationRequest(
-                CapabilityId: capId,
-                Pid: binding.Pid,
-                Confirmed: false,
-                DryRun: false,
-                ExpectedCreationTimeUtcTicks: binding.CreationTimeUtcTicks,
-                Caller: CallerSurface.HumanTui),
-            ct).ConfigureAwait(false);
-
-        if (previewOutcome.ExitCode != 0 || previewOutcome.Envelope.Data is not ProcessMutationResult previewRes)
+        if (Interlocked.CompareExchange(ref _mutationSlotActive, 1, 0) != 0)
         {
-            _state.SetCommandResult($"Preview {capId} for PID {binding.Pid} blocked/failed (exit {previewOutcome.ExitCode}): {previewOutcome.Envelope.Error?.Message ?? "preview failed"}");
+            _state.SetStatusBanner($"Mutation slot busy (state={_mutationLifecycleState}): wait for the active/unresolved termination to finish; zero concurrent mutations permitted.");
             return;
         }
 
-        string? approvalId = previewRes.Authorization?.ApprovalId;
-        string? approvalToken = previewRes.Authorization?.ApprovalToken;
-        long? verifiedTicks = previewRes.Target?.CreationTimeUtcTicks ?? binding.CreationTimeUtcTicks;
-
-        if (binding.CreationTimeUtcTicks > 0 && previewRes.Target?.CreationTimeUtcTicks is long liveTicks && liveTicks != binding.CreationTimeUtcTicks)
+        if (_state.IsCommandRunning)
         {
-            _state.SetCommandResult($"Rejected (PID_REUSED): PID {binding.Pid} creation timestamp changed during preview.");
+            Interlocked.Exchange(ref _mutationSlotActive, 0);
+            _state.SetStatusBanner($"Command already running ('{_state.RunningCommandText}'). Press Ctrl+C to cancel it first.");
             return;
         }
 
-        if (string.IsNullOrWhiteSpace(approvalId) || string.IsNullOrWhiteSpace(approvalToken))
+        var mutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        mutCts.CancelAfter(_commandTimeoutMs);
+        CancellationToken mutToken = mutCts.Token;
+        _mutationCts = mutCts;
+        _mutationLifecycleState = BackgroundMutationLifecycleState.OperationStillActive;
+        string cmdLabel = $"{capId} --pid {binding.Pid}";
+        var syntheticParsed = new MonitorParsedCommand(
+            Status: MonitorCommandParseStatus.Ok,
+            CapabilityId: capId,
+            NormalizedText: cmdLabel,
+            ExplicitPid: binding.Pid,
+            ExplicitPort: null,
+            TargetResolution: MonitorTargetResolutionKind.ExplicitArgument,
+            ErrorMessage: null);
+        _state.SetCommandRunning(cmdLabel);
+        _dirty = true;
+
+        _activeMutationTask = Task.Run(async () =>
         {
-            _state.SetCommandResult($"Preview {capId} for PID {binding.Pid} did not issue an SC.3 approval token ({previewRes.Status}): {previewRes.Message}");
-            return;
+            try
+            {
+                string statusMessage = await ExecuteConfirmedTerminationCoreAsync(binding, force, mutToken).ConfigureAwait(false);
+                _commandCompletions.Enqueue(new CommandCompletion(
+                    cmdLabel,
+                    syntheticParsed,
+                    null,
+                    null,
+                    false,
+                    PreformattedStatusMessage: statusMessage));
+            }
+            catch (Exception ex)
+            {
+                _mutationLifecycleState = BackgroundMutationLifecycleState.OperationTerminated;
+                _commandCompletions.Enqueue(new CommandCompletion(
+                    cmdLabel,
+                    syntheticParsed,
+                    null,
+                    ex.Message,
+                    false,
+                    PreformattedStatusMessage: $"[{capId}] error for PID {binding.Pid}: {ex.Message}"));
+            }
+            finally
+            {
+                // Release mutation slot and dispose CTS ONLY after the worker finishes (never while active)
+                Interlocked.CompareExchange(ref _mutationCts, null, mutCts);
+                mutCts.Dispose();
+                Interlocked.Exchange(ref _mutationSlotActive, 0);
+                _dirty = true;
+            }
+        }, CancellationToken.None);
+    }
+
+    private async Task<string> ExecuteConfirmedTerminationCoreAsync(ProcessActionBinding binding, bool force, CancellationToken cmdToken)
+    {
+        string capId = force ? "proc.kill" : "proc.stop";
+        bool confirmedDispatchStarted = false;
+        try
+        {
+            DispatchOutcome previewOutcome = await DispatchCapabilityAsync(
+                new CapabilityInvocationRequest(
+                    CapabilityId: capId,
+                    Pid: binding.Pid,
+                    Confirmed: false,
+                    DryRun: false,
+                    ExpectedCreationTimeUtcTicks: binding.CreationTimeUtcTicks,
+                    Caller: CallerSurface.HumanTui),
+                cmdToken).ConfigureAwait(false);
+
+            if (previewOutcome.ExitCode != 0 || previewOutcome.Envelope.Data is not ProcessMutationResult previewRes)
+            {
+                _mutationLifecycleState = BackgroundMutationLifecycleState.DispatchNotAttempted;
+                return $"Preview {capId} for PID {binding.Pid} blocked/failed (exit {previewOutcome.ExitCode}): {previewOutcome.Envelope.Error?.Message ?? "preview failed"}";
+            }
+
+            string? approvalId = previewRes.Authorization?.ApprovalId;
+            string? approvalToken = previewRes.Authorization?.ApprovalToken;
+            long? livePreviewTicks = previewRes.Target?.CreationTimeUtcTicks;
+            if (binding.CreationTimeUtcTicks <= 0 || livePreviewTicks is not long liveTicks || liveTicks <= 0)
+            {
+                _mutationLifecycleState = BackgroundMutationLifecycleState.DispatchNotAttempted;
+                return $"Rejected (UNVERIFIED_CREATION_IDENTITY): PID {binding.Pid} creation timestamp unavailable during preview; zero mutations executed.";
+            }
+
+            if (liveTicks != binding.CreationTimeUtcTicks)
+            {
+                _mutationLifecycleState = BackgroundMutationLifecycleState.DispatchNotAttempted;
+                return $"Rejected (PID_REUSED): PID {binding.Pid} creation timestamp changed during preview.";
+            }
+
+            if (string.IsNullOrWhiteSpace(approvalId) || string.IsNullOrWhiteSpace(approvalToken))
+            {
+                _mutationLifecycleState = BackgroundMutationLifecycleState.DispatchNotAttempted;
+                return $"Preview {capId} for PID {binding.Pid} did not issue an SC.3 approval token ({previewRes.Status}): {previewRes.Message}";
+            }
+
+            confirmedDispatchStarted = true;
+            _mutationLifecycleState = BackgroundMutationLifecycleState.DispatchAttempted;
+            DispatchOutcome outcome = await DispatchCapabilityAsync(
+                new CapabilityInvocationRequest(
+                    CapabilityId: capId,
+                    Pid: binding.Pid,
+                    Confirmed: true,
+                    DryRun: false,
+                    ExpectedCreationTimeUtcTicks: liveTicks,
+                    ApprovalId: approvalId,
+                    ApprovalToken: approvalToken,
+                    Caller: CallerSurface.HumanTui),
+                cmdToken).ConfigureAwait(false);
+
+            if (outcome.ExitCode == 0)
+            {
+                bool exitVerified = outcome.Envelope.Data is ProcessMutationResult mr && mr.ExitConfirmed == true;
+                _mutationLifecycleState = exitVerified
+                    ? BackgroundMutationLifecycleState.ProcessExitVerified
+                    : BackgroundMutationLifecycleState.OperationTerminated;
+                return $"Dispatched {capId} for PID {binding.Pid} ({binding.ExpectedName}) -- succeeded (exit 0{(exitVerified ? ", exit verified" : string.Empty)}).";
+            }
+
+            _mutationLifecycleState = BackgroundMutationLifecycleState.OperationTerminated;
+            return $"Dispatched {capId} for PID {binding.Pid} -- blocked/failed (exit {outcome.ExitCode}): {outcome.Envelope.Error?.Message ?? (outcome.Envelope.Ok ? "ok" : "error")}";
         }
-
-        DispatchOutcome outcome = await _dispatcher.DispatchAsync(
-            new CapabilityInvocationRequest(
-                CapabilityId: capId,
-                Pid: binding.Pid,
-                Confirmed: true,
-                DryRun: false,
-                ExpectedCreationTimeUtcTicks: verifiedTicks,
-                ApprovalId: approvalId,
-                ApprovalToken: approvalToken,
-                Caller: CallerSurface.HumanTui),
-            ct).ConfigureAwait(false);
-
-        if (outcome.ExitCode == 0)
-            _state.SetCommandResult($"Dispatched {capId} for PID {binding.Pid} ({binding.ExpectedName}) -- succeeded (exit 0).");
-        else
-            _state.SetCommandResult($"Dispatched {capId} for PID {binding.Pid} -- blocked/failed (exit {outcome.ExitCode}): {outcome.Envelope.Error?.Message ?? (outcome.Envelope.Ok ? "ok" : "error")}");
+        catch (OperationCanceledException)
+        {
+            if (confirmedDispatchStarted)
+            {
+                _mutationLifecycleState = BackgroundMutationLifecycleState.OutcomeUnknown;
+                return $"[{capId}] OUTCOME_UNKNOWN: confirmed termination for PID {binding.Pid} ({binding.ExpectedName}) was cancelled or timed out after dispatch started; inspect process state before retrying (zero automatic retries).";
+            }
+            _mutationLifecycleState = BackgroundMutationLifecycleState.DispatchNotAttempted;
+            return $"[{capId}] cancelled before confirmed dispatch for PID {binding.Pid} ({binding.ExpectedName}); zero mutations executed.";
+        }
+        catch (Exception ex)
+        {
+            if (confirmedDispatchStarted)
+            {
+                _mutationLifecycleState = BackgroundMutationLifecycleState.OutcomeUnknown;
+                return $"[{capId}] OUTCOME_UNKNOWN: provider/transport error after confirmed dispatch for PID {binding.Pid} ({binding.ExpectedName}): {ex.Message}; inspect process state before retrying (zero automatic retries).";
+            }
+            _mutationLifecycleState = BackgroundMutationLifecycleState.OperationTerminated;
+            return $"[{capId}] error before confirmed dispatch for PID {binding.Pid}: {ex.Message}";
+        }
     }
 
     /// <summary>
@@ -820,7 +1029,7 @@ public sealed class SystemMonitorApp
     /// </summary>
     public void StartNativeCommandBackground(string rawCommand, MonitorSnapshot snap, CancellationToken ct)
     {
-        if (TryHandleSynchronousCommandPreflight(rawCommand, snap, out MonitorParsedCommand parsed, out int? resolvedPid, out int? resolvedPort))
+        if (TryHandleSynchronousCommandPreflight(rawCommand, snap, out MonitorParsedCommand parsed, out int? resolvedPid, out int? resolvedPort, out ProcessIdentityKey? resolvedInspectIdentity))
             return;
 
         if (_state.IsCommandRunning)
@@ -830,8 +1039,10 @@ public sealed class SystemMonitorApp
         }
 
         CancelPendingCommand();
+        long inspectGen = parsed.CapabilityId == "proc.inspect" ? Interlocked.Increment(ref _inspectRequestGen) : 0;
         var cmdCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         cmdCts.CancelAfter(_commandTimeoutMs);
+        CancellationToken cmdToken = cmdCts.Token;
         _commandCts = cmdCts;
         _state.SetCommandRunning(parsed.NormalizedText);
         _dirty = true;
@@ -840,14 +1051,14 @@ public sealed class SystemMonitorApp
         {
             try
             {
-                DispatchOutcome outcome = await _dispatcher.DispatchAsync(
+                DispatchOutcome outcome = await DispatchCapabilityAsync(
                     new CapabilityInvocationRequest(
                         CapabilityId: parsed.CapabilityId!,
                         Pid: resolvedPid,
                         Port: resolvedPort,
                         Caller: CallerSurface.HumanTui),
-                    cmdCts.Token).ConfigureAwait(false);
-                _commandCompletions.Enqueue(new CommandCompletion(rawCommand, parsed, outcome, null, false));
+                    cmdToken).ConfigureAwait(false);
+                _commandCompletions.Enqueue(new CommandCompletion(rawCommand, parsed, outcome, null, false, resolvedInspectIdentity, inspectGen));
             }
             catch (OperationCanceledException)
             {
@@ -857,14 +1068,18 @@ public sealed class SystemMonitorApp
                     parsed,
                     null,
                     timedOut ? $"Command '{parsed.NormalizedText}' timed out or was cancelled." : "Command cancelled.",
-                    true));
+                    true,
+                    resolvedInspectIdentity,
+                    inspectGen));
             }
             catch (Exception ex)
             {
-                _commandCompletions.Enqueue(new CommandCompletion(rawCommand, parsed, null, ex.Message, false));
+                _commandCompletions.Enqueue(new CommandCompletion(rawCommand, parsed, null, ex.Message, false, resolvedInspectIdentity, inspectGen));
             }
             finally
             {
+                Interlocked.CompareExchange(ref _commandCts, null, cmdCts);
+                cmdCts.Dispose();
                 _dirty = true;
             }
         }, CancellationToken.None);
@@ -872,30 +1087,31 @@ public sealed class SystemMonitorApp
 
     public async Task ExecuteNativeCommandAsync(string rawCommand, MonitorSnapshot snap, CancellationToken ct)
     {
-        if (TryHandleSynchronousCommandPreflight(rawCommand, snap, out MonitorParsedCommand parsed, out int? resolvedPid, out int? resolvedPort))
+        if (TryHandleSynchronousCommandPreflight(rawCommand, snap, out MonitorParsedCommand parsed, out int? resolvedPid, out int? resolvedPort, out ProcessIdentityKey? resolvedInspectIdentity))
             return;
 
+        long inspectGen = parsed.CapabilityId == "proc.inspect" ? Interlocked.Increment(ref _inspectRequestGen) : 0;
         using var cmdCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         cmdCts.CancelAfter(_commandTimeoutMs);
 
         try
         {
-            DispatchOutcome outcome = await _dispatcher.DispatchAsync(
+            DispatchOutcome outcome = await DispatchCapabilityAsync(
                 new CapabilityInvocationRequest(
                     CapabilityId: parsed.CapabilityId!,
                     Pid: resolvedPid,
                     Port: resolvedPort,
                     Caller: CallerSurface.HumanTui),
                 cmdCts.Token).ConfigureAwait(false);
-            ApplyCommandCompletion(new CommandCompletion(rawCommand, parsed, outcome, null, false), snap);
+            ApplyCommandCompletion(new CommandCompletion(rawCommand, parsed, outcome, null, false, resolvedInspectIdentity, inspectGen), snap);
         }
         catch (OperationCanceledException)
         {
-            ApplyCommandCompletion(new CommandCompletion(rawCommand, parsed, null, $"Command '{parsed.NormalizedText}' timed out or was cancelled.", true), snap);
+            ApplyCommandCompletion(new CommandCompletion(rawCommand, parsed, null, $"Command '{parsed.NormalizedText}' timed out or was cancelled.", true, resolvedInspectIdentity, inspectGen), snap);
         }
         catch (Exception ex)
         {
-            ApplyCommandCompletion(new CommandCompletion(rawCommand, parsed, null, ex.Message, false), snap);
+            ApplyCommandCompletion(new CommandCompletion(rawCommand, parsed, null, ex.Message, false, resolvedInspectIdentity, inspectGen), snap);
         }
     }
 
@@ -904,10 +1120,12 @@ public sealed class SystemMonitorApp
         MonitorSnapshot snap,
         out MonitorParsedCommand parsed,
         out int? resolvedPid,
-        out int? resolvedPort)
+        out int? resolvedPort,
+        out ProcessIdentityKey? resolvedInspectIdentity)
     {
         resolvedPid = null;
         resolvedPort = null;
+        resolvedInspectIdentity = null;
 
         // MON-01: Strict typed parsing -- invalid/ambiguous/unknown args NEVER fall back to selected process or port
         parsed = MonitorCommandParser.Parse(rawCommand);
@@ -980,11 +1198,19 @@ public sealed class SystemMonitorApp
             }
 
             if (snap.GroupFreshness is not null &&
-                snap.GroupFreshness.TryGetValue("Processes", out var procFresh) &&
-                procFresh.State is TelemetryGroupState.Stale or TelemetryGroupState.Error)
+                snap.GroupFreshness.TryGetValue("Processes", out var procFresh))
             {
-                _state.SetCommandResult($"Rejected (TELEMETRY_STALE): Process telemetry is {procFresh.State}; refusing mutation for PID {explicitProc.Pid}.");
-                return true;
+                if (procFresh.State is TelemetryGroupState.Stale or TelemetryGroupState.Error)
+                {
+                    _state.SetCommandResult($"Rejected (TELEMETRY_STALE): Process telemetry is {procFresh.State}; refusing mutation for PID {explicitProc.Pid}.");
+                    return true;
+                }
+                if (procFresh.LastSucceededUtc.HasValue &&
+                    (DateTimeOffset.UtcNow - procFresh.LastSucceededUtc.Value).TotalSeconds > MonitorStateController.MaxProcessAgeSecondsForMutation)
+                {
+                    _state.SetCommandResult($"Rejected (STALE_PROCESS_OBSERVATION): Process telemetry age exceeds {MonitorStateController.MaxProcessAgeSecondsForMutation:F0}s limit; refusing mutation for PID {explicitProc.Pid}.");
+                    return true;
+                }
             }
 
             // Ensure Processes view and select exact target before confirmation
@@ -1010,13 +1236,30 @@ public sealed class SystemMonitorApp
         if (parsed.CapabilityId == "proc.inspect")
         {
             if (parsed.TargetResolution == MonitorTargetResolutionKind.ExplicitArgument)
-                resolvedPid = parsed.ExplicitPid;
-            else
-                resolvedPid = _state.GetSelectedProcess()?.Pid;
-
-            if (!resolvedPid.HasValue)
             {
-                _state.SetCommandResult("Rejected (NO_TARGET_PID): Select a process or specify a valid PID (e.g., proc inspect --pid 1234).");
+                resolvedPid = parsed.ExplicitPid;
+                if (resolvedPid.HasValue)
+                {
+                    int targetPid = resolvedPid.Value;
+                    SafeProcessEntry? matched = snap.Processes.FirstOrDefault(p => p.Pid == targetPid);
+                    resolvedInspectIdentity = matched is not null
+                        ? MonitorStateController.ToIdentityKey(matched)
+                        : new ProcessIdentityKey(targetPid, 0, string.Empty);
+                }
+            }
+            else
+            {
+                SafeProcessEntry? sel = _state.ActiveTab == MonitorViewTab.Processes ? _state.GetSelectedProcess() : null;
+                if (sel is not null)
+                {
+                    resolvedPid = sel.Pid;
+                    resolvedInspectIdentity = MonitorStateController.ToIdentityKey(sel);
+                }
+            }
+
+            if (!resolvedPid.HasValue || !resolvedInspectIdentity.HasValue)
+            {
+                _state.SetCommandResult("Rejected (NO_TARGET_PID): Select a process in the Processes view or specify a valid PID (e.g., proc inspect --pid 1234).");
                 return true;
             }
         }
@@ -1039,6 +1282,15 @@ public sealed class SystemMonitorApp
 
     private void ApplyCommandCompletion(CommandCompletion comp, MonitorSnapshot snap)
     {
+        if (_exitRequested)
+            return;
+
+        if (comp.PreformattedStatusMessage is not null)
+        {
+            _state.SetCommandResult(comp.PreformattedStatusMessage);
+            return;
+        }
+
         if (comp.Outcome is null)
         {
             _state.SetCommandResult($"[{comp.Parsed.CapabilityId}] {(comp.WasCancelled ? "cancelled" : "error")}: {comp.ErrorMessage}");
@@ -1061,9 +1313,44 @@ public sealed class SystemMonitorApp
 
         if (capId == "proc.inspect" && outcome.Envelope.Data is SystemObservationEnvelope<SafeProcessInspectResult?> env)
         {
-            int pid = comp.Parsed.ExplicitPid ?? _state.GetSelectedProcess()?.Pid ?? 0;
-            _state.SetInspectedProcess(pid, env.Data);
-            if (!_state.DetailsOpen) _state.ToggleDetails();
+            // QC-01: Bind strictly to dispatch-time ProcessIdentityKey + request generation; NEVER fall back to current selection.
+            if (comp.TargetProcessIdentity is not { } targetId)
+            {
+                _state.SetCommandResult("[proc.inspect] discarded (MISSING_DISPATCH_IDENTITY): cannot attribute inspection payload.");
+                return;
+            }
+
+            if (env.Data is null || env.Data.Pid != targetId.Pid)
+            {
+                _state.SetCommandResult($"[proc.inspect] discarded (PID_MISMATCH): expected PID {targetId.Pid}, got {env.Data?.Pid.ToString(CultureInfo.InvariantCulture) ?? "null"}.");
+                return;
+            }
+
+            if (targetId.CreationTimeUtcTicks <= 0 || !env.Data.StartTimeUtc.HasValue)
+            {
+                _state.SetCommandResult($"[proc.inspect] discarded (UNVERIFIED_CREATION_IDENTITY): PID {targetId.Pid} creation identity unavailable.");
+                return;
+            }
+
+            if (env.Data.StartTimeUtc.Value.UtcTicks != targetId.CreationTimeUtcTicks)
+            {
+                _state.SetCommandResult($"[proc.inspect] discarded (PID_REUSED): PID {targetId.Pid} creation timestamp changed between dispatch and completion.");
+                return;
+            }
+
+            long latestGen = Volatile.Read(ref _inspectRequestGen);
+            SafeProcessEntry? curSel = _state.ActiveTab == MonitorViewTab.Processes ? _state.GetSelectedProcess() : null;
+            bool sameSel = curSel is not null && MonitorStateController.ToIdentityKey(curSel) == targetId;
+            if (sameSel && comp.InspectRequestGeneration == latestGen && _state.TryApplyInspectedProcess(targetId, comp.InspectRequestGeneration, latestGen, env.Data))
+            {
+                if (!_state.DetailsOpen) _state.ToggleDetails();
+            }
+            else
+            {
+                string reason = !sameSel ? "selection changed" : "stale generation";
+                _state.SetCommandResult($"[proc.inspect] exit={outcome.ExitCode} {detailSummary} ({reason}; details pane unchanged)");
+                return;
+            }
         }
         else if (capId == "proc.tree")
         {
@@ -1116,9 +1403,10 @@ public sealed class SystemMonitorApp
 
     private void DrainBackgroundCompletions()
     {
+        long latestGen = Volatile.Read(ref _inspectRequestGen);
         while (_inspectionCompletions.TryDequeue(out var insp))
         {
-            if (_state.TryApplyInspectedProcess(insp.Identity, insp.RequestGeneration, _inspectRequestGen, insp.Detail))
+            if (_state.TryApplyInspectedProcess(insp.Identity, insp.RequestGeneration, latestGen, insp.Detail))
                 _dirty = true;
         }
 
@@ -1147,17 +1435,18 @@ public sealed class SystemMonitorApp
             return;
 
         CancelPendingInspection();
-        long reqGen = ++_inspectRequestGen;
+        long reqGen = Interlocked.Increment(ref _inspectRequestGen);
         _inFlightInspectIdentity = identity;
         var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        CancellationToken inspectToken = cts.Token;
         _inspectCts = cts;
 
         _activeInspectTask = Task.Run(async () =>
         {
             try
             {
-                SafeProcessInspectResult? detail = await _telemetrySource.InspectProcessAsync(identity.Pid, cts.Token).ConfigureAwait(false);
-                if (!cts.IsCancellationRequested)
+                SafeProcessInspectResult? detail = await _telemetrySource.InspectProcessAsync(identity.Pid, inspectToken).ConfigureAwait(false);
+                if (!inspectToken.IsCancellationRequested)
                 {
                     _inspectionCompletions.Enqueue(new InspectionCompletion(identity, reqGen, detail));
                     _dirty = true;
@@ -1165,6 +1454,11 @@ public sealed class SystemMonitorApp
             }
             catch (OperationCanceledException) { }
             catch { }
+            finally
+            {
+                Interlocked.CompareExchange(ref _inspectCts, null, cts);
+                cts.Dispose();
+            }
         }, CancellationToken.None);
     }
 
@@ -1174,8 +1468,7 @@ public sealed class SystemMonitorApp
         var cts = Interlocked.Exchange(ref _inspectCts, null);
         if (cts is not null)
         {
-            try { cts.Cancel(); } catch { }
-            try { cts.Dispose(); } catch { }
+            try { cts.Cancel(); } catch (ObjectDisposedException) { } catch { }
         }
     }
 
@@ -1184,8 +1477,16 @@ public sealed class SystemMonitorApp
         var cts = Interlocked.Exchange(ref _commandCts, null);
         if (cts is not null)
         {
-            try { cts.Cancel(); } catch { }
-            try { cts.Dispose(); } catch { }
+            try { cts.Cancel(); } catch (ObjectDisposedException) { } catch { }
+        }
+    }
+
+    private void CancelPendingMutation()
+    {
+        var cts = Volatile.Read(ref _mutationCts);
+        if (cts is not null)
+        {
+            try { cts.Cancel(); } catch (ObjectDisposedException) { } catch { }
         }
     }
 
@@ -1205,7 +1506,7 @@ public sealed class SystemMonitorApp
     /// </summary>
     private void HandleSgrMouseEvent(SgrMouseEvent ev, MonitorSnapshot snap, int viewportRows, CancellationToken ct)
     {
-        if (!ev.IsPress)
+        if (!ev.IsPress || _state.InputMode != MonitorInputMode.Normal)
             return;
 
         // Wheel up (64) / Wheel down (65)

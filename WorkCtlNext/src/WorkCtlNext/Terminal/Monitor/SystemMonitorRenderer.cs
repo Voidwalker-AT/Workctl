@@ -537,7 +537,7 @@ public static class SystemMonitorRenderer
         lines.Add($" {Bold}{Accent}GPU Adapters (WDDM Read-Only; GPU_WAKE_STATE_NOT_MEASURED){Reset}");
         if (snapshot.Gpu is { Adapters.Count: > 0 } gpu)
         {
-            foreach (var a in gpu.Adapters.Take(3))
+            foreach (var a in gpu.Adapters.Take(MonitorStateController.MaxDisplayedGpuAdapters))
                 AddHwItem($"  {SanitizeUntrusted(a.Description)} ({SanitizeUntrusted(a.AdapterType)}) VRAM: {FormatBytes(a.DedicatedVideoMemoryBytes)} Driver: {SanitizeUntrusted(a.DriverVersion ?? "n/a")}");
         }
         else

@@ -163,10 +163,12 @@ public sealed class MonitorStateController
         HardwareItemIndex = hwCount > 0 ? Math.Clamp(HardwareItemIndex, 0, hwCount - 1) : 0;
     }
 
+    public const int MaxDisplayedGpuAdapters = 3;
+
     public static int GetHardwareItemCount(MonitorSnapshot snapshot)
     {
-        int gpuCount = Math.Max(1, snapshot.Gpu?.Adapters?.Count ?? 0);
-        // 1 Power + gpuCount GPU rows + 1 Thermal + 1 Fan
+        int gpuCount = Math.Max(1, Math.Min(MaxDisplayedGpuAdapters, snapshot.Gpu?.Adapters?.Count ?? 0));
+        // 1 Power + displayed GPU rows + 1 Thermal + 1 Fan
         return 3 + gpuCount;
     }
 
@@ -638,6 +640,11 @@ public sealed class MonitorStateController
             StatusBanner = $"Running: {commandText} ... (navigation remains live; Ctrl+C to cancel)";
     }
 
+    public void SetStatusBanner(string message)
+    {
+        StatusBanner = message;
+    }
+
     public void SetCommandResult(string summary, string? correctionHint = null)
     {
         IsCommandRunning = false;
@@ -815,8 +822,7 @@ public sealed class MonitorStateController
 
             PortEndpointObservation? selPort = ActiveTab == MonitorViewTab.Ports ? GetSelectedPort() : null;
             if (selPort is not null &&
-                (buf.StartsWith("port who ", StringComparison.OrdinalIgnoreCase) ||
-                 buf.StartsWith("port inspect ", StringComparison.OrdinalIgnoreCase)) &&
+                buf.StartsWith("port who ", StringComparison.OrdinalIgnoreCase) &&
                 !buf.Contains(selPort.LocalPort.ToString(), StringComparison.Ordinal))
             {
                 candidates.Insert(0, new StructuredCompletionCandidate(
@@ -897,6 +903,15 @@ public sealed class MonitorStateController
                 StatusBanner = $"Selected process PID {id.Pid} ({id.Name}) exited -- selection invalidated; reselect explicitly.";
                 return;
             }
+
+            // Process is still alive with matching identity but hidden by active filter or collapsed tree branch.
+            // Never silently jump SelectedIdentity to a different visible process.
+            SelectedIdentityInvalidated = true;
+            ClearInspectedProcess();
+            if (PendingActionBinding?.Pid == id.Pid)
+                CancelPendingAction();
+            StatusBanner = $"Selected process PID {id.Pid} ({id.Name}) hidden by filter/collapsed tree -- reselect explicitly.";
+            return;
         }
 
         if (!SelectedIdentityInvalidated)
