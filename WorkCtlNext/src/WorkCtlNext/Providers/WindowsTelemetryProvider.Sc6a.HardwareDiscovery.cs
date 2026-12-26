@@ -122,16 +122,25 @@ public sealed partial class WindowsTelemetryProvider
             : (hpRunning ? "POTENTIAL_COEXISTENCE_CONCERN" : "NO_CONFLICT_OBSERVED");
         bool confirmedConflict = false;
 
-        int liveCount = fans.Count(f => f.Rpm.HasValue || f.DutyCyclePercent.HasValue);
-        string capStatus, summary, reqPriv;
-        if (liveCount > 0)
+        int observedSensorCount = fans.Count(f => f.Rpm.HasValue || f.DutyCyclePercent.HasValue);
+        bool isControlledFixture = probe.IsControlledFixture || oemOpts?.IsControlledFixture == true;
+        int actualLiveHardwareCount = isControlledFixture ? 0 : observedSensorCount;
+        string capStatus, summary, reqPriv, envelopeProvenance, availability;
+        if (observedSensorCount > 0 && isControlledFixture)
         {
-            bool isControlledFixture = oemOpts?.IsControlledFixture == true;
+            capStatus = "CONTROLLED_FIXTURE_VERIFIED";
+            summary = $"Observed {observedSensorCount} controlled fixture fan sensor(s) (NOT live workstation hardware RPM).";
+            reqPriv = "controlled_fixture";
+            envelopeProvenance = "CONTROLLED_FIXTURE";
+            availability = "AVAILABLE";
+        }
+        else if (actualLiveHardwareCount > 0)
+        {
             capStatus = HardwareCapabilityStatus.SupportedAndVerified;
-            summary = isControlledFixture
-                ? $"Observed {liveCount} controlled fixture fan sensor(s) (NOT live workstation hardware RPM)."
-                : $"Observed {liveCount} live fan sensor(s).";
+            summary = $"Observed {actualLiveHardwareCount} live fan sensor(s).";
             reqPriv = "standard_user_or_provider";
+            envelopeProvenance = SystemObservationProvenance.LiveProvider;
+            availability = "AVAILABLE";
         }
         else
         {
@@ -148,19 +157,32 @@ public sealed partial class WindowsTelemetryProvider
             reqPriv = capStatus is HardwareCapabilityStatus.PermissionDenied or HardwareCapabilityStatus.PermissionRequired
                 ? "elevated_or_oem_provider"
                 : "provider_dependent";
+            envelopeProvenance = isControlledFixture ? "CONTROLLED_FIXTURE" : SystemObservationProvenance.Unavailable;
+            availability = "UNAVAILABLE";
             degraded.Add(probe.ErrorDetail ?? $"fan_telemetry_{capStatus.ToLowerInvariant()}");
         }
         if (hpRunning) degraded.Add("hp_omencap_running_potential_coexistence_concern");
 
         var data = new FanStatusObservation(
-            fans.Count, liveCount, capStatus, summary, confirmedConflict, fans, probe.ProbeStatus,
+            fans.Count, actualLiveHardwareCount, capStatus, summary, confirmedConflict, fans, probe.ProbeStatus,
             HpOmenCapDetected: hpDetected, HpOmenCapRunning: hpRunning,
             OmenMonDetected: omenMonDetected, OmenMonRunning: omenMonRunning,
-            CoexistenceStatus: coexistenceStatus);
+            CoexistenceStatus: coexistenceStatus,
+            ObservedSensorCount: observedSensorCount,
+            ActualLiveHardwareSensorCount: actualLiveHardwareCount,
+            IsControlledFixture: isControlledFixture,
+            ProviderProvenance: probe.ProviderProvenance ?? (actualLiveHardwareCount > 0 ? "LIVE_PROVIDER" : "LIVE_OEM_PROVIDER_NOT_CONNECTED"),
+            ProviderIdentityVerified: probe.ProviderIdentityVerified,
+            ProviderIdentityStatus: probe.ProviderIdentityStatus ?? (probe.ProviderIdentityVerified ? "SERVER_IDENTITY_VERIFIED" : "NOT_VERIFIED"),
+            HardwareCompatibilityStatus: probe.HardwareCompatibilityStatus ?? OmenMonFanPipeTelemetryAdapter.EvaluateBoardCompatibility(ReadBoardProductIdSafe(), null),
+            CompatibilityStage: probe.CompatibilityStage ?? "DOCUMENTED_BOARD_MATCH_ONLY",
+            ProviderObservationUtc: probe.ProviderObservationUtc,
+            LocalReceiptUtc: probe.LocalReceiptUtc,
+            ObservationFreshness: probe.ObservationFreshness ?? "UNKNOWN_OBSERVATION_FRESHNESS");
         return new SystemObservationEnvelope<FanStatusObservation>(
             "1.0", "fan.status", now, "WindowsTelemetryProvider",
-            liveCount > 0 ? SystemObservationProvenance.LiveProvider : SystemObservationProvenance.Unavailable,
-            liveCount > 0 ? "AVAILABLE" : "UNAVAILABLE", actualPriv, degraded, data,
+            envelopeProvenance,
+            availability, actualPriv, degraded, data,
             RequiredPrivilege: reqPriv, ActualExecutionPrivilege: actualPriv);
     }
 

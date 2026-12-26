@@ -213,7 +213,18 @@ public sealed record FanStatusObservation(
     bool HpOmenCapRunning = false,
     bool OmenMonDetected = false,
     bool OmenMonRunning = false,
-    string CoexistenceStatus = "NO_CONFLICT_OBSERVED");
+    string CoexistenceStatus = "NO_CONFLICT_OBSERVED",
+    int ObservedSensorCount = 0,
+    int ActualLiveHardwareSensorCount = 0,
+    bool IsControlledFixture = false,
+    string? ProviderProvenance = null,
+    bool ProviderIdentityVerified = false,
+    string? ProviderIdentityStatus = null,
+    string? HardwareCompatibilityStatus = null,
+    string? CompatibilityStage = null,
+    DateTimeOffset? ProviderObservationUtc = null,
+    DateTimeOffset? LocalReceiptUtc = null,
+    string? ObservationFreshness = null);
 
 public sealed record HardwareProviderDescriptor(
     string ProviderId,

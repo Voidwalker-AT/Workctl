@@ -49,7 +49,8 @@ public sealed record OmenMonPipeAdapterOptions(
     bool RequireVerifiedServerIdentity = true,
     Func<SafePipeHandle, OmenMonServerIdentityObservation>? ServerIdentityVerifier = null,
     bool RequireNewlineTerminator = true,
-    double MaxFutureClockSkewSeconds = 5.0);
+    double MaxFutureClockSkewSeconds = 5.0,
+    bool BypassHashCache = true);
 
 public sealed record OmenMonPipeTelemetryResult(
     bool Succeeded,
@@ -73,7 +74,10 @@ public sealed record OmenMonPipeTelemetryResult(
     string FreshnessStatus = "UNKNOWN_OBSERVATION_FRESHNESS",
     string CompatibilityStage = "DOCUMENTED_BOARD_MATCH_ONLY",
     bool LiveTelemetryVerified = false,
-    OmenMonServerIdentityObservation? ServerIdentity = null);
+    OmenMonServerIdentityObservation? ServerIdentity = null,
+    DateTimeOffset? RequestStartedUtc = null,
+    DateTimeOffset? ConnectedUtc = null,
+    DateTimeOffset? IdentityVerifiedUtc = null);
 
 public static class OmenMonFanPipeTelemetryAdapter
 {
@@ -167,11 +171,34 @@ public static class OmenMonFanPipeTelemetryAdapter
         if (!ValidSha256HexRegex.IsMatch(options.TrustedServerSha256!.Trim()))
             return new OmenMonServerIdentityObservation(true, serverPid, exePath, createdUtc, null, false, "INVALID_TRUSTED_SHA256_FORMAT");
 
+        // OR-05: Validate configured trusted executable path safely without unhandled exceptions.
+        string rawExpected = options.TrustedServerExecutablePath!.Trim();
+        if (rawExpected.IndexOfAny(Path.GetInvalidPathChars()) >= 0 || rawExpected.Any(char.IsControl) || !Path.IsPathFullyQualified(rawExpected))
+            return new OmenMonServerIdentityObservation(true, serverPid, exePath, createdUtc, null, false, "INVALID_TRUSTED_SERVER_PATH");
+
+        string normExpected;
+        try
+        {
+            normExpected = Path.GetFullPath(rawExpected);
+        }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
+        {
+            return new OmenMonServerIdentityObservation(true, serverPid, exePath, createdUtc, null, false, "INVALID_TRUSTED_SERVER_PATH");
+        }
+
         if (string.IsNullOrWhiteSpace(exePath) || !File.Exists(exePath))
             return new OmenMonServerIdentityObservation(true, serverPid, exePath, createdUtc, null, false, "SERVER_EXECUTABLE_PATH_UNAVAILABLE");
 
-        string normActual = Path.GetFullPath(exePath);
-        string normExpected = Path.GetFullPath(options.TrustedServerExecutablePath!.Trim());
+        string normActual;
+        try
+        {
+            normActual = Path.GetFullPath(exePath);
+        }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
+        {
+            return new OmenMonServerIdentityObservation(true, serverPid, exePath, createdUtc, null, false, "SERVER_EXECUTABLE_PATH_UNAVAILABLE");
+        }
+
         if (!string.Equals(normActual, normExpected, StringComparison.OrdinalIgnoreCase))
             return new OmenMonServerIdentityObservation(true, serverPid, normActual, createdUtc, null, false, "SERVER_EXECUTABLE_PATH_MISMATCH");
 
@@ -195,7 +222,8 @@ public static class OmenMonFanPipeTelemetryAdapter
         string exeSha;
         try
         {
-            exeSha = await ComputeBoundedSha256Async(normActual, fileLength, lastWriteTicks, ct).ConfigureAwait(false);
+            // OR-05: Fresh bounded 64 MiB SHA-256 verification by default (never trust length+mtime cache alone).
+            exeSha = await ComputeBoundedSha256Async(normActual, fileLength, lastWriteTicks, options.BypassHashCache, ct).ConfigureAwait(false);
         }
         catch (OperationCanceledException)
         {
@@ -212,10 +240,11 @@ public static class OmenMonFanPipeTelemetryAdapter
         return new OmenMonServerIdentityObservation(true, serverPid, normActual, createdUtc, exeSha, true, "SERVER_IDENTITY_VERIFIED", FileVersion: fileVersion, FileSizeBytes: fileLength);
     }
 
-    private static async Task<string> ComputeBoundedSha256Async(string path, long fileLength, long lastWriteTicks, CancellationToken ct)
+    internal static async Task<string> ComputeBoundedSha256Async(string path, long fileLength, long lastWriteTicks, bool bypassCache, CancellationToken ct)
     {
         DateTimeOffset now = DateTimeOffset.UtcNow;
-        if (FileHashCache.TryGetValue(path, out CachedFileHash? cached)
+        if (!bypassCache
+            && FileHashCache.TryGetValue(path, out CachedFileHash? cached)
             && cached.Length == fileLength
             && cached.LastWriteUtcTicks == lastWriteTicks
             && (now - cached.CachedAtUtc).TotalSeconds < 60.0)
@@ -249,22 +278,23 @@ public static class OmenMonFanPipeTelemetryAdapter
         CancellationToken ct = default)
     {
         ArgumentNullException.ThrowIfNull(options);
-        DateTimeOffset now = (utcNow ?? (() => DateTimeOffset.UtcNow))();
+        Func<DateTimeOffset> clock = utcNow ?? (() => DateTimeOffset.UtcNow);
+        DateTimeOffset requestStartedUtc = clock();
         string compat = EvaluateBoardCompatibility(options.ObservedBoardId, options.SupportedBoards);
 
         if (!options.Enabled)
-            return new(false, "PROVIDER_NOT_CONFIGURED", "LIVE_OEM_PROVIDER_NOT_CONNECTED", false, false, false, false, false, false, compat, [], Error: "oem_pipe_adapter_disabled_explicit_configuration_required", LocalReceiptUtc: now);
+            return new(false, "PROVIDER_NOT_CONFIGURED", "LIVE_OEM_PROVIDER_NOT_CONNECTED", false, false, false, false, false, false, compat, [], Error: "oem_pipe_adapter_disabled_explicit_configuration_required", LocalReceiptUtc: null, RequestStartedUtc: requestStartedUtc);
         if (compat == "UNKNOWN_BOARD")
-            return new(false, "UNKNOWN_BOARD_REJECTED", options.IsControlledFixture ? "CONTROLLED_OEM_TELEMETRY_REJECTED" : "LIVE_OEM_PROVIDER_NOT_CONNECTED", false, true, false, false, false, false, compat, [], Error: "hardware_board_identity_unknown", LocalReceiptUtc: now);
+            return new(false, "UNKNOWN_BOARD_REJECTED", options.IsControlledFixture ? "CONTROLLED_OEM_TELEMETRY_REJECTED" : "LIVE_OEM_PROVIDER_NOT_CONNECTED", false, true, false, false, false, false, compat, [], Error: "hardware_board_identity_unknown", LocalReceiptUtc: null, RequestStartedUtc: requestStartedUtc);
         if (compat == "UNSUPPORTED_BOARD")
-            return new(false, "UNSUPPORTED_BOARD_REJECTED", options.IsControlledFixture ? "CONTROLLED_OEM_TELEMETRY_REJECTED" : "LIVE_OEM_PROVIDER_NOT_CONNECTED", false, true, false, false, false, false, compat, [], Error: $"hardware_board_not_in_allowlist:{options.ObservedBoardId}", LocalReceiptUtc: now);
+            return new(false, "UNSUPPORTED_BOARD_REJECTED", options.IsControlledFixture ? "CONTROLLED_OEM_TELEMETRY_REJECTED" : "LIVE_OEM_PROVIDER_NOT_CONNECTED", false, true, false, false, false, false, compat, [], Error: $"hardware_board_not_in_allowlist:{options.ObservedBoardId}", LocalReceiptUtc: null, RequestStartedUtc: requestStartedUtc);
 
         // OEM-06: Strict local pipe-name validation BEFORE NamedPipeClientStream construction.
         if (!IsValidLocalPipeName(options.PipeName, out string? pipeErr))
-            return new(false, "INVALID_PIPE_NAME", options.IsControlledFixture ? "CONTROLLED_OEM_TELEMETRY_REJECTED" : "LIVE_OEM_PROVIDER_NOT_CONNECTED", false, true, false, false, false, false, compat, [], Error: pipeErr ?? "invalid_named_pipe_identifier", LocalReceiptUtc: now);
+            return new(false, "INVALID_PIPE_NAME", options.IsControlledFixture ? "CONTROLLED_OEM_TELEMETRY_REJECTED" : "LIVE_OEM_PROVIDER_NOT_CONNECTED", false, true, false, false, false, false, compat, [], Error: pipeErr ?? "invalid_named_pipe_identifier", LocalReceiptUtc: null, RequestStartedUtc: requestStartedUtc);
 
         if (ct.IsCancellationRequested)
-            return new(false, "CANCELLED", options.IsControlledFixture ? "CONTROLLED_OEM_TELEMETRY_CANCELLED" : "LIVE_FAN_TELEMETRY_NOT_EXECUTED", false, true, false, false, false, false, compat, [], Error: "cancelled_before_connect", LocalReceiptUtc: now);
+            return new(false, "CANCELLED", options.IsControlledFixture ? "CONTROLLED_OEM_TELEMETRY_CANCELLED" : "LIVE_FAN_TELEMETRY_NOT_EXECUTED", false, true, false, false, false, false, compat, [], Error: "cancelled_before_connect", LocalReceiptUtc: null, RequestStartedUtc: requestStartedUtc);
 
         int connectMs = Math.Clamp(options.ConnectTimeoutMs, 50, 5000);
         int readMs = Math.Clamp(options.ReadTimeoutMs, 50, 5000);
@@ -277,10 +307,10 @@ public static class OmenMonFanPipeTelemetryAdapter
         }
         catch (OperationCanceledException)
         {
-            return new(false, "CANCELLED", options.IsControlledFixture ? "CONTROLLED_OEM_TELEMETRY_CANCELLED" : "LIVE_FAN_TELEMETRY_NOT_EXECUTED", false, true, false, false, false, false, compat, [], Error: "cancelled_waiting_for_concurrency_slot", LocalReceiptUtc: now);
+            return new(false, "CANCELLED", options.IsControlledFixture ? "CONTROLLED_OEM_TELEMETRY_CANCELLED" : "LIVE_FAN_TELEMETRY_NOT_EXECUTED", false, true, false, false, false, false, compat, [], Error: "cancelled_waiting_for_concurrency_slot", LocalReceiptUtc: null, RequestStartedUtc: requestStartedUtc);
         }
         if (!enteredGate)
-            return new(false, "CONCURRENCY_LIMIT_REACHED", options.IsControlledFixture ? "CONTROLLED_OEM_TELEMETRY_TIMEOUT" : "LIVE_OEM_PROVIDER_NOT_CONNECTED", false, true, false, false, false, false, compat, [], Error: "oem_pipe_concurrency_limit_reached", LocalReceiptUtc: now);
+            return new(false, "CONCURRENCY_LIMIT_REACHED", options.IsControlledFixture ? "CONTROLLED_OEM_TELEMETRY_TIMEOUT" : "LIVE_OEM_PROVIDER_NOT_CONNECTED", false, true, false, false, false, false, compat, [], Error: "oem_pipe_concurrency_limit_reached", LocalReceiptUtc: null, RequestStartedUtc: requestStartedUtc);
 
         try
         {
@@ -294,12 +324,13 @@ public static class OmenMonFanPipeTelemetryAdapter
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
-                return new(false, "CANCELLED", options.IsControlledFixture ? "CONTROLLED_OEM_TELEMETRY_CANCELLED" : "LIVE_FAN_TELEMETRY_NOT_EXECUTED", false, true, false, false, false, false, compat, [], Error: "cancelled_during_connect", LocalReceiptUtc: now);
+                return new(false, "CANCELLED", options.IsControlledFixture ? "CONTROLLED_OEM_TELEMETRY_CANCELLED" : "LIVE_FAN_TELEMETRY_NOT_EXECUTED", false, true, false, false, false, false, compat, [], Error: "cancelled_during_connect", LocalReceiptUtc: null, RequestStartedUtc: requestStartedUtc);
             }
             catch (Exception ex) when (ex is TimeoutException or OperationCanceledException or IOException or UnauthorizedAccessException)
             {
-                return new(false, "CONNECT_TIMEOUT_OR_UNAVAILABLE", options.IsControlledFixture ? "CONTROLLED_OEM_TELEMETRY_TIMEOUT" : "LIVE_OEM_PROVIDER_NOT_CONNECTED", false, true, false, false, false, false, compat, [], Error: $"pipe_connect_failed:{ex.GetType().Name}", LocalReceiptUtc: now);
+                return new(false, "CONNECT_TIMEOUT_OR_UNAVAILABLE", options.IsControlledFixture ? "CONTROLLED_OEM_TELEMETRY_TIMEOUT" : "LIVE_OEM_PROVIDER_NOT_CONNECTED", false, true, false, false, false, false, compat, [], Error: $"pipe_connect_failed:{ex.GetType().Name}", LocalReceiptUtc: null, RequestStartedUtc: requestStartedUtc);
             }
+            DateTimeOffset connectedUtc = clock();
 
             // OEM-05 & OEM-08: Verify connected pipe server identity with cancellation propagation.
             OmenMonServerIdentityObservation serverId;
@@ -309,8 +340,9 @@ public static class OmenMonFanPipeTelemetryAdapter
             }
             catch (OperationCanceledException)
             {
-                return new(false, "CANCELLED", options.IsControlledFixture ? "CONTROLLED_OEM_TELEMETRY_CANCELLED" : "LIVE_FAN_TELEMETRY_NOT_EXECUTED", true, true, true, false, false, false, compat, [], Error: "cancelled_during_identity_verification", LocalReceiptUtc: now);
+                return new(false, "CANCELLED", options.IsControlledFixture ? "CONTROLLED_OEM_TELEMETRY_CANCELLED" : "LIVE_FAN_TELEMETRY_NOT_EXECUTED", true, true, true, false, false, false, compat, [], Error: "cancelled_during_identity_verification", LocalReceiptUtc: null, RequestStartedUtc: requestStartedUtc, ConnectedUtc: connectedUtc);
             }
+            DateTimeOffset identityVerifiedUtc = clock();
 
             bool enforceServerTrust = !options.IsControlledFixture
                 || options.ServerIdentityVerifier is not null
@@ -323,8 +355,9 @@ public static class OmenMonFanPipeTelemetryAdapter
                     ProviderIdentityVerified: false, TelemetryAvailable: false, TelemetryStale: false,
                     HardwareCompatibilityStatus: compat, FanSensors: [],
                     Error: $"server_identity_unverified:{serverId.TrustStatus}",
-                    LocalReceiptUtc: now, CompatibilityStage: "DOCUMENTED_BOARD_MATCH_ONLY",
-                    LiveTelemetryVerified: false, ServerIdentity: serverId);
+                    LocalReceiptUtc: null, CompatibilityStage: "DOCUMENTED_BOARD_MATCH_ONLY",
+                    LiveTelemetryVerified: false, ServerIdentity: serverId,
+                    RequestStartedUtc: requestStartedUtc, ConnectedUtc: connectedUtc, IdentityVerifiedUtc: identityVerifiedUtc);
             }
 
             byte[] buffer = new byte[maxBytes + 1];
@@ -340,26 +373,29 @@ public static class OmenMonFanPipeTelemetryAdapter
                     if (n == 0)
                     {
                         if (totalRead == 0)
-                            return new(false, "PROVIDER_DISCONNECTED", options.IsControlledFixture ? "CONTROLLED_OEM_TELEMETRY_DISCONNECTED" : "LIVE_OEM_PROVIDER_NOT_CONNECTED", true, true, true, serverId.Trusted, false, false, compat, [], Error: "pipe_closed_before_frame", LocalReceiptUtc: now, ServerIdentity: serverId);
+                            return new(false, "PROVIDER_DISCONNECTED", options.IsControlledFixture ? "CONTROLLED_OEM_TELEMETRY_DISCONNECTED" : "LIVE_OEM_PROVIDER_NOT_CONNECTED", true, true, true, serverId.Trusted, false, false, compat, [], Error: "pipe_closed_before_frame", LocalReceiptUtc: null, ServerIdentity: serverId, RequestStartedUtc: requestStartedUtc, ConnectedUtc: connectedUtc, IdentityVerifiedUtc: identityVerifiedUtc);
                         break;
                     }
                     if (buffer[totalRead] == (byte)'\n') { sawNewline = true; break; }
                     totalRead++;
                     if (totalRead > maxBytes)
-                        return new(false, "OVERSIZED_FRAME", options.IsControlledFixture ? "CONTROLLED_OEM_TELEMETRY_REJECTED" : "LIVE_OEM_PROVIDER_NOT_CONNECTED", true, true, true, serverId.Trusted, false, false, compat, [], Error: $"frame_exceeded_max_bytes:{maxBytes}", LocalReceiptUtc: now, ServerIdentity: serverId);
+                        return new(false, "OVERSIZED_FRAME", options.IsControlledFixture ? "CONTROLLED_OEM_TELEMETRY_REJECTED" : "LIVE_OEM_PROVIDER_NOT_CONNECTED", true, true, true, serverId.Trusted, false, false, compat, [], Error: $"frame_exceeded_max_bytes:{maxBytes}", LocalReceiptUtc: null, ServerIdentity: serverId, RequestStartedUtc: requestStartedUtc, ConnectedUtc: connectedUtc, IdentityVerifiedUtc: identityVerifiedUtc);
                 }
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
-                return new(false, "CANCELLED", options.IsControlledFixture ? "CONTROLLED_OEM_TELEMETRY_CANCELLED" : "LIVE_FAN_TELEMETRY_NOT_EXECUTED", true, true, true, serverId.Trusted, false, false, compat, [], Error: "cancelled_during_read", LocalReceiptUtc: now, ServerIdentity: serverId);
+                return new(false, "CANCELLED", options.IsControlledFixture ? "CONTROLLED_OEM_TELEMETRY_CANCELLED" : "LIVE_FAN_TELEMETRY_NOT_EXECUTED", true, true, true, serverId.Trusted, false, false, compat, [], Error: "cancelled_during_read", LocalReceiptUtc: null, ServerIdentity: serverId, RequestStartedUtc: requestStartedUtc, ConnectedUtc: connectedUtc, IdentityVerifiedUtc: identityVerifiedUtc);
             }
             catch (Exception ex) when (ex is OperationCanceledException or IOException)
             {
-                return new(false, "READ_TIMEOUT_OR_DISCONNECT", options.IsControlledFixture ? "CONTROLLED_OEM_TELEMETRY_TIMEOUT" : "LIVE_OEM_PROVIDER_NOT_CONNECTED", true, true, true, serverId.Trusted, false, false, compat, [], Error: $"pipe_read_failed:{ex.GetType().Name}", LocalReceiptUtc: now, ServerIdentity: serverId);
+                return new(false, "READ_TIMEOUT_OR_DISCONNECT", options.IsControlledFixture ? "CONTROLLED_OEM_TELEMETRY_TIMEOUT" : "LIVE_OEM_PROVIDER_NOT_CONNECTED", true, true, true, serverId.Trusted, false, false, compat, [], Error: $"pipe_read_failed:{ex.GetType().Name}", LocalReceiptUtc: null, ServerIdentity: serverId, RequestStartedUtc: requestStartedUtc, ConnectedUtc: connectedUtc, IdentityVerifiedUtc: identityVerifiedUtc);
             }
 
+            // OR-06: Capture LocalReceiptUtc AFTER complete frame receipt.
+            DateTimeOffset localReceiptUtc = clock();
             string line = Encoding.UTF8.GetString(buffer, 0, totalRead).TrimEnd('\r', ' ');
-            return ParseUntrustedJsonFrame(line, sawNewline, options, compat, now, serverId);
+            OmenMonPipeTelemetryResult parsed = ParseUntrustedJsonFrame(line, sawNewline, options, compat, localReceiptUtc, serverId);
+            return parsed with { RequestStartedUtc = requestStartedUtc, ConnectedUtc = connectedUtc, IdentityVerifiedUtc = identityVerifiedUtc };
         }
         finally
         {

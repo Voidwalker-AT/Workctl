@@ -462,7 +462,8 @@ public sealed class PowerModeMutationService
     public async Task<PowerModeMutationOutcome> ExecuteAsync(
         PowerModeMutationPreview preview,
         PowerModeAuthorizationTicket? authorization,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        Func<bool>? isAcOnlineCheck = null)
     {
         bool simulated = !_provider.IsProductionProvider;
         string provId = _provider.ProviderIdentity;
@@ -556,6 +557,9 @@ public sealed class PowerModeMutationService
                 OperationId: preview.OperationId, ProviderIdentity: provId,
                 OutcomeKind: PowerModeOutcomeKind.NotDispatched, OwnershipVerified: false);
         }
+
+        if (preview.Scope is PowerSupplyScope.Ac or PowerSupplyScope.Both && isAcOnlineCheck is not null && !isAcOnlineCheck())
+            return NotDispatched(preview, simulated, provId, "AC_SUPPLY_DISCONNECTED", "ac_supply_disconnected_before_native_dispatch", recheck);
 
         if (ct.IsCancellationRequested)
             return NotDispatched(preview, simulated, provId, "CANCELLED_BEFORE_DISPATCH", "cancelled_before_native_dispatch", recheck);

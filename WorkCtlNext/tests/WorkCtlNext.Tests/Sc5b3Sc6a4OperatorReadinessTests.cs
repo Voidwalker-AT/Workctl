@@ -336,7 +336,11 @@ public sealed class Sc5b3Sc6a4OperatorReadinessTests
             using JsonDocument fanDoc = JsonDocument.Parse(swOut.ToString());
             Assert.True(fanDoc.RootElement.GetProperty("ok").GetBoolean());
             var data = fanDoc.RootElement.GetProperty("data").GetProperty("data");
-            Assert.Equal(2, data.GetProperty("liveReadableFanCount").GetInt32());
+            Assert.Equal("CONTROLLED_FIXTURE", fanDoc.RootElement.GetProperty("data").GetProperty("provenance").GetString());
+            Assert.Equal(2, data.GetProperty("observedSensorCount").GetInt32());
+            Assert.Equal(0, data.GetProperty("actualLiveHardwareSensorCount").GetInt32());
+            Assert.Equal(0, data.GetProperty("liveReadableFanCount").GetInt32());
+            Assert.True(data.GetProperty("isControlledFixture").GetBoolean());
             Assert.True(data.GetProperty("hpOmenCapRunning").GetBoolean());
             Assert.False(data.GetProperty("omenMonConflictDetected").GetBoolean());
             Assert.Equal("POTENTIAL_COEXISTENCE_CONCERN", data.GetProperty("coexistenceStatus").GetString());

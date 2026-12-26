@@ -710,6 +710,7 @@ public sealed class CapabilityDispatcher
                         "SILENT_AUTO_APPROVAL_FORBIDDEN" or
                         "NON_INTERACTIVE_CONFIRMATION_REJECTED" or
                         "LIVE_QUALIFICATION_AC_SCOPE_ONLY" or
+                        "NO_OP_NOT_ELIGIBLE_FOR_LIVE_QUALIFICATION" or
                         "OPERATOR_DECLINED_APPLY" or
                         "OPERATOR_DECLINED_RESTORE" or
                         "AC_SUPPLY_DISCONNECTED" or

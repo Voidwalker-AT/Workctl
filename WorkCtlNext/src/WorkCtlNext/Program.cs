@@ -31,7 +31,21 @@ public static class Program
         {
             var cliDispatcher = new CapabilityDispatcher(config, runner, policyMode: DispatcherPolicyMode.GuardedSystemControl);
             var cli = new AgentCli(cliDispatcher, Console.Out, Console.Error);
-            return await cli.ExecuteAsync(args, CancellationToken.None).ConfigureAwait(false);
+            using var cliCts = new CancellationTokenSource();
+            ConsoleCancelEventHandler cancelHandler = (_, e) =>
+            {
+                e.Cancel = true;
+                try { cliCts.Cancel(); } catch { }
+            };
+            Console.CancelKeyPress += cancelHandler;
+            try
+            {
+                return await cli.ExecuteAsync(args, cliCts.Token).ConfigureAwait(false);
+            }
+            finally
+            {
+                Console.CancelKeyPress -= cancelHandler;
+            }
         }
 
         var dispatcher = new CapabilityDispatcher(config, runner, policyMode: DispatcherPolicyMode.InteractivePhase2);

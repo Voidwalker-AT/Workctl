@@ -34,7 +34,17 @@ internal sealed record Sc5a6aServiceQueryResult(
 internal sealed record Sc5a6aFanProbeResult(
     IReadOnlyList<FanSensorObservation> Sensors,
     string ProbeStatus,
-    string? ErrorDetail = null);
+    string? ErrorDetail = null,
+    string? ProviderProvenance = null,
+    bool ProviderIdentityVerified = false,
+    string? ProviderIdentityStatus = null,
+    string? HardwareCompatibilityStatus = null,
+    string? CompatibilityStage = null,
+    DateTimeOffset? ProviderObservationUtc = null,
+    DateTimeOffset? LocalReceiptUtc = null,
+    string? ObservationFreshness = null,
+    bool IsControlledFixture = false,
+    bool LiveTelemetryVerified = false);
 
 /// <summary>
 /// Injectable read-only probe adapters for deterministic SC.5A / SC.5B / SC.6A / SC.6A.1 testing.
@@ -306,9 +316,23 @@ internal sealed record Sc5a6aProbeAdapters
     internal static async Task<Sc5a6aFanProbeResult> ProbeOmenMonPipeAsync(OmenMonPipeAdapterOptions opts, CancellationToken ct = default)
     {
         OmenMonPipeTelemetryResult res = await OmenMonFanPipeTelemetryAdapter.ReadSingleSampleAsync(opts, ct: ct).ConfigureAwait(false);
+        string identityStatus = res.ServerIdentity?.TrustStatus ?? (res.ProviderIdentityVerified ? "SERVER_IDENTITY_VERIFIED" : res.Status);
         if (res.Succeeded && res.TelemetryAvailable && res.FanSensors.Count > 0)
         {
-            return new Sc5a6aFanProbeResult(res.FanSensors, HardwareCapabilityStatus.SupportedAndVerified, $"{res.ProvenanceTag}; freshness={res.FreshnessStatus}; compat={res.CompatibilityStage}; server_pid_verified={res.ProviderIdentityVerified}");
+            string status = opts.IsControlledFixture ? "CONTROLLED_FIXTURE_VERIFIED" : HardwareCapabilityStatus.SupportedAndVerified;
+            return new Sc5a6aFanProbeResult(
+                res.FanSensors, status,
+                $"{res.ProvenanceTag}; freshness={res.FreshnessStatus}; compat={res.CompatibilityStage}; server_pid_verified={res.ProviderIdentityVerified}",
+                ProviderProvenance: res.ProvenanceTag,
+                ProviderIdentityVerified: res.ProviderIdentityVerified,
+                ProviderIdentityStatus: identityStatus,
+                HardwareCompatibilityStatus: res.HardwareCompatibilityStatus,
+                CompatibilityStage: res.CompatibilityStage,
+                ProviderObservationUtc: res.SampleTimestampUtc,
+                LocalReceiptUtc: res.LocalReceiptUtc,
+                ObservationFreshness: res.FreshnessStatus,
+                IsControlledFixture: opts.IsControlledFixture,
+                LiveTelemetryVerified: res.LiveTelemetryVerified);
         }
         string capStatus = res.Status switch
         {
@@ -316,7 +340,18 @@ internal sealed record Sc5a6aProbeAdapters
             "UNKNOWN_BOARD_REJECTED" or "UNSUPPORTED_BOARD_REJECTED" => HardwareCapabilityStatus.HardwareUnsupported,
             _ => HardwareCapabilityStatus.ProviderUnavailable
         };
-        return new Sc5a6aFanProbeResult([], capStatus, $"{res.Status}:{res.Error ?? res.ProvenanceTag}");
+        return new Sc5a6aFanProbeResult(
+            [], capStatus, $"{res.Status}:{res.Error ?? res.ProvenanceTag}",
+            ProviderProvenance: res.ProvenanceTag,
+            ProviderIdentityVerified: res.ProviderIdentityVerified,
+            ProviderIdentityStatus: identityStatus,
+            HardwareCompatibilityStatus: res.HardwareCompatibilityStatus,
+            CompatibilityStage: res.CompatibilityStage,
+            ProviderObservationUtc: res.SampleTimestampUtc,
+            LocalReceiptUtc: res.LocalReceiptUtc,
+            ObservationFreshness: res.FreshnessStatus,
+            IsControlledFixture: opts.IsControlledFixture,
+            LiveTelemetryVerified: false);
     }
 }
 
