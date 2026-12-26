@@ -13,12 +13,31 @@ internal static class Win32SystemInterop
         public ulong ToUInt64() => ((ulong)dwHighDateTime << 32) | dwLowDateTime;
     }
 
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION
+    {
+        public long IdleTime;
+        public long KernelTime;
+        public long UserTime;
+        public long DpcTime;
+        public long InterruptTime;
+        public uint InterruptCount;
+        public uint Reserved;
+    }
+
     [DllImport("kernel32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     internal static extern bool GetSystemTimes(
         out FILETIME lpIdleTime,
         out FILETIME lpKernelTime,
         out FILETIME lpUserTime);
+
+    [DllImport("ntdll.dll")]
+    private static extern int NtQuerySystemInformation(
+        int systemInformationClass,
+        IntPtr systemInformation,
+        int systemInformationLength,
+        out int returnLength);
 
     [DllImport("user32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]
@@ -56,6 +75,50 @@ internal static class Win32SystemInterop
         kernelTicks = 0;
         userTicks = 0;
         return false;
+    }
+
+    /// <summary>
+    /// Read-only per-logical-processor cumulative times via NtQuerySystemInformation(SystemProcessorPerformanceInformation = 8).
+    /// KernelTime includes IdleTime on Windows.
+    /// </summary>
+    public static bool TryGetPerCoreCpuTimes(out (ulong Idle, ulong Kernel, ulong User)[] cores)
+    {
+        cores = [];
+        if (!OperatingSystem.IsWindows())
+            return false;
+
+        const int SystemProcessorPerformanceInformation = 8;
+        int procCount = Math.Max(1, Environment.ProcessorCount);
+        int structSize = Marshal.SizeOf<SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION>();
+        int bufferBytes = procCount * structSize;
+        IntPtr ptr = Marshal.AllocHGlobal(bufferBytes);
+        try
+        {
+            int status = NtQuerySystemInformation(SystemProcessorPerformanceInformation, ptr, bufferBytes, out int returnLength);
+            if (status != 0 || returnLength < structSize)
+                return false;
+
+            int count = Math.Min(procCount, returnLength / structSize);
+            var result = new (ulong Idle, ulong Kernel, ulong User)[count];
+            for (int i = 0; i < count; i++)
+            {
+                var info = Marshal.PtrToStructure<SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION>(IntPtr.Add(ptr, i * structSize));
+                result[i] = (
+                    info.IdleTime > 0 ? (ulong)info.IdleTime : 0UL,
+                    info.KernelTime > 0 ? (ulong)info.KernelTime : 0UL,
+                    info.UserTime > 0 ? (ulong)info.UserTime : 0UL);
+            }
+            cores = result;
+            return count > 0;
+        }
+        catch
+        {
+            return false;
+        }
+        finally
+        {
+            Marshal.FreeHGlobal(ptr);
+        }
     }
 
     public static bool TryGetMemoryStatus(out ulong totalBytes, out ulong availableBytes, out uint memoryLoadPercent)

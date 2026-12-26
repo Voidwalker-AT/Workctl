@@ -76,3 +76,31 @@ Primary receipts: `sc8_perf_and_workflows.json`, `sc8_targeted.trx`, `sc7_reg.tr
 - `ATTENDED_DESKTOP_PENDING_OPERATOR`: Interactive Windows Terminal / ConHost 60 FPS visual smoothness, mouse wheel/click ergonomics, and live keyboard feel require an attended operator session.
 - `LIVE_POWER_MUTATION_PENDING_OPERATOR`, `LIVE_OEM_PROVIDER_NOT_CONNECTED`, `SC4_LIVE_PRIVILEGED_QUALIFICATION_BLOCKED` (`TC-01`..`TC-06`), and SC.7 honest `40.91%` Top-1 completion accuracy remain preserved unmodified.
 - Installed `WorkCtl 1.0.0-rc.3`, `E:\Workspace\Active\WorkCtlNext`, and `origin/main` (`57fbbf92c30ca706b2cbe7575c87a82567d08124`) remain untouched.
+
+## SC.8.1 — Interactive System Monitor Reliability, Responsiveness, Native Command Integration & Desktop Qualification
+
+Branch: `feat/workctl-r83-sc-8-1-monitor-reliability` (from SC.8 commit `99eaa0cf18d4322ff5e91d1093f02cfb691a827f`).
+
+### External Audit Remediation Matrix (`MON-01`..`MON-14`)
+- **MON-01 (Strict Typed Command Parser):** Added `MonitorCommandParser` distinguishing `OmittedFallbackAllowed` from `InvalidArgument`, `AmbiguousArgument`, `UnknownFlag`, `MalformedQuotes`, and `UnexpectedTrailingArgument`. Invalid or malformed arguments never fall back to the selected PID/port.
+- **MON-02 (Active-View & Invalidated Selection Ownership):** Destructive process actions (`F9`/`K`) are rejected outside `Processes` view and blocked whenever `SelectedIdentityInvalidated` is set after process exit or PID reuse until explicit re-selection.
+- **MON-03 (Atomic Monotonic Snapshot Coordinator):** `MonitorSamplingCoordinator` commits all snapshot updates atomically under lock (`BuildAndCommitSnapshotLocked`) and publishes strictly monotonic generations (`NotifyMonotonic`).
+- **MON-04 (UI-Loop-Drained Cancellable Inspection):** `SystemMonitorApp` cancels superseded inspections and drains completions on the UI loop, applying details only when `TryApplyInspectedProcess` matches active identity, open drawer, `Processes` view, and request generation.
+- **MON-05 (Non-Blocking Bounded Native Command Runner):** `StartNativeCommandBackground` executes `:` commands off the render thread with bounded timeout (`commandTimeoutMs`) and `Ctrl+C` cancellation while keeping navigation and rendering responsive.
+- **MON-06 (Safe Bounded Shutdown & Unconditional Mouse Restore):** `SystemMonitorApp` unconditionally emits `[?1006l[?1000l` before alt-screen restore; `MonitorSamplingCoordinator.DisposeAsync` reports `MonitorShutdownReport` and never disposes synchronization primitives while workers remain active.
+- **MON-07 (Isolated Per-Group Freshness & Stale-Kill Gate):** Tracks 11 independent `TelemetryGroupFreshness` states (`Processes`, `Cpu`, `Memory`, `Storage`, `Network`, `Ports`, `Services`, `Gpu`, `Thermal`, `Fans`, `Power`) and blocks destructive termination (`PROCESS_TELEMETRY_ERROR` / `PROCESS_TELEMETRY_STALE`) when process telemetry is failed or stale.
+- **MON-08 (Exact Geometry, ANSI/Rune Clipping & Sanitization):** `SystemMonitorRenderer` enforces exact terminal dimensions, provides a `<32x8` minimal fallback, clips ANSI/wide-char lines via `ClipAnsiLineToWidth`, and strips escape/control bytes via `SanitizeUntrusted`.
+- **MON-09 (Stateful Fragmented SGR Mouse Parser & Hit-Region Map):** `SgrMouseInputParser` handles fragmented escape sequences cleanly; `BuildFrameWithLayout` returns exact 1-based `MonitorHitRegion` coordinates for tabs, sort columns, and rows.
+- **MON-10 (Navigable Secondary Views):** `System`, `Ports`, `Services`, and `Hardware` views support selection navigation, search filtering, sorting, and detail inspection.
+- **MON-11 (Cursor-Aware Command Editor & Insert-Only Corrections):** Full cursor editing (`Left`/`Right`/`Home`/`End`/`Delete`/`Backspace`), span-aware completion replacement, insert-only `F2` correction handoff (never auto-executes), and zero view switching on failed command dispatch.
+- **MON-12 (Authoritative System & Per-Core CPU):** Uses Win32 `GetSystemTimes` + `ntdll.dll` `NtQuerySystemInformation(SystemProcessorPerformanceInformation = 8)` via `Win32SystemInterop.TryGetPerCoreCpuTimes`.
+- **MON-13 (Zero Null-to-Zero Conversion):** Memory and process byte metrics preserve nullability and render `n/a` / `-` rather than `0`.
+- **MON-14 (View-Aware Hardware Polling & Honest Provenance):** Skips hardware probes when on `Processes` view, removes unsubstantiated `"Zero dGPU Wake"` text, and displays `GPU_WAKE_STATE_NOT_MEASURED` and `LIVE_OEM_PROVIDER_NOT_CONNECTED`.
+
+### Preserved Honest Gates & Baselines
+- `ATTENDED_DESKTOP_PENDING_OPERATOR` (human visual/flicker/mouse/keyboard sign-off still required; automated headless ConPTY qualified separately)
+- `LIVE_POWER_MUTATION_PENDING_OPERATOR`
+- `LIVE_OEM_PROVIDER_NOT_CONNECTED`
+- `SC4_LIVE_PRIVILEGED_QUALIFICATION_BLOCKED`
+- SC.7 honest baseline preserved: Top-1 `9/22 = 40.91%`, Top-3 `19/22 = 86.36%`, MRR `0.6277`, Abstention `2/2`, `0` destructive ghost violations.
+- SC.9, SC.10, SC.6B, and F2–F12 remain future/preserved phases (not implemented in SC.8.1).
